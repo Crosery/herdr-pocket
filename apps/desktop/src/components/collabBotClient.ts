@@ -1,6 +1,6 @@
 import {
   botRoomRetryPath, type BotRoomRetryRequest, type BotRoomRetryResponse, type BotTurnFailureCode,
-  botModelToChat, collabBotHeader, UNBOUND_BOT_REPO, type CollabBotChanges, type CollabBotHeader, type CollabBotSettings,
+  botModelToChat, collabBotHeader, UNBOUND_BOT_REPO, type CollabBotChanges, type CollabBotHeader, type CollabBotLinkedSpace, type CollabBotSettings,
   BOT_DIRECT_ROOM_PATH, BOT_ROOMS_API_PREFIX, type AssistantImageUploadInput, type AssistantItemAttachment,
   type BotRoomDetail, type BotRoomMessage, type CollabBotTopicList,
 } from "@herdr-pocket/protocol";
@@ -147,13 +147,20 @@ function demoProfile(id: string): Demo {
   const epoch = getBotRoomLiveSyncEpoch();
   const cached = examples.get(id);
   if (cached && cached.epoch === epoch && cached.created === bot.createdAt) {
-    cached.settings.bot = { ...cached.settings.bot, name: bot.name, specialty: bot.specialty, avatarId: bot.avatarId };
+    cached.settings.bot = {
+      ...cached.settings.bot,
+      name: bot.name,
+      specialty: bot.specialty,
+      avatarId: bot.avatarId,
+      ...(bot.linkedSpaces !== undefined ? { linkedSpaces: bot.linkedSpaces } : {}),
+    };
     return cached;
   }
   const settings: CollabBotSettings = {
     bot: { projectId: id, name: bot.name, specialty: bot.specialty, avatarId: bot.avatarId, skills: bot.skills,
+      ...(bot.linkedSpaces !== undefined ? { linkedSpaces: bot.linkedSpaces } : {}),
       ...botModelToChat(bot), dailyTurnLimit: bot.dailyTurnLimit,
-      allowedTools: bot.allowedTools ?? (bot.repoPath === UNBOUND_BOT_REPO ? [] : undefined) },
+      allowedTools: bot.allowedTools ?? (bot.repoPath === UNBOUND_BOT_REPO && !bot.linkedSpaces?.length ? [] : undefined) },
     profile: { revision: createBotRoomMessageRequestId(id), soul: "", memory: "", notes: "", routines: [] },
     chatModel: botModelToChat(bot),
   };
@@ -162,9 +169,21 @@ function demoProfile(id: string): Demo {
   return demo;
 }
 
-export async function createIndependentBot(name: string, specialty: string, avatarId: string) {
-  return createProjectBot({ name: name.trim(), specialty: specialty.trim(), avatarId,
-    repoPath: UNBOUND_BOT_REPO, roleKind: "specialist", advisorEnabled: false });
+export async function createIndependentBot(
+  name: string,
+  specialty: string,
+  avatarId: string,
+  linkedSpaces?: readonly CollabBotLinkedSpace[],
+) {
+  return createProjectBot({
+    name: name.trim(),
+    specialty: specialty.trim(),
+    avatarId,
+    repoPath: UNBOUND_BOT_REPO,
+    roleKind: "specialist",
+    advisorEnabled: false,
+    ...(linkedSpaces?.length ? { linkedSpaces: [...linkedSpaces] } : {}),
+  });
 }
 
 // A replayed mount may read twice before the first response. Never share a
@@ -231,10 +250,12 @@ export function collabClient(id: string) {
     const next = { ...demo.settings.bot, ...fields };
     const model = botModelToChat(next);
     await updateProjectBot(id, { name: next.name, specialty: next.specialty ?? "", avatarId: next.avatarId,
-      ...model, dailyTurnLimit: next.dailyTurnLimit, allowedTools: next.allowedTools, skills: next.skills });
+      ...model, dailyTurnLimit: next.dailyTurnLimit, allowedTools: next.allowedTools, skills: next.skills,
+      ...(next.linkedSpaces !== undefined ? { linkedSpaces: next.linkedSpaces } : {}) });
     check();
     demo.settings = {
       bot: { projectId: id, name: next.name, avatarId: next.avatarId, specialty: next.specialty, skills: next.skills,
+        ...(next.linkedSpaces !== undefined ? { linkedSpaces: next.linkedSpaces } : {}),
         dailyTurnLimit: next.dailyTurnLimit, allowedTools: next.allowedTools, ...model },
       chatModel: model, profile: { revision: createBotRoomMessageRequestId(id), memory: memory ?? profile.memory,
         notes: notes ?? profile.notes, soul: soul ?? profile.soul, routines: routines ?? profile.routines },

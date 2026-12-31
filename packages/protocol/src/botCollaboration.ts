@@ -1,4 +1,5 @@
 import type { AssistantImageUploadInput, AssistantItemAttachment } from "./index.ts";
+import type { CollabBotLinkedSpace } from "./collabBotSpaces.ts";
 import { PROJECT_ID_RE, type ProjectBotRecord } from "./projectBot.ts";
 export * from "./botRoomLive.ts";
 
@@ -198,7 +199,7 @@ export type CollabBotProfilePatch = Partial<Omit<CollabBotProfile, "revision">> 
   confirmForget?: boolean;
 };
 export interface CollabBotSettings {
-  bot: Pick<ProjectBotRecord, "projectId" | "name" | "avatarId" | "specialty" | "skills"> & BotExecutionFields;
+  bot: Pick<ProjectBotRecord, "projectId" | "name" | "avatarId" | "specialty" | "skills" | "linkedSpaces"> & BotExecutionFields;
   profile: CollabBotProfile;
   chatModel: BotChatModel;
 }
@@ -218,6 +219,7 @@ export interface BotCollaborationFields extends BotExecutionFields {
   deviceId?: string;
   spaceId?: string;
   spaceName?: string;
+  linkedSpaces?: CollabBotLinkedSpace[];
   roleKind?: BotRoleKind;
   specialty?: string;
   skills?: string[];

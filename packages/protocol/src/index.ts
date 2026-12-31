@@ -9368,4 +9368,4 @@ export * from "./sessionEventProjection.ts";
 export * from "./agentSearchTarget.ts";
 export * from "./hostMetricsSanitizer.ts";
 export * from "./demoAssistantIntent.ts";
-export * from "./pluginReadinessModel.ts"; export * from "./agentDeliveryFence.ts"; export * from "./assistantMemo.ts"; export * from "./sessionDelta.ts"; export * from "./accountRecovery.ts"; export * from "./actionCardCompact.ts"; export * from "./officialRelay.ts"; export * from "./turnDiffStats.ts"; export * from "./chatDeliverables.ts"; export * from "./modelQuotaMatch.ts";
+export * from "./pluginReadinessModel.ts"; export * from "./agentDeliveryFence.ts"; export * from "./assistantMemo.ts"; export * from "./sessionDelta.ts"; export * from "./accountRecovery.ts"; export * from "./actionCardCompact.ts"; export * from "./officialRelay.ts"; export * from "./turnDiffStats.ts"; export * from "./chatDeliverables.ts"; export * from "./modelQuotaMatch.ts"; export * from "./collabBotSpaces.ts";

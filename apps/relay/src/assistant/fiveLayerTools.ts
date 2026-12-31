@@ -22,7 +22,7 @@ import { COLLAB_BOT_TOOL_NAMES, COLLAB_BOT_TOOLS } from "./collabBotToolCatalog.
 import { EventHooksStore } from "./eventHooks.ts";
 import type { Llm, ToolDef } from "./llm.ts";
 import { directProgress, projectReadTools, resolveProjectRead } from "./projectProgress.ts";
-import { directSystem, subagentMessages } from "./roomContext.ts";
+import { directSystem, linkedSpacesSystemNote, subagentMessages } from "./roomContext.ts";
 import { markRoomProjectRead, roomTextStream } from "./botRoomLive.ts";
 import {
   RuntimeVaultInjector,
@@ -242,12 +242,14 @@ export function createLlmSubagentRunner(
     }
     reportProgress("thinking", SUBAGENT_PROGRESS_STARTED_PCT);
     const direct = directSystem(job);
+    const spaceNote = direct ? undefined : linkedSpacesSystemNote(job);
     const tools = direct ? projectReadTools(job) : [];
     const preview = roomTextStream(job, vault);
+    const baseSubagentSystem =
+      "你是 Atmamis 主助理派发的独立后台子任务执行器。仅针对给定任务输出简明、严谨、可直接交给主助理汇总的结论；严禁编造事实或执行未授权外部写操作。";
     const res = await llm({
       ...(preview ? { onText: preview.onText, onAttemptStart: preview.reset, requireFinalEvent: true } : {}),
-      system: direct ??
-        "你是 Atmamis 主助理派发的独立后台子任务执行器。仅针对给定任务输出简明、严谨、可直接交给主助理汇总的结论；严禁编造事实或执行未授权外部写操作。",
+      system: direct ?? (spaceNote ? `${baseSubagentSystem}\n\n${spaceNote}` : baseSubagentSystem),
       messages: subagentMessages(job),
       tools,
       toolChoice: tools.length ? "auto" : "none",

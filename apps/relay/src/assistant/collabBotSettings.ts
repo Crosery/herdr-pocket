@@ -4,7 +4,7 @@ import {
 import { conflict, invalid, missing, required } from "./botCollaborationProfile.ts";
 import type { ProjectBotRuntime } from "./projectBotRuntime.ts";
 
-const publicKeys = [...BOT_EXECUTION_KEYS, "avatarId", "name", "specialty", "skills"] as const;
+const publicKeys = [...BOT_EXECUTION_KEYS, "avatarId", "name", "specialty", "skills", "linkedSpaces"] as const;
 const privateKeys = ["revision", "confirmForget", "soul", "memory", "notes", "routines"] as const;
 function select(raw: object, keys: readonly string[]) {
   return Object.fromEntries(Object.entries(raw).filter(([key]) => keys.includes(key)));

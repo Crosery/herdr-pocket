@@ -17,11 +17,13 @@ import {
   createEmptyProjectStatusCounts,
   isValidProjectItemCardKind,
   isValidProjectItemStatus,
+  normalizeCollabBotLinkedSpaces,
   parseProjectProxyMarker,
   type AdvisorOptionRow,
   type AdvisorRecommendationTable,
   type AdvisorRiskTier,
   type AdvisorTriggerKind,
+  type CollabBotLinkedSpace,
   type ProjectAlignmentSpec,
   type ProjectAlignmentValidationResult,
   type ProjectBotOverviewEntry,
@@ -104,6 +106,15 @@ export function normalizeMobileBotRecord(raw: unknown): ProjectBotRecord | null 
     advisorEnabled: rec.advisorEnabled !== false,
     createdAt: typeof rec.createdAt === "number" ? rec.createdAt : 0,
     updatedAt: typeof rec.updatedAt === "number" ? rec.updatedAt : 0,
+    ...(typeof rec.deviceId === "string" && rec.deviceId.trim() ? { deviceId: rec.deviceId.trim() } : {}),
+    ...(typeof rec.spaceId === "string" && rec.spaceId.trim() ? { spaceId: rec.spaceId.trim() } : {}),
+    ...(typeof rec.spaceName === "string" && rec.spaceName.trim() ? { spaceName: rec.spaceName.trim() } : {}),
+    ...(Array.isArray(rec.linkedSpaces) ? { linkedSpaces: normalizeCollabBotLinkedSpaces(rec.linkedSpaces) } : {}),
+    ...(typeof rec.specialty === "string" && rec.specialty.trim() ? { specialty: rec.specialty.trim() } : {}),
+    ...(Array.isArray(rec.skills) ? { skills: rec.skills.filter((x): x is string => typeof x === "string") } : {}),
+    ...(typeof rec.avatarId === "string" && rec.avatarId.trim() ? { avatarId: rec.avatarId.trim() } : {}),
+    ...(rec.roleKind === "project" || rec.roleKind === "specialist" || rec.roleKind === "reviewer" || rec.roleKind === "ops"
+      ? { roleKind: rec.roleKind } : {}),
   };
 }
 
@@ -322,7 +333,14 @@ export async function loadMobileProjectBotOverview(
 /** Explicit main-phone confirmation only. A stable client id lets an uncertain
  * receipt be reconciled instead of creating a second permanent assistant. */
 export async function createMobilePhoneSpecialist(
-  input: { name: string; specialty: string; projectId: string; confirmed: boolean; assistantId: string },
+  input: {
+    name: string;
+    specialty: string;
+    projectId: string;
+    confirmed: boolean;
+    assistantId: string;
+    linkedSpaces?: readonly CollabBotLinkedSpace[];
+  },
   opts: MobileProjectBotClientOptions & { current: () => boolean },
 ): Promise<ProjectBotRecord> {
   const { projectId } = input;
@@ -335,14 +353,53 @@ export async function createMobilePhoneSpecialist(
   const token = opts.token ?? await loadToken();
   if (!token || !opts.current()) throw new Error("设备授权已变更");
   const options = { ...opts, server, token };
+  const cleanLinked = input.linkedSpaces?.length ? normalizeCollabBotLinkedSpaces(input.linkedSpaces) : [];
+  const body = {
+    projectId,
+    name,
+    specialty,
+    roleKind: "specialist" as const,
+    repoPath: UNBOUND_BOT_REPO,
+    ...(cleanLinked.length ? { linkedSpaces: cleanLinked } : {}),
+  };
   const response = await mobileProjectBotRequest<{ bot?: unknown }>(PROJECT_BOT_API_PREFIX, {
-    method: "POST", body: { projectId, name, specialty, roleKind: "specialist", repoPath: UNBOUND_BOT_REPO },
+    method: "POST", body,
   }, options);
   const bot = normalizeMobileBotRecord(response?.bot);
   const actual = asRecord(response?.bot);
   if (!opts.current() || !bot || bot.projectId !== projectId || bot.name !== name || bot.repoPath !== UNBOUND_BOT_REPO ||
       actual?.roleKind !== "specialist" || actual.deviceId) throw new Error("创建回执待核对，请重新同步");
   await loadMobileProjectBotOverview({ ...options, force: true });
+  return bot;
+}
+
+export async function updateMobileProjectBot(
+  projectId: string,
+  patch: {
+    name?: string;
+    specialty?: string;
+    soulSummary?: string;
+    linkedSpaces?: readonly CollabBotLinkedSpace[];
+  },
+  opts?: MobileProjectBotClientOptions,
+): Promise<ProjectBotRecord> {
+  const cleanId = projectId.trim();
+  if (!cleanId) throw new Error("协作助理标识无效");
+  const body: Record<string, unknown> = {
+    ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
+    ...(patch.specialty !== undefined ? { specialty: patch.specialty.trim() } : {}),
+    ...(patch.soulSummary !== undefined ? { soulSummary: patch.soulSummary.trim() } : {}),
+    ...(patch.linkedSpaces !== undefined ? { linkedSpaces: normalizeCollabBotLinkedSpaces(patch.linkedSpaces) } : {}),
+  };
+  const res = await mobileProjectBotRequest<{ bot?: unknown }>(
+    `${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(cleanId)}`,
+    { method: "PATCH", body },
+    opts,
+  );
+  const bot = normalizeMobileBotRecord(res?.bot);
+  if (!bot) throw new Error("更新协作助理返回数据异常");
+  overviewLoadGate.invalidate();
+  void loadMobileProjectBotOverview({ ...opts, force: true });
   return bot;
 }
 

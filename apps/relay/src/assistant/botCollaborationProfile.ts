@@ -1,6 +1,8 @@
 import {
   BOT_PRESET_TEMPLATES, BOT_ROLE_KINDS, BOT_SPECIALTY_MAX_CHARS, PROJECT_BOT_LIMITS, PROJECT_ID_RE,
-  BOT_ALLOWED_TOOLS, BOT_EXECUTION_KEYS, botModelToChat, isBotAvatarId, type BotCollaborationFields, type BotExecutionFields,
+  BOT_ALLOWED_TOOLS, BOT_EXECUTION_KEYS, botModelToChat, isBotAvatarId,
+  normalizeCollabBotLinkedSpaces, validateCollabBotLinkedSpaces,
+  type BotCollaborationFields, type BotExecutionFields,
 } from "@herdr-pocket/protocol";
 
 /** Common request, page and completed-answer envelope for collaboration transports. */
@@ -38,7 +40,7 @@ export function botIds(value: unknown): string[] {
   return [...new Set(value.map(botId))];
 }
 
-const PROFILE_KEYS = ["avatarId", "templateId", "deviceId", "spaceId", "spaceName", "boundAgentKey", "roleKind", "skills", "specialty", "handoffGrants"] as const;
+const PROFILE_KEYS = ["avatarId", "templateId", "deviceId", "spaceId", "spaceName", "linkedSpaces", "boundAgentKey", "roleKind", "skills", "specialty", "handoffGrants"] as const;
 function profileFields(raw: Record<string, unknown>): BotCollaborationFields {
   return Object.fromEntries(PROFILE_KEYS.filter(k => raw[k] !== undefined).map(k => [k, raw[k]]));
 }
@@ -57,6 +59,10 @@ export function storedProfile(raw: BotCollaborationFields): BotCollaborationFiel
 function storedBase(raw: BotCollaborationFields): BotCollaborationFields {
   const out = profileFields({ ...raw });
   if (!isBotAvatarId(out.avatarId)) delete out.avatarId;
+  if (raw.linkedSpaces !== undefined) {
+    if (Array.isArray(raw.linkedSpaces)) out.linkedSpaces = normalizeCollabBotLinkedSpaces(raw.linkedSpaces);
+    else delete out.linkedSpaces;
+  }
   return out;
 }
 
@@ -89,6 +95,15 @@ export function mergeBotProfile(id: string, patch: BotCollaborationFields, previ
   if (patch.handoffGrants !== undefined) {
     out.handoffGrants = botIds(patch.handoffGrants);
     if (out.handoffGrants.includes(id)) invalid("不能转交给自己");
+  }
+  if (patch.linkedSpaces !== undefined) {
+    if (patch.linkedSpaces === null) {
+      out.linkedSpaces = [];
+    } else {
+      const checked = validateCollabBotLinkedSpaces(patch.linkedSpaces);
+      if (!checked.ok) invalid(checked.error);
+      out.linkedSpaces = checked.spaces;
+    }
   }
   if (out.deviceId && out.boundAgentKey?.includes("/") && !out.boundAgentKey.startsWith(out.deviceId + "/")) {
     forbidden("绑定会话不属于这台设备");

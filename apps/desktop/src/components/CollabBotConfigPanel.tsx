@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, BookOpen, Bot, CalendarClock, Check, CircleUser, Clock3, Fingerprint, Plus, Route, ShieldCheck, Trash2, X } from "lucide-react";
-import { BOT_DAILY_TIME_RE, BOT_SPECIALTY_MAX_CHARS, PROJECT_BOT_LIMITS as limits } from "@herdr-pocket/protocol";
+import { AlertTriangle, BookOpen, Bot, CalendarClock, Check, CircleUser, Clock3, Fingerprint, FolderKanban, Plus, Route, ShieldCheck, Trash2, X } from "lucide-react";
+import { BOT_DAILY_TIME_RE, BOT_SPECIALTY_MAX_CHARS, PROJECT_BOT_LIMITS as limits, resolveBotLinkedSpaces, type CollabBotLinkedSpace } from "@herdr-pocket/protocol";
 import { PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSwitch, PocketTextarea, useToast } from "./PocketUI";
 import { PocketArrival, PocketDisclosure, PocketMotionScope } from "./PocketMotion";
 import { BotAvatarImg, BotAvatarPickerGrid } from "./BotTeamRosterSection";
 import { resolveBotAvatarId, type BotAvatarId } from "../lib/botAvatars";
 import { createBotRoomMessageRequestId } from "../lib/botCollaborationClient";
-import { projectBotStore } from "../lib/projectBotClient";
+import { projectBotStore, requestEnterLinkedSpace } from "../lib/projectBotClient";
 import { CollabModelFields, canApplyBotModel, modelName } from "./CollabBotModelControls";
+import { CollabBotLinkedSpaceChips, CollabBotSpacePicker } from "./CollabBotSpacePicker";
 import { FeishuBotBindingCard } from "./FeishuBotBindingCard";
 import { collabClient, type CollabBotRoutine, type CollabBotSettings, type CollabBotChanges } from "./collabBotClient";
 import "../styles/collab-bot-stage.css";
@@ -113,10 +114,19 @@ export function CollabIdentity({ name, specialty, avatarId, change }: {
   </>;
 }
 
-export function collabProfileDraft({ bot, profile, chatModel }: CollabBotSettings, fallback: BotAvatarId) {
+export function collabProfileDraft(
+  { bot, profile, chatModel }: CollabBotSettings,
+  fallback: BotAvatarId,
+  fallbackSpaces?: readonly CollabBotLinkedSpace[],
+) {
+  const linkedSpaces = bot.linkedSpaces !== undefined
+    ? resolveBotLinkedSpaces(bot)
+    : fallbackSpaces !== undefined
+      ? resolveBotLinkedSpaces({ linkedSpaces: fallbackSpaces })
+      : resolveBotLinkedSpaces(bot);
   return {
     name: bot.name, specialty: bot.specialty ?? "", avatarId: bot.avatarId ? resolveBotAvatarId(bot) : fallback,
-    skills: (bot.skills ?? []).join("、"), soul: profile.soul, memory: profile.memory, notes: profile.notes,
+    skills: (bot.skills ?? []).join("、"), linkedSpaces, soul: profile.soul, memory: profile.memory, notes: profile.notes,
     routines: profile.routines, model: chatModel, limit: String(bot.dailyTurnLimit ?? 0),
     read: bot.allowedTools?.includes("read_project_progress") !== false,
   };
@@ -139,12 +149,35 @@ export function needsForgetConfirmation(original: ProfileDraft, draft: ProfileDr
 }
 
 /** Controlled fields are independent of the modal lifecycle and transport. */
-export function CollabProfileFields({ botId, draft, update, addRoutine, setConfirm }: {
+export function CollabProfileFields({ botId, draft, update, addRoutine, setConfirm, onJumpSpace }: {
   botId?: string; draft: ProfileDraft; update: (fields: Partial<ProfileDraft>) => void;
   addRoutine: () => void; setConfirm: (intent: Confirm) => void;
+  onJumpSpace?: (space: CollabBotLinkedSpace) => void;
 }) {
+  const spaceSummary = draft.linkedSpaces.length
+    ? `已关联 ${draft.linkedSpaces.length} 个空间 · ${draft.linkedSpaces.map(sp => sp.spaceName).slice(0, 2).join("、")}${draft.linkedSpaces.length > 2 ? " 等" : ""}`
+    : "可选 · 关联后自动掌握空间与活跃会话状态";
   return <>
     <CollabIdentity name={draft.name} specialty={draft.specialty} avatarId={draft.avatarId} change={update} />
+    <div className="cb-section cb-space-card" data-section="SPACES">
+      <div className="cb-space-card-head">
+        <FolderKanban size={18} aria-hidden="true" />
+        <div className="cb-space-card-meta">
+          <strong>关联空间</strong>
+          <small>{spaceSummary}</small>
+        </div>
+      </div>
+      {draft.linkedSpaces.length > 0 ? (
+        <CollabBotLinkedSpaceChips spaces={draft.linkedSpaces} botName={draft.name} onJumpSpace={onJumpSpace} />
+      ) : null}
+      <CollabBotSpacePicker
+        compact
+        hideHeader
+        value={draft.linkedSpaces}
+        onChange={linkedSpaces => update({ linkedSpaces })}
+        testIdPrefix="collab-profile-space-picker"
+      />
+    </div>
     <PocketDisclosure title="模型与权限" icon={<Route size={18} />} description={modelName(draft.model) || "选择执行方式"}>
       <Toggle title="启用助理" checked={draft.model.enabled} change={enabled => update({ model: { ...draft.model, enabled } })}
         description="停用后保留会话，暂停新任务和巡检。" />
@@ -211,7 +244,9 @@ function Editor({ initial, onClose, onSaved, onRemoved }: {
   const id = initial.bot.projectId;
   const client = useMemo(() => collabClient(id), [id]);
   const fallback = projectBotStore.use(s => s.overview?.projects.find(p => p.bot.projectId === id)?.bot);
-  const [original] = useState(() => collabProfileDraft(initial, resolveBotAvatarId(fallback)));
+  const [original] = useState(() =>
+    collabProfileDraft(initial, resolveBotAvatarId(fallback), fallback ? resolveBotLinkedSpaces(fallback) : undefined),
+  );
   const [draft, setDraft] = useState(original);
   const [confirm, setConfirm] = useState<Confirm>();
   const [busy, setBusy] = useState(false);
@@ -263,7 +298,8 @@ function Editor({ initial, onClose, onSaved, onRemoved }: {
         onRemoved?.();
       } else {
         const changes: CollabBotChanges = {
-          revision: initial.profile.revision, name: name.trim(), specialty: specialty.trim(), skills, soul, notes, memory,
+          revision: initial.profile.revision, name: name.trim(), specialty: specialty.trim(), skills,
+          linkedSpaces: draft.linkedSpaces, soul, notes, memory,
           ...(avatarId !== original.avatarId && { avatarId }),
           dailyTurnLimit: Number(limit), allowedTools: read ? ["read_project_progress"] : [],
           routines, ...model, ...(intent === "forget" && { confirmForget: true }),
@@ -283,7 +319,8 @@ function Editor({ initial, onClose, onSaved, onRemoved }: {
     className="cb-modal cb-editor" title="能力档案" subtitle="这位助理的设置独立生效，不会改变主助理。">
     <PocketMotionScope anchor={root}>
       <div className="cb-fields cb-scroll" ref={root} data-testid="collab-profile" inert={busy}>
-        <CollabProfileFields {...{ botId: id, draft, update, addRoutine, setConfirm }} />
+        <CollabProfileFields {...{ botId: id, draft, update, addRoutine, setConfirm }}
+          onJumpSpace={sp => { onClose(); requestEnterLinkedSpace(sp, draft.name); }} />
       </div>
       {error && <small className="cb-error" role="alert">{error}</small>}
       <div className="cb-actions">

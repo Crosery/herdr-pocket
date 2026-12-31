@@ -2,7 +2,7 @@ import { useCallback, useLayoutEffect, useRef, useState, type Dispatch, type Set
 import * as Native from "react-native";
 import {
   phoneTeamIdentity, rememberPhoneTeamPage, restrictPhoneTeamHistory,
-  type PhoneTeamHistory, type PhoneTeamOverview, type PhoneTeamPage,
+  type CollabBotLinkedSpace, type PhoneTeamHistory, type PhoneTeamOverview, type PhoneTeamPage,
 } from "@herdr-pocket/protocol";
 import * as auth from "../lib/auth";
 import * as projectClient from "../lib/mobileProjectBotClient";
@@ -167,7 +167,7 @@ export function useMobilePhoneTeam({ server, deviceId, visible, online, ready, s
       throw e;
     }
   }, [current, drafts, setSnapshot, selection]);
-  const create = useCallback(async (input: { name: string; specialty: string; projectId: string; confirmed: boolean }) => {
+  const create = useCallback(async (input: { name: string; specialty: string; projectId: string; confirmed: boolean; linkedSpaces?: readonly CollabBotLinkedSpace[] }) => {
     const s = session.current;
     if (!s || !current(s) || s.self.id !== "main") throw new Error("助理已变更");
     const token = await s.getToken();

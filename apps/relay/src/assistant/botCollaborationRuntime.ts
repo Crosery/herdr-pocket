@@ -11,6 +11,7 @@ import type { ProjectBotStore } from "./projectBotStore.ts";
 import type { BotCollaborationStore } from "./botCollaborationStore.ts";
 import { MAX_PROJECT_BOT_BODY_BYTES, ProjectBotStoreError, botId, botIds, conflict, forbidden, invalid, missing, required } from "./botCollaborationProfile.ts";
 import { botTask, BotExecutionBridge, resultOf, type CollaborationServices } from "./botCollaborationBridge.ts";
+import { registerRunSpaceContext, unregisterRunSpaceContext } from "./collabBotSpaceContext.ts";
 import { directQuestion, directRequestId, type RoomTurn } from "./roomContext.ts";
 import { isRunStoppedByRoom, nextRetryGeneration, runQuestionSequence, USER_ORIGIN, type DirectRunRecord } from "./botCollaborationRooms.ts";
 import { RoomLiveFeed } from "./botRoomLive.ts";
@@ -377,6 +378,7 @@ export class BotCollaborationRuntime {
       const room = run.roomId ? this.store.room(run.roomId) : undefined;
       if (room) this.roomAccess.set(run.runId, { authorized });
       const bot = this.bot(run.toBotId);
+      registerRunSpaceContext(run.runId, bot, this.services.host);
       const job = this.bridge.engine.spawn({
         kind: "bot_peer", title: bot.name, meta: { runId: run.runId },
         task: room?.kind === "direct" ? run.text : botTask(bot, { kind: run.kind, text: run.text }),
@@ -384,6 +386,7 @@ export class BotCollaborationRuntime {
       this.jobs.set(run.runId, job.jobId);
       return this.store.updateHandoff({ ...run, status: job.status === "queued" ? "queued" : "running" });
     } catch {
+      unregisterRunSpaceContext(run.runId);
       this.finish(run.runId, { error: "转交任务未能启动" });
       return this.store.handoff(run.runId)!;
     }
@@ -391,6 +394,7 @@ export class BotCollaborationRuntime {
 
   private finish(runId: string, result: { answer?: string; error?: string; failureCode?: BotTurnFailureCode }): void {
     this.jobs.delete(runId);
+    unregisterRunSpaceContext(runId);
     if (this.closed || !this.store.open) return;
     const published = this.store.atomic(() => {
       const turn = this.roomTurn(runId);
@@ -434,6 +438,7 @@ export class BotCollaborationRuntime {
       if (run && (run.status === "queued" || run.status === "running")) continue;
       this.jobs.delete(runId);
       this.roomAccess.delete(runId);
+      unregisterRunSpaceContext(runId);
       this.live.end(runId);
       this.bridge.engine.cancel(jobId);
     }
@@ -487,6 +492,7 @@ export class BotCollaborationRuntime {
     this.closed = true;
     this.bridge.close();
     if (this.store.open) this.recover();
+    for (const runId of this.jobs.keys()) unregisterRunSpaceContext(runId);
     this.jobs.clear();
     this.roomAccess.clear();
     this.live.close();

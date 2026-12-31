@@ -1,5 +1,6 @@
 import {
   parseAgentKey, PROJECT_ITEM_STATUS_LABELS, PROJECT_STATUS_RPC_MS, readProjectStatus,
+  resolveBotLinkedSpaces,
   type AssistantSubagentJob, type ProjectBotRecord, type ProjectItemStatus,
   type ProjectStatusResult, type ProjectStatusTarget,
 } from "@herdr-pocket/protocol";
@@ -23,6 +24,17 @@ interface ProjectReader {
 const readers = new WeakMap<Job, ProjectReader>();
 
 export function projectTarget(bot: ProjectBotRecord): ReadOnlyTarget | undefined {
+  if (bot.linkedSpaces !== undefined) {
+    const primaryLinked = resolveBotLinkedSpaces(bot).find(sp => sp.deviceId && sp.spaceId && sp.cwd);
+    if (!primaryLinked?.spaceId || !primaryLinked.cwd) return undefined;
+    const address = bot.boundAgentKey ? parseAgentKey(bot.boundAgentKey) : undefined;
+    const agent = bot.boundAgentKey && address?.deviceId === primaryLinked.deviceId && address.localId && bot.spaceId === primaryLinked.spaceId
+      ? bot.boundAgentKey : undefined;
+    return {
+      deviceId: primaryLinked.deviceId,
+      params: { spaceId: primaryLinked.spaceId, repoPath: primaryLinked.cwd, ...(agent ? { agent } : {}) },
+    };
+  }
   const { repoPath, boundAgentKey: agent, spaceId } = bot;
   const address = agent ? parseAgentKey(agent) : undefined;
   const deviceId = bot.deviceId || address?.deviceId;

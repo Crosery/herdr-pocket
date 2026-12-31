@@ -13,6 +13,7 @@ import {
   PROJECT_BOT_DEFAULT_COLORS, PROJECT_BOT_LIMITS, PROJECT_HEX_COLOR_RE, PROJECT_ID_RE,
   PROJECT_ITEM_ID_RE, RESERVED_PROJECT_IDS,
   createEmptyProjectStatusCounts, isValidProjectItemCardKind, isValidProjectItemStatus,
+  sameCollabBotLinkedSpaces,
   type AdvisorRecommendationTable, type CreateProjectBotRequest, type UpdateProjectBotRequest, type ProjectAlignmentSpec, type ProjectBotOverviewEntry,
   type ProjectBotOverviewSnapshot, type ProjectHandoverMessage,
   type ProjectItemCardKind, type ProjectItemRecord, type ProjectItemReply, type ProjectItemStatus,
@@ -237,7 +238,7 @@ export class ProjectBotStore {
     const secretGrants = sanitizeSecretGrants(input.secretGrants);
     // Both the project endpoint and the foreground command can create an independent assistant.
     // An absent project is not a grant to inspect the first connected computer.
-    const independent = input.roleKind === "specialist" && repoPath === UNBOUND_BOT_REPO;
+    const independent = input.roleKind === "specialist" && repoPath === UNBOUND_BOT_REPO && !input.linkedSpaces?.length;
     const profile = mergeBotProfile(projectId, input, independent ? { allowedTools: [] } : {});
     const generation = randomUUID();
     const advisorEnabled = input.advisorEnabled !== false;
@@ -273,7 +274,8 @@ export class ProjectBotStore {
     // Stop in-flight reads in this transaction. Changing back to the previous name/path
     // must not revive a response from the old scope (including same-millisecond updates).
     if (cur.deviceId !== profile.deviceId || cur.spaceId !== profile.spaceId ||
-        cur.boundAgentKey !== profile.boundAgentKey || cur.repoPath !== nextRepo) {
+        cur.boundAgentKey !== profile.boundAgentKey || cur.repoPath !== nextRepo ||
+        !sameCollabBotLinkedSpaces(cur.linkedSpaces, profile.linkedSpaces)) {
       for (const run of this.collaboration.activeHandoffs()) {
         if (run.toBotId === projectId && run.roomId && this.collaboration.room(run.roomId).kind === "direct") {
           this.collaboration.updateHandoff({ ...run, status: "stopped" });

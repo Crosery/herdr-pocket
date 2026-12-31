@@ -4,7 +4,7 @@ import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
   BOT_SPECIALTY_MAX_CHARS, PROJECT_BOT_LIMITS, phoneTeamIdentity, samePhoneTeamIdentity,
-  type PhoneTeamContact, type PhoneTeamSummary,
+  type CollabBotLinkedSpace, type PhoneTeamContact, type PhoneTeamSummary,
 } from "@herdr-pocket/protocol";
 import {
   mobileSeatName, mobileTeamError, phoneTeamRoomName, type MobilePhoneSeat,
@@ -12,6 +12,7 @@ import {
 import { createMobileBotRoomMessageRequestId } from "../lib/mobilePhoneTeamRequest";
 import type { MobilePhoneSkinPalette } from "../lib/mobilePhoneSkins";
 import { fonts } from "../theme/tokens";
+import { MobileCollabBotSpacePicker } from "./MobileCollabBotSpacePicker";
 import type { MobileTeam } from "./mobilePhoneTeamSession";
 import { MobileTeamThread } from "./mobilePhoneTeamThread";
 
@@ -98,6 +99,7 @@ function Directory({ team, seats, skin, select, partners }: Base & { partners: (
   const [picked, setPicked] = useState<string[]>([]);
   const [name, setName] = useState("");
   const [specialty, setSpecialty] = useState("");
+  const [linkedSpaces, setLinkedSpaces] = useState<CollabBotLinkedSpace[]>([]);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -116,12 +118,18 @@ function Directory({ team, seats, skin, select, partners }: Base & { partners: (
     lock.current = true;
     setBusy(true);
     setError("");
-    const signature = JSON.stringify([name.trim(), specialty.trim(), selection]);
+    const signature = JSON.stringify([name.trim(), specialty.trim(), linkedSpaces, selection]);
     if (attempt.current?.signature !== signature) attempt.current = { signature, id: createMobileBotRoomMessageRequestId("team") };
     const requestId = attempt.current.id;
     try {
       if (creating) {
-        const bot = await team.create({ name, specialty, confirmed: confirm, projectId: "helper-" + requestId.slice(-30).toLowerCase() });
+        const bot = await team.create({
+          name,
+          specialty,
+          confirmed: confirm,
+          projectId: "helper-" + requestId.slice(-30).toLowerCase(),
+          ...(linkedSpaces.length ? { linkedSpaces } : {}),
+        });
         if (alive.current) {
           setNotice("已创建" + bot.name + "，返回通讯录查看。");
           setConfirm(false);
@@ -179,7 +187,15 @@ function Directory({ team, seats, skin, select, partners }: Base & { partners: (
                 <TextInput testID="mobile-phone-team-specialty" style={input} placeholderTextColor={skin.muted}
                   accessibilityLabel="专项职责" placeholder="专项职责" maxLength={BOT_SPECIALTY_MAX_CHARS}
                   value={specialty} editable={!busy && !confirm} onChangeText={setSpecialty} />
-                <Text style={minor}>{duplicate ? "已有同名助理，请换个名字。" : "将创建常驻助理，双方自动成为联系人。不绑定电脑或外部账号。"}</Text>
+                <MobileCollabBotSpacePicker
+                  compact
+                  skin={skin}
+                  value={linkedSpaces}
+                  onChange={setLinkedSpaces}
+                  disabled={busy || confirm}
+                  testIDPrefix="mobile-phone-team-space-picker"
+                />
+                <Text style={minor}>{duplicate ? "已有同名助理，请换个名字。" : "将创建常驻助理，双方自动成为联系人。可按需关联已有工作空间。"}</Text>
                 {confirm ? <Action label="修改" skin={skin} disabled={busy} onPress={() => setConfirm(false)} /> : null}
               </>
             ) : <Text style={minor}>仅限内部助理。已选 {selection.length} 位，至少选 2 位。</Text>}

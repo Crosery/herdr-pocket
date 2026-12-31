@@ -7,7 +7,7 @@ function Text({ selectable, ...rest }: ComponentProps<typeof PaperText>) {
   return <PaperText {...rest} selectable={resolvePlatformTextSelectable(selectable, Platform.OS)} />;
 }
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { appendBotRoomMention, botRoomTurnTarget, BOT_ROOM_REQUEST_CANCELLED } from "@herdr-pocket/protocol";
+import { appendBotRoomMention, botRoomTurnTarget, BOT_ROOM_REQUEST_CANCELLED, resolveBotLinkedSpaces } from "@herdr-pocket/protocol";
 import type { Href } from "expo-router";
 import { mobileRouter as router } from "../../lib/routerReadiness";
 import {
@@ -39,7 +39,9 @@ import {
   type MobileModelSwitchChoice,
 } from "../../lib/mobileChatRecoveryAndDate";
 import { useMobileProjectBots } from "../../lib/mobileProjectBotClient";
+import { useSettings } from "../../lib/store";
 import { mobileRoomDraftRequestId } from "../../lib/mobilePhoneTeamRequest";
+import { MobileCollabBotLinkedSpaceChips, buildMobileLinkedSpaceSettingsPatch } from "../MobileCollabBotSpacePicker";
 import { MobileDateDivider, MobileFailedReplyCard, MobileSwitchModelRetrySheet } from "../MobileChatRecoveryElements";
 import { PocketBreathingWaitDots, PocketMobileComposerShell } from "../PocketMobileComposerShell";
 import { useKeyboardState } from "../../lib/useKeyboardState";
@@ -110,6 +112,9 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
   const projectOverview = useMobileProjectBots((s) => s.overview);
   const assistantConfig = assistantConfigMod.useAssistantConfig((s) => s.config);
   const roomBots = useMemo(() => (projectOverview?.projects ?? []).map((e) => e.bot), [projectOverview]);
+  const directBot = activeRoom.kind === "direct" && activeRoom.directBotId
+    ? roomBots.find((b) => b.projectId === activeRoom.directBotId) ?? null : null;
+  const directLinkedSpaces = useMemo(() => resolveBotLinkedSpaces(directBot), [directBot]);
   const groupMembers = activeRoom.kind === "direct" || activeRoom.directBotId ? [] :
     roomBots.filter(bot => activeRoom.memberBotIds.includes(bot.projectId));
   const activeRoomStopped = useMemo(() => isMobileBotRoomStopped(activeRoom), [activeRoom]);
@@ -333,6 +338,20 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
           </Pressable>
         </View>
       </View>
+      {directLinkedSpaces.length > 0 ? (
+        <View style={{ paddingHorizontal: padLeft, paddingVertical: 6, backgroundColor: p.surface2, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: p.divider }}>
+          <MobileCollabBotLinkedSpaceChips
+            compact
+            palette={p}
+            spaces={directLinkedSpaces}
+            onPressSpace={(sp) => {
+              const st = useSettings.getState();
+              st.set(buildMobileLinkedSpaceSettingsPatch(sp, st.hostFilter));
+              router.navigate("/(tabs)/agents");
+            }}
+          />
+        </View>
+      ) : null}
       {confirmRemoval === target && focused && !removing ? (
         <View style={{ paddingHorizontal: padLeft, paddingVertical: 8, backgroundColor: p.surface2, gap: 6 }}>
           <Text accessibilityRole="alert" style={{ color: p.ink }}>

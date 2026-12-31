@@ -4,7 +4,11 @@ import { PeerNavigator } from "../components/PeerMessageRow";
 import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Bot, CalendarDays, ChevronLeft, ChevronRight, Laptop, MessageSquare, PhoneCall, Settings } from "lucide-react";
 import { AssistantPhoneMemoTab } from "../components/AssistantPhoneMemoTab";
-import { EmptyState, PocketButton, PocketIconButton, PocketModal } from "../components/PocketUI";
+import { EmptyState, PocketButton, PocketIconButton, PocketModal, useToast } from "../components/PocketUI";
+import { matchLiveAgentForLinkedSpace } from "../components/CollabBotSpacePicker";
+import { COLLAB_BOT_ENTER_SPACE_EVENT, type EnterLinkedSpaceDetail } from "../lib/projectBotClient";
+import { canUseChatUi } from "../shell/agentInfo";
+import { loadPersistedMobileLocatorState, savePersistedMobileLocatorState } from "./mobileSessionFilters";
 import { QuotaAlertDock } from "../components/QuotaAlertDock";
 import { ProductBrandAvatar } from "../components/ProductBrandAvatar";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
@@ -83,6 +87,7 @@ export function MobileAppShell({
 }) {
   const agentsMap = liveStore.use((s) => s.agents);
   const devices = liveStore.use((s) => s.devices);
+  const toast = useToast();
   const mobileUiV3 = settingsStore.use((s) => s.mobileUiV3);
   const teaHouseEnabled = useTeaHouseEnabled();
   const teaUnread = teaHouseStore.use((s) => getTotalTeaUnread(s));
@@ -241,6 +246,41 @@ export function MobileAppShell({
     onSelectAgent(key);
     onTab("agents");
   };
+
+  const openAgentRef = useRef(openAgent);
+  openAgentRef.current = openAgent;
+  const onSelectAgentRef = useRef(onSelectAgent);
+  onSelectAgentRef.current = onSelectAgent;
+  const onTabRef = useRef(onTab);
+  onTabRef.current = onTab;
+
+  useEffect(() => {
+    const onEnterLinkedSpace = (ev: Event) => {
+      const detail = (ev as CustomEvent<EnterLinkedSpaceDetail>).detail;
+      if (!detail?.space) return;
+      const { space } = detail;
+      const curSettings = settingsStore.get();
+      if (curSettings.hostFilter && space.deviceId && curSettings.hostFilter !== space.deviceId) {
+        updateSettings({ hostFilter: space.deviceId });
+      }
+      const curLocator = loadPersistedMobileLocatorState(curSettings.server);
+      savePersistedMobileLocatorState(curSettings.server, {
+        ...curLocator,
+        spaceFilter: space.spaceName,
+        spaceDeviceId: space.deviceId || null,
+      });
+      const hit = matchLiveAgentForLinkedSpace(space, liveStore.get().agents);
+      if (hit) {
+        openAgentRef.current(hit.key, canUseChatUi(hit) ? "chat" : "term");
+      } else {
+        onSelectAgentRef.current(null);
+        onTabRef.current("agents");
+        toast(`已切换到空间「${space.spaceName}」`);
+      }
+    };
+    window.addEventListener(COLLAB_BOT_ENTER_SPACE_EVENT, onEnterLinkedSpace);
+    return () => window.removeEventListener(COLLAB_BOT_ENTER_SPACE_EVENT, onEnterLinkedSpace);
+  }, [toast]);
 
   const showCallBanner = tab !== "assistant" && callStatus !== "idle";
   const hasTopBanner = Boolean(banner) || showCallBanner;

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, BookUser, ChevronDown, ChevronRight, ContactRound, MessageSquare, Plus } from "lucide-react";
-import { botModelToChat, collabBotHeader, PROJECT_BOT_LIMITS, type AssistantImageUploadInput, type AssistantItem } from "@herdr-pocket/protocol";
+import { botModelToChat, collabBotHeader, PROJECT_BOT_LIMITS, resolveBotLinkedSpaces, type AssistantImageUploadInput, type AssistantItem } from "@herdr-pocket/protocol";
 import { assistantStore } from "../lib/assistant";
 import {
   assistantHandoffStore,
@@ -31,6 +31,7 @@ import {
 } from "./collabBotClient";
 import { CollabBotConfigPanel } from "./CollabBotConfigPanel";
 import { CollabBotRoster } from "./CollabBotRoster";
+import { CollabBotLinkedSpaceChips } from "./CollabBotSpacePicker";
 import { ConversationPortrait, type ConversationPresence } from "./ConversationPresence";
 import { PocketActions, PocketArrival } from "./PocketMotion";
 import { PocketButton, PocketIconButton, PocketInput, PocketModal, useToast } from "./PocketUI";
@@ -218,6 +219,10 @@ function DirectHeader({ settings, presence, home, roster, configure, topics, roo
   const { bot } = settings;
   const subject = projectBotStore.use(s => s.overview?.projects.find(p => p.bot.projectId === bot.projectId)?.bot);
   const portraitBot = bot.avatarId ? bot : subject ?? bot;
+  const linkedSpaces = useMemo(
+    () => resolveBotLinkedSpaces(bot.linkedSpaces !== undefined ? bot : subject ?? bot),
+    [bot, subject],
+  );
   const labeledTopics = useMemo(() => buildUniqueTopicMenuLabels(topics), [topics]);
   const activeTopic = labeledTopics.find(t => t.roomId === roomId);
   const name = activeTopic?.displayLabel || DEFAULT_COLLAB_TOPIC_LABEL;
@@ -252,39 +257,51 @@ function DirectHeader({ settings, presence, home, roster, configure, topics, roo
   );
 
   if (showUnifiedToolbar) {
-    return <div className="cb-header is-unified-stage" data-testid="collab-unified-stage-toolbar">{controls}</div>;
+    return (
+      <>
+        {linkedSpaces.length > 0 ? <CollabBotLinkedSpaceChips spaces={linkedSpaces} botName={bot.name} centered /> : null}
+        <div className="cb-header is-unified-stage" data-testid="collab-unified-stage-toolbar">{controls}</div>
+      </>
+    );
   }
 
-  return <PocketArrival className={`cb-header${isStartLayout ? " is-start" : ""}`}>
-    <PocketIconButton aria-label="返回主助理" tooltip="返回主助理" onClick={home}><ArrowLeft size={18} /></PocketIconButton>
-    {isStartLayout ? <span className="cb-header-spacer" aria-hidden="true" /> : <>
-      <ConversationPortrait bot={portraitBot} state={presence} />
-      <div className="cb-title"><strong title={bot.name}>{bot.name}</strong>
-        <small title={detail}>{detail}</small>
-      </div>
-    </>}
-    <PocketActions title="选择话题" trigger={
-      <PocketButton variant="ghost" className="cb-topic" aria-label={"选择话题，当前" + name}>
-        <MessageSquare size={16} /><span>{name}</span><ChevronDown size={12} />
+  return <>
+    <PocketArrival className={`cb-header${isStartLayout ? " is-start" : ""}`}>
+      <PocketIconButton aria-label="返回主助理" tooltip="返回主助理" onClick={home}><ArrowLeft size={18} /></PocketIconButton>
+      {isStartLayout ? <span className="cb-header-spacer" aria-hidden="true" /> : <>
+        <ConversationPortrait bot={portraitBot} state={presence} />
+        <div className="cb-title"><strong title={bot.name}>{bot.name}</strong>
+          <small title={detail}>{detail}</small>
+        </div>
+      </>}
+      <PocketActions title="选择话题" trigger={
+        <PocketButton variant="ghost" className="cb-topic" aria-label={"选择话题，当前" + name}>
+          <MessageSquare size={16} /><span>{name}</span><ChevronDown size={12} />
+        </PocketButton>
+      } choices={[
+        ...labeledTopics.map(t => ({
+          id: t.roomId,
+          label: t.displayLabel,
+          active: t.roomId === roomId,
+          ...(t.busy ? { badge: "处理中" } : t.needsAttention ? { badge: "待重试" } : {}),
+          icon: <MessageSquare size={16} />,
+          select: () => choose(t.roomId),
+        })),
+        { id: "new", label: "新建话题", icon: <Plus size={16} />, select: create },
+      ]} />
+      <PocketButton className="cb-context-tool" variant="ghost" aria-label="助理列表" title="助理列表" onClick={roster}>
+        <BookUser size={17} /><span>名单</span>
       </PocketButton>
-    } choices={[
-      ...labeledTopics.map(t => ({
-        id: t.roomId,
-        label: t.displayLabel,
-        active: t.roomId === roomId,
-        ...(t.busy ? { badge: "处理中" } : t.needsAttention ? { badge: "待重试" } : {}),
-        icon: <MessageSquare size={16} />,
-        select: () => choose(t.roomId),
-      })),
-      { id: "new", label: "新建话题", icon: <Plus size={16} />, select: create },
-    ]} />
-    <PocketButton className="cb-context-tool" variant="ghost" aria-label="助理列表" title="助理列表" onClick={roster}>
-      <BookUser size={17} /><span>名单</span>
-    </PocketButton>
-    <PocketButton className="cb-context-tool" variant="ghost" aria-label="编辑能力档案" title={`编辑${bot.name}的能力档案`} onClick={configure}>
-      <ContactRound size={17} /><span>档案</span>
-    </PocketButton>
-  </PocketArrival>;
+      <PocketButton className="cb-context-tool" variant="ghost" aria-label="编辑能力档案" title={`编辑${bot.name}的能力档案`} onClick={configure}>
+        <ContactRound size={17} /><span>档案</span>
+      </PocketButton>
+    </PocketArrival>
+    {!isStartLayout && linkedSpaces.length > 0 ? (
+      <div className="cb-header-spaces-row">
+        <CollabBotLinkedSpaceChips spaces={linkedSpaces} botName={bot.name} />
+      </div>
+    ) : null}
+  </>;
 }
 
 export function RoomConversation({ client, room, settings, setSettings, topics, choose, configure, create, home, roster, stage, profileOpen, onToggleProfile, render }: Nav & {
@@ -344,6 +361,10 @@ export function RoomConversation({ client, room, settings, setSettings, topics, 
   const isStartLayout = !items.length && !blockedCount && !busy && enabled && online;
   const subjectBot = projectBotStore.use(s => s.overview?.projects.find(p => p.bot.projectId === settings.bot.projectId)?.bot);
   const portraitBot = settings.bot.avatarId ? settings.bot : subjectBot ?? settings.bot;
+  const heroLinkedSpaces = useMemo(
+    () => resolveBotLinkedSpaces(settings.bot.linkedSpaces !== undefined ? settings.bot : subjectBot ?? settings.bot),
+    [settings.bot, subjectBot],
+  );
   const heroDetail = (settings.bot.specialty || "协作助理") + " · " + modelName(settings.chatModel);
   return render({
     roomId, settings, items, busy, hasPreview, blockedCount, recoveries, setRetryPrefill, label: reply ? phaseLabels[reply.phase] : busy ? "正在思考" : null,
@@ -366,6 +387,7 @@ export function RoomConversation({ client, room, settings, setSettings, topics, 
       </button>
       <h1 className="cb-hero-title">{settings.bot.name}</h1>
       <p className="cb-hero-meta" title={heroDetail}>{heroDetail}</p>
+      {heroLinkedSpaces.length > 0 ? <CollabBotLinkedSpaceChips spaces={heroLinkedSpaces} botName={settings.bot.name} centered /> : null}
       <p className="cb-hero-sub">说说想做的事，或把文件、图片拖到这里。</p>
     </PocketArrival> : null,
     before: <>

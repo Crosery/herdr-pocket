@@ -12,7 +12,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useIsFocused, type Href } from "expo-router";
 import { mobileRouter as router } from "../../lib/routerReadiness";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import type { Agent, ProjectBotOverviewEntry } from "@herdr-pocket/protocol";
+import { resolveBotLinkedSpaces, type Agent, type CollabBotLinkedSpace, type ProjectBotOverviewEntry } from "@herdr-pocket/protocol";
 import { useAssistant } from "../../lib/assistant";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { callUnderlayProps, solveMobileBottomBoundary } from "../../lib/mobileBottomBoundary";
@@ -35,6 +35,7 @@ import {
   type WorkspaceTab,
 } from "./ExperimentalAssistantSheets";
 import type { MobileFeishuBotCardProps } from "../MobileFeishuBotCard";
+import { MobileCollabBotLinkedSpaceChips, MobileCollabBotSpaceEditorCard, buildMobileLinkedSpaceSettingsPatch } from "../MobileCollabBotSpacePicker";
 import { MobileHeaderQuotaButton } from "../MobileHeaderQuotaButton";
 import type { MobileTopicSwitchSheetProps } from "../MobileTopicSwitchSheet";
 import { cancelPendingMobileMemoGraphReturn, consumeExplicitMobileMemoGraphReturn, registerMobileMemoGraphReturn, resolveMobileProjectSeatFingerprint, setPendingMobileMemoResume } from "../../lib/mobilePhoneMemoStore";
@@ -197,6 +198,13 @@ const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
   const rooms = useMobileBotCollaboration((s) => s.rooms);
   const [createRoomMode, setCreateRoomMode] = useState(false);
   const [feishuBotId, setFeishuBotId] = useState<string | null>(null);
+  const [spaceBotId, setSpaceBotId] = useState<string | null>(null);
+  const jumpToLinkedSpace = (sp: CollabBotLinkedSpace) => {
+    const st = useSettings.getState();
+    st.set(buildMobileLinkedSpaceSettingsPatch(sp, st.hostFilter));
+    onDismiss();
+    router.navigate("/(tabs)/agents");
+  };
   const [FeishuCardComp, setFeishuCardComp] = useState<ComponentType<MobileFeishuBotCardProps> | null>(null);
   useEffect(() => {
     if (!feishuBotId || FeishuCardComp) return;
@@ -251,6 +259,7 @@ const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
               const botAccent = entry.bot.color?.trim() || p.accentText;
               const monogram = entry.bot.name.trim().slice(0, 1) || "助";
               const subtitle = entry.bot.soulSummary?.trim() || "专职助理";
+              const linkedSpaces = resolveBotLinkedSpaces(entry.bot);
               return (
                 <View key={entry.bot.projectId}>
                   <View style={[styles.teamInsetDivider, { backgroundColor: p.divider }]} />
@@ -273,6 +282,18 @@ const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
                       </View>
                     ) : null}
                     <Pressable
+                      testID={`experimental-team-bot-spaces-${entry.bot.projectId}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${entry.bot.name} 关联空间`}
+                      hitSlop={6}
+                      onPress={() => setSpaceBotId((cur) => (cur === entry.bot.projectId ? null : entry.bot.projectId))}
+                      style={[styles.teamRolePill, { backgroundColor: spaceBotId === entry.bot.projectId ? p.primary : p.accentContainer }]}
+                    >
+                      <Text style={{ fontFamily: fonts.bodySemi, fontSize: 10.5, color: spaceBotId === entry.bot.projectId ? p.onPrimary : p.accentText }}>
+                        {linkedSpaces.length ? `空间 ${linkedSpaces.length}` : "空间"}
+                      </Text>
+                    </Pressable>
+                    <Pressable
                       testID={`experimental-team-bot-feishu-${entry.bot.projectId}`}
                       accessibilityRole="button"
                       accessibilityLabel={`${entry.bot.name} 飞书机器人`}
@@ -284,6 +305,16 @@ const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
                     </Pressable>
                     <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
                   </Pressable>
+                  {linkedSpaces.length > 0 && spaceBotId !== entry.bot.projectId ? (
+                    <View style={{ paddingLeft: 66, paddingRight: 14, paddingBottom: 9 }}>
+                      <MobileCollabBotLinkedSpaceChips compact palette={p} spaces={linkedSpaces} onPressSpace={jumpToLinkedSpace} />
+                    </View>
+                  ) : null}
+                  {spaceBotId === entry.bot.projectId ? (
+                    <View style={{ paddingHorizontal: 12, paddingBottom: 12 }}>
+                      <MobileCollabBotSpaceEditorCard bot={entry.bot} palette={p} onSaved={() => setSpaceBotId(null)} onCancel={() => setSpaceBotId(null)} />
+                    </View>
+                  ) : null}
                   {feishuBotId === entry.bot.projectId && FeishuCardComp ? (
                     <View style={{ paddingHorizontal: 12, paddingBottom: 12 }}>
                       <FeishuCardComp targetKind="project" botId={entry.bot.projectId} assistantName={entry.bot.name} assistantDesc={entry.bot.soulSummary} palette={p} />

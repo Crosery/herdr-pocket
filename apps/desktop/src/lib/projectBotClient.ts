@@ -12,11 +12,13 @@ import {
   createEmptyProjectStatusCounts,
   isValidProjectItemCardKind,
   isValidProjectItemStatus,
+  normalizeCollabBotLinkedSpaces,
   parseProjectProxyMarker,
   type AdvisorOptionRow,
   type AdvisorRecommendationTable,
   type AdvisorRiskTier,
   type AdvisorTriggerKind,
+  type CollabBotLinkedSpace,
   type ProjectAlignmentSpec,
   type ProjectAlignmentValidationResult,
   type ProjectBotOverviewEntry,
@@ -42,11 +44,18 @@ import { createStore, settingsStore } from "./store";
 
 const PROJECT_BOT_API_TIMEOUT_MS = 12_000;
 export const PROJECT_BOT_ENTER_EVENT = "pocket:enter-project-bot";
+export const COLLAB_BOT_ENTER_SPACE_EVENT = "pocket:enter-linked-space";
+
+export interface EnterLinkedSpaceDetail {
+  space: CollabBotLinkedSpace;
+  botName?: string;
+}
 
 export interface ProjectBotExtendedFields extends BotExecutionFields {
   deviceId?: string;
   spaceId?: string;
   spaceName?: string;
+  linkedSpaces?: CollabBotLinkedSpace[];
   roleKind?: ProjectBotRecord["roleKind"];
   specialty?: string;
   skills?: string[];
@@ -201,6 +210,7 @@ export function normalizeProjectBotRecord(raw: unknown): ExtendedProjectBotRecor
     ...(typeof rec.deviceId === "string" && rec.deviceId.trim() ? { deviceId: rec.deviceId.trim() } : {}),
     ...(typeof rec.spaceId === "string" && rec.spaceId.trim() ? { spaceId: rec.spaceId.trim() } : {}),
     ...(typeof rec.spaceName === "string" && rec.spaceName.trim() ? { spaceName: rec.spaceName.trim() } : {}),
+    ...(Array.isArray(rec.linkedSpaces) ? { linkedSpaces: normalizeCollabBotLinkedSpaces(rec.linkedSpaces) } : {}),
     ...(normalizeBotRoleKind(rec.roleKind) ? { roleKind: normalizeBotRoleKind(rec.roleKind) } : {}),
     ...(typeof rec.specialty === "string" && rec.specialty.trim() ? { specialty: rec.specialty.trim() } : {}),
     ...(Array.isArray(rec.skills) ? { skills: rec.skills.filter((x): x is string => typeof x === "string") } : {}),
@@ -342,6 +352,12 @@ export function requestEnterProjectWorkspace(bot: ProjectBotRecord): void {
   }
 }
 
+export function requestEnterLinkedSpace(space: CollabBotLinkedSpace, botName?: string): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent<EnterLinkedSpaceDetail>(COLLAB_BOT_ENTER_SPACE_EVENT, { detail: { space, botName } }));
+  }
+}
+
 export async function loadProjectBotOverview(): Promise<ProjectBotOverviewSnapshot | null> {
   const server = settingsStore.get().server;
   if (!server || isMockServer(server)) return projectBotStore.get().overview;
@@ -444,6 +460,7 @@ export async function createProjectBot(input: {
       ...(input.deviceId?.trim() ? { deviceId: input.deviceId.trim() } : {}),
       ...(input.spaceId?.trim() ? { spaceId: input.spaceId.trim() } : {}),
       ...(input.spaceName?.trim() ? { spaceName: input.spaceName.trim() } : {}),
+      ...(Array.isArray(input.linkedSpaces) ? { linkedSpaces: normalizeCollabBotLinkedSpaces(input.linkedSpaces) } : {}),
       ...(normalizeBotRoleKind(input.roleKind) ? { roleKind: normalizeBotRoleKind(input.roleKind) } : {}),
       ...(input.specialty?.trim() ? { specialty: input.specialty.trim() } : {}),
       ...(Array.isArray(input.skills) ? { skills: input.skills.filter((x): x is string => typeof x === "string") } : {}),
@@ -509,6 +526,7 @@ export async function updateProjectBot(
       ...(patch.deviceId !== undefined ? { deviceId: patch.deviceId.trim() || undefined } : {}),
       ...(patch.spaceId !== undefined ? { spaceId: patch.spaceId.trim() || undefined } : {}),
       ...(patch.spaceName !== undefined ? { spaceName: patch.spaceName.trim() || undefined } : {}),
+      ...(patch.linkedSpaces !== undefined ? { linkedSpaces: normalizeCollabBotLinkedSpaces(patch.linkedSpaces) } : {}),
       ...(patch.roleKind !== undefined ? { roleKind: normalizeBotRoleKind(patch.roleKind) } : {}),
       ...(patch.specialty !== undefined ? { specialty: patch.specialty.trim() || undefined } : {}),
       ...(patch.skills !== undefined ? { skills: [...patch.skills] } : {}),
