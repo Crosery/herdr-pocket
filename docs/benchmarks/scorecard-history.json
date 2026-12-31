@@ -481,6 +481,487 @@
           "recommendation": "审计离开页面时的 window/document listener 与订阅清理，杜绝游离监听器泄漏"
         }
       ]
+    },
+    {
+      "schemaVersion": 1,
+      "version": "v0.3.46-beta.32",
+      "commit": "907d97f5aa2d123802637d1b390f27ad63d455a2",
+      "branch": "release/v0.3.46-beta.32",
+      "generatedAt": "2026-12-31T10:00:08.419Z",
+      "durationMs": 21221,
+      "composite": {
+        "score": 85.59,
+        "grade": "A",
+        "gradeLabel": "优秀稳健",
+        "measuredWeight": 95,
+        "totalWeight": 100,
+        "coveragePct": 95,
+        "normalized": true,
+        "skippedIds": [
+          "D7"
+        ],
+        "effectiveWeights": {
+          "D1": 21.05,
+          "D2": 21.05,
+          "D3": 15.79,
+          "D4": 15.79,
+          "D5": 15.79,
+          "D6": 10.53,
+          "D7": 0
+        }
+      },
+      "dimensions": [
+        {
+          "id": "D1",
+          "key": "performance_trace",
+          "title": "性能与 Trace",
+          "weight": 20,
+          "status": "measured",
+          "score": 84.9,
+          "keyMetrics": "首绘 662.33ms · 切页P95 249.1ms · LongTask 9 / TBT 400.68ms · 57.14fps · hostd P99 11.63/11.04ms",
+          "primaryDeduction": "Chrome Trace 长任务 (>50ms) (9 次, 目标 0 次)",
+          "subMetrics": [
+            {
+              "id": "desktop_load_ready_ms",
+              "label": "Desktop 首绘就绪耗时",
+              "weight": 20,
+              "measured": 662.33,
+              "measuredDisplay": "662.33ms",
+              "targetDisplay": "<= 1200ms",
+              "score": 100
+            },
+            {
+              "id": "desktop_switch_p95_ms",
+              "label": "视图切换交互 P95 延迟",
+              "weight": 20,
+              "measured": 249.1,
+              "measuredDisplay": "249.1ms",
+              "targetDisplay": "<= 120ms",
+              "score": 83.45
+            },
+            {
+              "id": "trace_long_tasks",
+              "label": "Chrome Trace 长任务 (>50ms)",
+              "weight": 15,
+              "measured": 9,
+              "measuredDisplay": "9 次",
+              "targetDisplay": "0 次",
+              "score": 40
+            },
+            {
+              "id": "trace_tbt_ms",
+              "label": "主线程总阻塞时间 (TBT)",
+              "weight": 15,
+              "measured": 400.68,
+              "measuredDisplay": "400.68ms",
+              "targetDisplay": "<= 150ms",
+              "score": 81.43
+            },
+            {
+              "id": "desktop_fps",
+              "label": "主线程渲染帧率 (FPS)",
+              "weight": 10,
+              "measured": 57.14,
+              "measuredDisplay": "57.14 fps (掉帧 5%)",
+              "targetDisplay": ">= 55 fps",
+              "score": 100
+            },
+            {
+              "id": "hostd_idle_lag_p99_ms",
+              "label": "hostd 空载事件循环 P99 延迟",
+              "weight": 10,
+              "measured": 11.63,
+              "measuredDisplay": "11.63ms",
+              "targetDisplay": "<= 15ms",
+              "score": 100
+            },
+            {
+              "id": "hostd_load_lag_p99_ms",
+              "label": "hostd 合成负载事件循环 P99 延迟",
+              "weight": 10,
+              "measured": 11.04,
+              "measuredDisplay": "11.04ms",
+              "targetDisplay": "<= 30ms",
+              "score": 100
+            }
+          ]
+        },
+        {
+          "id": "D2",
+          "key": "memory_restraint",
+          "title": "内存与后台克制",
+          "weight": 20,
+          "status": "measured",
+          "score": 74.74,
+          "keyMetrics": "Heap Δ+2.66MB · DOM Δ+299 · Listeners Δ+325 · 首屏 2607.15KB gz (懒加载 67.96%) · hostd RSS 175.2MB",
+          "primaryDeduction": "前端首屏 JS+CSS gzip 体积 (2607.15 KB (JS 2377.38 + CSS 229.78), 目标 <= 350 KB)",
+          "subMetrics": [
+            {
+              "id": "browser_heap_delta_mb",
+              "label": "多视图切回 GC 后 JS Heap 净增长",
+              "weight": 25,
+              "measured": 2.66,
+              "measuredDisplay": "+2.66 MB (基线 19.56 -> 归位 22.22 MB)",
+              "targetDisplay": "<= 8 MB",
+              "score": 100
+            },
+            {
+              "id": "browser_dom_nodes_delta",
+              "label": "多视图切回后 DOM 节点净增长",
+              "weight": 15,
+              "measured": 299,
+              "measuredDisplay": "+299 节点 (基线 1525 -> 归位 1824)",
+              "targetDisplay": "<= 200 节点",
+              "score": 97.39
+            },
+            {
+              "id": "browser_listeners_delta",
+              "label": "多视图切回后事件监听器净增长",
+              "weight": 15,
+              "measured": 325,
+              "measuredDisplay": "+325 个 (基线 592 -> 归位 917)",
+              "targetDisplay": "<= 40 个",
+              "score": 62.5
+            },
+            {
+              "id": "bundle_initial_gzip_kb",
+              "label": "前端首屏 JS+CSS gzip 体积",
+              "weight": 20,
+              "measured": 2607.15,
+              "measuredDisplay": "2607.15 KB (JS 2377.38 + CSS 229.78)",
+              "targetDisplay": "<= 350 KB",
+              "score": 28.34
+            },
+            {
+              "id": "bundle_lazy_ratio_pct",
+              "label": "前端 JS 懒加载拆包占比",
+              "weight": 10,
+              "measured": 67.96,
+              "measuredDisplay": "67.96% (85/90 chunks)",
+              "targetDisplay": ">= 45%",
+              "score": 100
+            },
+            {
+              "id": "hostd_idle_rss_mb",
+              "label": "hostd 空载常驻 RSS",
+              "weight": 15,
+              "measured": 175.2,
+              "measuredDisplay": "175.2 MB (Heap 40.51 MB)",
+              "targetDisplay": "<= 90 MB",
+              "score": 67.23
+            }
+          ]
+        },
+        {
+          "id": "D3",
+          "key": "ux_zero_occlusion",
+          "title": "UX 交互与零遮挡",
+          "weight": 15,
+          "status": "measured",
+          "score": 97.83,
+          "keyMetrics": "零裁剪 99.07% · 零遮挡 100% · 溢流 0/4 · 报错 0",
+          "primaryDeduction": "可见控件零裁剪率 (99.07% (4/428 裁剪), 目标 100%)",
+          "subMetrics": [
+            {
+              "id": "ux_zero_clip_rate",
+              "label": "可见控件零裁剪率",
+              "weight": 35,
+              "measured": 99.07,
+              "measuredDisplay": "99.07% (4/428 裁剪)",
+              "targetDisplay": "100%",
+              "score": 93.8
+            },
+            {
+              "id": "ux_zero_occlusion_rate",
+              "label": "控件中心点零遮挡率 (elementFromPoint)",
+              "weight": 35,
+              "measured": 100,
+              "measuredDisplay": "100% (0/428 遮挡)",
+              "targetDisplay": "100%",
+              "score": 100
+            },
+            {
+              "id": "ux_horizontal_overflow",
+              "label": "宽窄双主题零水平滚动溢流",
+              "weight": 15,
+              "measured": 0,
+              "measuredDisplay": "0/4 视口溢流",
+              "targetDisplay": "0 溢流",
+              "score": 100
+            },
+            {
+              "id": "ux_runtime_errors",
+              "label": "零 Console / PageError 运行时报错",
+              "weight": 15,
+              "measured": 0,
+              "measuredDisplay": "0 条报错",
+              "targetDisplay": "0 报错",
+              "score": 100
+            }
+          ]
+        },
+        {
+          "id": "D4",
+          "key": "design_brand_purity",
+          "title": "设计规范与品牌纯净",
+          "weight": 15,
+          "status": "measured",
+          "score": 97.75,
+          "keyMetrics": "原生控件违规 0 · Emoji 0 · 品牌违规 0 · GPU违规动画 1 · 主题令牌 100%",
+          "primaryDeduction": "零 GPU 违规 background-position 动画 (1 个关键帧, 目标 0 个)",
+          "subMetrics": [
+            {
+              "id": "design_native_controls",
+              "label": "Pocket 原语合规 (零原生 select/checkbox/confirm)",
+              "weight": 25,
+              "measured": 0,
+              "measuredDisplay": "0 处违规",
+              "targetDisplay": "0 违规",
+              "score": 100
+            },
+            {
+              "id": "design_zero_emoji",
+              "label": "UI 文案零 Emoji 规范",
+              "weight": 20,
+              "measured": 0,
+              "measuredDisplay": "0 处 Emoji",
+              "targetDisplay": "0 处",
+              "score": 100
+            },
+            {
+              "id": "design_brand_purity",
+              "label": "品牌纯净守卫 (零外部产品/退场词)",
+              "weight": 25,
+              "measured": 0,
+              "measuredDisplay": "0 处违规",
+              "targetDisplay": "0 违规",
+              "score": 100
+            },
+            {
+              "id": "design_gpu_keyframes",
+              "label": "零 GPU 违规 background-position 动画",
+              "weight": 15,
+              "measured": 1,
+              "measuredDisplay": "1 个关键帧",
+              "targetDisplay": "0 个",
+              "score": 85
+            },
+            {
+              "id": "design_theme_tokens",
+              "label": "明暗双主题 CSS 令牌完整度",
+              "weight": 15,
+              "measured": 100,
+              "measuredDisplay": "100% (runtime+static)",
+              "targetDisplay": "100%",
+              "score": 100
+            }
+          ]
+        },
+        {
+          "id": "D5",
+          "key": "architecture_modularity",
+          "title": "架构与模块化健康度",
+          "weight": 15,
+          "status": "measured",
+          "score": 66.97,
+          "keyMetrics": "巨石 253 个 (超限 310506 行) · 跨端重复 10.57% · hygiene 6/6",
+          "primaryDeduction": "超 800 行巨石累计超限行数 (310,506 行 (253 文件), 目标 0 行)",
+          "subMetrics": [
+            {
+              "id": "arch_under_limit_ratio",
+              "label": "生产源码 <=800 行达标率",
+              "weight": 25,
+              "measured": 86.09,
+              "measuredDisplay": "86.09% (253/1819 超800行)",
+              "targetDisplay": "100%",
+              "score": 53.63
+            },
+            {
+              "id": "arch_excess_lines",
+              "label": "超 800 行巨石累计超限行数",
+              "weight": 25,
+              "measured": 310506,
+              "measuredDisplay": "310,506 行 (253 文件)",
+              "targetDisplay": "0 行",
+              "score": 22.37
+            },
+            {
+              "id": "arch_ratchet_violations",
+              "label": "文件体积棘轮零新增越限",
+              "weight": 15,
+              "measured": 0,
+              "measuredDisplay": "0 处越限",
+              "targetDisplay": "0 越限",
+              "score": 100
+            },
+            {
+              "id": "arch_cross_platform_dup",
+              "label": "Desktop vs Mobile 核心库重复度",
+              "weight": 20,
+              "measured": 10.57,
+              "measuredDisplay": "10.57% (33 同名文件 / 5764 重复行)",
+              "targetDisplay": "<= 5%",
+              "score": 89.87
+            },
+            {
+              "id": "arch_hygiene_pass_rate",
+              "label": "仓库卫生门禁 (hygiene) 通过率",
+              "weight": 15,
+              "measured": 100,
+              "measuredDisplay": "6/6 (100%)",
+              "targetDisplay": "100%",
+              "score": 100
+            }
+          ]
+        },
+        {
+          "id": "D6",
+          "key": "domain_reliability_security",
+          "title": "领域可靠性与安全边界",
+          "weight": 10,
+          "status": "measured",
+          "score": 100,
+          "keyMetrics": "契约 6/6 (34 用例) · 泄漏 0 · 耗时 1769ms",
+          "primaryDeduction": "无明显扣分项",
+          "subMetrics": [
+            {
+              "id": "domain_contract_pass_rate",
+              "label": "核心领域契约与沙箱套件通过率",
+              "weight": 70,
+              "measured": 100,
+              "measuredDisplay": "6/6 套件 (34/34 用例)",
+              "targetDisplay": "100%",
+              "score": 100
+            },
+            {
+              "id": "domain_leak_findings",
+              "label": "敏感凭据/私网路径零泄漏门禁",
+              "weight": 20,
+              "measured": 0,
+              "measuredDisplay": "0 处泄漏",
+              "targetDisplay": "0 处",
+              "score": 100
+            },
+            {
+              "id": "domain_suite_speed_ms",
+              "label": "核心契约快检总耗时",
+              "weight": 10,
+              "measured": 1769,
+              "measuredDisplay": "1769ms",
+              "targetDisplay": "<= 15000ms",
+              "score": 100
+            }
+          ]
+        },
+        {
+          "id": "D7",
+          "key": "ai_capability_human_likeness",
+          "title": "AI 能力与拟人度",
+          "weight": 5,
+          "status": "skipped",
+          "score": null,
+          "keyMetrics": "skipped / N/A（按已测维度权重归一化，绝不造假）",
+          "primaryDeduction": "未启用 --with-ai-bench 且无最新实跑存档（dist/benchmarks/latest.json）；已从总分分母剔除并按已测维度权重归一化",
+          "subMetrics": []
+        }
+      ],
+      "traceSummary": {
+        "totalEvents": 33853,
+        "completeEvents": 20713,
+        "runTaskCount": 9720,
+        "longTaskCount": 9,
+        "tbtMs": 400.68,
+        "maxTaskMs": 204.69,
+        "topSlowEvents": [
+          {
+            "name": "FunctionCall",
+            "category": "devtools.timeline",
+            "durationMs": 156.98,
+            "detail": "assets/vendor-react-D2LGVhc2.js"
+          },
+          {
+            "name": "TimerFire",
+            "category": "devtools.timeline",
+            "durationMs": 110.78,
+            "detail": "main-thread"
+          },
+          {
+            "name": "FunctionCall",
+            "category": "devtools.timeline",
+            "durationMs": 110.77,
+            "detail": "assets/vendor-xterm-DYxpQB2X.js"
+          },
+          {
+            "name": "EventDispatch",
+            "category": "devtools.timeline",
+            "durationMs": 88.94,
+            "detail": "click"
+          },
+          {
+            "name": "FunctionCall",
+            "category": "devtools.timeline",
+            "durationMs": 88.08,
+            "detail": "assets/vendor-react-D2LGVhc2.js"
+          }
+        ]
+      },
+      "topDeductions": [
+        {
+          "dimensionId": "D5",
+          "dimensionTitle": "架构与模块化健康度",
+          "metricId": "arch_excess_lines",
+          "label": "超 800 行巨石累计超限行数",
+          "measuredDisplay": "310,506 行 (253 文件)",
+          "targetDisplay": "0 行",
+          "subScore": 22.37,
+          "weightedPointsLost": 3.06,
+          "recommendation": "优先拆分 Top 巨石模块（如 assistant/host/AgentsView/WorkbenchView/ShellWork）"
+        },
+        {
+          "dimensionId": "D2",
+          "dimensionTitle": "内存与后台克制",
+          "metricId": "bundle_initial_gzip_kb",
+          "label": "前端首屏 JS+CSS gzip 体积",
+          "measuredDisplay": "2607.15 KB (JS 2377.38 + CSS 229.78)",
+          "targetDisplay": "<= 350 KB",
+          "subScore": 28.34,
+          "weightedPointsLost": 3.02,
+          "recommendation": "将非首屏重型组件（编辑器/图表/设置/扩展面板）改为 React.lazy 按需拆包"
+        },
+        {
+          "dimensionId": "D1",
+          "dimensionTitle": "性能与 Trace",
+          "metricId": "trace_long_tasks",
+          "label": "Chrome Trace 长任务 (>50ms)",
+          "measuredDisplay": "9 次",
+          "targetDisplay": "0 次",
+          "subScore": 40,
+          "weightedPointsLost": 1.89,
+          "recommendation": "按 Chrome Trace Top 5 慢事件拆解长脚本评估与同步布局抖动"
+        },
+        {
+          "dimensionId": "D5",
+          "dimensionTitle": "架构与模块化健康度",
+          "metricId": "arch_under_limit_ratio",
+          "label": "生产源码 <=800 行达标率",
+          "measuredDisplay": "86.09% (253/1819 超800行)",
+          "targetDisplay": "100%",
+          "subScore": 53.63,
+          "weightedPointsLost": 1.83,
+          "recommendation": "按领域切片拆解超 800 行巨石文件，并执行 file-size-ratchet --update-down 锁低上限"
+        },
+        {
+          "dimensionId": "D2",
+          "dimensionTitle": "内存与后台克制",
+          "metricId": "browser_listeners_delta",
+          "label": "多视图切回后事件监听器净增长",
+          "measuredDisplay": "+325 个 (基线 592 -> 归位 917)",
+          "targetDisplay": "<= 40 个",
+          "subScore": 62.5,
+          "weightedPointsLost": 1.18,
+          "recommendation": "审计离开页面时的 window/document listener 与订阅清理，杜绝游离监听器泄漏"
+        }
+      ]
     }
   ]
 }

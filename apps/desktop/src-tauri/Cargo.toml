@@ -1,6 +1,6 @@
 [package]
 name = "herdr-pocket-desktop"
-version = "0.3.46-beta.31"
+version = "0.3.46-beta.32"
 description = "Atmamis Desktop Client"
 authors = ["Atmamis <noreply@users.noreply.github.com>"]
 homepage = "https://github.com/Crosery/atmamis"
