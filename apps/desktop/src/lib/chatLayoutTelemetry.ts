@@ -3,6 +3,16 @@ import { KEEP_EVENTS } from "./chatFold";
 import { logger } from "./log";
 
 export const CHAT_AUTO_FILL_BUFFER_PX = 96;
+/** Extended safe auto-fill round cap for sparse tool-heavy sessions (e.g. 1500+ events folded into 1 row). */
+export const CHAT_AUTO_FILL_MAX_ROUNDS = 10;
+/** Normal visible-row auto-fill round cap when >= 4 rows are already rendered. */
+export const CHAT_AUTO_FILL_NORMAL_ROUNDS = 3;
+/** Sparse visible-row threshold below which extended backfill rounds are allowed. */
+export const CHAT_AUTO_FILL_SPARSE_MAX_ROWS = 3;
+/** Pages fetched per auto-fill burst when events collapse heavily into activity groups. */
+export const CHAT_AUTO_FILL_BURST_PAGES = 6;
+/** Hard event count safety ceiling during auto-fill to prevent unbounded fetches or memory blowup. */
+export const CHAT_AUTO_FILL_HARD_EVENT_CAP = 12_000;
 export const CHAT_LAYOUT_GAP_THRESHOLD_PX = 120;
 export const CHAT_LAYOUT_MIN_VIEWPORT_PX = 240;
 export const CHAT_STICK_BOTTOM_THRESHOLD_PX = 72;
@@ -369,10 +379,20 @@ export interface AutoFillEligibility {
   scrollHeight: number;
   autoFillCount: number;
   maxAutoFillCount?: number;
+  /** True when an older-page fetch already owns the cursor lock (prevents budget burn before React re-renders). */
+  inFlight?: boolean;
+  /** Currently loaded event count guarded against `CHAT_AUTO_FILL_HARD_EVENT_CAP`. */
+  loadedEventCount?: number;
+  /** Number of rendered folded rows; sparse views (`<= 3` rows) allow extended backfill up to `CHAT_AUTO_FILL_MAX_ROUNDS`. */
+  visibleRowCount?: number;
 }
 
 export function shouldAutoFillOlderHistory(input: AutoFillEligibility): boolean {
-  const maxCount = input.maxAutoFillCount ?? 3;
+  const defaultMax =
+    typeof input.visibleRowCount === "number" && input.visibleRowCount <= CHAT_AUTO_FILL_SPARSE_MAX_ROWS
+      ? CHAT_AUTO_FILL_MAX_ROUNDS
+      : CHAT_AUTO_FILL_NORMAL_ROUNDS;
+  const maxCount = input.maxAutoFillCount ?? defaultMax;
   return Boolean(
     input.visible &&
       input.activeMode === "chat" &&
@@ -381,11 +401,37 @@ export function shouldAutoFillOlderHistory(input: AutoFillEligibility): boolean 
       input.initialPositioned &&
       input.olderCursor &&
       !input.loadingOlder &&
+      !input.inFlight &&
       !input.loadOlderError &&
       input.clientHeight > 0 &&
       input.scrollHeight <= input.clientHeight + CHAT_AUTO_FILL_BUFFER_PX &&
+      (input.loadedEventCount ?? 0) < CHAT_AUTO_FILL_HARD_EVENT_CAP &&
       input.autoFillCount < maxCount,
   );
+}
+
+export interface AutoFillBurstStepInput {
+  isAutoFill: boolean;
+  nextCursor: string | null;
+  prevCursor: string;
+  loadedPages: number;
+  maxBurstPages: number;
+  accumulatedFoldedRows: number;
+  totalEventCount: number;
+  viewportFilled: boolean;
+}
+
+/**
+ * Pure continuation predicate for an in-flight auto-fill burst:
+ * stops immediately on stagnant cursor, hard event cap, burst page cap, or once the viewport fills.
+ */
+export function shouldContinueAutoFillBurst(input: AutoFillBurstStepInput): boolean {
+  if (!input.isAutoFill || !input.nextCursor) return false;
+  if (input.nextCursor === input.prevCursor) return false;
+  if (input.loadedPages >= input.maxBurstPages) return false;
+  if (input.totalEventCount >= CHAT_AUTO_FILL_HARD_EVENT_CAP) return false;
+  if (input.viewportFilled) return false;
+  return input.accumulatedFoldedRows < 10;
 }
 
 export interface SessionReplacePaginationInput {

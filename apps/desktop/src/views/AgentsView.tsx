@@ -77,7 +77,7 @@ import { copyToClipboard } from "../lib/bridge";
 import { extractImageTargets, extractVideoTargets, computeArrowStepAcrossTokens, findAdjacentAttachmentToken, findStagedAttachmentTokens, snapCollapsedCaretOutsideTokens, formatAttachmentPlaceholder, insertAttachmentPlaceholders, nextAttachmentPlaceholderIndex, parseOutgoingMessageSegments, removeAttachmentPlaceholder, splitComposerAttachmentTokens } from "../lib/chatImages";
 import { MAX_PAGINATED_EVENTS, createBufferedEventMerger, foldConvEvents, foldConvEventsIncremental, mergeConvEvents, reconcileSessionEventsBatch, resolveSessionTrackTransition, type BufferedEventMerger, type ChatRow, type IncrementalFoldCache, type SessionEventsBatchKind, type SessionOwner } from "../lib/chatFold";
 import { ChatReadingSession, chatReadingOwner } from "../lib/chatReadingSession";
-import { CHAT_AUTO_FILL_BUFFER_PX, CHAT_HISTORY_LOAD_EDGE_PX, CHAT_LAYOUT_GAP_SETTLE_DELAY_MS, CHAT_SMOOTH_SCROLL_SETTLE_MS, CHAT_USER_SCROLL_UP_SLOP_PX, CHAT_USER_WHEEL_UP_GRACE_MS, bufferedChatPosition, computeClampedBottomScrollTop, computeOverscrollPastBottomPx, computeSessionReplacePagination, createChatLayoutGapReporter, foregroundTailKeep, isPureProgrammaticScrollEcho, pressureTailPosition, reconcilePinnedChatScroll, rememberChatTailSizes, restoreReadingAnchor, shouldAutoFillOlderHistory, shouldPageHistory, type ReadingAnchor } from "../lib/chatLayoutTelemetry";
+import { CHAT_AUTO_FILL_BUFFER_PX, CHAT_AUTO_FILL_BURST_PAGES, CHAT_AUTO_FILL_MAX_ROUNDS, CHAT_HISTORY_LOAD_EDGE_PX, CHAT_LAYOUT_GAP_SETTLE_DELAY_MS, CHAT_SMOOTH_SCROLL_SETTLE_MS, CHAT_USER_SCROLL_UP_SLOP_PX, CHAT_USER_WHEEL_UP_GRACE_MS, bufferedChatPosition, computeClampedBottomScrollTop, computeOverscrollPastBottomPx, computeSessionReplacePagination, createChatLayoutGapReporter, foregroundTailKeep, isPureProgrammaticScrollEcho, pressureTailPosition, reconcilePinnedChatScroll, rememberChatTailSizes, restoreReadingAnchor, shouldAutoFillOlderHistory, shouldContinueAutoFillBurst, shouldPageHistory, type ReadingAnchor } from "../lib/chatLayoutTelemetry";
 import { startInlineSubagentStream } from "../lib/inlineSubagentStream";
 import { canUseChatUi } from "../shell/agentInfo";
 import { resolveLocalDirectLauncherArgv } from "../lib/fastLocalCreate";
@@ -1192,6 +1192,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (visible) {
       setChatDomHibernated(false);
       setStreamHibernated(false);
+      setLoadOlderError(false);
       autoFillCountRef.current = 0;
     }
   }, [visible]);
@@ -3094,10 +3095,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   // Only callbacks from the current page may start a read. An auto-fill burst
   // owns all its intermediate cursors, including after a partial paint.
   const loadOlderEvents = useCallback(async (opts?: { autoFill?: boolean }) => {
-    const startCursor = olderCursor;
-    if (!startCursor || startCursor !== olderCursorRef.current || inFlightCursorRef.current !== null) return;
+    const startCursor = olderCursorRef.current ?? olderCursor;
+    if (!startCursor || inFlightCursorRef.current !== null) return;
     inFlightCursorRef.current = startCursor;
+    loadingOlderRef.current = true;
     const isAutoFill = Boolean(opts?.autoFill);
+    if (isAutoFill) autoFillCountRef.current += 1;
     // A later return-to-bottom must win over a slow page response.
     if (!isAutoFill) {
       historyInputRef.current = false; stickRef.current = false; setAtBottom(false);
@@ -3109,7 +3112,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     let accumulated: ConvEvent[] = [];
     try {
       const pageLimit = isAutoFill ? 300 : 200;
-      const maxBurstPages = isAutoFill ? 4 : 1;
+      const maxBurstPages = isAutoFill ? CHAT_AUTO_FILL_BURST_PAGES : 1;
       const maxEmptyPages = 4;
       const maxEvents = typeof MAX_PAGINATED_EVENTS === "number" ? MAX_PAGINATED_EVENTS : 20_000;
       const checkCap = (thread: ChatThread, pageEvents: ConvEvent[], nextCur: string | null) =>
@@ -3122,7 +3125,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       let emptyPages = 0;
 
       while (curCursor && loadedPages < maxBurstPages && emptyPages < maxEmptyPages) {
-        const reqCursor = curCursor;
+        const reqCursor: string = curCursor;
         const fetched = typeof fetchOlderHistoryPageWithRetry === "function"
           ? await fetchOlderHistoryPageWithRetry({
               isAutoFill,
@@ -3140,7 +3143,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         });
         if (verdict.action === "discard") return;
         latestOwner = verdict.nextOwner;
-        curCursor = verdict.olderCursor ?? null;
+        curCursor = verdict.olderCursor === reqCursor && res.events.length === 0 ? null : (verdict.olderCursor ?? null);
         eventsOwnerRef.current = latestOwner;
         let clippedByCap = false;
         if (res.events.length > 0) {
@@ -3176,7 +3179,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           if (!curCursor) break;
           continue;
         }
-        if (!isAutoFill || !curCursor || foldConvEvents(accumulated, chatDisplayMode).length >= 10) break;
+        const scrollEl = chatScrollRef.current;
+        const viewportFilled = Boolean(scrollEl && scrollEl.clientHeight > 0 && scrollEl.scrollHeight > scrollEl.clientHeight + CHAT_AUTO_FILL_BUFFER_PX);
+        if (!shouldContinueAutoFillBurst({ isAutoFill, nextCursor: curCursor, prevCursor: reqCursor, loadedPages, maxBurstPages, accumulatedFoldedRows: foldConvEvents(accumulated, chatDisplayMode).length, totalEventCount: runningThread?.events.length ?? accumulated.length, viewportFilled })) break;
       }
     } catch (e) {
       if (isAutoFill && accumulated.length > 0) return;
@@ -3186,7 +3191,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       }
     } finally {
       if (reqEpoch === sessionEpochRef.current && inFlightCursorRef.current === startCursor) {
-        inFlightCursorRef.current = null; setLoadingOlder(false);
+        inFlightCursorRef.current = null; loadingOlderRef.current = false; setLoadingOlder(false);
       }
     }
   }, [agent.deviceId, agent.key, agent.sessionKey, chatDisplayMode, olderCursor, syncReadingPosition, toast]);
@@ -3224,7 +3229,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       scrollEl.scrollHeight,
       scrollEl.clientHeight,
     );
-    if (gap?.anomaly === "pinned_bottom_drift" && effectiveStick) {
+    if (gap?.anomaly === "underfilled_with_more" && shouldAutoFillOlderHistory({ visible: visibleRef.current, activeMode, hasActiveSub: activeSubRef.current, isPlainShellChat: isPlainShellChatRef.current, initialPositioned: initialPositionedRef.current, olderCursor: olderCursorRef.current, loadingOlder: loadingOlderRef.current, inFlight: inFlightCursorRef.current !== null, loadOlderError: loadOlderErrorRef.current, clientHeight: scrollEl.clientHeight, scrollHeight: scrollEl.scrollHeight, autoFillCount: autoFillCountRef.current, loadedEventCount: eventsLenRef.current, visibleRowCount: foldedRowsLenRef.current })) {
+      void loadOlderEventsRef.current({ autoFill: true });
+    } else if (gap?.anomaly === "pinned_bottom_drift" && effectiveStick) {
       clampAndPinBottom(scrollEl, true);
     } else if (gap?.anomaly === "overscroll_bottom_void") {
       if (effectiveStick) {
@@ -3322,17 +3329,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         syncReadingPosition(el, true);
       }
     }
-    if (
-      !activeSub &&
-      !isPlainShellChat &&
-      initialPositionedRef.current &&
-      olderCursor &&
-      !loadingOlder &&
-      !loadOlderError &&
-      el.scrollHeight <= el.clientHeight + CHAT_AUTO_FILL_BUFFER_PX &&
-      autoFillCountRef.current < 3
-    ) {
-      autoFillCountRef.current += 1;
+    if (shouldAutoFillOlderHistory({ visible, activeMode, hasActiveSub: Boolean(activeSub), isPlainShellChat, initialPositioned: initialPositionedRef.current, olderCursor: olderCursorRef.current ?? olderCursor, loadingOlder: loadingOlder || loadingOlderRef.current, inFlight: inFlightCursorRef.current !== null, loadOlderError, clientHeight: el.clientHeight, scrollHeight: el.scrollHeight, autoFillCount: autoFillCountRef.current, loadedEventCount: eventsLenRef.current, visibleRowCount: foldedRows.length, maxAutoFillCount: autoFillCountRef.current < 3 || foldedRows.length <= 3 ? CHAT_AUTO_FILL_MAX_ROUNDS : 3 })) {
       void loadOlderEvents({ autoFill: true });
     } else if (initialPositionedRef.current && hasAnyRows && !loadingOlder) {
       let gapRaf = 0;
@@ -3523,22 +3520,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         }
         lastObservedClientHeightRef.current = el.clientHeight;
         syncPinnedBottomNow();
-        if (
-          shouldAutoFillOlderHistory({
-            visible: visibleRef.current,
-            activeMode,
-            hasActiveSub: activeSubRef.current,
-            isPlainShellChat: isPlainShellChatRef.current,
-            initialPositioned: initialPositionedRef.current,
-            olderCursor: olderCursorRef.current,
-            loadingOlder: loadingOlderRef.current,
-            loadOlderError: loadOlderErrorRef.current,
-            clientHeight: el.clientHeight,
-            scrollHeight: el.scrollHeight,
-            autoFillCount: autoFillCountRef.current,
-          })
-        ) {
-          autoFillCountRef.current += 1;
+        if (shouldAutoFillOlderHistory({ visible: visibleRef.current, activeMode, hasActiveSub: activeSubRef.current, isPlainShellChat: isPlainShellChatRef.current, initialPositioned: initialPositionedRef.current, olderCursor: olderCursorRef.current, loadingOlder: loadingOlderRef.current, inFlight: typeof inFlightCursorRef !== "undefined" ? inFlightCursorRef.current !== null : false, loadOlderError: loadOlderErrorRef.current, clientHeight: el.clientHeight, scrollHeight: el.scrollHeight, autoFillCount: autoFillCountRef.current, loadedEventCount: typeof eventsLenRef !== "undefined" ? eventsLenRef.current : 0, visibleRowCount: typeof foldedRowsLenRef !== "undefined" ? foldedRowsLenRef.current : undefined })) {
           void loadOlderEventsRef.current({ autoFill: true });
           return;
         }

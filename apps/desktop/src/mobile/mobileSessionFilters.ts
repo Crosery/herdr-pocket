@@ -487,7 +487,15 @@ export function buildSessionRowSubtitle(
   const space = agentSpace(agent) ?? null;
   const tab = agentTab(agent);
   const dir = cwdBasename(agent.cwd);
-  const preview = opts.includePreview !== false ? sessionPreview(agent.preview) : "";
+  const rawPreview = agent.preview?.trim() ?? "";
+  const formattedPreview = opts.includePreview !== false ? sessionPreview(agent.preview) : "";
+  const preview =
+    !agent.errored &&
+    agent.status !== "blocked" &&
+    formattedPreview === "会话遇到问题，请打开查看详情" &&
+    rawPreview !== "会话遇到问题，请打开查看详情"
+      ? ""
+      : formattedPreview;
   const seen = new Set<string>([title.toLowerCase()]);
   const parts: string[] = [];
   const push = (val: string | null | undefined) => {
