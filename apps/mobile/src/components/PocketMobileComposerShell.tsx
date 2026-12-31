@@ -18,11 +18,13 @@ import {
   QUIET_PROGRESS_HEIGHT_PT,
   computeBurstFeatheredStream,
   computeComposerKeyboardSync,
+  resolveComposerShellLayout,
   shouldDismissComposerKeyboardOnSwipe,
   solveComposerFloatingRectAvoidance,
   type BurstFeatheredStreamResult,
   type ComposerKeyboardSyncInput,
   type ComposerKeyboardSyncState,
+  type ComposerShellLayoutResult,
   type FeatheredStreamSegment,
   type OverlayAvoidanceResult,
   type PocketUiRect,
@@ -33,11 +35,13 @@ import { fonts, radius, space, type Palette } from "../theme/tokens";
 export {
   computeBurstFeatheredStream,
   computeComposerKeyboardSync,
+  resolveComposerShellLayout,
   shouldDismissComposerKeyboardOnSwipe,
   solveComposerFloatingRectAvoidance,
   type BurstFeatheredStreamResult,
   type ComposerKeyboardSyncInput,
   type ComposerKeyboardSyncState,
+  type ComposerShellLayoutResult,
   type FeatheredStreamSegment,
   type OverlayAvoidanceResult,
   type PocketUiRect,
@@ -242,6 +246,7 @@ export const PocketMobileComposerShell = memo(function PocketMobileComposerShell
   keyboardHeight,
   bottomInset = 0,
   swipeToDismiss = true,
+  fill = false,
   progressLabel,
   progressDetail,
   palette,
@@ -255,6 +260,7 @@ export const PocketMobileComposerShell = memo(function PocketMobileComposerShell
   keyboardHeight: number;
   bottomInset?: number;
   swipeToDismiss?: boolean;
+  fill?: boolean;
   progressLabel?: string | null;
   progressDetail?: string | null;
   palette?: Palette;
@@ -269,6 +275,11 @@ export const PocketMobileComposerShell = memo(function PocketMobileComposerShell
   const sync = useMemo(
     () => computeComposerKeyboardSync({ keyboardOpen, keyboardHeight, bottomInset }),
     [bottomInset, keyboardHeight, keyboardOpen],
+  );
+  const showAux = Boolean(auxiliaryLeading && !sync.auxiliaryCollapsed);
+  const shellLayout = useMemo(
+    () => resolveComposerShellLayout({ style, fill, hasAuxiliary: showAux }),
+    [fill, showAux, style],
   );
 
   const dismiss = useCallback(() => {
@@ -286,8 +297,14 @@ export const PocketMobileComposerShell = memo(function PocketMobileComposerShell
     });
   }, [PanApi, dismiss, swipeToDismiss]);
 
+  const contentNode = (
+    <View testID={`${testID}-content`} style={shellLayout.contentStyle}>
+      {children}
+    </View>
+  );
+
   return (
-    <View testID={testID} style={[{ flexShrink: 0 }, style as never]} {...(pan?.panHandlers ?? {})}>
+    <View testID={testID} style={[shellLayout.outerBaseStyle, style as never]} {...(pan?.panHandlers ?? {})}>
       {palette && progressLabel ? (
         <PocketQuietProgressLine
           visible
@@ -297,21 +314,25 @@ export const PocketMobileComposerShell = memo(function PocketMobileComposerShell
           reducedMotion={reducedMotion}
         />
       ) : null}
-      <View style={{ flexDirection: "row", alignItems: "flex-end" }}>
-        {auxiliaryLeading && !sync.auxiliaryCollapsed ? (
-          <View
-            testID={`${testID}-aux-leading`}
-            style={{
-              opacity: sync.auxiliaryOpacity,
-              transform: [{ scale: sync.auxiliaryScale }],
-              flexShrink: 0,
-            }}
-          >
-            {auxiliaryLeading}
-          </View>
-        ) : null}
-        <View style={{ flex: 1, minWidth: 0 }}>{children}</View>
-      </View>
+      {shellLayout.rowStyle ? (
+        <View testID={`${testID}-row`} style={shellLayout.rowStyle}>
+          {showAux ? (
+            <View
+              testID={`${testID}-aux-leading`}
+              style={{
+                opacity: sync.auxiliaryOpacity,
+                transform: [{ scale: sync.auxiliaryScale }],
+                flexShrink: 0,
+              }}
+            >
+              {auxiliaryLeading}
+            </View>
+          ) : null}
+          {contentNode}
+        </View>
+      ) : (
+        contentNode
+      )}
     </View>
   );
 });

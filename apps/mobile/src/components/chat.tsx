@@ -2,6 +2,7 @@ import { canShowPendingResponse } from "../../../../packages/protocol/src/traceS
 import { PeerMessageRow } from "./PeerMessageRow";
 import { MobileSystemDeliverableView } from "./MobileSystemDeliverableView";
 import { MobileChatEmptyNotice } from "./MobileChatEmptyNotice";
+import { MobileChatPlaceholderState } from "./MobileChatPlaceholderState";
 import { resolveMobileChatEmptyNotice, resolveMobileConnectionNote } from "../lib/mobileChatEmptyNotice";
 import { sameChatViewAgentFields, resolvePlatformTextSelectable } from "../lib/mobileRenderStability";
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentRef } from "react";
@@ -3521,7 +3522,7 @@ function SessionChatView({
     <MarkdownWebContext.Provider value={handleLinkPress}><MdImageContext.Provider value={renderMarkdownImage}>
     {remotePanel}
     <SubCtx.Provider value={subCtx}>
-      <PocketMobileComposerShell keyboardOpen={chatKbOpen} keyboardHeight={chatKbHeight} swipeToDismiss style={{ flex: 1 }}>
+      <PocketMobileComposerShell fill keyboardOpen={chatKbOpen} keyboardHeight={chatKbHeight} swipeToDismiss style={{ flex: 1, minHeight: 0 }}>
         {showEndedRecovery ? (
           <View style={{ flexShrink: 0, marginTop: 6, marginHorizontal: space.lg, marginBottom: 4, flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.md, paddingVertical: space.xs, borderRadius: radius.md, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
             <MaterialCommunityIcons name="alert-circle-outline" size={16} color={p.accentText} />
@@ -3532,11 +3533,6 @@ function SessionChatView({
           <Text style={{ textAlign: "center", color: p.muted, fontSize: 12, paddingVertical: space.sm }}>已开启新对话</Text>
         ) : !sub && (mobileEmptyNotice.kind === "events_error" || mobileEmptyNotice.kind === "uniflo_cooldown") ? (
           <MobileChatEmptyNotice descriptor={mobileEmptyNotice} retrying={q.isFetching} onRetry={handleRetryEvents} onSwitchToTerminal={onSwitchToTerminal} />
-        ) : showInitialLoadingPill ? (
-          <View pointerEvents="none" style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingVertical: space.sm }}>
-            <PocketSpinner size={12} color={p.muted} />
-            <Text style={{ color: p.faint, fontSize: 12 }}>正在同步对话…</Text>
-          </View>
         ) : null}
         <MobileSearchContext.Provider value={marker}>
         <FlashList
@@ -3571,6 +3567,7 @@ function SessionChatView({
           keyboardShouldPersistTaps="handled"
         />
         </MobileSearchContext.Provider>
+        <MobileChatPlaceholderState isSub={Boolean(sub)} hasRenderedRows={rows.length > 0} showEndedRecovery={showEndedRecovery} sessionCleared={sessionCleared} isInitialLoading={isMainInitialLoading} showInitialLoadingPill={showInitialLoadingPill} hasSettledData={q.data !== undefined} canFetchSession={canFetchSession} emptyNoticeKind={mobileEmptyNotice.kind} onSwitchToTerminal={onSwitchToTerminal} />
         <View pointerEvents="box-none" style={{ position: "absolute", right: 6, bottom: bottomInset + space.sm, alignItems: "flex-end", gap: 6 }}>
           {jumping ? (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: p.surface, borderRadius: radius.pill, paddingHorizontal: space.md, minHeight: 32, borderWidth: 1, borderColor: p.divider }}>

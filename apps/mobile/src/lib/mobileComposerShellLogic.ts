@@ -235,3 +235,67 @@ export function solveComposerFloatingRectAvoidance(input: {
     collided,
   };
 }
+
+export interface ComposerShellLayoutResult {
+  readonly fillViewport: boolean;
+  readonly outerBaseStyle: { readonly flex?: number; readonly minHeight?: number; readonly flexShrink?: number };
+  readonly rowStyle: {
+    readonly flex?: number;
+    readonly minHeight?: number;
+    readonly flexDirection: "row" | "column";
+    readonly alignItems: "flex-end" | "stretch";
+  } | null;
+  readonly contentStyle: { readonly flex: number; readonly minWidth: number; readonly minHeight?: number };
+}
+
+function collectStyleProps(style: unknown, out: Record<string, unknown>, depth = 0): void {
+  if (!style || depth > 8) return;
+  if (Array.isArray(style)) {
+    for (let i = 0; i < style.length; i += 1) collectStyleProps(style[i], out, depth + 1);
+    return;
+  }
+  if (typeof style === "object") {
+    for (const [k, v] of Object.entries(style as Record<string, unknown>)) {
+      if (v !== undefined) out[k] = v;
+    }
+  }
+}
+
+/**
+ * Single-source-of-truth Yoga flexbox layout solver for `PocketMobileComposerShell`.
+ *
+ * Full-height surfaces (`fill: true` or `style` containing `flex > 0`, `flexGrow > 0`, or
+ * `height: "100%"`, such as `SessionChatView` wrapping `<FlashList>`) MUST propagate
+ * `flex: 1, minHeight: 0` through every wrapper; otherwise an auto-height horizontal row wrapper
+ * collapses `<FlashList>` (`flex: 1, overflow: "hidden"`) to `height: 0` (blank white screen).
+ */
+export function resolveComposerShellLayout(input: {
+  readonly style?: unknown;
+  readonly fill?: boolean;
+  readonly hasAuxiliary: boolean;
+}): ComposerShellLayoutResult {
+  const flat: Record<string, unknown> = {};
+  collectStyleProps(input.style, flat);
+  const fillViewport = Boolean(
+    input.fill ||
+      (typeof flat.flex === "number" && flat.flex > 0) ||
+      (typeof flat.flexGrow === "number" && flat.flexGrow > 0) ||
+      flat.height === "100%",
+  );
+  if (!fillViewport) {
+    return {
+      fillViewport: false,
+      outerBaseStyle: { flexShrink: 0 },
+      rowStyle: { flexDirection: "row", alignItems: "flex-end" },
+      contentStyle: { flex: 1, minWidth: 0 },
+    };
+  }
+  return {
+    fillViewport: true,
+    outerBaseStyle: { flex: 1, minHeight: 0 },
+    rowStyle: input.hasAuxiliary
+      ? { flex: 1, minHeight: 0, flexDirection: "row", alignItems: "stretch" }
+      : null,
+    contentStyle: { flex: 1, minWidth: 0, minHeight: 0 },
+  };
+}
