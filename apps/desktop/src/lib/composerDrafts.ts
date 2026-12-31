@@ -248,6 +248,23 @@ export function setComposerDraftText(agentKey: string, text: string): void {
   scheduleWorkspacePersist();
 }
 
+/**
+ * Appends a quoted snippet (e.g. `@path:L12-L28`) to the agent's composer draft
+ * without overwriting existing draft text, and notifies subscribed views immediately.
+ */
+export function appendComposerDraftText(agentKey: string, snippet: string): string {
+  ensureLoaded();
+  const trimmed = (snippet || "").trim();
+  if (!agentKey || !trimmed) return getComposerDraft(agentKey).text;
+  const existing = getComposerDraft(agentKey).text;
+  const next = !existing || !existing.trim()
+    ? `${trimmed}\n`
+    : `${existing}${existing.endsWith("\n\n") ? "" : existing.endsWith("\n") ? "\n" : "\n\n"}${trimmed}\n`;
+  setComposerDraftText(agentKey, next);
+  notifyDraftListeners();
+  return next;
+}
+
 export function setComposerDraftAttachments(agentKey: string, attachments: StagedAttachment[]): void {
   ensureLoaded();
   if (!agentKey) return;

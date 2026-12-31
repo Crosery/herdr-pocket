@@ -7,6 +7,7 @@ import { InlineQuotaRecovery, foregroundEventRole } from "./inlineQuotaRecovery.
 import { ProjectHandoff } from "./projectHandoff.ts";
 import { WorkspaceImports } from "./workspaceImport.ts";
 import { GuardedIdleClose, type GuardedTerminalBackend } from "./guardedIdleClose.ts";
+import { OngoingGoalGuardRegistry } from "./ongoingGoalGuard.ts";
 import {
   AcpAssistantRunner, evaluateAssistantToolPermission, resolveAssistantHome, shouldIsolateNativeToolsForHarness,
   loadAcpSavedSessions, persistAcpSavedSessions, type AcpSavedSession,
@@ -2319,6 +2320,7 @@ export class Host {
       if (this.todoFor(agent)?.observe(ev)) { this.runtimeViewReads.drop(binding(agent)); this.publish(); }
       const role = foregroundEventRole(ev);
       const rawTermForBlock = agent.source === "hc" ? this.hc.terminals.get(agent.localId) : undefined;
+      this.ongoingGoals.observeSessionEvent({ agentKey: agent.key, sessionKey, sessionClearedAt: agent.sessionClearedAt, createdAt: rawTermForBlock?.created_ms, programPid: agent.programPid }, ev);
       const quotaRecovered = this.inlineQuotaRecovery.observe(agent, rawTermForBlock, ev, role);
       const rawBlockedCand = Boolean(rawTermForBlock && canResumeStaleBlocked({
         status: HcAdapter.status(rawTermForBlock), statusKind: HcAdapter.statusKind(rawTermForBlock),
@@ -5500,8 +5502,10 @@ export class Host {
       this.activeInteractionByAgent.has(key) || this.subscreenByAgent.has(key) ||
       this.foregroundTurnActiveByAgent.has(key) || this.liveQuestionToolByAgent.has(key) || this.inlineQuotaErrorByAgent.has(key) || this.unifloTailErrorByAgent.has(key) ||
       [...this.hc.terminals.values()].some(t => t.parent === agent.localId && t.state !== "finished");
-    return { agent, terminal, busy, activityRevision: this.liveForegroundGenByAgent.get(key) ?? 0 };
+    const ongoingGoal = this.ongoingGoals.getActive({ agentKey: key, sessionKey: agent.sessionKey, sessionClearedAt: agent.sessionClearedAt, createdAt: terminal.created_ms, programPid: agent.programPid });
+    return { agent, terminal, busy, ongoingGoal, activityRevision: this.liveForegroundGenByAgent.get(key) ?? 0 };
   }
+  private readonly ongoingGoals = new OngoingGoalGuardRegistry();
   private readonly projectHandoff = new ProjectHandoff({
     source: () => ({
       deviceId: this.deviceId, privateDirs: this.privateDirs, filesDir: this.filesDir, agents: () => this.agents,
@@ -5523,6 +5527,7 @@ export class Host {
       this.appSpacesReads.clear();
       this.sessionRestorer.forgetTerminal(snapshot.localId);
       this.lastTerminalResizeSeq.delete(key);
+      this.ongoingGoals.forget(key);
       this.closeStreamsForAgent(key, "终端已被关闭");
       this.publish();
     },
@@ -6058,6 +6063,7 @@ export class Host {
         }
       }
       this.lastSendAtByAgent.set(a.key, hostTs);
+      if (p.enter !== false) this.ongoingGoals.observeUserCommand({ agentKey: a.key, sessionKey: a.sessionKey, sessionClearedAt: a.sessionClearedAt, createdAt: this.hc.terminals.get(a.localId)?.created_ms, programPid: a.programPid }, p.text, hostTs);
       const status = a.status;
       if (a.source === "hc" && (a.isShell || isExitedToShell(a))) {
         return this.enqueueSerializedTask(a, p.text, async () => {

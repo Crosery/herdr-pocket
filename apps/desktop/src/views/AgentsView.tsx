@@ -13,6 +13,11 @@ import { AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Brain, Che
 import { PUT_LIMITS, agentProgram, createUsageRequests, extractSessionDeltaAnchor, mergeLiteUsageReport, applyRows, buildHarnessSwitchCommands, formatEffortLabel, isModelSelectionCurrent, isModelSwitchConfirmed, codexSwitchTarget, matchesSwitchTarget, shouldQueueChatPrompt, normalizeSwitchHarness, parseModelSwitchText, pickInlineQuotaSummary, resolveEffectiveModelId, resolveThinkingLevelsForModel, sameMessage, sanitizePlausibleModelId, stripModelEffortSuffix, textWithFiles, type Agent, type AgentModelsResult, type AgentStatus, type AgentUsageReport, type ConvEvent, type Device, type LaunchOption, type OmpModelRole, type SlashCommandItem, type SpaceInfo, type SubSession } from "@herdr-pocket/protocol";
 import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketErrorBoundary, PocketIconButton, PocketTooltip, PocketInput, PocketModal, PocketSelect, PocketSwitch, fs, overlayStore, useToast } from "../components/PocketUI";
 import { ChatTurnRail } from "../components/ChatTurnRail";
+import { QuickReplyChipsBar } from "../components/QuickReplyChipsBar";
+import { ScheduledResendBanner } from "../components/ScheduledResendBanner";
+import { computeDesktopTurnDiffByAnchorRow } from "../components/TurnDiffBadgeDrawer";
+import { buildTurnQuickReplies } from "../lib/turnQuickReplies";
+import { ScheduledResendController, detectRateLimitResetHint, type RateLimitResetHint, type ScheduledResendEntry } from "../lib/scheduledResend";
 import { hasMultipleTurns } from "../lib/chatTurnGeometry";
 import { advanceChatThread, seedChatThread, advanceSendKeys, segmentThread, type ChatThread, type SendKeys, type ThreadSegment } from "../lib/chatThreadLedger";
 import { isSpacerIntersectingViewport } from "../lib/chatWindow";
@@ -4310,6 +4315,107 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     visible,
   ]);
 
+  const [dismissedQuickReplyTurnId, setDismissedQuickReplyTurnId] = useState<string | null>(null);
+  const [scheduledResendEntry, setScheduledResendEntry] = useState<ScheduledResendEntry | null>(null);
+  const activeAgentKeyForScheduleRef = useRef(agent.key);
+  activeAgentKeyForScheduleRef.current = agent.key;
+  const isTurnBusyForScheduleRef = useRef(false);
+  isTurnBusyForScheduleRef.current = Boolean(isTurnBusy || sending || agent.status === "working");
+  const scheduledResendCtrlRef = useRef<ScheduledResendController | null>(null);
+  if (!scheduledResendCtrlRef.current) {
+    scheduledResendCtrlRef.current = new ScheduledResendController({
+      isBusy: (key) => key !== activeAgentKeyForScheduleRef.current || isTurnBusyForScheduleRef.current,
+      send: (key, prompt) => {
+        if (key !== activeAgentKeyForScheduleRef.current) return;
+        submitComposerRef.current(prompt);
+      },
+      onChange: (entry, key) => {
+        if (key !== activeAgentKeyForScheduleRef.current) return;
+        setScheduledResendEntry(entry);
+      },
+    });
+  }
+  useEffect(() => {
+    const boundKey = agent.key;
+    setScheduledResendEntry(scheduledResendCtrlRef.current?.get(boundKey) ?? null);
+    setDismissedQuickReplyTurnId(null);
+    return () => {
+      scheduledResendCtrlRef.current?.cancel(boundKey);
+    };
+  }, [agent.key]);
+  useEffect(() => () => {
+    scheduledResendCtrlRef.current?.dispose();
+    scheduledResendCtrlRef.current = null;
+  }, []);
+
+  const rateLimitResetHint = useMemo<RateLimitResetHint | null>(() => {
+    if (agent.isShell || activeSub) return null;
+    const anchorNowMs = Date.now();
+    const sources = [
+      agent.statusNote,
+      quotaErrorRecoveryProps.noBackupResetText ?? undefined,
+    ];
+    for (const src of sources) {
+      const parsed = detectRateLimitResetHint(src, anchorNowMs);
+      if (parsed) return parsed;
+    }
+    return null;
+  }, [activeSub, agent.isShell, agent.key, agent.statusNote, quotaErrorRecoveryProps.noBackupResetText]);
+
+  const needsScheduledResendTick = Boolean(
+    activeMode === "chat" && visible && (scheduledResendEntry || rateLimitResetHint),
+  );
+  useEffect(() => {
+    if (!needsScheduledResendTick) return;
+    setNowTick(Date.now());
+    return subscribeSecondTick((ts) => setNowTick(ts));
+  }, [needsScheduledResendTick]);
+
+  const latestTurnQuickReplyState = useMemo(() => {
+    if (agent.isShell || activeSub) return { turnId: null as string | null, chips: [] as ReturnType<typeof buildTurnQuickReplies> };
+    let lastAssistantRow: Extract<ChatRow, { kind: "assistant" }> | null = null;
+    let lastUserText = "";
+    for (let i = foldedRows.length - 1; i >= 0; i -= 1) {
+      const r = foldedRows[i]!;
+      if (!lastAssistantRow && r.kind === "assistant" && !r.partial && !r.streaming && r.text.trim()) {
+        lastAssistantRow = r;
+      } else if (lastAssistantRow && r.kind === "user") {
+        lastUserText = r.text;
+        break;
+      }
+    }
+    if (!lastAssistantRow && !agent.errored) {
+      return { turnId: null as string | null, chips: [] as ReturnType<typeof buildTurnQuickReplies> };
+    }
+    const turnId = lastAssistantRow?.id ?? `err:${agent.statusNote ?? ""}`;
+    if (dismissedQuickReplyTurnId === turnId) {
+      return { turnId, chips: [] as ReturnType<typeof buildTurnQuickReplies> };
+    }
+    const diffAnchorMap = computeDesktopTurnDiffByAnchorRow(foldedRows);
+    const hasCodeChanges = Boolean(lastAssistantRow && diffAnchorMap.get(lastAssistantRow.id)?.hasChanges);
+    const chips = buildTurnQuickReplies({
+      lastAssistantText: lastAssistantRow?.text ?? "",
+      lastUserText,
+      isWorking: Boolean(isTurnBusy || sending || agent.status === "working"),
+      hasQuestionDeck: Boolean(questionDeck),
+      agentErrored: Boolean(agent.errored),
+      statusNote: agent.statusNote,
+      hasCodeChanges,
+    });
+    return { turnId, chips };
+  }, [
+    activeSub,
+    agent.errored,
+    agent.isShell,
+    agent.status,
+    agent.statusNote,
+    dismissedQuickReplyTurnId,
+    foldedRows,
+    isTurnBusy,
+    questionDeck,
+    sending,
+  ]);
+
   const steerComposer = () => {
     const initialRaw = readComposerFullText().trim();
     const staged = attachments;
@@ -6041,7 +6147,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       <div className={`chat-scroll-wrap${showRail ? " has-turn-rail" : ""}`}>
         {showRail && (
           <ChatTurnRail rows={foldedRows} scrollRef={chatScrollRef} agents={turnRailAgents} origin={agent.key} splitRoot={turnRailSplitRoot}
-            preceding={page.preceding} onRevealTurn={reveal} onBeforeJump={beforeJump} />
+            preceding={page.preceding} onRevealTurn={reveal} onBeforeJump={beforeJump} onOpenFile={handleTimelineOpenFile} />
         )}
         <div
           ref={chatScrollRef}
@@ -6646,6 +6752,41 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             onOpenTerminal={() => selectMode("term")}
           />
         ) : null}
+        <ScheduledResendBanner
+          hint={rateLimitResetHint}
+          entry={scheduledResendEntry}
+          nowMs={nowTick}
+          onSchedule={(hint) => {
+            const promptText = text.trim() || undefined;
+            scheduledResendCtrlRef.current?.schedule({
+              agentKey: agent.key,
+              resetAtMs: hint.resetAtMs,
+              prompt: promptText,
+              sourceLabel: hint.label,
+            });
+            toast(`已预约 ${hint.label}自动续发`);
+          }}
+          onTriggerNow={() => {
+            void scheduledResendCtrlRef.current?.triggerNow(agent.key);
+          }}
+          onCancel={() => {
+            scheduledResendCtrlRef.current?.cancel(agent.key);
+            toast("已取消自动续发");
+          }}
+        />
+        <QuickReplyChipsBar
+          chips={latestTurnQuickReplyState.chips}
+          onSelect={(chip, { forceFill }) => {
+            if (chip.mode === "send" && !forceFill) {
+              setDismissedQuickReplyTurnId(latestTurnQuickReplyState.turnId);
+              submitComposerRef.current(chip.prompt);
+            } else {
+              setText(chip.prompt);
+              requestAnimationFrame(() => composer.textareaRef.current?.focus({ preventScroll: true }));
+            }
+          }}
+          onDismiss={() => setDismissedQuickReplyTurnId(latestTurnQuickReplyState.turnId)}
+        />
         <div ref={composerCardRef} className={`composer-card has-hint${dragOver ? " drop-over" : ""}${isTurnBusy ? " is-busy" : ""}`} style={{ position: "relative" }}>
           {focused ? <SpatialHint shortcut="focusComposer" corner="top-right" /> : null}
           {slashOpen && visible && activeMode === "chat" ? (

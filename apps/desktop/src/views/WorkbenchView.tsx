@@ -33,6 +33,7 @@ import { RichMarkdown } from "../lib/markdown";
 import { RemoteLinkScope } from "../lib/inAppLinkRouter";
 import { detectCodeLanguage, tokenizeCodeLines } from "../lib/syntaxHighlight";
 import { VirtualizedCodeViewer } from "../components/VirtualizedCodeViewer";
+import { appendComposerDraftText } from "../lib/composerDrafts";
 import {
   PocketMonacoEditor,
   type MonacoInitialCursor,
@@ -6134,6 +6135,7 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
             highlightEndLine={hlEnd}
             onDoubleClickLine={canEdit ? handleDoubleClickCodeLine : undefined}
             readOnlyReason={resolvedReadOnlyReason}
+            onQuoteToChat={agentKey || ownerKey ? (q) => { appendComposerDraftText((agentKey || ownerKey)!, q.payload); toast(`已引用 ${q.ref} 到对话输入框`); } : undefined}
           />
         )}
         {showTextTruncationNotice ? (

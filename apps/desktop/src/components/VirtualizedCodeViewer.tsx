@@ -1,29 +1,9 @@
 import {
-  Fragment,
-  memo,
-  useCallback,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ClipboardEvent as ReactClipboardEvent,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
-  type ReactNode,
+  Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
+  type ClipboardEvent as ReactClipboardEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode,
 } from "react";
-import {
-  ArrowUp,
-  ChevronDown,
-  ChevronUp,
-  Copy,
-  Hash,
-  Lock,
-  Search,
-  WrapText,
-  X,
-} from "lucide-react";
+import { ArrowUp, ChevronDown, ChevronUp, Copy, Hash, Lock, Search, WrapText, X } from "lucide-react";
+import { FileLineQuoteAction, type FileLineQuoteEvent } from "./FileLineQuoteAction";
 import { copyToClipboard, detectPlatform } from "../lib/bridge";
 import { useImeKeyGuard } from "../lib/composerKeys";
 import {
@@ -110,6 +90,8 @@ export interface VirtualizedCodeViewerProps {
   onDoubleClickLine?: (target: { lineNumber: number; column: number; scrollTop: number }) => void;
   /** Optional explicit read-only explanation shown in the status bar when inline editing is unavailable. */
   readOnlyReason?: string | null;
+  /** Optional handler invoked when the user clicks "引用到对话" on a selected line range or code snippet. */
+  onQuoteToChat?: (quote: FileLineQuoteEvent) => void;
 }
 
 /**
@@ -331,6 +313,7 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
   highlightEndLine,
   onDoubleClickLine,
   readOnlyReason,
+  onQuoteToChat,
 }: VirtualizedCodeViewerProps) {
   const toast = useToast();
   const findRegId = useId();
@@ -1275,20 +1258,20 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
 
         {/* Right-edge match / highlight minimap strip */}
         {minimapMarkers.length > 0 ? (
-          <div
-            className="cv-minimap"
-            title="点击快速跳转至高亮或匹配位置"
-            onClick={handleMinimapClick}
-          >
+          <div className="cv-minimap" title="点击快速跳转至高亮或匹配位置" onClick={handleMinimapClick}>
             {minimapMarkers.map((m, i) => (
-              <span
-                key={`${m.kind}-${m.line}-${i}`}
-                className={`cv-minimap-mark is-${m.kind}`}
-                style={{ top: `${m.topPct}%`, height: `${m.heightPct}%` }}
-              />
+              <span key={`${m.kind}-${m.line}-${i}`} className={`cv-minimap-mark is-${m.kind}`} style={{ top: `${m.topPct}%`, height: `${m.heightPct}%` }} />
             ))}
           </div>
         ) : null}
+        <FileLineQuoteAction
+          filePath={filePath}
+          lines={normalizedLines}
+          lineSelection={selection}
+          containerRef={scrollerRef}
+          onQuoteToChat={onQuoteToChat}
+          onClearLineSelection={() => { setSelection(null); selectionAnchorRef.current = null; }}
+        />
       </div>
 
       {/* Calm reading status & quick-control footer */}

@@ -22,6 +22,7 @@ import "./styles/assistant-conversation-marks.css";
 import "./styles/assistant-compact-header.css";
 import "./styles/mobile-tasks.css";
 import "./styles/mobile-quick-sessions.css";
+import "./styles/chat-craft.css";
 import { appVersion, detectPlatform, installErrorLogging } from "./lib/bridge";
 import { logger } from "./lib/log";
 

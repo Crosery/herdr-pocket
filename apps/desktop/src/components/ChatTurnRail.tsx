@@ -10,10 +10,11 @@ import {
   type RefObject,
 } from "react";
 import { activeTurnAt, MIN_TURNS_FOR_RAIL, tickRange } from "../lib/chatTurnGeometry";
-import { peerLabel, resolvePeerAgent, type Agent } from "@herdr-pocket/protocol";
+import { peerLabel, resolvePeerAgent, TURN_DIFF_MINUS_SIGN, type Agent, type TurnDiffSummary } from "@herdr-pocket/protocol";
 import type { ChatRow } from "../lib/chatFold";
 import { peerPane } from "../lib/peerPane";
 import type { SplitNode } from "../shell/splitTree";
+import { computeDesktopTurnDiffMap, TurnDiffBadge, TurnDiffDrawer } from "./TurnDiffBadgeDrawer";
 
 export type TurnRailAgentsInput = Record<string, Agent[]> | readonly Agent[];
 
@@ -42,6 +43,8 @@ export interface TurnRailItem {
   label: string;
   preview: string;
   responsePreview: string;
+  /** Zero-RPC per-turn code diff summary when this turn modified workspace files. */
+  diffSummary?: TurnDiffSummary;
 }
 
 /** Character cap for the 2-line prompt heading inside the hover tooltip. */
@@ -177,6 +180,7 @@ export function extractChatTurnRailItems(
     else if (kind === "peer") peerTotal += 1;
   }
   const agentsMap = normalizeAgentsMap(opts?.agents);
+  const diffMap = computeDesktopTurnDiffMap(rows);
   const out: TurnRailItem[] = [];
   let userIdx = 0;
   let peerIdx = 0;
@@ -184,6 +188,7 @@ export function extractChatTurnRailItems(
     const row = rows[i]!;
     if (row.kind === "user") {
       userIdx += 1;
+      const diffSummary = diffMap.get(row.id);
       out.push({
         id: row.id,
         kind: "user",
@@ -194,11 +199,13 @@ export function extractChatTurnRailItems(
         label: `第 ${userIdx} 轮`,
         preview: collapsePreview(row.text || "", MAX_PROMPT_PREVIEW_CHARS, "空消息"),
         responsePreview: summarizeTurnResponse(rows, i + 1, false),
+        ...(diffSummary ? { diffSummary } : {}),
       });
     } else if (row.kind === "peer") {
       peerIdx += 1;
       const latest = row.messages.at(-1)?.text ?? "";
       const { label, isPeerReply } = resolvePeerTurnDisplay(row, agentsMap, opts?.origin, opts?.splitRoot);
+      const diffSummary = diffMap.get(row.id);
       out.push({
         id: row.id,
         kind: "peer",
@@ -210,6 +217,7 @@ export function extractChatTurnRailItems(
         label,
         preview: collapsePreview(latest, MAX_PROMPT_PREVIEW_CHARS, "协作消息"),
         responsePreview: summarizeTurnResponse(rows, i + 1, true),
+        ...(diffSummary ? { diffSummary } : {}),
       });
     }
   }
@@ -230,6 +238,8 @@ export interface ChatTurnRailProps {
   origin?: string;
   /** Active tab split root (omit when zoomed/unsplit) to annotate left/right/top/bottom peer side. */
   splitRoot?: SplitNode;
+  /** Optional handler to jump to a changed file from the turn diff drawer. */
+  onOpenFile?: (path: string) => void;
 }
 
 /**
@@ -249,6 +259,7 @@ export const ChatTurnRail = memo(function ChatTurnRail({
   agents,
   origin,
   splitRoot,
+  onOpenFile,
 }: ChatTurnRailProps) {
   const turns = useMemo(
     () => extractChatTurnRailItems(rows, { agents, origin, splitRoot }),
@@ -256,6 +267,7 @@ export const ChatTurnRail = memo(function ChatTurnRail({
   );
   const [activeId, setActiveId] = useState<string | null>(null);
   const [previewId, setPreviewId] = useState<string | null>(null);
+  const [drawerTurnId, setDrawerTurnId] = useState<string | null>(null);
   const [previewCenter, setPreviewCenter] = useState<number>(PREVIEW_EDGE_PAD_PX);
   const [fadeTop, setFadeTop] = useState(false);
   const [fadeBottom, setFadeBottom] = useState(false);
@@ -468,6 +480,18 @@ export const ChatTurnRail = memo(function ChatTurnRail({
     () => (previewId ? turns.find((t) => t.id === previewId) ?? null : null),
     [previewId, turns],
   );
+  const railDiffTurn = useMemo(() => {
+    const activeTurn = activeId ? turns.find((t) => t.id === activeId) : undefined;
+    if (activeTurn?.diffSummary?.hasChanges) return activeTurn;
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      if (turns[i]!.diffSummary?.hasChanges) return turns[i]!;
+    }
+    return null;
+  }, [activeId, turns]);
+  const drawerTurn = useMemo(
+    () => (drawerTurnId ? turns.find((t) => t.id === drawerTurnId) ?? null : null),
+    [drawerTurnId, turns],
+  );
 
   if (turns.length < MIN_TURNS_FOR_RAIL) return null;
 
@@ -489,6 +513,14 @@ export const ChatTurnRail = memo(function ChatTurnRail({
         setPreviewId(null);
       }}
     >
+      {railDiffTurn?.diffSummary ? (
+        <TurnDiffBadge
+          summary={railDiffTurn.diffSummary}
+          className="turn-diff-rail-trigger"
+          testId="chat-turn-rail-diff-badge"
+          onClick={() => setDrawerTurnId(railDiffTurn.id)}
+        />
+      ) : null}
       <div
         ref={trackRef}
         className={`chat-turn-rail-track${fadeTop ? " fade-top" : ""}${fadeBottom ? " fade-bottom" : ""}`}
@@ -555,8 +587,27 @@ export const ChatTurnRail = memo(function ChatTurnRail({
           {previewItem.responsePreview ? (
             <div className="chat-turn-preview-resp">{previewItem.responsePreview}</div>
           ) : null}
+          {previewItem.diffSummary?.hasChanges ? (
+            <div className="turn-diff-preview-stat mono" data-testid="chat-turn-preview-diff">
+              <span className="turn-diff-badge-add">+{previewItem.diffSummary.added}</span>
+              {previewItem.diffSummary.deleted > 0 ? (
+                <span className="turn-diff-badge-del">
+                  {TURN_DIFF_MINUS_SIGN}
+                  {previewItem.diffSummary.deleted}
+                </span>
+              ) : null}
+              <span className="turn-diff-badge-files">· {previewItem.diffSummary.fileCount} 文件</span>
+            </div>
+          ) : null}
         </div>
       ) : null}
+      <TurnDiffDrawer
+        open={Boolean(drawerTurn?.diffSummary)}
+        summary={drawerTurn?.diffSummary ?? null}
+        turnLabel={drawerTurn?.label}
+        onClose={() => setDrawerTurnId(null)}
+        onOpenFile={onOpenFile}
+      />
     </nav>
   );
 });

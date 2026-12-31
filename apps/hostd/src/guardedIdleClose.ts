@@ -1,5 +1,6 @@
 import { agentKey, isKnownAgentHarness, type Agent, type AgentStatus, type GuardedIdleCloseRequest, type GuardedIdleCloseResult } from "@herdr-pocket/protocol";
 import type { HcTerminal } from "./hc.ts";
+import { inspectOngoingGoalFromTarget, type OngoingGoalState } from "./ongoingGoalGuard.ts";
 import { RpcFailure } from "./sessionRpc.ts";
 
 /** Only the terminal owner can atomically compare this evidence and end that exact incarnation.
@@ -37,6 +38,8 @@ export interface LiveTarget {
   terminal: HcTerminal;
   activityRevision: number;
   busy: boolean;
+  /** Optional active `/goal` / `/loop` / keep-alive state blocking premature idle reclamation. */
+  ongoingGoal?: OngoingGoalState | null;
 }
 interface Control {
   backend(): GuardedTerminalBackend | undefined;
@@ -81,7 +84,7 @@ export function checkIdleTarget(current: LiveTarget | undefined, p: Omit<Guarded
       !validInt(programPid) || !programPid || programPid !== term.foreground?.pid ||
       !validInt(createdAt) || !createdAt) return stale();
 
-  if (current.busy || !isKnownAgentHarness(a.harness) || a.status !== p.expectedStatus || term.status?.state !== p.expectedStatus ||
+  if (current.busy || inspectOngoingGoalFromTarget(current) !== null || !isKnownAgentHarness(a.harness) || a.status !== p.expectedStatus || term.status?.state !== p.expectedStatus ||
       term.state !== "live" || term.status.kind || a.statusKind || a.subscreen || a.interaction || a.errored ||
       a.dormant || a.isShell !== false || a.exitedToShell || (a.queued ?? 0) !== 0 || a.queuedItems?.length ||
       a.queuedText || a.queuedSince !== undefined || (a.subagentsWorking ?? 0) !== 0 ||

@@ -1,0 +1,427 @@
+/* Chat craft UI: turn diff badges/drawer, code line quote action, quick reply chips, scheduled resend banner */
+
+/* 1. Turn diff badge & drawer */
+.turn-diff-badge {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 22px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line-pink);
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.35;
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 100%;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+
+.turn-diff-badge:hover {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
+}
+
+.turn-diff-badge:focus-visible {
+  outline: 2px solid var(--ring-focus);
+  outline-offset: 2px;
+}
+
+.turn-diff-badge-add {
+  color: var(--mint-text);
+  font-weight: 600;
+}
+
+.turn-diff-badge-del {
+  color: var(--blush-text);
+  font-weight: 600;
+}
+
+.turn-diff-badge-sep,
+.turn-diff-badge-files {
+  color: var(--muted);
+}
+
+.turn-diff-rail-trigger {
+  margin-bottom: 6px;
+  padding: 3px 7px;
+  font-size: calc(11px * var(--ts, 1));
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+.turn-diff-preview-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  font-size: calc(11px * var(--ts, 1));
+}
+
+.turn-diff-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: min(68vh, 560px);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.turn-diff-drawer-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+}
+
+.turn-diff-drawer-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: calc(12.5px * var(--ts, 1));
+}
+
+.turn-diff-file-card {
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.turn-diff-file-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  background: var(--surface-2);
+  border: 0;
+  border-bottom: 1px solid var(--divider);
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+}
+
+.turn-diff-file-head:focus-visible {
+  outline: 2px solid var(--ring-focus);
+  outline-offset: -2px;
+}
+
+.turn-diff-file-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.turn-diff-file-kind {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: calc(10.5px * var(--ts, 1));
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.turn-diff-file-kind.is-added {
+  background: var(--mint-soft);
+  color: var(--mint-text);
+}
+
+.turn-diff-file-kind.is-deleted {
+  background: var(--blush-soft);
+  color: var(--blush-text);
+}
+
+.turn-diff-file-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  font-size: calc(11.5px * var(--ts, 1));
+}
+
+.turn-diff-open-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--accent-text);
+  font-size: calc(11px * var(--ts, 1));
+  cursor: pointer;
+}
+
+.turn-diff-open-btn:hover {
+  border-color: var(--line-pink);
+  background: var(--accent-soft);
+}
+
+.turn-diff-snippet {
+  margin: 0;
+  padding: 6px 0;
+  overflow-x: auto;
+  background: var(--surface);
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.5;
+}
+
+.turn-diff-line {
+  display: flex;
+  gap: 8px;
+  padding: 0 10px;
+  white-space: pre;
+  color: var(--ink);
+}
+
+.turn-diff-line.is-add {
+  background: color-mix(in srgb, var(--mint-soft) 55%, transparent);
+  color: var(--mint-text);
+}
+
+.turn-diff-line.is-del {
+  background: color-mix(in srgb, var(--blush-soft) 55%, transparent);
+  color: var(--blush-text);
+}
+
+.turn-diff-line.is-hunk {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.turn-diff-line-sign {
+  flex: none;
+  width: 12px;
+  user-select: none;
+  opacity: 0.78;
+}
+
+.turn-diff-truncated {
+  padding: 5px 10px;
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--faint);
+  border-top: 1px dashed var(--divider);
+}
+
+.turn-diff-drawer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+/* 2. Code viewer floating quote-to-chat pill */
+.file-line-quote-bar {
+  position: absolute;
+  right: 18px;
+  bottom: 42px;
+  z-index: 16;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 36px);
+  padding: 5px 7px 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-pink);
+  background: var(--surface);
+  box-shadow: 0 6px 20px color-mix(in srgb, var(--ink) 14%, transparent);
+}
+
+.file-line-quote-ref {
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--muted);
+  max-width: 240px;
+}
+
+.file-line-quote-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--primary);
+  background: var(--primary);
+  color: var(--surface);
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.file-line-quote-btn:hover {
+  filter: brightness(0.96);
+}
+
+.file-line-quote-btn:focus-visible {
+  outline: 2px solid var(--ring-focus);
+  outline-offset: 2px;
+}
+
+.file-line-quote-dismiss {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+}
+
+.file-line-quote-dismiss:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+/* 3. Post-turn contextual quick-reply chips bar */
+.quick-reply-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 4px 2px 6px;
+}
+
+.quick-reply-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--line-pink);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: calc(12px * var(--ts, 1));
+  cursor: pointer;
+  max-width: 100%;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.quick-reply-chip:hover {
+  background: var(--accent-soft);
+  border-color: var(--primary);
+  color: var(--accent-text);
+}
+
+.quick-reply-chip:focus-visible {
+  outline: 2px solid var(--ring-focus);
+  outline-offset: 2px;
+}
+
+.quick-reply-dismiss {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+  margin-left: auto;
+}
+
+.quick-reply-dismiss:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+/* 4. Rate-limit scheduled auto-resend banner */
+.scheduled-resend-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 11px;
+  margin-bottom: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--line-pink);
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: calc(12px * var(--ts, 1));
+}
+
+.scheduled-resend-banner.is-holding {
+  border-color: var(--warn-text);
+  background: var(--warn-soft);
+}
+
+.scheduled-resend-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.scheduled-resend-ic {
+  flex: none;
+  color: var(--accent-text);
+}
+
+.scheduled-resend-banner.is-holding .scheduled-resend-ic {
+  color: var(--warn-text);
+}
+
+.scheduled-resend-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.scheduled-resend-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 3px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: calc(11.5px * var(--ts, 1));
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.scheduled-resend-btn.primary {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--surface);
+  font-weight: 600;
+}
+
+.scheduled-resend-btn:hover {
+  filter: brightness(0.97);
+}
+
+.scheduled-resend-btn:focus-visible {
+  outline: 2px solid var(--ring-focus);
+  outline-offset: 2px;
+}

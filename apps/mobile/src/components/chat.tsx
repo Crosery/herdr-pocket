@@ -33,6 +33,7 @@ import {
   type AgentSearchTarget,
   type ConvEvent,
   type SubSession,
+  type TurnDiffSummary,
 } from "@herdr-pocket/protocol";
 import * as relayLinkMod from "../lib/relay";
 import { call, subscribe } from "../lib/relay";
@@ -188,6 +189,7 @@ import {
 } from "./MobileChatAttachmentBubbles";
 import { CuteIcon } from "./icons";
 import { ModelBrandIcon } from "./ModelBrandIcon";
+import { computeMobileTurnDiffByAnchorRow, MobileTurnDiffBadge } from "./MobileTurnDiffBadge";
 
 function getMobileInteractionRunner(): MobileInteractionRunner | undefined {
   return (ReactNative as { InteractionManager?: { runAfterInteractions?: MobileInteractionRunner } }).InteractionManager
@@ -812,7 +814,7 @@ const SubCtx = createContext<{
   onOpenLightbox?: (items: MobileLightboxItem[], index: number) => void;
   onLinkPress?: (url: string) => boolean;
   onRewindToMessage?: (eventId: string) => void;
-  retryingRowId?: string | null;
+  retryingRowId?: string | null; turnDiffs?: ReadonlyMap<string, TurnDiffSummary>;
   onRetryAssistantRow?: (rowId: string) => void;
   onSwitchModelAssistantRow?: (rowId: string) => void;
 } | null>(null);
@@ -1099,6 +1101,7 @@ const AssistantBlock = memo(function AssistantBlock({
             <MaterialCommunityIcons name={copied ? "check" : "content-copy"} size={11.5} color={copied ? p.accentText : copyFailed ? p.error : p.faint} />
             <Text style={{ color: copied ? p.accentText : copyFailed ? p.error : p.faint, fontSize: 11 }}>{copied ? "已复制" : copyFailed ? "复制失败" : "复制"}</Text>
           </Pressable>
+          {rowId && subs?.turnDiffs?.get(rowId) ? <MobileTurnDiffBadge summary={subs.turnDiffs.get(rowId)!} /> : null}
         </View>
       ) : null}
       {selectOpen ? (
@@ -3064,6 +3067,8 @@ function SessionChatView({
       }),
     [folded, sends, agent.key, capturedCommands, terminalQueuedItems, sub, clearedNotice, hostClockOffsetMs],
   );
+  const turnDiffs = useMemo(() => computeMobileTurnDiffByAnchorRow(rows), [rows]);
+  const subCtxWithDiffs = useMemo(() => ({ ...subCtx, turnDiffs }), [subCtx, turnDiffs]);
   const working = !sub && isMobileAgentEffectivelyWorking(agent, events);
   const arrivalTrackerRef = useRef(createLiveArrivalTracker(conv));
   const initialPageSettled = q.data !== undefined || hydratedSwr.fromSwr || Boolean(clearedNotice) || !canFetchSession;
@@ -3521,7 +3526,7 @@ function SessionChatView({
   return (
     <MarkdownWebContext.Provider value={handleLinkPress}><MdImageContext.Provider value={renderMarkdownImage}>
     {remotePanel}
-    <SubCtx.Provider value={subCtx}>
+    <SubCtx.Provider value={subCtxWithDiffs}>
       <PocketMobileComposerShell keyboardOpen={chatKbOpen} keyboardHeight={chatKbHeight} swipeToDismiss style={{ flex: 1 }}>
         {showEndedRecovery ? (
           <View style={{ flexShrink: 0, marginTop: 6, marginHorizontal: space.lg, marginBottom: 4, flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.md, paddingVertical: space.xs, borderRadius: radius.md, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>

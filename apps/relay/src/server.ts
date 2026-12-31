@@ -1,4 +1,5 @@
 import { handleAssistantActionDecisionHttp } from "./assistant/actionGuard.ts";
+import { PushAlertGate, type PushAlertGateOptions } from "./pushAlertGate.ts";
 import { handleTeaDeviceGrantHttp } from "./teaDeviceGrants.ts";
 import { resolveRelayAcpHarnesses, resolveRelayAcpModels, acceptRelayAcpCatalog, type RelayAcpHarnessesResponse, type RelayAcpModelsResponse, type RelayCachedDeviceHarnesses } from "./assistant/acpHostRouting.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -285,7 +286,9 @@ export interface RelayOptions {
   /** Official server hardening options (OSS CDN offload, OAuth 2.0 login, E2EE vault, fast file transfer). */
   official?: OfficialServerOptions;
   /** Isolated SDK transport for integration tests, never read from settings or the environment. */
-  pluginTestTransport?: { fetchImpl: typeof fetch; origins: ReadonlySet<string> }; }
+  pluginTestTransport?: { fetchImpl: typeof fetch; origins: ReadonlySet<string> };
+  /** Three-clock phone push noise-reduction gate options (defaults: 20s startup / 120s blocking / 60s completion). */
+  pushAlertGate?: PushAlertGateOptions; }
 
 interface Conn {
   ws: WebSocket;
@@ -658,6 +661,7 @@ export class Relay {
   readonly events: EventLog;
   private notifyWss: WebSocketServer;
   private notifySubs = new Set<{ ws: WebSocket; missedPongs: number }>();
+  readonly pushAlertGate: PushAlertGate;
   readonly assistant: Assistant;
   readonly assistantAttachments: AssistantAttachmentStore;
   readonly ownerActivity: OwnerActivityTracker;
@@ -868,7 +872,9 @@ export class Relay {
       ...(opts.connectorQuickAuthLookup ? { lookup: opts.connectorQuickAuthLookup } : {}), ...(opts.connectorQuickAuthPollIntervalMs !== undefined ? { pollIntervalOverrideMs: opts.connectorQuickAuthPollIntervalMs } : {}),
     });
     this.assistant.setConnectorSetupFlow(this.connectorSetupFlow);
+    this.pushAlertGate = new PushAlertGate(opts.pushAlertGate ?? (opts.assistantTiming?.noticeGapMs === 0 ? { startupSilenceMs: 0 } : undefined));
     this.assistant.onNotice((notice) => {
+      if (!this.pushAlertGate.shouldDeliverNotice(notice).allow) return;
       let data: string | undefined;
       for (const s of this.notifySubs) {
         if (s.ws.readyState !== WebSocket.OPEN) continue;

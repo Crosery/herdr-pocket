@@ -98,6 +98,8 @@ import { rpcCall } from "../lib/relay";
 import { PocketLightbox, type LightboxItem } from "./PocketLightbox";
 import { PocketVideoPlayer } from "./PocketMediaPlayer";
 import { PocketCheckbox, useToast } from "./PocketUI";
+import { computeDesktopTurnDiffByAnchorRow, TurnDiffBadgeWithDrawer } from "./TurnDiffBadgeDrawer";
+import type { TurnDiffSummary } from "@herdr-pocket/protocol";
 import { subLabel } from "./SubagentNav";
 import { resolveTimelineTurn, type TimelineTurn } from "../lib/liveTurnPresentation";
 import {
@@ -2411,6 +2413,7 @@ const AssistantRowItem = memo(function AssistantRowItem({
   deviceId,
   cwd,
   onOpenFile,
+  turnDiff,
 }: {
   row: Extract<ChatRow, { kind: "assistant" }>;
   projectedMeta?: ProjectedAssistantMeta;
@@ -2423,6 +2426,7 @@ const AssistantRowItem = memo(function AssistantRowItem({
   deviceId?: string;
   cwd?: string;
   onOpenFile?: (target: string) => void;
+  turnDiff?: TurnDiffSummary;
 }) {
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
@@ -2496,12 +2500,13 @@ const AssistantRowItem = memo(function AssistantRowItem({
         cwd={cwd}
         onOpenFile={onOpenFile}
       />
-      {row.ts > 0 || shortModel || row.text ? (
+      {row.ts > 0 || shortModel || row.text || turnDiff?.hasChanges ? (
         <div
           className="bubble-time-meta t3-hover-meta assistant"
           title={metaTitle}
           aria-label={projectedMeta?.provenanceTitle}
         >
+          {turnDiff?.hasChanges ? <TurnDiffBadgeWithDrawer summary={turnDiff} onOpenFile={onOpenFile} /> : null}
           {row.ts > 0 ? <span>{clockStr(row.ts)}</span> : null}
           {shortModel ? <span className="mono truncate">{shortModel}</span> : null}
           {row.text ? (
@@ -2783,6 +2788,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
 
   const effectiveWorking = Boolean(isWorking && !agentErrored);
   const projectedRows = useMemo(() => projectDesktopTimelineRows(rows), [rows]);
+  const turnDiffByAnchorRow = useMemo(() => computeDesktopTurnDiffByAnchorRow(rows), [rows]);
   const lastContentIdx = useMemo(
     () => findLastContentRowIndex(projectedRows.map((entry) => entry.row)),
     [projectedRows],
@@ -2831,6 +2837,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 deviceId={deviceId}
                 cwd={cwd}
                 onOpenFile={onOpenFile}
+                turnDiff={turnDiffByAnchorRow.get(row.id)}
               />
             );
           }
@@ -2854,28 +2861,32 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 pos={row.pos}
               />
             );
-          case "activity_group":
+          case "activity_group": {
+            const groupDiff = turnDiffByAnchorRow.get(row.id);
             return (
-              <ActivityGroupItem
-                turnStartedAt={isTail ? turn?.startedAt : undefined}
-                key={entry.key}
-                row={row}
-                isWorking={isTail && isVisible}
-                isLiveTail={isTail}
-                turnActive={isTail}
-                isVisible={isVisible}
-                scopeKey={scopePrefix}
-                freshLiveIds={canAnimateTail && effectiveWorking ? effectiveFreshIds : undefined}
-                activeQuestionCallId={activeQuestionCallId}
-                subsByCall={subsByCall}
-                agentKey={agentKey}
-                deviceId={deviceId}
-                cwd={cwd}
-                onOpenSub={onOpenSub}
-                onOpenSubAside={onOpenSubAside}
-                onOpenFile={onOpenFile}
-              />
+              <div key={entry.key}>
+                <ActivityGroupItem
+                  turnStartedAt={isTail ? turn?.startedAt : undefined}
+                  row={row}
+                  isWorking={isTail && isVisible}
+                  isLiveTail={isTail}
+                  turnActive={isTail}
+                  isVisible={isVisible}
+                  scopeKey={scopePrefix}
+                  freshLiveIds={canAnimateTail && effectiveWorking ? effectiveFreshIds : undefined}
+                  activeQuestionCallId={activeQuestionCallId}
+                  subsByCall={subsByCall}
+                  agentKey={agentKey}
+                  deviceId={deviceId}
+                  cwd={cwd}
+                  onOpenSub={onOpenSub}
+                  onOpenSubAside={onOpenSubAside}
+                  onOpenFile={onOpenFile}
+                />
+                {groupDiff?.hasChanges ? <div style={{ paddingLeft: 4, marginTop: 4 }}><TurnDiffBadgeWithDrawer summary={groupDiff} onOpenFile={onOpenFile} /></div> : null}
+              </div>
             );
+          }
           case "thinking": {
             return (
               <ThinkingRowItem
