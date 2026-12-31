@@ -746,6 +746,8 @@ export class DirectServer {
     this.peers.clear();
     this.tickets.clear();
     this.wss?.close();
+    this.http?.closeIdleConnections?.();
+    this.http?.closeAllConnections?.();
     this.http?.close();
     this.http = null;
     this.port = null;

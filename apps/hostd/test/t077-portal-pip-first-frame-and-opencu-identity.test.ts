@@ -367,26 +367,26 @@ rl.on("line", () => {
   const badHelperPath = join(dir, "unsupported-helper.mjs");
   writeFileSync(badHelperPath, `#!/usr/bin/env node\nprocess.exit(2);\n`, { mode: 0o755 });
 
-  const serve = new PersistServeChild("json");
-  const badServe = new PersistServeChild("json");
+  const serve = new PersistServeChild("json", [helperPath]);
+  const badServe = new PersistServeChild("json", [badHelperPath]);
   try {
-    const r1 = await serve.request(helperPath, ["capture"], 2_000);
+    const r1 = await serve.request(process.execPath, ["capture"], 2_000);
     assert.equal(r1?.code, 0);
     assert.equal(r1?.stdout.toString("utf8"), "ok-frame");
     assert.equal(serve.isUnsupported(), false);
 
     // 2nd call crashes child mid-request -> MUST NOT permanently mark unsupported!
-    const r2 = await serve.request(helperPath, ["capture"], 2_000);
+    const r2 = await serve.request(process.execPath, ["capture"], 2_000);
     assert.equal(r2, null);
     assert.equal(serve.isUnsupported(), false, "post-success transient exit must NOT permanently brick PersistServeChild");
 
     // 3rd call cleanly respawns child and succeeds!
-    const r3 = await serve.request(helperPath, ["capture"], 2_000);
+    const r3 = await serve.request(process.execPath, ["capture"], 2_000);
     assert.equal(r3?.code, 0);
     assert.equal(r3?.stdout.toString("utf8"), "ok-frame");
 
     // Helper that never succeeds once MUST still be marked unsupported cleanly
-    const b1 = await badServe.request(badHelperPath, ["capture"], 2_000);
+    const b1 = await badServe.request(process.execPath, ["capture"], 2_000);
     assert.equal(b1, null);
     assert.equal(badServe.isUnsupported(), true);
   } finally {

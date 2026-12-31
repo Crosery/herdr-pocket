@@ -187,6 +187,61 @@ export function shouldSkipUnifloAutoUpdate(opts: {
   return { id: "uniflo", ok: true, status: "up_to_date", fromVersion: curVer, toVersion: curVer, message };
 }
 
+const EXTERNAL_PKG_MGR_RULES: ReadonlyArray<{ label: string; re: RegExp }> = [
+  { label: "Homebrew", re: /(?:^|\/)(?:opt\/homebrew|usr\/local\/(?:Cellar|Homebrew)|home\/linuxbrew\/\.linuxbrew|\.linuxbrew\/Cellar|Cellar\/[^/]+\/)/i },
+  { label: "Nix", re: /^\/nix\/store\// },
+  { label: "Snap/Flatpak", re: /^\/(?:snap|var\/lib\/flatpak)\// },
+  { label: "系统包管理器", re: /^\/usr\/s?bin\// },
+  { label: "Cargo", re: /(?:^|\/)\.cargo\/bin\//i },
+  { label: "npm/pnpm", re: /(?:^|\/)node_modules\//i },
+  { label: "Scoop", re: /(?:^|\/)scoop\/(?:apps|shims)\//i },
+  { label: "Chocolatey", re: /(?:^|\/)ProgramData\/chocolatey\//i },
+];
+
+const EXTERNAL_PKG_MGR_OUTPUT_RE = /homebrew|brew\s+upgrade|externally\s+managed|managed\s+by\s+(?:homebrew|brew|nix|apt|pacman|dnf|yum|cargo|npm|scoop|choco|winget|a\s+package\s+manager)|package\s+manager|包管理器/i;
+
+/** Detects whether a CLI binary path (or its symlink target) belongs to an external package manager. */
+export function detectExternalPackageManagerForBinary(bin: string): string | null {
+  const candidates: string[] = [];
+  if (bin) candidates.push(bin);
+  if (isAbsolute(bin) && existsSync(bin)) {
+    try {
+      const real = realpathSync(bin);
+      if (real && real !== bin) candidates.push(real);
+    } catch {
+      // Ignore realpath failure and evaluate raw path only.
+    }
+  }
+  for (const raw of candidates) {
+    const normalized = raw.replace(/\\/g, "/");
+    for (const rule of EXTERNAL_PKG_MGR_RULES) {
+      if (rule.re.test(normalized)) return rule.label;
+    }
+  }
+  return null;
+}
+
+/** Skips automatic `herdr update` when `herdr` is installed via Homebrew or another external package manager. */
+export function shouldSkipHerdrAutoUpdate(opts: {
+  bin: string;
+  deps: Pick<ToolUpdateDeps, "getTools" | "log">;
+  noted: Set<string>;
+  outputHint?: string;
+}): ToolUpdateItemResult | null {
+  const mgr = detectExternalPackageManagerForBinary(opts.bin) ??
+    (opts.outputHint && EXTERNAL_PKG_MGR_OUTPUT_RE.test(opts.outputHint) ? "外部包管理器" : null) ??
+    (opts.noted.has(opts.bin) ? "外部包管理器" : null);
+  if (!mgr) return null;
+  const curVer = opts.deps.getTools().herdr;
+  const reason = `herdr 由 ${mgr} 管理，请使用对应包管理器更新`;
+  const message = `Herdr 终端由外部包管理器管理（${reason}），已跳过自动更新`;
+  if (!opts.noted.has(opts.bin)) {
+    opts.noted.add(opts.bin);
+    opts.deps.log?.(`tool update herdr: skipped automatic update (${reason})`);
+  }
+  return { id: "herdr", ok: true, status: "up_to_date", fromVersion: curVer, toVersion: curVer, message };
+}
+
 function updateRecord(file: string, source: string, version: string, target: string) {
   const temp = `${file}.${randomUUID()}`;
   try {

@@ -227,6 +227,8 @@ export class UdpDirectServer {
   private readonly opts: UdpDirectServerOptions;
   private sock: DgramSocket | null = null;
   private tickTimer: NodeJS.Timeout | null = null;
+  private startSeq = 0;
+  private stopped = false;
   private byToken = new Map<string, UdpSessionState>();
   private bySid = new Map<string, UdpSessionState>();
   private pendingStun = new Map<string, (ep: DirectUdpEndpoint) => void>();
@@ -235,8 +237,11 @@ export class UdpDirectServer {
   constructor(opts: UdpDirectServerOptions = {}) { this.opts = opts; }
 
   async start(): Promise<number> {
-    if (this.sock && this.port !== null) return this.port;
+    if (this.sock && this.port !== null && !this.stopped) return this.port;
+    this.stopped = false;
+    const seq = ++this.startSeq;
     const preferredHost = this.opts.host ?? (await detectDefaultLanGateway(collectPhysicalLanSubnets()))?.localIp ?? "0.0.0.0";
+    if (this.stopped || this.startSeq !== seq) return 0;
     const bindOn = async (host: string): Promise<{ sock: DgramSocket; port: number; host: string }> => {
       const sock = createSocket("udp4");
       sock.on("message", (msg, rinfo) => this.onDatagram(msg, rinfo));
@@ -250,8 +255,13 @@ export class UdpDirectServer {
     };
     let bound: { sock: DgramSocket; port: number; host: string };
     try { bound = await bindOn(preferredHost); } catch (err) {
+      if (this.stopped || this.startSeq !== seq) return 0;
       if (preferredHost === "0.0.0.0" || this.opts.host) throw err;
       bound = await bindOn("0.0.0.0");
+    }
+    if (this.stopped || this.startSeq !== seq) {
+      await new Promise<void>((resolve) => { try { bound.sock.close(() => resolve()); } catch { resolve(); } });
+      return 0;
     }
     this.sock = bound.sock; this.port = bound.port; this.boundHost = bound.host;
     this.tickTimer = setInterval(() => this.tick(), UDP_TICK_MS);
@@ -586,6 +596,8 @@ export class UdpDirectServer {
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
+    this.startSeq += 1;
     if (this.tickTimer) { clearInterval(this.tickTimer); this.tickTimer = null; }
     this.pendingStun.clear(); this.cachedStunEp = null;
     for (const s of [...this.byToken.values()]) this.destroySession(s);
@@ -599,6 +611,8 @@ export class UdpDirectServer {
 export function createHostDirectP2pStack(opts: { getDirectTcpPort: () => number | null; log?: (msg: string) => void }): HostDirectP2pStack {
   let relayStunUrls: string[] = [];
   let portMap: RouterPortMapper | null = null;
+  let stackSeq = 0;
+  let stopped = false;
   const udp = new UdpDirectServer({
     tcpBridgePort: opts.getDirectTcpPort,
     getPublicEndpoints: () => { const m = portMap?.getMappedUdpEndpoint(); return m ? [m] : []; },
@@ -607,14 +621,25 @@ export function createHostDirectP2pStack(opts: { getDirectTcpPort: () => number 
   });
   return {
     async start(directTcpPort: number): Promise<void> {
+      stopped = false;
+      const seq = ++stackSeq;
       let udpPort: number | undefined;
-      try { udpPort = await udp.start(); } catch (e) { opts.log?.(`udp direct disabled: ${(e as Error).message}`); }
-      portMap = new RouterPortMapper({ tcpPort: directTcpPort, udpPort, log: opts.log });
-      try { await portMap.start(); } catch (e) { opts.log?.(`port-map skipped: ${(e as Error).message}`); }
+      try { const p = await udp.start(); if (p > 0) udpPort = p; } catch (e) { opts.log?.(`udp direct disabled: ${(e as Error).message}`); }
+      if (stopped || stackSeq !== seq) { await udp.stop(); return; }
+      const pm = new RouterPortMapper({ tcpPort: directTcpPort, udpPort, log: opts.log });
+      portMap = pm;
+      try { await pm.start(); } catch (e) { opts.log?.(`port-map skipped: ${(e as Error).message}`); }
+      if (stopped || stackSeq !== seq) {
+        if (portMap === pm) portMap = null;
+        await Promise.allSettled([udp.stop(), pm.stop()]);
+      }
     },
     async stop(): Promise<void> {
-      await Promise.allSettled([udp.stop(), portMap?.stop() ?? Promise.resolve()]);
+      stopped = true;
+      stackSeq += 1;
+      const pm = portMap;
       portMap = null;
+      await Promise.allSettled([udp.stop(), pm?.stop() ?? Promise.resolve()]);
     },
     setRelayStunUrls(urls: readonly string[] | undefined): void { relayStunUrls = normalizeStunUrlList(urls); },
     getExtraEndpoints(): DirectEndpoint[] { return portMap?.getMappedEndpoints() ?? []; },

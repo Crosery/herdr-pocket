@@ -10,6 +10,7 @@ const CDP_POLL_INTERVAL_MS = 50;
 const CHROME_CLOSE_GRACE_MS = 1_500;
 const RM_MAX_RETRIES = 15;
 const RM_RETRY_DELAY_MS = 100;
+const TRANSIENT_CDP_NAV_ERROR_RE = /Inspected target navigated or closed|Execution context was destroyed|Cannot find context with specified id/i;
 
 export async function reserveLoopbackPort() {
   return new Promise((resolve, reject) => {
@@ -98,6 +99,12 @@ export class HeadlessCdpSession {
           : "console.error";
         this.consoleErrors.push(args);
       }
+    });
+    ws.addEventListener("close", () => {
+      for (const [, slot] of this.pending) {
+        slot.reject(new Error("CDP WebSocket closed"));
+      }
+      this.pending.clear();
     });
   }
 
@@ -232,7 +239,13 @@ export class HeadlessCdpSession {
   async waitFor(predicateJs, timeoutMs = CDP_STEP_TIMEOUT_MS) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (await this.evalJson(`Boolean(${predicateJs})`)) return;
+      try {
+        if (await this.evalJson(`Boolean(${predicateJs})`)) return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const targetAlive = this.ws.readyState === WebSocket.OPEN && this.proc.exitCode === null && !this.proc.killed;
+        if (!targetAlive || !TRANSIENT_CDP_NAV_ERROR_RE.test(msg)) throw err;
+      }
       await new Promise((r) => setTimeout(r, CDP_POLL_INTERVAL_MS));
     }
     throw new Error(`Timed out waiting for: ${predicateJs} | pageErrors=${JSON.stringify(this.pageErrors)} | consoleErrors=${JSON.stringify(this.consoleErrors)}`);

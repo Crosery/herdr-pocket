@@ -32,9 +32,9 @@ import { Toggle } from "./rows";
 import { Card } from "./ui";
 
 const PLATFORM_LABEL: Record<string, string> = {
-  darwin: "macOS",
+  darwin: "macOS", macos: "macOS",
   linux: "Linux",
-  win32: "Windows",
+  win32: "Windows", windows: "Windows",
 };
 
 export function HostToolsSheet({

@@ -2665,7 +2665,7 @@ function MobilePortalModalContent({
   const cursorBoxY =
     stageGeom.height / 2 + panOffsetY + (containedBox.drawY + cursorNxNy.ny * containedBox.drawH - stageGeom.height / 2) * zoom;
   const isAndroidCu = active?.computerUse?.platform === "android";
-  const isRemoteMac = !isAndroidCu && (caps?.sessionType === "macos" || host?.platform === "darwin");
+  const isRemoteMac = !isAndroidCu && (caps?.sessionType === "macos" || host?.platform === "darwin" || host?.platform === "macos");
   const primaryCopyMod = isRemoteMac ? ["meta"] : ["ctrl"];
   const isDemoPortal = isDemoPortalServer(useSettings((s) => s.server));
   const transport = getDirectTransportInfo(deviceId);

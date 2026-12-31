@@ -15,9 +15,9 @@ import {
 import type { MobileDeviceAvailability } from "./mobileDeviceAvailability";
 
 const PLATFORM_LABEL: Record<string, string> = {
-  darwin: "macOS",
+  darwin: "macOS", macos: "macOS",
   linux: "Linux",
-  win32: "Windows",
+  win32: "Windows", windows: "Windows",
 };
 
 export interface HostMetricsNetworkTileModel {

@@ -2301,9 +2301,11 @@ export class PersistServeChild {
   private restartCooldownUntil = 0;
   private disposed = false;
   private mode: "json" | "tsv" | "bin";
+  private readonly prefixArgs: readonly string[];
 
-  constructor(mode: "json" | "tsv" | "bin") {
+  constructor(mode: "json" | "tsv" | "bin", prefixArgs: readonly string[] = []) {
     this.mode = mode;
+    this.prefixArgs = prefixArgs;
   }
 
   isUnsupported(): boolean {
@@ -2338,7 +2340,7 @@ export class PersistServeChild {
           this.rxChunks = [];
           this.rxLen = 0;
           const spawnArg = this.mode === "bin" ? "serve-bin" : "serve";
-          const child = spawn(bin, [spawnArg], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+          const child = spawn(bin, [...this.prefixArgs, spawnArg], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
           child.unref?.();
           this.proc = child;
 

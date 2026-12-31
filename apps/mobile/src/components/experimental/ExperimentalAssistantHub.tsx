@@ -12,7 +12,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useIsFocused, type Href } from "expo-router";
 import { mobileRouter as router } from "../../lib/routerReadiness";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import type { Agent } from "@herdr-pocket/protocol";
+import type { Agent, ProjectBotOverviewEntry } from "@herdr-pocket/protocol";
 import { useAssistant } from "../../lib/assistant";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { callUnderlayProps, solveMobileBottomBoundary } from "../../lib/mobileBottomBoundary";
@@ -69,6 +69,50 @@ import { fonts, radius, space, type Palette } from "../../theme/tokens";
 
 const HEADER_TOPIC_SWIPE_LEFT_MIN_DX = -28;
 const HEADER_TOPIC_SWIPE_RATIO = 1.35;
+const EMPTY_PROJECT_BOT_ENTRIES: readonly ProjectBotOverviewEntry[] = [];
+
+function LazyTopicSheetHost({
+  Sheet,
+  palette,
+  assistantName,
+  statusLine,
+  activeRoomId,
+  onSelectMain,
+  onSelectDirectBot,
+  onSelectRoom,
+  onOpenCreateRoom,
+  onDismiss,
+}: {
+  Sheet: ComponentType<MobileTopicSwitchSheetProps>;
+  palette: Palette;
+  assistantName: string;
+  statusLine: string;
+  activeRoomId: string | null;
+  onSelectMain: () => void;
+  onSelectDirectBot: (botId: string, existingRoomId?: string) => void;
+  onSelectRoom: (roomId: string) => void;
+  onOpenCreateRoom: () => void;
+  onDismiss: () => void;
+}) {
+  const rooms = useMobileBotCollaboration((s) => s.rooms);
+  const projectList = useMobileProjectBots((s) => s.overview?.projects ?? EMPTY_PROJECT_BOT_ENTRIES);
+  return (
+    <Sheet
+      visible
+      palette={palette}
+      assistantName={assistantName}
+      statusLine={statusLine}
+      activeRoomId={activeRoomId}
+      projects={projectList}
+      rooms={rooms}
+      onSelectMain={onSelectMain}
+      onSelectDirectBot={onSelectDirectBot}
+      onSelectRoom={onSelectRoom}
+      onOpenCreateRoom={onOpenCreateRoom}
+      onDismiss={onDismiss}
+    />
+  );
+}
 
 let cachedPocketSheet: ComponentType<ExpPocketSheetProps> | null = null;
 let pocketSheetLoadPromise: Promise<ComponentType<ExpPocketSheetProps> | null> | null = null;
@@ -378,8 +422,6 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
   const [needsSheetOpen, setNeedsSheetOpen] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const headerTouchRef = useRef<{ x: number; y: number } | null>(null);
-  const rooms = useMobileBotCollaboration((s) => s.rooms);
-  const projectList = useMobileProjectBots((s) => s.overview?.projects ?? []);
   useEffect(() => {
     if (!topicSheetOpen || TopicSheetComp) return;
     let alive = true;
@@ -674,14 +716,12 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
       />
       {teamSheetOpen ? <ExperimentalTeamSheet key={roomPair} palette={p} assistantName={assistantName} activeRoomId={activeRoom?.roomId ?? null} renderCompanion={renderCompanion} onDismiss={dismissTeamSheet} onError={onError} /> : null}
       {topicSheetOpen && TopicSheetComp ? (
-        <TopicSheetComp
-          visible
+        <LazyTopicSheetHost
+          Sheet={TopicSheetComp}
           palette={p}
           assistantName={assistantName}
           statusLine={statusLine}
           activeRoomId={activeRoom?.roomId ?? null}
-          projects={projectList}
-          rooms={rooms}
           onSelectMain={() => useMobileBotCollaboration.getState().setActiveRoomId(null)}
           onSelectDirectBot={(botId, existingRoomId) => {
             if (existingRoomId) useMobileBotCollaboration.getState().setActiveRoomId(existingRoomId);

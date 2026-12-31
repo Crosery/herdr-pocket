@@ -108,7 +108,7 @@ export function PhoneAssistantHero(props: PhoneHeroProps) {
       >
         <View style={styles.frame}>
           <Animated.View style={[styles.portrait, image]}>
-            <DualLayerLivingAvatar layerKey={`${name}:${status}`} size={PORTRAIT} reducedMotion={reduced}>
+            <DualLayerLivingAvatar layerKey={name} size={PORTRAIT} reducedMotion={reduced}>
               {renderCompanion(PORTRAIT)}
             </DualLayerLivingAvatar>
           </Animated.View>

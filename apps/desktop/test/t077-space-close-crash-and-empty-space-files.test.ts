@@ -85,6 +85,7 @@ const CHROME_BOOT_TIMEOUT_MS = 25_000;
 const CDP_STEP_TIMEOUT_MS = 25_000;
 const CDP_POLL_INTERVAL_MS = 60;
 const CHROME_CLOSE_GRACE_MS = 1_500;
+const TRANSIENT_CDP_NAV_ERROR_RE = /Inspected target navigated or closed|Execution context was destroyed|Cannot find context with specified id/i;
 const PREF_KEY = "herdr-pocket-client-prefs-v1";
 const SESSION_KEY = "herdr-pocket-client-session-v1";
 
@@ -289,14 +290,32 @@ class HeadlessCdp {
   async waitFor(predicateExpr: string, timeoutMs = CDP_STEP_TIMEOUT_MS): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      const ok = await this.evalJson<boolean>(`Boolean(${predicateExpr})`);
-      if (ok) return;
+      try {
+        const ok = await this.evalJson<boolean>(`Boolean(${predicateExpr})`);
+        if (ok) return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const targetAlive = this.ws.readyState === WebSocket.OPEN && this.proc.exitCode === null && !this.proc.killed;
+        if (!targetAlive || !TRANSIENT_CDP_NAV_ERROR_RE.test(msg)) throw err;
+      }
       await new Promise((r) => setTimeout(r, CDP_POLL_INTERVAL_MS));
     }
     const snippet = await this.evalJson<string>("(document.body?.innerText || '').slice(0, 360)").catch(() => "");
     throw new Error(
       `Timed out waiting for: ${predicateExpr} (consoleErrors=${JSON.stringify(this.consoleErrors)}, pageErrors=${JSON.stringify(this.pageErrors)}, body=${JSON.stringify(snippet)})`,
     );
+  }
+
+  async seedStorageOnNewDocument(entries: Record<string, unknown>): Promise<void> {
+    const serialized = Object.entries(entries).map(([k, v]) => [k, JSON.stringify(v)] as const);
+    await this.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        if (sessionStorage.getItem("__hp_t077_seeded__")) return;
+        sessionStorage.setItem("__hp_t077_seeded__", "1");
+        localStorage.clear();
+        for (const [k, v] of ${JSON.stringify(serialized)}) localStorage.setItem(k, v);
+      })();`,
+    });
   }
 
   async clickPoint(x: number, y: number, button: "left" | "right" = "left"): Promise<void> {
@@ -927,27 +946,25 @@ describe("T-02 space close crash, empty-space isolation, and unsaved draft reten
     const cdp = await HeadlessCdp.launch(chromeBin);
     try {
       await cdp.setViewport(1280, 720);
-      await cdp.goto(origin);
-      await cdp.evalJson(`(() => {
-        localStorage.clear();
-        localStorage.setItem(${JSON.stringify(PREF_KEY)}, JSON.stringify({
-          theme: "dark", tutorialStatus: 2, onboarding: "done", deviceName: "Demo Browser"
-        }));
-        localStorage.setItem(${JSON.stringify(SESSION_KEY)}, JSON.stringify({
-          server: "demo://local", token: "demo-token", deviceId: "dev-viewer", deviceName: "Demo Browser"
-        }));
-        return true;
-      })()`);
+      // Seed prefs/session BEFORE first document script runs so Page 1's unload flush can never overwrite tutorialStatus back to 0.
+      await cdp.seedStorageOnNewDocument({
+        [PREF_KEY]: { theme: "dark", tutorialStatus: 2, onboarding: "done", deviceName: "Demo Browser" },
+        [SESSION_KEY]: { server: "demo://local", token: "demo-token", deviceId: "dev-viewer", deviceName: "Demo Browser" },
+      });
       await cdp.goto(origin);
       await cdp.waitFor("document.querySelectorAll('.v3-row.v3-space').length >= 3 && document.querySelectorAll('.v3-row.v3-space.selected').length > 0");
       await cdp.sleep(300);
 
       // 1. Click empty `sandbox` space -> open Files panel -> MUST NOT show backend / ~/work/demo-app / package.json!
-      const sandboxPt = await cdp.evalJson<{ x: number; y: number }>(`(() => {
+      const sandboxPt = await cdp.evalJson<{ x: number; y: number; hitInside: boolean; hitClass: string }>(`(() => {
         const el = [...document.querySelectorAll('.v3-row.v3-space')].find(e => (e.textContent || '').includes('sandbox'));
+        el.scrollIntoView({ block: 'nearest' });
         const r = el.getBoundingClientRect();
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        const x = r.left + r.width / 2, y = r.top + r.height / 2;
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, hitInside: Boolean(hit && el.contains(hit)), hitClass: String(hit?.className || '') };
       })()`);
+      assert.equal(sandboxPt.hitInside, true, `sandbox row must be unobstructed at click point (hit=${sandboxPt.hitClass})`);
       await cdp.clickPoint(sandboxPt.x, sandboxPt.y, "left");
       await cdp.waitFor("[...document.querySelectorAll('.v3-row.v3-space')].some(e => (e.textContent || '').includes('sandbox') && e.getAttribute('aria-pressed') === 'true')");
       await cdp.sleep(200);
@@ -1058,23 +1075,10 @@ describe("T-02 space close crash, empty-space isolation, and unsaved draft reten
         const cdp = await HeadlessCdp.launch(chromeBin);
         try {
           await cdp.setViewport(1440, 900);
-          await cdp.goto(origin);
-          await cdp.evalJson(`(() => {
-            localStorage.clear();
-            localStorage.setItem(${JSON.stringify(PREF_KEY)}, JSON.stringify({
-              theme: "light",
-              tutorialStatus: 2,
-              onboarding: "done",
-              deviceName: "Test Viewer"
-            }));
-            localStorage.setItem(${JSON.stringify(SESSION_KEY)}, JSON.stringify({
-              server: ${JSON.stringify(sim.relayUrl)},
-              token: ${JSON.stringify(sim.viewerToken)},
-              deviceId: ${JSON.stringify(sim.viewerId)},
-              deviceName: "Test Viewer"
-            }));
-            return true;
-          })()`);
+          await cdp.seedStorageOnNewDocument({
+            [PREF_KEY]: { theme: "light", tutorialStatus: 2, onboarding: "done", deviceName: "Test Viewer" },
+            [SESSION_KEY]: { server: sim.relayUrl, token: sim.viewerToken, deviceId: sim.viewerId, deviceName: "Test Viewer" },
+          });
           await cdp.goto(origin);
           await cdp.waitFor("[...document.querySelectorAll('.v3-row.v3-space')].some(e => (e.textContent || '').includes('backend')) && document.querySelectorAll('.v3-row.v3-space.selected').length > 0");
           await cdp.sleep(300);

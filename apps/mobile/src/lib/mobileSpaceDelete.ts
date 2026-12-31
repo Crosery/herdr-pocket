@@ -153,10 +153,24 @@ function notifyMobileClosingChange(): void {
   for (const fn of closingListeners) fn();
 }
 
+function isExpiredCloseRecord(rec: MobileSpaceCloseRecord, nowMs: number): boolean {
+  return (rec.state === "confirmed" || rec.state === "owner_changed") && nowMs - rec.updatedAt >= CONFIRMED_SUPPRESSION_TTL_MS;
+}
+
+let deferredConfirmedPruneScheduled = false;
+function scheduleDeferredConfirmedPrune(): void {
+  if (deferredConfirmedPruneScheduled) return;
+  deferredConfirmedPruneScheduled = true;
+  queueMicrotask(() => {
+    deferredConfirmedPruneScheduled = false;
+    pruneExpiredConfirmed(Date.now());
+  });
+}
+
 function pruneExpiredConfirmed(nowMs = Date.now()): void {
   let pruned = false;
   for (const [k, rec] of closeRecords) {
-    if ((rec.state === "confirmed" || rec.state === "owner_changed") && nowMs - rec.updatedAt >= CONFIRMED_SUPPRESSION_TTL_MS) {
+    if (isExpiredCloseRecord(rec, nowMs)) {
       closeRecords.delete(k);
       pruned = true;
     }
@@ -429,13 +443,16 @@ export function isMobileAgentHiddenBySpaceClose(
   scopeToken?: string,
   nowMs = Date.now(),
 ): boolean {
-  pruneExpiredConfirmed(nowMs);
   if (closeRecords.size === 0) return false;
   const h = agent.deviceId.trim();
   const cleanName = (spaceName ?? "").trim();
   const cleanId = (typeof agent.spaceId === "string" ? agent.spaceId.trim() : "") || resolvedSpaceId?.trim() || "";
   const scopeId = normalizeMobileCloseScope(scopeToken);
   for (const rec of closeRecords.values()) {
+    if (isExpiredCloseRecord(rec, nowMs)) {
+      if (isExpiredCloseRecord(rec, Date.now())) scheduleDeferredConfirmedPrune();
+      continue;
+    }
     if (rec.host !== h) continue;
     if (rec.state === "owner_changed") continue;
     if (rec.state === "confirmed" && scopeId && rec.scopeId && rec.scopeId !== scopeId) continue;

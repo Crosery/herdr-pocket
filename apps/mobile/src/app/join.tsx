@@ -18,7 +18,7 @@ import { friendlyError, signOut } from "../lib/session";
 import { resolveJoinRequestGuard } from "../lib/mobilePairingMode";
 import { useSettings } from "../lib/store";
 
-const PLATFORM: Record<string, string> = { darwin: "macOS", linux: "Linux", win32: "Windows", android: "Android", ios: "iOS" };
+const PLATFORM: Record<string, string> = { darwin: "macOS", macos: "macOS", linux: "Linux", win32: "Windows", windows: "Windows", android: "Android", ios: "iOS", harmony: "HarmonyOS", web: "Web" };
 
 export default function JoinScreen() {
   const p = usePalette();

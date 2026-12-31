@@ -14,6 +14,7 @@ import {
   type SdkAssistantPluginId,
 } from "@herdr-pocket/protocol";
 import type { ToolDef } from "./llm.ts";
+import { normalizeAgentRelativeFilePath } from "./agentFilePath.ts";
 import {
   coerceActionChainToolInput,
   formatActionChainToolOutput,
@@ -1537,19 +1538,21 @@ export async function executePluginTool(
       return { out: (r.diff || "（当前工作区无改动）").slice(0, MAX_OUTPUT_CHARS), step: "查看了 Git 差异" };
     }
     if (action === "list_files") {
+      const relPath = normalizeAgentRelativeFilePath(path, cwd, { omitRoot: true });
       const r = await deps.callHost<{ entries?: Array<{ name: string; kind: string; size?: number }> }>(id, "files.list", {
         cwd,
-        ...(path ? { path } : {}),
+        ...(relPath ? { path: relPath } : {}),
       });
       const lines = (r.entries ?? []).slice(0, 120).map((e) => `${e.kind === "dir" ? "dir " : "file"} ${e.name}${e.size !== undefined ? ` (${e.size}B)` : ""}`);
       return { out: lines.join("\n") || "（目录为空）", step: "列出了目录文件" };
     }
     if (action === "read_file") {
       if (!path) throw new Error("read_file 需要传 path");
+      const relPath = normalizeAgentRelativeFilePath(path, cwd) ?? path;
       const offset = typeof input.offset === "number" && Number.isFinite(input.offset) && input.offset > 0 ? Math.floor(input.offset) : 0;
       const r = await deps.callHost<{ text?: string; binary?: boolean; truncated?: boolean; offset?: number; bytes?: number; size?: number }>(id, "files.read", {
         cwd,
-        path,
+        path: relPath,
         offset,
         maxBytes: MAX_OUTPUT_CHARS,
       });

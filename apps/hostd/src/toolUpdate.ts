@@ -1,18 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import {
-  accessSync,
-  chmodSync,
-  constants,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,7 +28,7 @@ import {
 } from "@herdr-pocket/update";
 import { findPrograms, isHerdrWindowClosedError, NoDesktopApp } from "./create.ts";
 import { armWatchdog, blocksAutomaticUpgrade, confirmWatchdog, HostBusyError, preflightHost, readHostdHandoff } from "./hostdWatchdog.ts";
-import { binaryVersion, shouldSkipUnifloAutoUpdate, stageTool, secureUrl, type StageId } from "./stageTool.ts";
+import { binaryVersion, shouldSkipHerdrAutoUpdate, shouldSkipUnifloAutoUpdate, stageTool, secureUrl, type StageId } from "./stageTool.ts";
 import { inspectAppBundles, replaceAppBundles, stageDesktop } from "./stageDesktop.ts";
 import type { downloadWithResilience } from "./computerUseRuntime.ts";
 import { tryJoinUpdate } from "./toolUpdateAdmission.ts";
@@ -430,7 +418,7 @@ export class ToolUpdateManager {
   private handoff?: { mode?: GuardedUpdateMode; read: ReadHandoff };
   private startupHandoff?: string;
   private draining?: Promise<void>;
-  private unifloExternalSkipNoted = new Set<string>();
+  private unifloExternalSkipNoted = new Set<string>(); private herdrExternalSkipNoted = new Set<string>();
   private activeJob: {
     allowBusy: boolean;
     mode?: GuardedUpdateMode;
@@ -564,6 +552,7 @@ export class ToolUpdateManager {
     for (const id of targets) {
       if (!this.deps.automaticEnabled?.(id)) continue;
       if (id === "uniflo" && !this.deps.stage && shouldSkipUnifloAutoUpdate({ bin: await this.resolveBin("uniflo"), deps: this.deps, noted: this.unifloExternalSkipNoted, includeMismatch: true })) continue;
+      if (id === "herdr" && shouldSkipHerdrAutoUpdate({ bin: await this.resolveBin("herdr"), deps: this.deps, noted: this.herdrExternalSkipNoted })) continue;
       eligible.push(id);
     }
     if (eligible.length) await this.startOrJoinUpdate({ targets: eligible, mode: "automatic" });
@@ -716,7 +705,7 @@ export class ToolUpdateManager {
           else if (res.ok) delete this.staged[target];
         }
         snap.completed.push(res);
-        if (!(target === "uniflo" && res.status === "up_to_date" && res.message.includes("外部包管理器"))) this.deps.log?.(`tool update ${target}: ${res.status} (${res.message})`);
+        if (!((target === "uniflo" || target === "herdr") && res.status === "up_to_date" && res.message.includes("外部包管理器"))) this.deps.log?.(`tool update ${target}: ${res.status} (${res.message})`);
       }
       snap.tools = this.deps.getTools();
     } finally {
@@ -869,11 +858,16 @@ export class ToolUpdateManager {
       const fromVersion = tools.herdr;
       const bin = await this.resolveBin("herdr");
       if (mode && await this.deps.busy?.(id)) return this.busyResult(id);
-      if (mode === "automatic" && !this.deps.automaticEnabled?.(id)) throw new Error("自动安装已关闭");
+      if (mode === "automatic") {
+        if (!this.deps.automaticEnabled?.(id)) throw new Error("自动安装已关闭");
+        const skipped = shouldSkipHerdrAutoUpdate({ bin, deps: this.deps, noted: this.herdrExternalSkipNoted });
+        if (skipped) return skipped;
+      }
       const res = await runCmd(bin, ["update"], 120_000);
       if (res.code !== 0) {
         const msg = (res.stderr || res.stdout || `herdr update exited ${res.code}`).trim().split("\n").pop()!;
-        return { id: "herdr", ok: false, status: "failed", fromVersion, message: msg };
+        const extSkip = mode === "automatic" ? shouldSkipHerdrAutoUpdate({ bin, deps: this.deps, noted: this.herdrExternalSkipNoted, outputHint: `${res.stderr}\n${res.stdout}` }) : null;
+        return extSkip ?? { id: "herdr", ok: false, status: "failed", fromVersion, message: msg };
       }
       const observed = await this.readCliVersion(bin, runCmd);
       if (mode && (!observed || !isReleaseEligibleForChannel(observed, this.deps.channel?.() ?? "stable") ||

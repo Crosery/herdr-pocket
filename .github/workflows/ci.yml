@@ -96,6 +96,7 @@ jobs:
     name: Windows computer
     needs: server
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -129,6 +130,7 @@ jobs:
     name: Windows agents
     needs: server
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
