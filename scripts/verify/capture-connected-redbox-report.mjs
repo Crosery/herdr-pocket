@@ -24,6 +24,7 @@ import { createReadStream, existsSync, mkdirSync, readFileSync, realpathSync, st
 import { createServer } from "node:http";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
+import { loadLatestScenarioBenchmark, renderScenarioHtmlSection } from "./benchmarkScenarios.mjs";
 import { isDirectRun, normalizeCliArgs, REPO_ROOT } from "./lib.mjs";
 import { assertReportEvidence, checkReportSource, inspectReport } from "./report-gate.mjs";
 import {
@@ -635,6 +636,8 @@ export async function captureConnectedRedBoxReport(options = {}) {
         })}</script>`
       : "";
 
+  const scenarioReport = options.scenarioBenchmark ?? loadLatestScenarioBenchmark(REPO_ROOT);
+  const scenarioBenchmarkHtml = scenarioReport ? `\n${renderScenarioHtmlSection(scenarioReport)}` : "";
   const html = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -710,7 +713,7 @@ ${renderRows(capturedRows.controls)}
           <tr><td>真实 #e11d48 红框像素门禁</td><td>PASS</td><td>表一至表三每行均由真实 DOM 坐标渲染空心红框并通过像素校验</td></tr>
           <tr><td>已连接态非空壳门禁</td><td>PASS</td><td>所有工作台截图均在已连接态采集，零断连占位条</td></tr>
         </tbody>
-      </table>
+      </table>${scenarioBenchmarkHtml}
     </section>
 
     <section>

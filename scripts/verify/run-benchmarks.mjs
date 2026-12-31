@@ -1,150 +1,288 @@
 #!/usr/bin/env node
 /**
- * Unified Real-World Capability & Human-Likeness Benchmark Runner.
+ * Unified 7-Scenario Real Product Benchmark Runner (`pnpm verify:benchmark`).
  *
- * Runs the permanent benchmark suites covering:
- *  1. AI Browser real headless Chromium tasks (Desktop-OS whole-site exploration, async social feed, interactive workflow)
- *  2. OpenCU multi-step desktop control workflow + permission/stop-latch resilience
- *  3. Personal Assistant deep multi-step execution (20+ rounds without premature cutoff) + self-vs-delegate routing
- *  4. Human-Likeness & Anti-AI-Slop linguistic quality gate (CharacterEval + EQ-Bench Slop Profile)
+ * Executes all 7 real product scenarios (`S1`–`S7`, weights sum to 100%, zero
+ * score fabrication, zero missing-dimension normalization):
+ *   - S1 (20%): 主助理全软件自操作与自扩展
+ *   - S2 (12%): 飞书通道与纯文本/身份鉴权
+ *   - S3 (15%): 浏览器空间与复杂动态网页
+ *   - S4 (15%): 桌面操控与 20+ 步长链路深度执行
+ *   - S5 (13%): 统一双层记忆（=备忘录）FTS5 召回与去重
+ *   - S6 (13%): 性能、内存与明暗双主题零遮挡/零裁切
+ *   - S7 (12%): 拟人度与反 AI 腔（CharacterEval + EQ-Bench Anti-Slop）
  *
  * Usage:
  *   node scripts/verify/run-benchmarks.mjs
  *   node scripts/verify/run-benchmarks.mjs --json dist/benchmarks/latest.json
+ *   node scripts/verify/run-benchmarks.mjs --only S1,S2 --no-persist
  */
-import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import { parseArgs } from "node:util";
+import { runS6RuntimeProbe, runScenarioSuiteCheck } from "./benchmarkProbes.mjs";
+import {
+  DEFAULT_HISTORY_REL,
+  DEFAULT_LATEST_REL,
+  SCENARIO_SPECS,
+  assembleScenarioBenchmarkReport,
+  compareScenarioReports,
+  evaluateS6PerformanceAndUxScenario,
+  evaluateTestBackedScenario,
+  loadPreviousScenarioBenchmark,
+  recordScenarioBenchmarkHistory,
+  renderScenarioHtmlSection,
+  renderScenarioMarkdownTable,
+  writeLatestScenarioBenchmark,
+} from "./benchmarkScenarios.mjs";
+import { REPO_ROOT, isDirectRun, normalizeCliArgs, runGit } from "./lib.mjs";
 
-const REPO_ROOT = resolve(import.meta.dirname, "../..");
+const USAGE = `Usage: node scripts/verify/run-benchmarks.mjs [options]
 
-const SUITES = [
-  {
-    id: "ai-browser-real-world",
-    title: "AI 浏览器真实整站/异步信息流/交互基准（无头 Chromium）",
-    file: "tests/e2e/ai-browser-real-world.bench.test.ts",
-  },
-  {
-    id: "opencu-workflow",
-    title: "OpenCU 多步桌面操控与急停/权限容错基准",
-    file: "tests/e2e/opencu-workflow.bench.test.ts",
-  },
-  {
-    id: "assistant-deep-and-human",
-    title: "私人助理长链路深度执行 + 自办/派活 + 说人话去 AI 味基准",
-    file: "tests/e2e/assistant-deep-execution-and-human-likeness.bench.test.ts",
-  },
-  {
-    id: "project-progress-roundtrip",
-    title: "进度直聊、项目管理与单次接力：回环 HTTP/SQLite/WS/主机/临时 Git 仓库 + 受控终端",
-    file: "scripts/verify/bench-v0346b19-project-progress.mjs",
-  },
-  {
-    id: "acp-recovery-roundtrip",
-    title: "本地会话自动恢复：多轮、进程重启、坏缓存与拒绝重派（独立进程受控协议端）",
-    file: "scripts/verify/bench-v0346b19-acp-recovery.mjs",
-  },
-  {
-    id: "room-live-roundtrip",
-    title: "直聊与群聊增量：双查看端、断线补读、单次尝试边界和停止（受控上游流）",
-    file: "scripts/verify/bench-v0346b19-room-live.mjs",
-  },
-  {
-    id: "image-chat-delivery",
-    title: "生图、改图与上传复核：真实聊天入口、原文件、失败回执与重启回读（受控上游）",
-    file: "scripts/verify/bench-v0346b19-image-delivery.mjs",
-  },
-  {
-    id: "task-completion-lifecycle",
-    title: "任务完成自动划掉全链路 + 404 容错 + 零误判防线基准（36 场景）",
-    file: "tests/e2e/task-completion-lifecycle.bench.test.ts",
-  },
-  {
-    id: "adaptive-problem-solving",
-    title: "通用自适应策略切换与主动检索容错基准（6 场景）",
-    file: "scripts/verify/bench-adaptive-problem-solving.mjs",
-    mode: "script",
-  },
-  {
-    id: "social-multichannel-autonomy",
-    title: "多渠道社交自主运行 + 实时活动监控 + 阶梯换渠追联 + 从助理四态裁决基准（5 大真机场景）",
-    file: "tests/e2e/social-multichannel-autonomy.bench.test.ts",
-  },
-  {
-    id: "plugin-sdk-and-media-composition",
-    title: "插件 SDK v1 全量契约 + 生图/生视频/表情包跨插件联动 + 红队安全基准（15 插件）",
-    file: "tests/e2e/plugin-sdk-and-media-composition.bench.test.ts",
-  },
-  {
-    id: "feishu-scenario-multibot",
-    title: "飞书多助理独立建号/漂移同步 + 纯模型共享仲裁 + 话题内双通路防环接力基准（B1–B5 真实传输）",
-    file: "tests/e2e/feishu-scenario-multibot.bench.test.ts",
-  },
-  {
-    id: "human-factual-copy-and-commitments",
-    title: "未核实/未取消真实存储事实文案 + 禁止工程黑话/内部工具名外露基准（Anti-Slop 永久门禁）",
-    file: "tests/e2e/t077-human-factual-copy-and-commitments.bench.test.ts",
-  },
-];
+Runs the real 7-scenario product benchmark matrix (S1–S7) and prints a
+Boss-ready Markdown score table while persisting latest & history JSON.
 
-const { values } = parseArgs({
-  options: {
-    json: { type: "string" },
-  },
-});
+Options:
+  --json <path>           Write full structured benchmark JSON to <path>
+  --latest <path>         Override latest JSON output (default: ${DEFAULT_LATEST_REL})
+  --history <path>        Override history JSON ledger (default: ${DEFAULT_HISTORY_REL})
+  --markdown <path>       Write Markdown score table to <path>
+  --html-fragment <path>  Write self-contained HTML <section> table to <path>
+  --only <S1,S2,...>      Run only selected scenarios (others marked skipped, incomplete=true, Grade capped C)
+  --skip-s6-browser       Skip S6 Headless Chromium probe (marks S6 skipped, incomplete=true, Grade capped C)
+  --dist-dir <dir>        Desktop dist directory for S6 Chromium probe (default: apps/desktop/dist)
+  --chrome <path>         Explicit Chrome/Chromium binary path
+  --version <ver>         Override version label (default: v<package.json version>)
+  --no-persist            Do not write default docs/benchmarks/scenario-benchmark-*.json
+  --allow-incomplete      Do not exit non-zero solely because scenarios were skipped via --only/--skip-s6-browser
+  --quiet                 Suppress stdout progress and Markdown table
+  -h, --help              Show this help message
+`;
 
-const startedAt = new Date().toISOString();
-const results = [];
-let failed = 0;
+function detectRepoMetadata(rootDir = REPO_ROOT, versionOverride = "") {
+  const pkgPath = join(rootDir, "package.json");
+  let pkgVersion = "0.0.0";
+  if (existsSync(pkgPath)) {
+    try {
+      pkgVersion = JSON.parse(readFileSync(pkgPath, "utf8")).version || pkgVersion;
+    } catch {
+      // keep default
+    }
+  }
+  const version = versionOverride
+    ? versionOverride.startsWith("v")
+      ? versionOverride
+      : `v${versionOverride}`
+    : `v${pkgVersion}`;
+  const rev = runGit(["rev-parse", "HEAD"], { cwd: rootDir });
+  const branch = runGit(["rev-parse", "--abbrev-ref", "HEAD"], { cwd: rootDir });
+  return {
+    version,
+    commit: rev.ok ? rev.stdout.trim() : "unknown",
+    branch: branch.ok ? branch.stdout.trim() : "unknown",
+  };
+}
 
-for (const suite of SUITES) {
-  const t0 = performance.now();
-  const args =
-    suite.mode === "script"
-      ? ["--experimental-strip-types", resolve(REPO_ROOT, suite.file)]
-      : ["--experimental-strip-types", "--test", resolve(REPO_ROOT, suite.file)];
-  const proc = spawnSync(
-    process.execPath,
-    args,
-    { cwd: REPO_ROOT, encoding: "utf8", env: process.env },
-  );
-  const ms = Math.round(performance.now() - t0);
-  const ok = proc.status === 0;
-  if (!ok) failed += 1;
-  results.push({
-    id: suite.id,
-    title: suite.title,
-    file: suite.file,
-    ok,
-    durationMs: ms,
-    exitCode: proc.status,
+function parseOnlySet(raw) {
+  if (!raw || !String(raw).trim()) return null;
+  const ids = String(raw)
+    .split(",")
+    .map((s) => s.trim().toUpperCase())
+    .filter(Boolean);
+  return ids.length > 0 ? new Set(ids) : null;
+}
+
+/**
+ * Programmatic runner for the 7-scenario benchmark matrix.
+ */
+export async function runScenarioBenchmarkMatrix(options = {}) {
+  const rootDir = resolve(options.rootDir ?? REPO_ROOT);
+  const onlySet = options.onlyIds ? new Set(options.onlyIds.map((s) => s.toUpperCase())) : null;
+  const quiet = Boolean(options.quiet);
+  const meta = detectRepoMetadata(rootDir, options.version ?? "");
+  const startedAt = new Date().toISOString();
+  const tStart = performance.now();
+
+  const evaluatedScenarios = [];
+
+  for (const spec of SCENARIO_SPECS) {
+    if (onlySet && !onlySet.has(spec.id)) {
+      const skipped =
+        spec.kind === "runtime-probe"
+          ? evaluateS6PerformanceAndUxScenario(spec, {
+              skipped: true,
+              skipReason: `未包含在 --only 列表中（按 0 分计入总分，封顶 Grade C）`,
+            })
+          : evaluateTestBackedScenario(spec, [], {
+              skipped: true,
+              skipReason: `未包含在 --only 列表中（按 0 分计入总分，封顶 Grade C）`,
+            });
+      evaluatedScenarios.push(skipped);
+      if (!quiet) {
+        console.log(`[benchmark] SKIP  ${spec.id} (0ms) — ${spec.title}`);
+      }
+      continue;
+    }
+
+    let result;
+    if (spec.kind === "runtime-probe") {
+      const probeInput = await runS6RuntimeProbe(rootDir, spec, {
+        skipBrowser: Boolean(options.skipS6Browser),
+        distDir: options.distDir,
+        chromePath: options.chromePath,
+        traceDir: options.traceDir,
+        version: meta.version,
+      });
+      result = evaluateS6PerformanceAndUxScenario(spec, probeInput);
+    } else {
+      const checkResults = spec.checks.map((check) => runScenarioSuiteCheck(rootDir, check));
+      result = evaluateTestBackedScenario(spec, checkResults);
+    }
+
+    evaluatedScenarios.push(result);
+    if (!quiet) {
+      const tag = result.status === "skipped" ? "SKIP" : result.ok ? "PASS" : "FAIL";
+      const scoreText = typeof result.score === "number" ? `${result.score.toFixed(1)} (${result.grade})` : "N/A";
+      console.log(
+        `[benchmark] ${tag}  ${result.id} ${scoreText} [${result.passedCases}/${result.totalCases}] (${result.durationMs}ms) — ${result.title}`,
+      );
+      if (!result.ok && result.status === "measured") {
+        for (const c of result.checks ?? []) {
+          if (!c.ok && c.rawOutput) {
+            console.error(`--- ${result.id}/${c.id} failure tail ---\n${c.rawOutput}`);
+          }
+        }
+      }
+    }
+  }
+
+  const finishedAt = new Date().toISOString();
+  const durationMs = Math.round(performance.now() - tStart);
+  const historyPath = resolve(rootDir, options.historyPath ?? DEFAULT_HISTORY_REL);
+  const previous = loadPreviousScenarioBenchmark(historyPath, meta.commit);
+
+  const prelimReport = assembleScenarioBenchmarkReport({
+    version: meta.version,
+    commit: meta.commit,
+    branch: meta.branch,
+    startedAt,
+    finishedAt,
+    durationMs,
+    scenarios: evaluatedScenarios,
   });
-  const tag = ok ? "PASS" : "FAIL";
-  console.log(`[benchmark] ${tag}  ${suite.id} (${ms}ms) — ${suite.title}`);
-  if (!ok) {
-    if (proc.stdout) console.error(proc.stdout);
-    if (proc.stderr) console.error(proc.stderr);
+  const comparison = previous ? compareScenarioReports(prelimReport, previous) : null;
+  const report = {
+    ...prelimReport,
+    comparison,
+  };
+  const markdownTable = renderScenarioMarkdownTable(report, comparison);
+  report.markdownTable = markdownTable;
+
+  if (!options.noPersist) {
+    const latestPath = resolve(rootDir, options.latestPath ?? DEFAULT_LATEST_REL);
+    writeLatestScenarioBenchmark(latestPath, report);
+    recordScenarioBenchmarkHistory(historyPath, report);
+  }
+
+  return { report, markdownTable };
+}
+
+async function main() {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: normalizeCliArgs(),
+      allowPositionals: false,
+      options: {
+        json: { type: "string" },
+        latest: { type: "string" },
+        history: { type: "string" },
+        markdown: { type: "string" },
+        "html-fragment": { type: "string" },
+        only: { type: "string" },
+        "skip-s6-browser": { type: "boolean", default: false },
+        "dist-dir": { type: "string" },
+        chrome: { type: "string" },
+        version: { type: "string" },
+        "no-persist": { type: "boolean", default: false },
+        "allow-incomplete": { type: "boolean", default: false },
+        quiet: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+  } catch (err) {
+    process.stderr.write(`ERROR: ${err.message}\n\n${USAGE}`);
+    process.exit(2);
+  }
+
+  const { values } = parsed;
+  if (values.help) {
+    process.stdout.write(USAGE);
+    process.exit(0);
+  }
+
+  const onlySet = parseOnlySet(values.only);
+  const { report, markdownTable } = await runScenarioBenchmarkMatrix({
+    rootDir: REPO_ROOT,
+    onlyIds: onlySet ? [...onlySet] : null,
+    skipS6Browser: values["skip-s6-browser"],
+    distDir: values["dist-dir"],
+    chromePath: values.chrome,
+    version: values.version,
+    latestPath: values.latest ?? DEFAULT_LATEST_REL,
+    historyPath: values.history ?? DEFAULT_HISTORY_REL,
+    noPersist: values["no-persist"],
+    quiet: values.quiet,
+  });
+
+  if (values.json) {
+    const outPath = resolve(REPO_ROOT, values.json);
+    mkdirSync(dirname(outPath), { recursive: true });
+    writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+  }
+
+  if (values.markdown) {
+    const outPath = resolve(REPO_ROOT, values.markdown);
+    mkdirSync(dirname(outPath), { recursive: true });
+    writeFileSync(outPath, markdownTable, "utf8");
+  }
+
+  if (values["html-fragment"]) {
+    const outPath = resolve(REPO_ROOT, values["html-fragment"]);
+    mkdirSync(dirname(outPath), { recursive: true });
+    writeFileSync(outPath, `${renderScenarioHtmlSection(report, report.comparison)}\n`, "utf8");
+  }
+
+  if (!values.quiet) {
+    process.stdout.write(`\n${markdownTable}`);
+  }
+
+  const failedScenarios = report.scenarios.filter((s) => s.status === "measured" && !s.ok);
+  if (failedScenarios.length > 0) {
+    process.stderr.write(
+      `[benchmark] FAILED: ${failedScenarios.map((s) => s.id).join(", ")} (${report.failed}/${report.total} check(s) failed)\n`,
+    );
+    process.exit(1);
+  }
+  if (report.composite.incomplete && !values["allow-incomplete"]) {
+    process.stderr.write(
+      `[benchmark] INCOMPLETE: skipped scenario(s) ${report.composite.skippedIds.join(", ")} (Grade capped at ${report.composite.grade})\n`,
+    );
+    process.exit(1);
+  }
+  if (!values.quiet) {
+    console.log(
+      `[benchmark] ALL PASS: ${report.passedScenarios}/${report.totalScenarios} scenarios, ${report.passedCases}/${report.totalCases} cases | Score ${report.composite.score.toFixed(1)}/100 (Grade ${report.composite.grade}).`,
+    );
   }
 }
 
-const summary = {
-  startedAt,
-  finishedAt: new Date().toISOString(),
-  passed: results.length - failed,
-  failed,
-  total: results.length,
-  results,
-};
-
-if (values.json) {
-  const outPath = resolve(REPO_ROOT, values.json);
-  mkdirSync(dirname(outPath), { recursive: true });
-  writeFileSync(outPath, JSON.stringify(summary, null, 2));
+if (isDirectRun(import.meta.url)) {
+  main().catch((err) => {
+    process.stderr.write(
+      `[benchmark] ERROR: ${err instanceof Error ? err.stack ?? err.message : String(err)}\n`,
+    );
+    process.exit(1);
+  });
 }
-
-if (failed > 0) {
-  console.error(`[benchmark] FAILED: ${failed}/${results.length} suite(s) failed`);
-  process.exit(1);
-}
-console.log(`[benchmark] ALL PASS: ${summary.passed}/${summary.total} real-world benchmark suites green.`);
