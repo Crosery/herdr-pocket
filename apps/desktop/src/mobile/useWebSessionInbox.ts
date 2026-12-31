@@ -20,7 +20,7 @@ export function useWebSessionInbox() {
     const scope = saved && (devices[saved]?.kind === "host" || agentsMap[saved]) ? saved : null;
     const all = allAgents(agentsMap).filter(a => !a.isShell && !a.dormant && !a.exitedToShell);
     const online = all.filter(a => devices[a.deviceId]?.online && (!scope || a.deviceId === scope));
-    const blocked = online.filter(a => promptStatus(a) === "blocked");
+    const blocked = online.filter(a => Boolean(a.errored) || promptStatus(a) === "blocked");
     const candidates: NeedsYouItem[] = projects ? buildLocalNeedsYouFallback().items : [];
     for (const item of timeline) {
       const action = item.action;

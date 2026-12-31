@@ -142,7 +142,8 @@ window.mountScene = () => {
     harness: "antigravity",
     title: "运营平台分析",
     where: "VOD开发 / 终端",
-    status: "blocked",
+    // Repro #174: status="working" with errored=true (no promptEvidence) must STILL render in H5 需要你 section!
+    status: "working",
     errored: true,
     errorKind: "network",
     statusNote: "There was a network issue connecting to the server, please try again. Error ID: db51dd98",
@@ -327,6 +328,8 @@ test("real browser Light + Dark: sidebar red error badge + statusNote, Swarm 3 �
             const h5ErrRow = document.querySelector('[data-testid="mp-exp-session-row-host-1/hc:t5zp"]');
             const h5WarnRow = document.querySelector('[data-testid="mp-exp-session-row-host-1/hc:t5s5"]');
             const h5ErrGlyphKind = h5ErrRow?.querySelector('[data-status-kind]')?.getAttribute('data-status-kind');
+            const h5ErrText = h5ErrRow?.textContent?.trim() || "";
+            const h5HubText = document.querySelector('[data-testid="experimental-sessions-hub-web"]')?.textContent || "";
             const h5WarnFailedBadge = h5WarnRow?.querySelector('[data-testid="mp-exp-row-swarm-failed"]')?.textContent?.trim() || "";
 
             // Check geometry WITH active top-right floating PiP overlay: zero clipping, zero elementFromPoint occlusion!
@@ -340,7 +343,7 @@ test("real browser Light + Dark: sidebar red error badge + statusNote, Swarm 3 �
               if (!hit || (!b.contains(hit) && !hit.contains(b))) occluded.push((b.getAttribute("data-testid") || "btn") + "<-" + (hit?.getAttribute("data-testid") || hit?.className || "null"));
             }
             const fullText = document.body.textContent || "";
-            return { errStatusKind, errStatusText, errNote, warnFailedBadge, warnStatusKind, tabErrDots, tabFailBadges, errBanner, warnBanner, cardTitles, h5ErrGlyphKind, h5WarnFailedBadge, clipped, occluded, fullText };
+            return { errStatusKind, errStatusText, errNote, warnFailedBadge, warnStatusKind, tabErrDots, tabFailBadges, errBanner, warnBanner, cardTitles, h5ErrGlyphKind, h5ErrText, h5HubText, h5WarnFailedBadge, clipped, occluded, fullText };
           })()`);
 
           assert.equal(snap.errStatusKind, "error", `${ctxLabel}: errored agent row must render red error indicator`);
@@ -353,7 +356,9 @@ test("real browser Light + Dark: sidebar red error badge + statusNote, Swarm 3 �
           assert.ok(snap.errBanner.includes("网络异常已暂停"), `${ctxLabel}: terminal error banner shows network error heading`);
           assert.ok(snap.warnBanner.includes("3 个子代理失败"), `${ctxLabel}: terminal warning banner shows 3 failed subagents`);
           assert.deepEqual(snap.cardTitles, ["网络异常已暂停", "登录/鉴权失效", "模型服务异常"]);
-          assert.equal(snap.h5ErrGlyphKind, "error", `${ctxLabel}: H5 errored row renders red error status glyph`);
+          assert.equal(snap.h5ErrGlyphKind, "error", `${ctxLabel}: H5 errored row (status=working, errored=true) renders red error status glyph`);
+          assert.ok(snap.h5HubText.includes("需要你 · 1"), `${ctxLabel}: H5 hub renders 需要你 · 1 for errored status=working agent`);
+          assert.ok(snap.h5ErrText.includes("出错了") && snap.h5ErrText.includes("network issue") && snap.h5ErrText.includes("3 失败"), `${ctxLabel}: H5 errored row shows 出错了, statusNote, and 3 失败`);
           assert.equal(snap.h5WarnFailedBadge, "3 失败", `${ctxLabel}: H5 working row renders 3 失败 Swarm badge`);
           assert.deepEqual(snap.clipped, [], `${ctxLabel}: zero clipped banner buttons`);
           assert.deepEqual(snap.occluded, [], `${ctxLabel}: zero PiP-occluded banner buttons`);
