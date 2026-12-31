@@ -264,9 +264,9 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
             {isRefreshing
               ? "同步中…"
               : displayUsage.available
-                ? `${formatCompactTokens(totalTokens)} tok · ${displayUsage.total.sessions} 会话`
+                ? `${window === "24h" ? "近 24h " : ""}API 折算估值（含订阅缓存）· ${formatCompactTokens(totalTokens)} tok · ${displayUsage.total.sessions} 会话`
                 : fallbackCostUsd > 0
-                  ? "当前会话"
+                  ? "当前会话折算估值"
                   : usage.loading
                     ? "同步中…"
                     : "暂无花费"}

@@ -133,10 +133,12 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
     focused && !focused.isShell && typeof focused.costUsd === "number" && focused.costUsd > 0
       ? focused.costUsd
       : 0;
-  const showFocusedPill = Boolean(focused && !focused.isShell && (focusedCtxPct !== null || focusedCost > 0));
+  // StatusQuotaStrip already owns the focused session cost chip (e.g. `AGY $32.6`);
+  // keep the focused telemetry pill dedicated exclusively to Context % so the same cost is never duplicated side-by-side.
+  const showFocusedPill = Boolean(focused && !focused.isShell && focusedCtxPct !== null);
 
-  const todaySpend = usage24h.available ? usage24h.total.costUsd : 0;
-  const todayTokens = usage24h.available ? usage24h.total.input + usage24h.total.output : 0;
+  const rolling24hSpend = usage24h.available ? usage24h.total.costUsd : 0;
+  const rolling24hTokens = usage24h.available ? usage24h.total.input + usage24h.total.output : 0;
 
   return (
     <div
@@ -144,8 +146,8 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
       data-testid="status-right-telemetry"
       onMouseLeave={() => setHovered(null)}
     >
-      {/* 1. Focused agent context / session spend quick pill */}
-      {showFocusedPill && focused ? (
+      {/* 1. Focused agent context quick pill (session cost shown in hover card only to prevent duplicating StatusQuotaStrip) */}
+      {showFocusedPill && focused && focusedCtxPct !== null ? (
         <div
           className="v3-rt-anchor"
           onMouseEnter={(e) => openHover("agent", e.currentTarget)}
@@ -159,12 +161,9 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
             onClick={() => openSettingsFrame("quotas")}
           >
             <ModelBrandIcon provider={focused.harness} model={sanitizePlausibleModelId(focused.model)} size={12} />
-            {focusedCtxPct !== null ? (
-              <span className={`v3-rt-ctx${focusedCtxPct >= 85 ? " is-bad" : focusedCtxPct >= 65 ? " is-warn" : ""}`}>
-                CTX {focusedCtxPct}%
-              </span>
-            ) : null}
-            {focusedCost > 0 ? <span className="v3-rt-cost">{formatSpendUsd(focusedCost)}</span> : null}
+            <span className={`v3-rt-ctx${focusedCtxPct >= 85 ? " is-bad" : focusedCtxPct >= 65 ? " is-warn" : ""}`}>
+              CTX {focusedCtxPct}%
+            </span>
           </button>
 
           {hovered?.kind === "agent"
@@ -184,9 +183,7 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
                         </b>
                       </div>
                     ) : null}
-                    {focusedCtxPct !== null &&
-                    focused.contextTokens !== undefined &&
-                    focused.contextLimit !== undefined ? (
+                    {focused.contextTokens !== undefined && focused.contextLimit !== undefined ? (
                       <div className="v3-rt-card-row">
                         <span>上下文</span>
                         <b>
@@ -197,7 +194,7 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
                     ) : null}
                     {focusedCost > 0 ? (
                       <div className="v3-rt-card-row">
-                        <span>本会话</span>
+                        <span>本会话折算估值</span>
                         <b>{formatSpendUsd(focusedCost)}</b>
                       </div>
                     ) : null}
@@ -208,8 +205,8 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
         </div>
       ) : null}
 
-      {/* 2. Today host-wide API spend quick pill */}
-      {todaySpend > 0 ? (
+      {/* 2. Rolling 24h API-equivalent spend estimate quick pill */}
+      {rolling24hSpend > 0 ? (
         <div
           className="v3-rt-anchor"
           onMouseEnter={(e) => openHover("spend", e.currentTarget)}
@@ -220,10 +217,11 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
             type="button"
             className="v3-status-item v3-status-btn v3-rt-pill is-spend mono num"
             data-testid="status-today-spend-pill"
+            title="近 24 小时按 API 牌价折算估值（含订阅额度与缓存读取，非实际扣费）"
             onClick={() => openSettingsFrame("quotas")}
           >
             <Coins size={11.5} aria-hidden="true" />
-            <span>今日 {formatSpendUsd(todaySpend)}</span>
+            <span>24h 估值 {formatSpendUsd(rolling24hSpend)}</span>
           </button>
 
           {hovered?.kind === "spend"
@@ -231,13 +229,13 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
                 <>
                   <div className="v3-rt-card-head">
                     <Coins size={13} />
-                    <span>今日花费</span>
+                    <span>24h 折算估值</span>
                     <b className="mono num" style={{ marginLeft: "auto" }}>
-                      {formatSpendUsd(todaySpend)}
+                      {formatSpendUsd(rolling24hSpend)}
                     </b>
                   </div>
                   <div className="v3-rt-card-sub mono num">
-                    {formatShortTokens(todayTokens)} tok · {usage24h.total.sessions} 会话
+                    按 API 牌价折算（含订阅与缓存）· {formatShortTokens(rolling24hTokens)} tok · {usage24h.total.sessions} 会话
                   </div>
                   {usage24h.byProject.length > 0 ? (
                     <div className="v3-rt-card-rows mono num">

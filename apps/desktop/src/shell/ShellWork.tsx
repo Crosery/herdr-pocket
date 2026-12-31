@@ -121,7 +121,7 @@ import {
 } from "../lib/autoChatSwitchController";
 import {
   canUseChatUi,
-  homeFolder, listGroup,
+  homeFolder, listGroup, readAgentErrorMeta,
   shouldAutoSwitchShellToChat,
   type ListGroup,
 } from "./agentInfo";
@@ -930,9 +930,18 @@ const TabChip = memo(function TabChip({
       ) : (
         <span className="v3-tab-label truncate">{shownLabel}</span>
       )}
-      {group === "working" || aiWorking ? <StatusIndicatorGlyph kind="working" size="sm" label="运行中" /> : null}
-      {group === "blocked" || aiHandoff ? <StatusIndicatorGlyph kind="blocked" compact size="sm" label="需要你" /> : null}
-      {group === "done" ? <StatusIndicatorGlyph kind="done" size="sm" label="已完成" /> : null}
+      {(() => {
+        const tabErr = readAgentErrorMeta(agent);
+        return (
+          <>
+            {tabErr.errored && group !== "offline" ? <StatusIndicatorGlyph kind="error" compact size="sm" label="出错了" /> : null}
+            {!tabErr.errored && (group === "working" || aiWorking) ? <StatusIndicatorGlyph kind="working" size="sm" label="运行中" /> : null}
+            {!tabErr.errored && (group === "blocked" || aiHandoff) ? <StatusIndicatorGlyph kind="blocked" compact size="sm" label="需要你" /> : null}
+            {!tabErr.errored && group === "done" ? <StatusIndicatorGlyph kind="done" size="sm" label="已完成" /> : null}
+            {group !== "offline" && tabErr.subagentsFailed > 0 ? <span className="v3-tab-fail-badge mono num" data-testid="tab-swarm-failed-badge" title={tabErr.warningNote || `${tabErr.subagentsFailed} 个子代理失败`}>{tabErr.subagentsFailed}</span> : null}
+          </>
+        );
+      })()}
       {hasDirtyFile ? (
         <span className="v3-tab-dirty-dot" data-testid="tab-dirty-dot" title="包含未保存的修改" aria-label="未保存" />
       ) : null}

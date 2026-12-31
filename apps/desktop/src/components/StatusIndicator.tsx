@@ -5,7 +5,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { settingsStore, updateSettings } from "../lib/store";
 
-export type StatusIndicatorKind = "working" | "done" | "blocked" | "idle" | "offline";
+export type StatusIndicatorKind = "working" | "done" | "blocked" | "error" | "idle" | "offline";
 
 const RADAR_RING_CELLS: ReadonlyArray<{ x: number; y: number; delay: string }> = [
   { x: 6.2, y: 1.0, delay: "0.00s" },
@@ -218,6 +218,7 @@ function renderIdleGlyph(skin: StatusIndicatorSkin) {
 
 function defaultAriaLabel(kind: StatusIndicatorKind, subagentOnly: boolean): string {
   if (kind === "working") return subagentOnly ? "子 Agent 运行中" : "运行中";
+  if (kind === "error") return "出错了";
   if (kind === "blocked") return "需要你";
   if (kind === "done") return "已完成";
   if (kind === "offline") return "离线";
@@ -322,9 +323,11 @@ export function StatusIndicatorGlyph({
       ? `si-work v3-spinner v3-status-working${size === "sm" ? " small" : ""}`
       : kind === "done"
         ? "si-done v3-dot done"
-        : kind === "blocked"
-          ? `si-need v3-need${compact ? " small" : ""}`
-          : `si-idle v3-ring${kind === "offline" ? " off is-offline" : ""}`;
+        : kind === "error"
+          ? `si-error v3-error${compact ? " small" : ""}`
+          : kind === "blocked"
+            ? `si-need v3-need${compact ? " small" : ""}`
+            : `si-idle v3-ring${kind === "offline" ? " off is-offline" : ""}`;
 
   const classes = [
     "si-root",
@@ -341,9 +344,18 @@ export function StatusIndicatorGlyph({
       ? renderWorkingGlyph(activeSkin)
       : kind === "done"
         ? renderDoneGlyph(activeSkin)
-        : kind === "blocked"
-          ? renderBlockedGlyph(activeSkin, compact)
-          : renderIdleGlyph(activeSkin);
+        : kind === "error"
+          ? compact
+            ? <span className="si-error-dot" aria-hidden="true" />
+            : (
+                <>
+                  <span className="si-error-dot" aria-hidden="true" />
+                  <span>出错了</span>
+                </>
+              )
+          : kind === "blocked"
+            ? renderBlockedGlyph(activeSkin, compact)
+            : renderIdleGlyph(activeSkin);
 
   return (
     <span

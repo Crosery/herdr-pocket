@@ -1,9 +1,11 @@
 import { memo } from "react";
 import { AlertTriangle, ArrowLeftRight } from "lucide-react";
 import { classifyAgentErrorCategory } from "@herdr-pocket/protocol";
+import { classifyDesktopErrorKind, describeAgentErrorTitle, type AgentErrorKind } from "../shell/agentInfo";
 
 export interface ChatAgentErrorCardProps {
   statusNote?: string;
+  errorKind?: AgentErrorKind | null;
   onRetry: () => void;
   onOpenTerminal: () => void;
   onOpenQuotas: () => void;
@@ -30,6 +32,7 @@ export interface ChatAgentErrorCardProps {
  */
 export const ChatAgentErrorCard = memo(function ChatAgentErrorCard({
   statusNote,
+  errorKind,
   onRetry,
   onOpenTerminal,
   onOpenQuotas,
@@ -42,7 +45,13 @@ export const ChatAgentErrorCard = memo(function ChatAgentErrorCard({
   onSwitchAndRecover,
 }: ChatAgentErrorCardProps) {
   const category = classifyAgentErrorCategory(statusNote);
-  const isQuotaOrRate = category === "quota" || category === "rate_limit";
+  const resolvedKind = classifyDesktopErrorKind(statusNote, errorKind);
+  const isQuotaOrRate =
+    category === "quota" ||
+    category === "rate_limit" ||
+    resolvedKind === "quota" ||
+    resolvedKind === "rate_limit" ||
+    resolvedKind === "credits";
 
   if (isQuotaOrRate && autoSwitching) {
     return (
@@ -50,6 +59,7 @@ export const ChatAgentErrorCard = memo(function ChatAgentErrorCard({
         className="t3-error-card is-quota is-auto-switching"
         data-testid="chat-agent-error-card"
         data-error-category={category}
+        data-error-kind={resolvedKind}
         data-auto-switching="true"
         role="status"
         aria-live="polite"
@@ -65,12 +75,7 @@ export const ChatAgentErrorCard = memo(function ChatAgentErrorCard({
     );
   }
   const canSwitchBackup = Boolean(isQuotaOrRate && backupAccountLabel && onSwitchAndRecover);
-  const title =
-    category === "quota"
-      ? "额度已耗尽"
-      : category === "rate_limit"
-        ? "触发限流，已暂停运行"
-        : "运行出错已暂停";
+  const title = describeAgentErrorTitle(resolvedKind);
 
   const backupHint = canSwitchBackup
     ? `切至 ${backupAccountLabel}${typeof backupRemainPct === "number" ? `（剩 ${Math.round(backupRemainPct)}%）` : ""}`
@@ -83,6 +88,7 @@ export const ChatAgentErrorCard = memo(function ChatAgentErrorCard({
       className={`t3-error-card${isQuotaOrRate ? " is-quota" : ""}`}
       data-testid="chat-agent-error-card"
       data-error-category={category}
+      data-error-kind={resolvedKind}
       data-has-backup={canSwitchBackup ? "true" : "false"}
       role="alert"
       aria-live="assertive"

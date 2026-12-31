@@ -3,6 +3,7 @@ import { runDeliverySignOutCleanups } from "./agentDeliveryGuard";
 import { clearAssistantAttachmentBlobCache } from "./assistantAttachmentCache";
 import { buildFullFileReadViewerScope, clearFullFileReadCache, setFullFileReadViewerScope } from "./fullFileReadCache";
 import { clearAssistantStateEtagCache } from "./assistantStateEtag";
+import { reconcileHostSpacesWithOptimistic } from "./optimisticSpaceState";
 import { adjustInFlightRpcCount } from "./freezeWatchdogClient";
 import {
   DIRECT_UDP_PUNCH_RPC_TIMEOUT_MS, PROTOCOL_VERSION, decodeBinaryPortalBatch, decodeBinaryPortalStreamFrame, decodePortalVideoFrame,
@@ -1841,17 +1842,14 @@ class SocketClient {
         if (liveStore.get().spaces[hostId] !== spacesAtStart) return;
         if (!res || (res as { ok?: unknown }).ok === false || (res as { error?: unknown }).error || !Array.isArray(res.spaces)) return;
         if (res.spaces.some((sp) => !sp || typeof sp !== "object" || typeof sp.id !== "string" || !sp.id.trim() || typeof sp.name !== "string" || !sp.name.trim())) return;
-        const sig = JSON.stringify(res.spaces);
+        const reconciled = reconcileHostSpacesWithOptimistic(hostId, res.spaces);
+        const sig = JSON.stringify(reconciled);
         if (JSON.stringify(liveStore.get().spaces[hostId] ?? null) === sig) { this.spaceSig.set(hostId, sig); return; }
         this.spaceSig.set(hostId, sig);
-        liveStore.set((prev) => ({ ...prev, spaces: { ...prev.spaces, [hostId]: res.spaces }, rev: prev.rev + 1 }));
+        liveStore.set((prev) => ({ ...prev, spaces: { ...prev.spaces, [hostId]: reconciled }, rev: prev.rev + 1 }));
       })
-      .catch(() => {
-        // Offline or older hostd: keep previous spaces safely.
-      })
-      .finally(() => {
-        if (this.spaceInflight.get(hostId) === job) this.spaceInflight.delete(hostId);
-      }) as Promise<void> & { _epoch?: number };
+      .catch(() => {})
+      .finally(() => { if (this.spaceInflight.get(hostId) === job) this.spaceInflight.delete(hostId); }) as Promise<void> & { _epoch?: number };
     job._epoch = epochAtStart;
     this.spaceInflight.set(hostId, job);
     return job;

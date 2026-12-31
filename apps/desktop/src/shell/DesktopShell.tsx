@@ -55,6 +55,7 @@ import {
 } from "../components/SessionRecoveryModal";
 import { PocketDroplet } from "../components/PocketDroplet";
 import { AddDeviceModal } from "../views/DevicesView";
+import { reconcileHostSpacesWithOptimistic, registerOptimisticSpaceCreate } from "../lib/optimisticSpaceState";
 import { CreateAgentModal } from "../views/AgentsView";
 import { SettingsFrame, SETTINGS_ITEMS } from "../views/settings/SettingsFrame";
 import { openInteractiveTutorialReplay } from "../components/TutorialSandboxStage";
@@ -1106,6 +1107,15 @@ const DesktopCreateAgentHost = memo(function DesktopCreateAgentHost({
           updatedAt: Date.now(),
         };
         registerOptimisticAgent(optimisticCreatedAgent);
+        const optimisticSpace = {
+          id: info.spaceId || `sp-opt-${Date.now().toString(36)}`,
+          name: resolvedSpaceName,
+          ...(info.folder ? { folder: info.folder } : {}),
+          tabs: 1,
+          terminals: 1,
+          active: true,
+        };
+        registerOptimisticSpaceCreate(info.hostId, optimisticSpace);
         liveStore.set((prev) => {
           const curAgents = prev.agents[info.hostId] ?? [];
           const nextAgents = curAgents.some((a) => a.key === info.agentKey)
@@ -1120,17 +1130,7 @@ const DesktopCreateAgentHost = memo(function DesktopCreateAgentHost({
                 ...sp,
                 active: (info.spaceId && sp.id === info.spaceId) || sp.name === resolvedSpaceName,
               }))
-            : [
-                ...curSpaces.map((sp) => ({ ...sp, active: false })),
-                {
-                  id: info.spaceId || `sp-opt-${Date.now().toString(36)}`,
-                  name: resolvedSpaceName,
-                  ...(info.folder ? { folder: info.folder } : {}),
-                  tabs: 1,
-                  terminals: 1,
-                  active: true,
-                },
-              ];
+            : [...curSpaces.map((sp) => ({ ...sp, active: false })), optimisticSpace];
           return {
             ...prev,
             agents: { ...prev.agents, [info.hostId]: nextAgents },
@@ -1138,11 +1138,7 @@ const DesktopCreateAgentHost = memo(function DesktopCreateAgentHost({
             rev: prev.rev + 1,
           };
         });
-        const targetSpaceKey = `${info.hostId}\u0000${resolvedSpaceName}`;
         const lookupNow = (k: string) => getAgentByKeyIndex(liveStore.get().agents).get(k);
-        if (shellStore.get().selectedSpace !== targetSpaceKey) {
-          setSelectedSpace(targetSpaceKey, lookupNow, liveStore.get().spaces);
-        }
         if (localId) {
           registerPendingTabPlacement(info.hostId, {
             terminalId: localId,
@@ -1153,25 +1149,24 @@ const DesktopCreateAgentHost = memo(function DesktopCreateAgentHost({
             mode: "term",
           });
         }
+        // Single atomic transition (tab creation + selectedSpace switch) avoids intermediate work/empty flash.
         openAgentTab(info.agentKey, "term", {
           followSpace: true,
           lookupAgent: lookupNow,
-          ...(info.spaceId
-            ? {
-                docMeta: {
-                  docHostId: info.hostId,
-                  docSpaceId: info.spaceId,
-                  docSpaceName: resolvedSpaceName,
-                  ...(info.tabId ? { docTabId: info.tabId } : {}),
-                },
-              }
-            : {}),
+          spacesMap: liveStore.get().spaces,
+          docMeta: {
+            docHostId: info.hostId,
+            ...(info.spaceId ? { docSpaceId: info.spaceId } : {}),
+            docSpaceName: resolvedSpaceName,
+            ...(info.tabId ? { docTabId: info.tabId } : {}),
+          },
         });
         void pullHostDocNow(info.hostId);
         void rpcCall(info.hostId, "spaces.list", {})
           .then((res) => {
-            liveStore.set((prev) => ({ ...prev, spaces: { ...prev.spaces, [info.hostId]: res.spaces } }));
-            const serverSpace = info.spaceId ? res.spaces.find((sp) => sp.id === info.spaceId) : undefined;
+            const mergedSpaces = reconcileHostSpacesWithOptimistic(info.hostId, res.spaces);
+            liveStore.set((prev) => ({ ...prev, spaces: { ...prev.spaces, [info.hostId]: mergedSpaces }, rev: prev.rev + 1 }));
+            const serverSpace = info.spaceId ? mergedSpaces.find((sp) => sp.id === info.spaceId) : undefined;
             if (serverSpace && serverSpace.name && serverSpace.name !== resolvedSpaceName) {
               renameSpaceInShellStore(info.hostId, serverSpace.id, resolvedSpaceName, serverSpace.name);
             }
