@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Bot, Calendar, Check, ChevronDown, ChevronRight, Cloud, Columns2, FolderKanban, Laptop, ListFilter, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, Ungroup, Wifi, X } from "lucide-react";
+import { AlertTriangle, Bot, Calendar, Check, ChevronDown, ChevronRight, Cloud, Columns2, FolderKanban, Laptop, ListFilter, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, Ungroup, Wifi, X } from "lucide-react";
 import { buildSwarmHiveOverview, type Agent, type SubSession } from "@herdr-pocket/protocol";
 import { StatusIndicatorGlyph } from "../components/StatusIndicator";
 import { VendorIcon } from "../components/MascotAndVendor";
@@ -15,10 +15,13 @@ import { ProductBrandAvatar } from "../components/ProductBrandAvatar";
 import { PocketButton, PocketInput, PocketModal, overlayStore, useToast } from "../components/PocketUI";
 import { serverLabel } from "../components/Sidebar";
 import { assetUrl, isH5Web } from "../lib/bridge";
+import { useImeKeyGuard } from "../lib/composerKeys";
 import { useClientConfig } from "../lib/config";
+import { runOptimisticSpaceRename } from "../lib/optimisticSpaceState";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { isMockServer } from "../lib/mock";
 import "../styles/space-close.css";
+import "../styles/agent-error-visibility.css";
 import { pingRelay, refreshHostSpaces, rpcCall } from "../lib/relay";
 import { flushWorkspaceStateNow } from "../lib/workspacePersist";
 import {
@@ -34,7 +37,7 @@ import { useVisibleTick } from "../lib/layout";
 import { endPanelDrag, endSpaceDrag, endTabDrag, getActiveSpaceDrag, hasSpaceDrag, hasTabDrag, readSpaceDrag, readTabDrag, startPanelDrag, startSpaceDrag, subscribeSpaceDrag } from "../lib/fileDrag";
 import { assistantStore } from "../lib/assistant";
 import { assistantAvatarStore, isLiveAvatarActive, resolveCustomAvatarDataUrl, resolveSidebarAssistantAvatarSrc } from "../lib/assistantAvatarStore";
-import { GROUP_RANK, hasWorkingSubagents, isOnlySubagentsWorking, lastChange, listGroup, shortAgo, type ListGroup } from "./agentInfo";
+import { GROUP_RANK, hasWorkingSubagents, isOnlySubagentsWorking, lastChange, listGroup, readAgentErrorMeta, shortAgo, type ListGroup } from "./agentInfo";
 import { pullHostDocNow } from "./herdrDocSync";
 import { formatSidebarAgentRow } from "./sidebarAgentRow";
 import {
@@ -393,18 +396,11 @@ export function SplitMatrixGlyph({ placement }: { placement: AgentTopologyPlacem
   );
 }
 
-/** Status mark at the right of a row: spinner, 需要你 chip, done dot or idle ring. */
-export function StatusMark({
-  group,
-  compact = false,
-  subagentOnly = false,
-}: {
-  group: ListGroup;
-  compact?: boolean;
-  subagentOnly?: boolean;
-}) {
-  const label = group === "working" ? (subagentOnly ? "子 Agent 运行中" : "运行中") : undefined;
-  return <StatusIndicatorGlyph kind={group} compact={compact} subagentOnly={subagentOnly} label={label} />;
+/** Status mark at the right of a row: error badge, spinner, 需要你 chip, done dot or idle ring. */
+export function StatusMark({ group, compact = false, subagentOnly = false, errored = false }: { group: ListGroup; compact?: boolean; subagentOnly?: boolean; errored?: boolean }) {
+  const kind = errored && group !== "offline" ? "error" : group;
+  const label = kind === "working" ? (subagentOnly ? "子 Agent 运行中" : "运行中") : undefined;
+  return <StatusIndicatorGlyph kind={kind} compact={compact} subagentOnly={subagentOnly} label={label} />;
 }
 
 const SidebarAgentRow = memo(function SidebarAgentRow({
@@ -478,9 +474,11 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
     swarmHiveEnabled &&
     ((agent.harness ?? "").trim().toLowerCase() === "antigravity" ||
       (agent.harness ?? "").trim().toLowerCase() === "agy");
+  const errMeta = readAgentErrorMeta(agent);
   const showSwarmCluster = Boolean(online && isSwarmHiveAgent && totalSubCount > 0);
-  const hasActivityRow = Boolean(subWorking || showSwarmCluster || ports.length > 0);
-  const hasSubLine = hasRow2 || hasActivityRow;
+  const hasErrorNote = Boolean(online && (errMeta.errored ? errMeta.statusNote : errMeta.warningNote));
+  const hasActivityRow = Boolean(subWorking || showSwarmCluster || (online && errMeta.subagentsFailed > 0) || ports.length > 0);
+  const hasSubLine = hasRow2 || hasActivityRow || hasErrorNote;
   const [swarmOpen, setSwarmOpen] = useState(false);
   const swarmSubsEntry = useSwarmSubs(showSwarmCluster && swarmOpen ? agent.key : undefined);
   const swarmOverview = useMemo(
@@ -563,13 +561,13 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
     >
       <VendorIcon harness={agent.harness} isShell={agent.isShell} size={16} />
       {collapsed ? (
-        group === "blocked" ? <span className="v3-corner blocked" aria-label="需要你" /> : null
+        group === "blocked" ? <span className={`v3-corner ${errMeta.errored ? "errored" : "blocked"}`} aria-label={errMeta.errored ? "出错了" : "需要你"} /> : null
       ) : (
         <div className="v3-agent-body">
           <div className="v3-agent-top">
             <span className="v3-agent-title v3-row-label truncate">{primary}</span>
             <span className="v3-time">{ageLabel}</span>
-            <StatusMark group={group} compact={compactBlocked} subagentOnly={subagentOnly} />
+            <StatusMark group={group} compact={errMeta.errored ? false : compactBlocked} subagentOnly={subagentOnly} errored={errMeta.errored} />
           </div>
           {hasRow2 ? (
             <div className="v3-agent-sub">
@@ -616,6 +614,12 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
               ) : null}
             </div>
           ) : null}
+          {hasErrorNote ? (
+            <div className={errMeta.errored ? "v3-agent-error-note" : "v3-agent-warn-note"} data-testid="sidebar-agent-error-note" title={errMeta.errored ? errMeta.statusNote : errMeta.warningNote}>
+              <AlertTriangle size={10} style={{ flexShrink: 0 }} aria-hidden="true" />
+              <span className="truncate">{errMeta.errored ? errMeta.statusNote : errMeta.warningNote}</span>
+            </div>
+          ) : null}
           {hasActivityRow ? (
             <div className="v3-agent-activity">
               {showSwarmCluster ? (
@@ -644,6 +648,12 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
                 >
                   <Bot size={10} aria-hidden />
                   <span className="mono">{workingSubCount}</span>
+                </span>
+              ) : null}
+              {online && errMeta.subagentsFailed > 0 ? (
+                <span className="v3-swarm-failed-chip" data-testid="sidebar-swarm-failed-badge" title={errMeta.warningNote || `${errMeta.subagentsFailed} 个子代理失败`}>
+                  <AlertTriangle size={9.5} aria-hidden="true" />
+                  <span className="mono num">{errMeta.subagentsFailed} 失败</span>
                 </span>
               ) : null}
               {ports.length > 0 ? (
@@ -979,8 +989,9 @@ export const ShellSidebar = memo(function ShellSidebar({
   const spaceCloseEntries = spaceCloseStore.use((s) => s.entries);
   const [renameSpaceTarget, setRenameSpaceTarget] = useState<SidebarSpace | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
-  const [renamingSpace, setRenamingSpace] = useState(false);
   const [renameGroupTarget, setRenameGroupTarget] = useState<SpaceGroup | null>(null);
+  const renameSpaceIme = useImeKeyGuard();
+  const renameGroupIme = useImeKeyGuard();
   const [renameGroupDraft, setRenameGroupDraft] = useState("");
   const [renameGroupStyle, setRenameGroupStyle] = useState<SpaceGroupVisualStyle>("stack");
   const spaceGroupsEnabled = useClientConfig().experimental?.spaceGroups !== false;
@@ -1124,52 +1135,22 @@ export const ShellSidebar = memo(function ShellSidebar({
     };
   }, [agentMenu, spaceFilterMenu, spaceMenu]);
 
-  const confirmRenameSpace = async () => {
+  const confirmRenameSpace = () => {
     const target = renameSpaceTarget;
-    if (!target || renamingSpace || !target.spaceId) return;
-    setRenamingSpace(true);
-    const trimmed = renameDraft.trim();
-    const folderBase = (target.folder ?? "").replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || target.name;
-    try {
-      const res = await rpcCall(target.deviceId, "herdr.command", {
-        command: "space.rename",
-        args: { id: target.spaceId, name: trimmed },
-      });
-      const returnedName =
-        res?.result && typeof (res.result as { name?: unknown }).name === "string"
-          ? ((res.result as { name: string }).name.trim() || "")
-          : "";
-      const nextName = returnedName || trimmed || folderBase || target.name;
-      liveStore.set((prev) => {
-        const curSpaces = prev.spaces[target.deviceId] ?? [];
-        const nextSpaces = curSpaces.map((sp) =>
-          sp.id === target.spaceId ? { ...sp, name: nextName } : sp,
-        );
-        const curAgents = prev.agents[target.deviceId] ?? [];
-        const nextAgents = curAgents.map((ag) => {
-          const spName = agentSpace(ag)?.trim() ?? "";
-          if (spName !== target.name) return ag;
-          const oldWhere = ag.where ?? "";
-          const slash = oldWhere.indexOf(" / ");
-          const nextWhere = slash >= 0 ? `${nextName}${oldWhere.slice(slash)}` : nextName;
-          return { ...ag, where: nextWhere };
-        });
-        return {
-          ...prev,
-          spaces: { ...prev.spaces, [target.deviceId]: nextSpaces },
-          agents: { ...prev.agents, [target.deviceId]: nextAgents },
-        };
-      });
-      renameSpaceInShellStore(target.deviceId, target.spaceId, target.name, nextName);
-      void pullHostDocNow(target.deviceId);
-      refreshHostSpaces(target.deviceId);
-      setRenameSpaceTarget(null);
-      toast(trimmed ? `已重命名为「${nextName}」` : `已恢复默认名称「${nextName}」`);
-    } catch (e) {
-      toast((e as Error).message || "重命名空间失败", true);
-    } finally {
-      setRenamingSpace(false);
-    }
+    if (!target || !target.spaceId) return;
+    setRenameSpaceTarget(null);
+    runOptimisticSpaceRename({
+      target: { deviceId: target.deviceId, spaceId: target.spaceId, name: target.name, folder: target.folder },
+      draft: renameDraft,
+      renameInShellStore: renameSpaceInShellStore,
+      sendRenameRpc: (hostId, spaceId, name) =>
+        rpcCall(hostId, "herdr.command", { command: "space.rename", args: { id: spaceId, name } }),
+      onAfterSuccess: (hostId) => {
+        void pullHostDocNow(hostId);
+        refreshHostSpaces(hostId);
+      },
+      onToast: toast,
+    });
   };
 
   useEffect(() => {
@@ -2310,7 +2291,9 @@ export const ShellSidebar = memo(function ShellSidebar({
             value={renameGroupDraft}
             onChange={(e) => setRenameGroupDraft(e.target.value)}
             placeholder="例如：音乐创作 / AI 科研 / 门店业务"
+            {...renameGroupIme.compositionProps}
             onKeyDown={(e) => {
+              if (renameGroupIme.isBlocked(e)) return;
               if (e.key === "Enter" && renameGroupTarget && renameGroupDraft.trim()) {
                 renameSpaceGroup(renameGroupTarget.id, renameGroupDraft, renameGroupStyle);
                 toast(`已更新组合空间「${renameGroupDraft.trim()}」`);
@@ -2356,7 +2339,7 @@ export const ShellSidebar = memo(function ShellSidebar({
       <PocketModal
         open={renameSpaceTarget !== null}
         onOpenChange={(v) => {
-          if (!v && !renamingSpace) setRenameSpaceTarget(null);
+          if (!v) setRenameSpaceTarget(null);
         }}
         title="重命名空间"
         subtitle={
@@ -2377,19 +2360,21 @@ export const ShellSidebar = memo(function ShellSidebar({
             }
             value={renameDraft}
             onChange={(e) => setRenameDraft(e.target.value)}
+            {...renameSpaceIme.compositionProps}
             onKeyDown={(e) => {
+              if (renameSpaceIme.isBlocked(e)) return;
               if (e.key === "Enter") {
                 e.preventDefault();
-                void confirmRenameSpace();
+                confirmRenameSpace();
               }
             }}
           />
           <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
-            <PocketButton variant="ghost" disabled={renamingSpace} onClick={() => setRenameSpaceTarget(null)}>
+            <PocketButton variant="ghost" onClick={() => setRenameSpaceTarget(null)}>
               取消
             </PocketButton>
-            <PocketButton variant="primary" disabled={renamingSpace} onClick={() => void confirmRenameSpace()}>
-              {renamingSpace ? "正在保存…" : "保存"}
+            <PocketButton variant="primary" onClick={() => confirmRenameSpace()}>
+              保存
             </PocketButton>
           </div>
         </div>

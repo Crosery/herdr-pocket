@@ -3,6 +3,7 @@ import { canInterruptFocused } from "../lib/interactionScope";
 import { isSplitMotionActive } from "../shell/splitMotion";
 import { openSettingsFrame } from "../shell/shellStore";
 import { ChatAgentErrorCard } from "../components/ChatAgentErrorCard";
+import { TerminalErrorBanner } from "../components/TerminalErrorBanner";
 import { useAgentQuotaRecoveryCardProps } from "../components/QuotaQuickSwitchSection";
 import { acknowledgeAgentAttention } from "../lib/attentionCenter";
 import { subscribeSecondTick } from "../lib/energyClock";
@@ -216,7 +217,7 @@ import {
 } from "../lib/modelSwitchStatus";
 import { AGENT_SET_MODEL_RPC_TIMEOUT_MS, COLD_START_AUTO_RETRY_BANNER_TEXT, computeColdStartEventsRetryDelayMs, createPostSwitchModelRefresher, isModelSwitchTimeoutError, isTransientColdStartEventsError, reconcileModelSwitchAfterTimeout } from "../lib/postSwitchModelRefresh";
 import { isLinuxWebKitUserAgent } from "../lib/terminalWebglPool";
-import { hasWorkingSubagents, isOnlySubagentsWorking, listGroup } from "../shell/agentInfo";
+import { hasWorkingSubagents, isOnlySubagentsWorking, listGroup, readAgentErrorMeta } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
 import { openFileTab, openRecoveryModal, openSubagentAside, shellStore } from "../shell/shellStore";
 import { shortcutText } from "../shell/shortcuts";
@@ -386,12 +387,17 @@ export function AgentRow({
             {title}
           </div>
           <span style={{ flexShrink: 0 }}>
-            <PocketBadge
-              tone={offline ? "neutral" : statusTone(effectiveStatus)}
-              pulse={!offline && (effectiveStatus === "working" || effectiveStatus === "blocked")}
-            >
-              {offline ? "离线" : subagentOnly ? "子 Agent 运行中" : STATUS_LABEL[effectiveStatus]}
-            </PocketBadge>
+            {(() => {
+              const rowErr = readAgentErrorMeta(agent);
+              return (
+                <PocketBadge
+                  tone={offline ? "neutral" : rowErr.errored ? "blush" : statusTone(effectiveStatus)}
+                  pulse={!offline && !rowErr.errored && (effectiveStatus === "working" || effectiveStatus === "blocked")}
+                >
+                  {offline ? "离线" : rowErr.errored ? "出错了" : subagentOnly ? "子 Agent 运行中" : STATUS_LABEL[effectiveStatus]}
+                </PocketBadge>
+              );
+            })()}
           </span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
@@ -6052,11 +6058,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           inert={activeMode !== "term" || !visible ? true : undefined}
           style={
             activeMode === "term"
-              ? { flex: 1, minHeight: 0, display: "flex" }
+              ? { flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }
               : {
                   position: "absolute",
                   inset: 0,
                   display: "flex",
+                  flexDirection: "column",
                   visibility: "hidden",
                   pointerEvents: "none",
                   userSelect: "none",
@@ -6065,9 +6072,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 }
           }
         >
-          <PocketErrorBoundary resetKey={agent.key} title="终端视图加载出错">
-            <MemoTerminalSurface agent={agent} active={visible && activeMode === "term"} focused={focused && visible} />
-          </PocketErrorBoundary>
+          <TerminalErrorBanner agent={agent} canSwitchToChat={canUseChatUi(agent)} onSwitchToChat={() => selectMode("chat")} />
+          <div style={{ flex: 1, minHeight: 0, display: "flex" }}>
+            <PocketErrorBoundary resetKey={agent.key} title="终端视图加载出错">
+              <MemoTerminalSurface agent={agent} active={visible && activeMode === "term"} focused={focused && visible} />
+            </PocketErrorBoundary>
+          </div>
         </div>
       ) : null}
 
@@ -6549,6 +6559,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           ) : agent.errored ? (
             <ChatAgentErrorCard
               statusNote={agent.statusNote}
+              errorKind={readAgentErrorMeta(agent).errorKind}
               onRetry={() => submitComposerRef.current("继续")}
               onOpenTerminal={() => selectMode("term")}
               onOpenQuotas={() => openSettingsFrame("quotas")}

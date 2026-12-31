@@ -1688,7 +1688,7 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
   const spendChipLabel =
     focusedAgent && !focusedAgent.isShell && !selection.matchedWindow
       ? resolveSpendChipLabel(focusedAgent.harness, safeFocusedModel)
-      : "今日花费";
+      : "24h 估值";
 
   useEffect(() => {
     if (effectiveHosts.length === 0) return;
@@ -1727,7 +1727,7 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
           data-testid="status-spend-chip"
           data-contextual={focusedAgent && !focusedAgent.isShell ? "true" : "false"}
           aria-expanded={popoverOpen && popoverTab === "spend"}
-          title={`API 花费 · ${spendChipLabel} ${formatSpendUsd(nonOAuthSpendUsd)}\n点击查看 API 花费分布与订阅额度`}
+          title={`API 折算估值（含订阅缓存）· ${spendChipLabel} ${formatSpendUsd(nonOAuthSpendUsd)}\n点击查看花费分布与订阅额度`}
           onMouseEnter={(e) => openChipHover(e.currentTarget)}
           onFocus={(e) => openChipHover(e.currentTarget)}
           onBlur={closeChipHover}

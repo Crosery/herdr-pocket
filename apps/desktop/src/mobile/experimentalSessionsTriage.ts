@@ -77,7 +77,16 @@ export function buildWebSessionRowMeta(
     !isErrorOrBlocked &&
     formattedPreview === "会话遇到问题，请打开查看详情" &&
     rawPreview !== "会话遇到问题，请打开查看详情";
-  const previewText = isSpuriousErrorFallback ? "" : formattedPreview;
+  const extAgent = agent as Agent & { subagentsFailed?: number; warningNote?: string };
+  const statusDetailNote =
+    statusKey === "error" && typeof agent.statusNote === "string" && agent.statusNote.trim()
+      ? agent.statusNote.trim()
+      : typeof extAgent.warningNote === "string" && extAgent.warningNote.trim()
+        ? extAgent.warningNote.trim()
+        : typeof extAgent.subagentsFailed === "number" && extAgent.subagentsFailed > 0
+          ? `${Math.floor(extAgent.subagentsFailed)} 个子代理失败`
+          : "";
+  const previewText = (isSpuriousErrorFallback ? "" : formattedPreview) || statusDetailNote;
   const semanticHead: "出错了" | "需要你" | null =
     statusKey === "error"
       ? "出错了"
