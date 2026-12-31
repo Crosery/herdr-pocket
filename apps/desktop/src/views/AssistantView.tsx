@@ -21,6 +21,7 @@ import { AssistantThinkingOrb, conversationPresence } from "../components/Conver
 import { CollabConversationRouter, type DirectTurn } from "../components/CollabBotDirectStage";
 import { AssistantCompactPhone } from "../components/AssistantCompactPhone";
 import { AssistantConversationRows, useDirectRetryPrefill } from "../components/AssistantConversationMarks";
+import { useAssistantStageGlide } from "../lib/assistantQuickRail";
 import { CollabBotModelControls } from "../components/CollabBotModelControls";
 import { collabImageSource } from "../components/collabBotClient";
 import { CollabRosterButton } from "../components/CollabBotRoster";
@@ -1760,6 +1761,7 @@ function AssistantConversation({
     busy, busyLabel, text, blockedCount: direct?.blockedCount ?? blockedCount, context: convoCtx,
   }), [busy, busyLabel, text, blockedCount, convoCtx, direct?.blockedCount]);
   const { liveMood, liveExpression } = presence;
+  useAssistantStageGlide(paneRootRef, Boolean(fullStage && !parked));
 
   return (
     <PocketMotionScope anchor={paneRootRef}>

@@ -9,7 +9,10 @@ import { ArrowLeft, Bell, BookOpen, ChevronRight, Folder, Monitor, Plus, Trash2,
 import { appendBotRoomMention, type BotRoomReplyMode, type Device } from "@herdr-pocket/protocol";
 import { AssistantPhoneMemoTab } from "../components/AssistantPhoneMemoTab";
 import { BotChatBusyIndicator, BotChatComposer, BotChatLiveReplyRow, BotChatMessageRow } from "../components/BotChatSurface";
+import { BotAvatarImg } from "../components/BotTeamRosterSection";
 import { PhoneAssistantHeroWeb } from "../components/mobile/PhoneAssistantHeroWeb";
+import { useAssistantQuickRailModel } from "../lib/assistantQuickRail";
+import "../styles/assistant-quick-rail.css";
 import "../styles/mobile-phone.css";
 import { PocketBadge, PocketButton, PocketCheckbox, PocketIconButton, PocketInput, PocketModal, PocketSelect, useToast } from "../components/PocketUI";
 import { assistantStore, decideAssistantAction } from "../lib/assistant";
@@ -27,6 +30,7 @@ import {
   loadBotRoomMessages,
   loadBotRooms,
   loadNeedsYouSnapshot,
+  openDirectBotRoom,
   sendBotRoomMessage,
   setWebActiveBotRoomId,
   startBotRoomMessageSync,
@@ -223,6 +227,23 @@ export function ExperimentalAssistantHubWeb({
     () => (projectOverview?.projects ?? []).map((p) => p.bot as ExtendedProjectBotRecord),
     [projectOverview],
   );
+  const { items: quickRailItems } = useAssistantQuickRailModel();
+  const openDirectSpecialist = async (botId: string, preferredRoomId?: string) => {
+    setTeamOpen(false);
+    const existing =
+      (preferredRoomId ? rooms.find((r) => r.roomId === preferredRoomId && r.directBotId === botId) : null) ??
+      rooms.find((r) => r.kind === "direct" && r.directBotId === botId);
+    if (existing) {
+      setActiveRoomId(existing.roomId);
+      return;
+    }
+    try {
+      const opened = await openDirectBotRoom(botId);
+      if (opened?.roomId) setActiveRoomId(opened.roomId);
+    } catch {
+      openProjectBotDrawer(botId);
+    }
+  };
 
   useEffect(() => subscribeOpenBotRoom(activeRoom?.roomId), [activeRoom?.roomId]);
 
@@ -372,6 +393,45 @@ export function ExperimentalAssistantHubWeb({
             </PocketIconButton>
           </div>
         </div>
+        {quickRailItems.length > 1 ? (
+          <nav
+            className="mp-exp-quick-strip"
+            aria-label="快速切换助理"
+            data-testid="experimental-web-assistant-strip"
+          >
+            {quickRailItems.map((entry) => {
+              const isSelected =
+                entry.kind === "main"
+                  ? !activeRoom
+                  : Boolean(activeRoom?.kind === "direct" && activeRoom.directBotId === entry.id);
+              return (
+                <button
+                  key={entry.id}
+                  type="button"
+                  className={`mp-exp-quick-pill${isSelected ? " is-active" : ""}`}
+                  data-testid={`exp-web-quick-switch-${entry.id}`}
+                  aria-current={isSelected ? "page" : undefined}
+                  onClick={() => {
+                    if (entry.kind === "main") setActiveRoomId(null);
+                    else void openDirectSpecialist(entry.id, entry.failedRoomId ?? entry.targetRoomId);
+                  }}
+                >
+                  {entry.kind === "main" ? (
+                    <span className="aqr-main-plate is-sm" style={{ width: 20, height: 20 }}>
+                      <img src={entry.avatarSrc} alt="" className="aqr-main-img" width={20} height={20} />
+                    </span>
+                  ) : (
+                    <BotAvatarImg bot={entry.avatarSubject} size={20} status="idle" alt="" />
+                  )}
+                  <span className="truncate" style={{ maxWidth: 96 }}>{entry.name}</span>
+                  {entry.status !== "idle" ? (
+                    <span className={`mp-exp-quick-dot is-${entry.status}`} aria-hidden="true" />
+                  ) : null}
+                </button>
+              );
+            })}
+          </nav>
+        ) : null}
       </div>
 
       {activeRoom ? (
@@ -484,12 +544,32 @@ export function ExperimentalAssistantHubWeb({
           <button type="button" className={`mp-exp-modal-item${!activeRoom ? " active" : ""}`} onClick={() => { setActiveRoomId(null); setTeamOpen(false); }}>
             <span className="grow"><strong>{assistantName}（主助理）</strong><span className="faint" style={{ display: "block", fontSize: 12 }}>全局调度、日常对话与提醒</span></span>
           </button>
-          {(projectOverview?.projects ?? []).map((entry) => (
-            <button key={entry.bot.projectId} type="button" className="mp-exp-modal-item" onClick={() => { setTeamOpen(false); openProjectBotDrawer(entry.bot.projectId); }}>
-              <span className="grow"><strong>{entry.bot.name}</strong><span className="faint" style={{ display: "block", fontSize: 12 }}>专职助理 · {entry.counts.needs_you ?? 0} 项待处理</span></span>
-              <ChevronRight size={15} className="faint" />
-            </button>
-          ))}
+          {(projectOverview?.projects ?? []).map((entry) => {
+            const meta = quickRailItems.find((it) => it.id === entry.bot.projectId);
+            const activeDirect = Boolean(activeRoom?.kind === "direct" && activeRoom.directBotId === entry.bot.projectId);
+            return (
+              <button
+                key={entry.bot.projectId}
+                type="button"
+                className={`mp-exp-modal-item${activeDirect ? " active" : ""}`}
+                onClick={() => void openDirectSpecialist(entry.bot.projectId, meta?.failedRoomId ?? meta?.targetRoomId)}
+              >
+                <BotAvatarImg bot={entry.bot} size={28} status="idle" alt="" />
+                <span className="grow" style={{ minWidth: 0 }}>
+                  <span className="row" style={{ gap: 6, alignItems: "center" }}>
+                    <strong className="truncate">{entry.bot.name}</strong>
+                    {meta && meta.status !== "idle" ? (
+                      <span className={`mp-exp-quick-dot is-${meta.status}`} aria-hidden="true" />
+                    ) : null}
+                  </span>
+                  <span className="faint truncate" style={{ display: "block", fontSize: 12 }}>
+                    {meta?.statusText ? `${meta.roleLabel} · ${meta.statusText}` : `专职助理 · ${entry.counts.needs_you ?? 0} 项待处理`}
+                  </span>
+                </span>
+                <ChevronRight size={15} className="faint" />
+              </button>
+            );
+          })}
           {rooms.map((room) => (
             <button key={room.roomId} type="button" className={`mp-exp-modal-item${activeRoom?.roomId === room.roomId ? " active" : ""}`} onClick={() => { setActiveRoomId(room.roomId); setTeamOpen(false); }}>
               <span className="grow"><strong>{label(room)}</strong><span className="faint" style={{ display: "block", fontSize: 12 }}>

@@ -373,29 +373,10 @@ body[data-compact-phone] .guide-phone-top { display: inline; }
   outline-offset: -2px;
 }
 
-/* The current profile is the edit affordance, never a second row beneath it. */
-#assistant-profile.rc-command .rc-identity-close {
-  display: flex;
-  height: 0;
-  z-index: 2;
-  justify-self: end;
-  align-self: flex-end;
-  /* Share the first row instead of adding the panel gap above its title. */
-  margin-block-end: -8px;
-}
+/* Clean 2-row Dot companion card identity block (zero negative-margin close hacks). */
 #assistant-profile.rc-command .rc-key.rc-call {
-  margin-inline-end: 34px;
-  max-width: calc(100% - 34px);
+  max-width: 100%;
 }
-#assistant-profile.rc-command .rc-current {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  gap: 8px;
-  padding-inline-end: calc(32px + var(--rc-gap));
-  padding-bottom: 6px;
-}
-.rc-command .rc-current .rc-current-edit.pk-btn,
 .rc-command .rc-current-editor {
   min-width: 0;
   max-width: 100%;
@@ -409,23 +390,7 @@ body[data-compact-phone] .guide-phone-top { display: inline; }
   background: transparent;
   color: var(--ink);
   border-radius: 9px;
-}
-.rc-command .rc-current .rc-current-edit.pk-btn {
-  flex: 0 1 auto;
-  justify-content: flex-start;
-}
-.rc-current-name {
-  min-width: 0;
-  max-width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.rc-current strong {
-  min-width: 0;
-  font-size: calc(15px * var(--ts, 1));
-  line-height: 1.4;
-  font-weight: 650;
+  flex: 1;
 }
 .rc-current-name svg {
   width: 13px;
@@ -434,17 +399,11 @@ body[data-compact-phone] .guide-phone-top { display: inline; }
   flex: none;
 }
 .rc-current-edit:hover .rc-current-name svg { color: var(--ink); }
-.rc-current-state {
-  flex: 0 1 auto;
-  min-width: 0;
-  margin-inline-start: auto;
-  color: var(--muted);
-  font-size: calc(12px * var(--ts, 1));
-  line-height: 1.45;
-}
-.rc-command .rc-current-editor { flex: 1; }
 .rc-current-editor .asst-avatar-stage { flex: none; }
 .rc-current-editor > .pk-icon-btn { margin-inline-start: auto; }
+#assistant-profile.rc-command .rc-console .rc-plugins .mono {
+  padding-inline-end: 2px;
+}
 #assistant-profile.rc-command .rc-console {
   min-width: 0;
   padding-top: 0;

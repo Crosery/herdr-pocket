@@ -548,6 +548,9 @@ describe("Track 6 Desktop UI: zero '开始新对话 / 清空对话' buttons + to
 
           let switcherInsideLeftSafeArea = false;
           let avatarCenterDeltaPx = null;
+          let avatarChatCenterDeltaPx = null;
+          let cardOverlap = false;
+          let cardVisible = false;
           const nav = header.querySelector('.v3-asst-switcher');
           if (nav) {
             const hr = header.getBoundingClientRect();
@@ -561,10 +564,32 @@ describe("Track 6 Desktop UI: zero '开始新对话 / 清空对话' buttons + to
               nr.right <= mid && mid <= tools.left && nr.top >= hr.top - 0.5 && nr.bottom <= hr.bottom + 0.5;
           }
           const avatarEl = stage.querySelector('[data-testid="assistant-stage-profile"] .asst-bighead-frame') || stage.querySelector('[data-testid="assistant-stage-profile"]');
+          const cardEl = stage.querySelector('#assistant-profile');
+          const composerEl = stage.querySelector('.composer-card');
           if (avatarEl) {
             const hr = header.getBoundingClientRect();
             const ar = avatarEl.getBoundingClientRect();
-            avatarCenterDeltaPx = Math.abs((ar.left + ar.width / 2) - (hr.left + hr.width / 2));
+            cardVisible = Boolean(cardEl && cardEl.getBoundingClientRect().width > 0);
+            if (cardVisible && cardEl) {
+              const cr = cardEl.getBoundingClientRect();
+              cardOverlap = ar.right > cr.left;
+              if (composerEl) {
+                const compR = composerEl.getBoundingClientRect();
+                avatarChatCenterDeltaPx = Math.abs((ar.left + ar.width / 2) - (compR.left + compR.width / 2));
+              }
+              // Collapse card temporarily to verify bidirectional reversible full-topbar symmetry too
+              const toggleBtn = stage.querySelector('[data-testid="assistant-profile-toggle"]');
+              if (toggleBtn) {
+                toggleBtn.click();
+                await new Promise((r) => setTimeout(r, 420));
+                const arCollapsed = avatarEl.getBoundingClientRect();
+                avatarCenterDeltaPx = Math.abs((arCollapsed.left + arCollapsed.width / 2) - (hr.left + hr.width / 2));
+                toggleBtn.click();
+                await new Promise((r) => setTimeout(r, 420));
+              }
+            } else {
+              avatarCenterDeltaPx = Math.abs((ar.left + ar.width / 2) - (hr.left + hr.width / 2));
+            }
           }
 
           const moreBtn = [...header.querySelectorAll('button')].find((b) =>
@@ -591,6 +616,9 @@ describe("Track 6 Desktop UI: zero '开始新对话 / 清空对话' buttons + to
             occludedButtons,
             switcherInsideLeftSafeArea,
             avatarCenterDeltaPx,
+            avatarChatCenterDeltaPx,
+            cardOverlap,
+            cardVisible,
           };
         })()`);
 
@@ -601,11 +629,20 @@ describe("Track 6 Desktop UI: zero '开始新对话 / 清空对话' buttons + to
         assert.deepEqual(menuAudit.clippedButtons, [], `${theme} ${vp.width}x${vp.height}: topbar buttons clipped`);
         assert.deepEqual(menuAudit.occludedButtons, [], `${theme} ${vp.width}x${vp.height}: topbar buttons occluded`);
         assert.equal(menuAudit.switcherInsideLeftSafeArea, true, `${theme} ${vp.width}x${vp.height}: misaligned left switcher or right tools`);
-        if (vp.checkCenterSymmetry && menuAudit.avatarCenterDeltaPx !== null) {
-          assert.ok(
-            menuAudit.avatarCenterDeltaPx <= TOPBAR_SYMMETRY_TOLERANCE_PX,
-            `${theme} ${vp.width}x${vp.height}: avatar center offset ${menuAudit.avatarCenterDeltaPx}px exceeded ${TOPBAR_SYMMETRY_TOLERANCE_PX}px`,
-          );
+        assert.equal(menuAudit.cardOverlap, false, `${theme} ${vp.width}x${vp.height}: avatar overlapped right Dot card`);
+        if (vp.checkCenterSymmetry) {
+          if (menuAudit.cardVisible && menuAudit.avatarChatCenterDeltaPx !== null) {
+            assert.ok(
+              menuAudit.avatarChatCenterDeltaPx <= TOPBAR_SYMMETRY_TOLERANCE_PX,
+              `${theme} ${vp.width}x${vp.height}: open-card avatar/composer center offset ${menuAudit.avatarChatCenterDeltaPx}px exceeded ${TOPBAR_SYMMETRY_TOLERANCE_PX}px`,
+            );
+          }
+          if (menuAudit.avatarCenterDeltaPx !== null) {
+            assert.ok(
+              menuAudit.avatarCenterDeltaPx <= TOPBAR_SYMMETRY_TOLERANCE_PX,
+              `${theme} ${vp.width}x${vp.height}: collapsed-card avatar/topbar center offset ${menuAudit.avatarCenterDeltaPx}px exceeded ${TOPBAR_SYMMETRY_TOLERANCE_PX}px`,
+            );
+          }
         }
       }
     }

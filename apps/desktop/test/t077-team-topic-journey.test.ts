@@ -49,7 +49,7 @@ test("secondary topics win over idle history; opening a failed topic, searching 
     const field="bot-team-search";
     const q=(name:string)=>`document.querySelector('[data-testid="${name}"]')`;
     const state=()=>page.evalJson(`[${q(row)}.dataset.status,${q(row)}.dataset.room,${q(row)}.innerText]`);
-    await click("assistant-profile-toggle");
+    if (!await page.evalJson('!!document.querySelector("#assistant-profile")')) await click("assistant-profile-toggle");
     await wait(row);
     const [status,destination,text]=await state();
     assert.equal(status,"working");
@@ -67,11 +67,11 @@ test("secondary topics win over idle history; opening a failed topic, searching 
     await wait("assistant-direct-failure");
     assert.equal(await page.evalJson("currentTopic()"),roomId);
     assert.equal(await page.evalJson('document.querySelector("[data-conversation=direct]").innerText.includes("待核对的原题")'),true);
-    await page.waitFor('!document.querySelector("#assistant-profile")');
+    await page.waitFor(`document.querySelector("#assistant-profile")?.dataset.activeAssistant === ${JSON.stringify(id)}`);
     await click(".cb-header [aria-label=返回主助理]");
     await wait("assistant-phone-ear");
     await page.evalJson('teamState("resolved")');
-    await click("assistant-profile-toggle");
+    if (!await page.evalJson('!!document.querySelector("#assistant-profile")')) await click("assistant-profile-toggle");
     await wait(field);
     assert.notEqual((await state())[0],"needs_you");
     const enter=async (term:string)=>{

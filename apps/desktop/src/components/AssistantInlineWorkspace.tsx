@@ -41,6 +41,7 @@ import { PROFILE_ICON } from "./RadioCommand";
 import { openBotActivityPanel } from "../lib/botCollaborationClient";
 import { autoResumeStore, setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../lib/autoResume";
 import { liveStore, settingsStore } from "../lib/store";
+import { isMockServer } from "../lib/mock";
 import { assistantAvatarStore, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
 import { assistantDriverStore } from "../lib/assistantDriver";
 import { voiceCallStore } from "../lib/voiceCall";
@@ -70,6 +71,13 @@ import {
   goBackBotSideSurface,
   setBotRosterScrollTop,
 } from "../lib/botLifecycle";
+import {
+  assistantStageNavStore,
+  formatCompanionActivityStatus,
+  navigateAssistantStage,
+  requestActiveBotConfigEdit,
+  useAssistantQuickRailModel,
+} from "../lib/assistantQuickRail";
 import { isImeComposingKeyEvent } from "../lib/composerKeys";
 import { prefersReducedMotion } from "../lib/pipMotion";
 
@@ -150,6 +158,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   onCall: () => void;
 }) {
   const name = useAssistantDisplayName();
+  const { activeItem, switchSeq, switchDirection } = useAssistantQuickRailModel();
   const botSideTab = botSideSurfaceStore.use(s => s.tab);
   const botSideWide = botSideSurfaceStore.use(s => s.wide);
   const rosterReturnSeq = botSideSurfaceStore.use(s => s.returnPulseSeq);
@@ -169,6 +178,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const callActive = voiceCallStore.use(s => s.status !== "idle");
   const online = liveStore.use(s => s.link === "online");
   const server = settingsStore.use(s => s.server);
+  const effectiveOnline = online || isMockServer(server);
   const viewerId = settingsStore.use(s => s.deviceId);
   const devices = liveStore.use(s => s.devices);
   const checks = useMemo(() => createDeviceChecks(), [server, viewerId, online]);
@@ -207,7 +217,9 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
           rowBottom: rowRect.bottom,
           targetOffsetY: rosterAnchorOffsetY,
         });
-        row.focus({ preventScroll: true });
+        if (assistantStageNavStore.get().lastNavWasKeyboard) {
+          row.focus({ preventScroll: true });
+        }
       }
     }
   }, [mounted, botSideTab, rosterReturnSeq]);
@@ -216,11 +228,13 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const botRailFit = computeBotRailFit(stageWidth);
   const inBotSide = activeSideTab === "bot" || activeSideTab === "room";
   const inBotWide = inBotSide && botSideWide && botRailFit.canWide;
-  const busy = agentMode ? driverBusy : serverBusy;
-  const last = agentMode ? lastDriver : lastMessage;
-  const status = busy ? "正在处理" : last ? `上次活跃 ${new Date(last).toLocaleString([], {
-    month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
-  })}` : online ? "在线" : "未连接";
+  const isSpecialist = activeItem.kind === "bot";
+  const busy = isSpecialist ? activeItem.status === "working" : (agentMode ? driverBusy : serverBusy);
+  const last = isSpecialist ? activeItem.lastActiveTs : (agentMode ? lastDriver : lastMessage);
+  const status = isSpecialist
+    ? activeItem.statusText
+    : formatCompanionActivityStatus({ busy, lastTs: last, online: effectiveOnline });
+  const activeName = isSpecialist ? activeItem.name : name;
   const cardClass = [
     "v3-dot-card",
     inBotSide ? "is-bot-side" : "rc-command",
@@ -233,6 +247,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
       id="assistant-profile"
       data-motion={phase}
       data-side-tab={activeSideTab}
+      data-active-assistant={activeItem.id}
       data-testid="assistant-dot-companion-card"
       aria-label={inBotSide ? "协作助理侧栏" : "助理协作与资料"}
       onClickCapture={e => {
@@ -255,17 +270,6 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
         <BotSidePanel mode={activeSideTab} canWide={botRailFit.canWide} onCloseCard={onClose} />
       ) : (
         <>
-          <div className="rc-identity-close">
-            <PocketIconButton
-              size="sm"
-              aria-label="收起侧栏"
-              title="收起侧栏"
-              data-testid="dot-card-close-btn"
-              onClick={onClose}
-            >
-              <X size={15} />
-            </PocketIconButton>
-          </div>
           {callActive ? (
             <PocketButton variant="ghost" className="rc-key rc-call"
               data-testid="dot-quick-call"
@@ -275,15 +279,29 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
               <span className="v3-dot-ability-label truncate">正在通话 · 点击挂断</span>
             </PocketButton>
           ) : null}
-          <CompanionUtilityRows
-            assistantName={name}
-            statusText={status}
-            busy={busy}
-            enabledPluginCount={enabledPluginCount}
-            checks={checks}
-            onOpenBrowserHub={onOpenBrowserHub}
-            onOpenPlugins={() => onSelectSpace("plugins")}
-          />
+          <div
+            key={`id:${activeItem.id}:${switchSeq}`}
+            className="asst-stage-glide"
+            data-glide-dir={switchSeq > 0 ? switchDirection : 0}
+          >
+            <CompanionUtilityRows
+              assistantName={activeName}
+              statusText={status}
+              busy={busy}
+              online={effectiveOnline}
+              statusKind={activeItem.status}
+              roleLabel={isSpecialist ? activeItem.roleLabel : undefined}
+              modelLabel={activeItem.modelLabel}
+              isSpecialist={isSpecialist}
+              enabledPluginCount={enabledPluginCount}
+              checks={checks}
+              onOpenBrowserHub={onOpenBrowserHub}
+              onOpenPlugins={() => onSelectSpace("plugins")}
+              onClose={onClose}
+              onEditBotProfile={isSpecialist ? () => requestActiveBotConfigEdit(activeItem.id) : undefined}
+              onReturnMain={isSpecialist ? () => navigateAssistantStage("main") : undefined}
+            />
+          </div>
           <BotTeamRosterSection
             search={{ query: rosterQuery, change: setRosterQuery }}
             onManageTeam={() => openBotActivityPanel("overview")}

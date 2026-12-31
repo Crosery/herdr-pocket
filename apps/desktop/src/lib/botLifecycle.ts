@@ -591,26 +591,42 @@ export function inspectDirectTopicAttention(
   const ownerId = botId?.trim() || room.directBotId || "";
   const msgs = Array.isArray(room.messages) ? room.messages : [];
   const latestReplySeqByQuestion = new Map<string, number>();
-  for (const m of msgs) {
+  let latestSuccessSeq = -1;
+  let latestSuccessIdx = -1;
+  for (let idx = 0; idx < msgs.length; idx += 1) {
+    const m = msgs[idx]!;
     if (m.roomId && m.roomId !== room.roomId) continue;
     if (ownerId && m.botId && m.botId !== ownerId) continue;
+    const seq = typeof m.sequence === "number" ? m.sequence : 0;
     if (m.role !== "user" && m.replyToMessageId && typeof m.sequence === "number") {
       latestReplySeqByQuestion.set(
         m.replyToMessageId,
-        Math.max(m.sequence, latestReplySeqByQuestion.get(m.replyToMessageId) ?? 0),
+        Math.max(seq, latestReplySeqByQuestion.get(m.replyToMessageId) ?? 0),
       );
+    }
+    if (
+      m.role === "bot" &&
+      m.runStatus !== "failed" &&
+      m.runStatus !== "unverified" &&
+      m.runStatus !== "stopped"
+    ) {
+      if (seq > latestSuccessSeq) latestSuccessSeq = seq;
+      latestSuccessIdx = idx;
     }
   }
   let unresolvedFailureCount = 0;
   let failureCode: BotTurnFailureCode | undefined;
   let latestFailSeq = -1;
-  for (const m of msgs) {
+  for (let idx = 0; idx < msgs.length; idx += 1) {
+    const m = msgs[idx]!;
     if (m.roomId && m.roomId !== room.roomId) continue;
     if (ownerId && m.botId && m.botId !== ownerId) continue;
     if (m.role !== "system") continue;
     if (m.runStatus !== "failed" && m.runStatus !== "unverified") continue;
     const seq = typeof m.sequence === "number" ? m.sequence : 0;
     if (m.replyToMessageId && (latestReplySeqByQuestion.get(m.replyToMessageId) ?? seq) > seq) continue;
+    // Any newer successful reply in this direct topic supersedes older failed turns.
+    if ((seq > 0 && latestSuccessSeq > seq) || (seq === 0 && latestSuccessIdx > idx)) continue;
     unresolvedFailureCount += 1;
     if (seq >= latestFailSeq) {
       latestFailSeq = seq;

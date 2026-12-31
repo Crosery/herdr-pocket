@@ -6,6 +6,7 @@
  */
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeft,
   Blocks,
   Check,
   ChevronDown,
@@ -13,6 +14,7 @@ import {
   Laptop,
   MoreHorizontal,
   Pencil,
+  X,
 } from "lucide-react";
 import { OFFICIAL_ASSISTANT_PLUGIN_CATALOG } from "@herdr-pocket/protocol";
 import { rpcCall } from "../lib/relay";
@@ -22,6 +24,8 @@ import { openSettingsFrame } from "../shell/shellStore";
 import { PROFILE_ICON } from "./RadioCommand";
 import { AssistantAvatarChooser } from "./AssistantAvatarChooser";
 import { PocketButton, PocketIconButton } from "./PocketUI";
+import type { QuickRailVisualStatus } from "../lib/assistantQuickRail";
+import "../styles/assistant-quick-rail.css";
 
 // Status reads never open a browser, capture a frame or start a desktop session.
 // Cap fan-out to two hosts so a large fleet cannot starve chat traffic.
@@ -216,25 +220,45 @@ export interface CompanionUtilityRowsProps {
   assistantName: string;
   statusText: string;
   busy: boolean;
+  online?: boolean;
+  statusKind?: QuickRailVisualStatus;
+  roleLabel?: string;
+  modelLabel?: string;
+  isSpecialist?: boolean;
   enabledPluginCount: number;
   checks: ReturnType<typeof createDeviceChecks>;
   onOpenBrowserHub: () => void;
   onOpenPlugins: () => void;
+  onClose?: () => void;
+  onEditBotProfile?: () => void;
+  onReturnMain?: () => void;
 }
 
 export const CompanionUtilityRows = memo(function CompanionUtilityRows({
   assistantName,
   statusText,
   busy,
+  online = true,
+  statusKind = "idle",
+  roleLabel,
+  modelLabel,
+  isSpecialist = false,
   enabledPluginCount,
   checks,
   onOpenBrowserHub,
   onOpenPlugins,
+  onClose,
+  onEditBotProfile,
+  onReturnMain,
 }: CompanionUtilityRowsProps) {
   const [editingProfile, setEditingProfile] = useState(false);
   const identity = useRef<HTMLDivElement>(null);
   const restoreEditFocus = useRef(false);
   const editorHostRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (isSpecialist && editingProfile) setEditingProfile(false);
+  }, [isSpecialist, editingProfile]);
 
   useEffect(() => {
     if (!editingProfile) {
@@ -248,44 +272,92 @@ export const CompanionUtilityRows = memo(function CompanionUtilityRows({
     trigger?.click();
   }, [editingProfile]);
 
+  const dotClass =
+    busy || statusKind === "working"
+      ? "is-working"
+      : statusKind === "error"
+        ? "is-error"
+        : !online
+          ? "is-offline"
+          : "is-online";
+
   return (
     <div className="rc-console" data-testid="dot-utility-section">
-      <div className="rc-current" ref={identity} data-testid="dot-current-identity">
-        {editingProfile ? (
-          <div className="rc-current-editor" ref={editorHostRef} data-testid="dot-profile-editor">
-            <AssistantAvatarChooser variant="header" assistantName={assistantName} busy={busy} />
-            <strong className="truncate" title={assistantName}>{assistantName}</strong>
-            <PocketIconButton
-              size="sm"
-              tooltip="完成编辑"
-              data-testid="dot-edit-profile-done-btn"
+      <div className="rc-identity-header" ref={identity} data-testid="dot-current-identity">
+        <div className="rc-identity-top">
+          {editingProfile && !isSpecialist ? (
+            <div className="rc-current-editor" ref={editorHostRef} data-testid="dot-profile-editor">
+              <AssistantAvatarChooser variant="header" assistantName={assistantName} busy={busy} />
+              <strong className="truncate" title={assistantName}>{assistantName}</strong>
+              <PocketIconButton
+                size="sm"
+                tooltip="完成编辑"
+                data-testid="dot-edit-profile-done-btn"
+                onClick={() => {
+                  restoreEditFocus.current = true;
+                  setEditingProfile(false);
+                }}
+              >
+                <Check {...PROFILE_ICON} />
+              </PocketIconButton>
+            </div>
+          ) : (
+            <PocketButton
+              variant="ghost"
+              className="rc-current-edit"
+              data-testid="dot-edit-profile-btn"
+              aria-label={isSpecialist ? `编辑${assistantName}的能力档案` : `编辑${assistantName}的头像和名称`}
+              aria-haspopup="dialog"
+              title={isSpecialist ? "编辑能力档案" : "编辑头像和名称"}
               onClick={() => {
-                restoreEditFocus.current = true;
-                setEditingProfile(false);
+                if (isSpecialist && onEditBotProfile) onEditBotProfile();
+                else setEditingProfile(true);
               }}
             >
-              <Check {...PROFILE_ICON} />
+              <span className="rc-current-name">
+                <strong title={assistantName}>{assistantName}</strong>
+                {roleLabel ? <span className="rc-role-pill">{roleLabel}</span> : null}
+                <Pencil {...PROFILE_ICON} />
+              </span>
+            </PocketButton>
+          )}
+          {onClose ? (
+            <PocketIconButton
+              size="sm"
+              aria-label="收起侧栏"
+              title="收起侧栏"
+              data-testid="dot-card-close-btn"
+              onClick={onClose}
+            >
+              <X size={15} />
             </PocketIconButton>
+          ) : null}
+        </div>
+        {!editingProfile ? (
+          <div className="rc-identity-sub" data-testid="dot-current-status">
+            <span className={`rc-identity-dot ${dotClass}`} aria-hidden="true" />
+            <span className="rc-identity-status-text" title={statusText}>{statusText}</span>
           </div>
-        ) : (
-          <PocketButton
-            variant="ghost"
-            className="rc-current-edit"
-            data-testid="dot-edit-profile-btn"
-            aria-label={`编辑${assistantName}的头像和名称`}
-            aria-haspopup="dialog"
-            title="编辑头像和名称"
-            onClick={() => setEditingProfile(true)}
-          >
-            <span className="rc-current-name">
-              <strong className="truncate">{assistantName}</strong>
-              <Pencil {...PROFILE_ICON} />
+        ) : null}
+        {isSpecialist && !editingProfile ? (
+          <div className="rc-bot-meta-strip" data-testid="dot-specialist-meta">
+            <span className="rc-bot-meta-model mono" title={modelLabel || "跟随主助理模型"}>
+              {modelLabel || "跟随主助理模型"}
             </span>
-          </PocketButton>
-        )}
-        {!editingProfile && (
-          <span className="rc-current-state truncate" title={statusText}>{statusText}</span>
-        )}
+            {onReturnMain ? (
+              <PocketButton
+                size="sm"
+                variant="ghost"
+                className="rc-bot-return-main"
+                data-testid="dot-return-main-btn"
+                onClick={onReturnMain}
+              >
+                <ArrowLeft size={12} />
+                <span>主助理</span>
+              </PocketButton>
+            ) : null}
+          </div>
+        ) : null}
       </div>
       <div className="rc-abilities" role="group" aria-label="助理能力">
         <PocketButton variant="ghost" className="rc-key rc-browser" data-testid="dot-browser-row"

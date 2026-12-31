@@ -4,6 +4,16 @@
   color: var(--muted);
 }
 
+/* When the left quick-switch rail is visible on narrower desktop lanes, keep the
+   chat column, direct header and composer cleanly clear of the 48px floating rail. */
+.v3-asst-body[data-phone-dock="closed"] .asst-stage-lower {
+  --asst-side-clearance: var(--asst-quick-rail-clearance, 0px);
+}
+
+.v3-asst-body[data-phone-dock="closed"] .asst-stage-lower[data-stage-layout="thread"] > .cb-header {
+  max-inline-size: calc(100% - 2 * var(--asst-side-clearance, 0px));
+}
+
 /* When the dock uses the natural left margin instead of pushing the chat
    to the right, keep the actual responsive column inside that margin. The
    matching space on the other side preserves the stage center. */
@@ -20,9 +30,9 @@
   max-inline-size: calc(100% - 2 * var(--asst-side-clearance));
 }
 
-/* Both columns are measured from the same lower pane, after the real side
-   panels have taken their space. Keep the scroll track out of that measure. */
-.assistant-pane-root[data-conversation="main"][data-chatui-parity="1"] .asst-stage-lower[data-stage-layout="thread"] {
+/* Both columns (main AND direct specialist assistants) are measured from the same lower pane,
+   after real side panels have taken their space. Keep the scroll track out of that measure. */
+.assistant-pane-root[data-chatui-parity="1"] .asst-stage-lower[data-stage-layout="thread"] {
   --thread-inset: 16px;
   --thread-limit: clamp(740px, 68cqi, 1080px);
   --thread-width: min(calc(100cqi - 2 * var(--asst-side-clearance, 0px)), var(--thread-limit));

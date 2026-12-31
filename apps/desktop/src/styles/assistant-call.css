@@ -1009,9 +1009,9 @@
 }
 
 .assistant-pane-root[data-chatui-parity="1"] .asst-chat-scroll:not(.is-welcome) {
-  padding-top: 36px;
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, currentColor 36px, currentColor 100%);
-  mask-image: linear-gradient(to bottom, transparent 0, currentColor 36px, currentColor 100%);
+  padding-top: 44px;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, currentColor 44px, currentColor 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, currentColor 44px, currentColor 100%);
 }
 
 /* Real AssistantView stage replaces full-scroller mask-image compositing with a
@@ -1033,13 +1033,15 @@
   top: 0;
   left: 0;
   right: 0;
-  height: var(--asst-scroll-fade-h, 44px);
+  height: var(--asst-scroll-fade-h, 52px);
   pointer-events: none;
   z-index: 3;
   background: linear-gradient(
     to bottom,
     var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 0%,
-    var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 36%,
+    var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 32%,
+    color-mix(in srgb, var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 72%, transparent) 62%,
+    color-mix(in srgb, var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 22%, transparent) 86%,
     transparent 100%
   );
 }
@@ -2381,8 +2383,12 @@ html[data-app-focused="false"] .asst-think-media-video,
   font-size: calc(15px * var(--ts, 1));
   font-weight: 600;
 }
-.asst-stage-caption svg { color: var(--muted); flex: none; }
-[aria-expanded="true"] > .asst-stage-caption svg { transform: rotate(90deg); }
+.asst-stage-caption svg {
+  color: var(--muted);
+  flex: none;
+  transition: transform 200ms var(--ease-spring, cubic-bezier(0.34, 1.4, 0.64, 1));
+}
+[aria-expanded="true"] > .asst-stage-caption svg { transform: rotate(180deg); }
 
 .asst-avatar-stage.is-welcome .asst-bighead-frame {
   width: 104px;
