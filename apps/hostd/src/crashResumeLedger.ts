@@ -107,7 +107,7 @@ export async function writeAtomicFileWithFsyncAsync(
   try {
     handle = await open(tmp, "w", 0o600);
     await handle.writeFile(content, "utf8");
-    await handle.sync();
+    await handle.datasync().catch(() => handle!.sync());
     await handle.close();
     handle = null;
     if (shouldCommit && !shouldCommit()) {

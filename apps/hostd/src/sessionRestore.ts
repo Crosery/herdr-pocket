@@ -1102,6 +1102,7 @@ export class AgentSessionRestorer {
     const needKeep: string[] = [];
     const needPrefetch: Array<{ address: string; sessionKey: string }> = [];
     let structuralChanged = false;
+    let addedNewEntry = false;
     let workingSetChanged = false;
     let persistActivityNow = false;
     let fastExitPersist = false;
@@ -1331,6 +1332,7 @@ export class AgentSessionRestorer {
       ) {
         workingSetChanged = true;
       }
+      if (!prev) addedNewEntry = true;
       if (
         !prev ||
         prev.createdMs !== createdMs ||
@@ -1458,6 +1460,8 @@ export class AgentSessionRestorer {
     if (structuralChanged) {
       if (fastExitPersist && Object.keys(this.state.entries).length === 0) {
         void this.flushSaveAsync(false, { allowExplicitEmpty: true });
+      } else if (addedNewEntry) {
+        void this.flushSaveAsync();
       } else {
         this.scheduleSave(fastExitPersist ? Math.min(500, this.deps.saveDebounceMs ?? SAVE_DEBOUNCE_MS) : undefined);
       }
