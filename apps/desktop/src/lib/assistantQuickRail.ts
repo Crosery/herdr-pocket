@@ -93,6 +93,12 @@ export function setDotCardUserCollapsed(collapsed: boolean): void {
 
 /** Minimum stage body width (px) where the right Dot companion card defaults to open alongside chat + left rail. */
 export const DOT_CARD_AUTO_OPEN_MIN_WIDTH_PX = 860;
+/**
+ * Minimum stage body width (px) where the centered 1080px max chat column already leaves >= 320px
+ * natural right gutter (>= 292px Dot card + 28px clearance), so the floating Dot card does not
+ * need to shift `.asst-stage-lower` off-center via `padding-right: 292px` on ultrawide / 5K2K monitors.
+ */
+export const DOT_CARD_NATURAL_GUTTER_MIN_STAGE_WIDTH_PX = 1720;
 
 /**
  * Default Dot card open state on desktop stage mount:

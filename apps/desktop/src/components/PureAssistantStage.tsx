@@ -10,6 +10,7 @@ import {
   assistantStageNavStore,
   computeQuickRailClearancePx,
   DOT_CARD_AUTO_OPEN_MIN_WIDTH_PX,
+  DOT_CARD_NATURAL_GUTTER_MIN_STAGE_WIDTH_PX,
   QUICK_RAIL_MIN_STAGE_WIDTH_PX,
   resolveInitialDotCardOpen,
   setDotCardUserCollapsed,
@@ -1334,6 +1335,15 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     const layout = computeAssistantPhoneLayout(bodyWidth, resolveStageRailReservedPx(bodyWidth, railMode), phoneOpen);
     return phonePresence === "pinned" ? fitPinnedPhone(layout, exclusive, Boolean(inlineBrowser)) : layout;
   }, [bodyWidth, railMode, phoneOpen, phonePresence, exclusive, inlineBrowser]);
+  const effectiveStageWidth = Number.isFinite(bodyWidth)
+    ? bodyWidth
+    : typeof window !== "undefined"
+      ? window.innerWidth
+      : Infinity;
+  const cardFloatsInGutter =
+    railMode === "card" &&
+    phoneLayout.mode !== "docked" &&
+    effectiveStageWidth >= DOT_CARD_NATURAL_GUTTER_MIN_STAGE_WIDTH_PX;
   // Manual phone open reversibly yields conflicting right rail when chat would fall below 440px; auto-preview NEVER closes owner panels.
   useLayoutEffect(() => {
     if (phoneOpen && phonePresence === "pinned" && phoneLayout.shouldYieldRightRail && (drawer || showCard)) {
@@ -1379,7 +1389,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
         toggleCard={toggleCard} selectSpace={selectSpace} openSources={openSources} openTasks={openTasks} onCall={onCall}
         tuckedBrowserLabel={tuckedBrowserLabel} tuckedBrowserUrgent={tuckedBrowserUrgent} onRestoreTuckedBrowser={restoreTuckedPip} />
       <AssistantInlineBrowserContext.Provider value={inlineBrowserCtx}>
-      <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} data-rail={railMode} data-anchor-fit={anchorFit} data-phone-dock={phoneLayout.mode === "docked" ? "open" : "closed"} style={bodyStyle} ref={body}>
+      <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} data-rail={railMode} data-rail-float={cardFloatsInGutter ? "1" : undefined} data-anchor-fit={anchorFit} data-phone-dock={phoneLayout.mode === "docked" ? "open" : "closed"} style={bodyStyle} ref={body}>
         <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly />
         <AssistantPhoneSurface layout={phoneLayout}
           onOpenAdvancedMemories={openAdvancedMemories}

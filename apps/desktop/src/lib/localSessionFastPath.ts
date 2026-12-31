@@ -11,7 +11,9 @@
 import { sanitizeAntigravityUserMessageText, type ConvEvent, type RpcParams, type RpcResult } from "@herdr-pocket/protocol";
 import { isTauri } from "./bridge";
 import { localHostIdStore } from "./fonts";
+import { fetchOlderHistoryPageWithRetry } from "./olderHistoryResilience";
 import { rpcCall } from "./relay";
+import { consumeOrAwaitPrefetchedOlderPage } from "./sessionEventsCache";
 
 export const LOCAL_FAST_PATH_COMMAND = "local_session_events_page";
 export const LOCAL_FAST_PATH_DEFAULT_LIMIT = 200;
@@ -232,4 +234,49 @@ export async function fetchSessionEventsFastPath(
   const fallback = opts.rpcFallback ?? defaultRpcFallback;
   const res = await fallback(opts.deviceId, rpcParams, rpcTimeoutMs);
   return { ...res, fastPathSource: "rpc" };
+}
+
+/**
+ * Fetches an older history page with 0ms adjacent-prefetch reuse, local-direct retry
+ * policy (avoiding 300->120->60 step-down), and transparent Tauri Rust fast-path fallback.
+ */
+export async function fetchOlderSessionPageWithPrefetchAndRetry(opts: {
+  deviceId: string;
+  agentKey: string;
+  sessionKey: string | null;
+  before: string;
+  isAutoFill: boolean;
+  isStale: () => boolean;
+}): Promise<{ stale: true } | { stale: false; result: RpcResult<"session.events"> }> {
+  const prefetched = opts.sessionKey
+    ? await consumeOrAwaitPrefetchedOlderPage(opts.sessionKey, opts.before)
+    : null;
+  if (opts.isStale()) return { stale: true };
+  if (prefetched) {
+    return {
+      stale: false,
+      result: {
+        sessionKey: prefetched.sessionKey,
+        events: prefetched.events,
+        more: prefetched.more,
+        nextBefore: prefetched.nextBefore,
+      },
+    };
+  }
+  const localId = localHostIdStore.get();
+  const isLocalDirect = Boolean(localId && localId === opts.deviceId);
+  return fetchOlderHistoryPageWithRetry({
+    isAutoFill: opts.isAutoFill,
+    isLocalDirect,
+    isStale: opts.isStale,
+    fetchPage: (limit, _attempt, rpcTimeoutMs) =>
+      fetchSessionEventsFastPath({
+        deviceId: opts.deviceId,
+        agentKey: opts.agentKey,
+        sessionKey: opts.sessionKey,
+        before: opts.before,
+        limit,
+        rpcTimeoutMs,
+      }),
+  });
 }
