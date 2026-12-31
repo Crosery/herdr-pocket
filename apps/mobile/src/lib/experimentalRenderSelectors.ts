@@ -22,8 +22,8 @@ type ExtendedAgent = Agent & {
 
 const FIELD_SEP = "\u0000";
 
-function effectiveStatus(a: { status: AgentStatus; subagentsWorking?: number }): AgentStatus {
-  if (a.status === "blocked") return "blocked";
+function effectiveStatus(a: { status: AgentStatus; errored?: boolean; subagentsWorking?: number }): AgentStatus {
+  if (a.errored || a.status === "blocked") return "blocked";
   if (a.status === "working" || (a.subagentsWorking ?? 0) > 0) return "working";
   return a.status;
 }
@@ -350,9 +350,9 @@ export function selectExperimentalSessionsHubSig(
         `${a.key}\x1f${a.deviceId}\x1f${a.localId}\x1f${a.title ?? ""}\x1f${a.name ?? ""}` +
         `\x1f${a.where ?? ""}\x1f${a.spaceId ?? ""}\x1f${a.spaceName ?? ""}\x1f${a.cwd ?? ""}\x1f${a.harness ?? ""}\x1f${a.isShell ? 1 : 0}` +
         `\x1f${ax.exitedToShell ? 1 : 0}\x1f${ax.dormant ? 1 : 0}\x1f${a.status}` +
-        `\x1f${a.statusKind ?? ""}\x1f${a.statusNote ?? ""}\x1f${a.errored ? 1 : 0}\x1f${a.interaction ? 1 : 0}` +
+        `\x1f${a.statusKind ?? ""}\x1f${a.statusNote ?? ""}\x1f${a.errored ? 1 : 0}\x1f${a.errorKind ?? ""}\x1f${a.interaction ? 1 : 0}` +
         `\x1f${a.turn ?? ""}\x1f${tsField}\x1f${previewField}\x1f${a.sessionKey ?? ""}` +
-        `\x1f${a.subagents ?? 0}\x1f${a.subagentsWorking ?? 0}\x1f${a.queued ?? 0}\x1f${portField}\x1e`;
+        `\x1f${a.subagents ?? 0}\x1f${a.subagentsWorking ?? 0}\x1f${a.subagentsFailed ?? 0}\x1f${a.warningNote ?? ""}\x1f${a.queued ?? 0}\x1f${portField}\x1e`;
     }
     sig += "|";
   }

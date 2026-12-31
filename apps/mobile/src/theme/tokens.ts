@@ -372,9 +372,9 @@ export const statusLabel: Record<AgentStatus, string> = {
   unknown: "未知",
 };
 
-/** Effective status taking active child subagents into account (`blocked` always takes priority). */
-export function effectiveAgentStatus(a: { status: AgentStatus; subagentsWorking?: number }): AgentStatus {
-  if (a.status === "blocked") return "blocked";
+/** Effective status taking active child subagents into account (`errored`/`blocked` always take priority). */
+export function effectiveAgentStatus(a: { status: AgentStatus; errored?: boolean; subagentsWorking?: number }): AgentStatus {
+  if (a.errored || a.status === "blocked") return "blocked";
   if (a.status === "working" || (a.subagentsWorking ?? 0) > 0) return "working";
   return a.status;
 }

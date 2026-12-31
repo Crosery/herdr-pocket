@@ -127,6 +127,7 @@ import { normalizeTermKeyLayout, TERM_KEYS, visibleTermKeys } from "../lib/termk
 import { compactNum, contextTokenLabel, money, relTime, shortPath } from "../lib/format";
 import { TermScreen, type ScreenView, type ShownRow } from "../lib/termscreen";
 import { splitTerminalSymbolRuns } from "../lib/termGlyphs";
+import { describeMobileAgentErrorTitle, MobileSwarmWarningBanner } from "./MobileAgentErrorBanner";
 import { harnessLook } from "../lib/harness";
 import {
   buildMobileAskState,
@@ -1041,14 +1042,9 @@ const WaitingCard = memo(function WaitingCard({
   }, [writeInEntry]);
 
   if (agent.errored) {
-    // Stopped on an error (or quota/rate-limit exhaustion), not on a y/n question.
+    // Stopped on an error (or quota/rate-limit/network/auth/provider failure), not on a y/n question.
     const errCategory = classifyAgentErrorCategory(agent.statusNote);
-    const errTitle =
-      errCategory === "quota"
-        ? "额度已耗尽"
-        : errCategory === "rate_limit"
-          ? "触发限流，已暂停运行"
-          : "它出错停下了";
+    const errTitle = describeMobileAgentErrorTitle(agent);
     return (
       <View
         accessibilityLiveRegion="polite"
@@ -1093,7 +1089,7 @@ const WaitingCard = memo(function WaitingCard({
   }
 
   // When the agent is actively working (not blocked / no hostd interaction) and askState suppressed
-  // the fallback (post-submit or live menu closed), hide WaitingCard cleanly instead of showing y/n fallback.
+  // the fallback (post-submit or live menu closed), surface non-blocking Swarm warning if present, else hide.
   if (
     !askState &&
     agent.status !== "blocked" &&
@@ -1101,7 +1097,7 @@ const WaitingCard = memo(function WaitingCard({
     agent.interaction?.kind !== "permission" &&
     agent.interaction?.kind !== "auth"
   ) {
-    return null;
+    return <MobileSwarmWarningBanner agent={agent} palette={p} marginLeft={marginLeft} marginRight={marginRight} />;
   }
 
   const entries = askState?.entries ?? [];

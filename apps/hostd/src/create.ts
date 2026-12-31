@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -16,6 +15,7 @@ import { base, run } from "./util.ts";
 import { interactiveAgentPtyArgv, launcherName } from "./agentPty.ts";
 import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
 import { isSafeLaunchModelId, MAX_LAUNCH_MODEL_CHARS } from "./launchModelId.ts";
+import { execHerdrDoCommand, resolveSpacesWithSwr } from "./spaceFastPath.ts";
 export { SAFE_RESOLVED_MODEL_ID_RE } from "./launchModelId.ts";
 
 /**
@@ -752,6 +752,7 @@ export class HerdrApp {
   private lsFailUntil = 0;
   private lsLastErr: unknown = null;
   private lsInflight: Promise<AppLs> | null = null;
+  private lastSpacesSnapshot: SpaceInfo[] | null = null;
   execWrapper?: string;
 
   constructor(
@@ -1051,37 +1052,39 @@ export class HerdrApp {
     }
   }
 
-  /** Spaces of this computer in the open window (exact Herdr App order + colors); throws when the window is not open. */
+  /** Spaces of this computer in the open window (exact Herdr App order + colors); SWR-backed when `herdr-app ls` stalls. */
   async spaces(terminals?: ReadonlyMap<string, SpaceTerminalMeta>): Promise<SpaceInfo[]> {
-    const ls = await this.ls();
-    const colors = this.readSpaceColors();
-    const worktrees = this.readDocsWorktreeIds();
-    return ls.spaces
-      .filter((s) => !s.machine)
-      .map((s) => {
-        const extra = s as { active?: boolean; isWorktree?: boolean; color?: string };
-        const termIds: string[] = [];
-        for (const t of s.tabs ?? []) {
-          for (const x of t.terminals ?? []) {
-            const addr = (x.terminal ?? x.id)?.trim();
-            if (addr) termIds.push(addr);
-          }
-        }
-        const candidates = collectSpaceCandidateNames(s.id, termIds, terminals);
-        const cleanName = recoverCorruptedSpaceName(s.name, candidates) || docSpaceDisplayName(s, undefined, candidates);
-        const color = colors[s.id] ?? colors[cleanName] ?? colors[s.name] ?? extra.color;
-        const isWorktree = Boolean(extra.isWorktree || worktrees.has(s.id));
-        return {
-          id: s.id,
-          name: cleanName,
-          folder: resolveSpaceFolder(s, terminals),
-          tabs: s.tabs?.length ?? 0,
-          terminals: (s.tabs ?? []).reduce((n, t) => n + (t.terminals?.length ?? 0), 0),
-          ...(color ? { color } : {}),
-          ...(extra.active ? { active: true } : {}),
-          ...(isWorktree ? { isWorktree: true } : {}),
-        };
-      });
+    return resolveSpacesWithSwr({
+      loadLs: () => this.ls(),
+      lastSnapshot: this.lastSpacesSnapshot,
+      docFallback: () => this.spacesFromDocs(terminals),
+      onLiveSnapshot: (s) => { this.lastSpacesSnapshot = s; },
+      mapLs: (ls) => {
+        const colors = this.readSpaceColors();
+        const worktrees = this.readDocsWorktreeIds();
+        return ls.spaces
+          .filter((s) => !s.machine)
+          .map((s) => {
+            const extra = s as { active?: boolean; isWorktree?: boolean; color?: string };
+            const termIds: string[] = [];
+            for (const t of s.tabs ?? []) {
+              for (const x of t.terminals ?? []) {
+                const addr = (x.terminal ?? x.id)?.trim();
+                if (addr) termIds.push(addr);
+              }
+            }
+            const candidates = collectSpaceCandidateNames(s.id, termIds, terminals);
+            const cleanName = recoverCorruptedSpaceName(s.name, candidates) || docSpaceDisplayName(s, undefined, candidates);
+            const color = colors[s.id] ?? colors[cleanName] ?? colors[s.name] ?? extra.color;
+            const isWorktree = Boolean(extra.isWorktree || worktrees.has(s.id));
+            return {
+              id: s.id, name: cleanName, folder: resolveSpaceFolder(s, terminals),
+              tabs: s.tabs?.length ?? 0, terminals: (s.tabs ?? []).reduce((n, t) => n + (t.terminals?.length ?? 0), 0),
+              ...(color ? { color } : {}), ...(extra.active ? { active: true } : {}), ...(isWorktree ? { isWorktree: true } : {}),
+            };
+          });
+      },
+    });
   }
 
   /**
@@ -1669,14 +1672,7 @@ export function resumeArgv(argv: unknown, installed: string[]): string[] {
 
 /** Runs `herdr-app do`; its answer (also an error) is JSON on stdout. */
 function doCommand(bin: string, cmd: string, args: Record<string, unknown>): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(bin, ["do", cmd, JSON.stringify(args)], { timeout: 20_000, encoding: "utf8", windowsHide: true }, (err, stdout, stderr) => {
-      if (stdout.trim() || !err) return resolve(stdout);
-      if (notInstalled(err)) return reject(new NoDesktopApp());
-      const msg = String(stderr || err?.message || "").trim();
-      reject(new Error(/no herdr window|no window|not running/i.test(msg) ? "桌面 herdr 没有打开，先在电脑上打开它" : `桌面 herdr：${msg.slice(0, 200)}`));
-    });
-  });
+  return execHerdrDoCommand(bin, cmd, args, notInstalled, () => new NoDesktopApp());
 }
 
 /** `herdr-app do` prints the command's JSON result (possibly after other lines). */

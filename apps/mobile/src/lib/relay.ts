@@ -121,12 +121,12 @@ export function shallowEqualAgent(a: Agent, b: Agent): boolean {
   if (
     a.key !== b.key || a.deviceId !== b.deviceId || a.source !== b.source || a.localId !== b.localId ||
     a.status !== b.status || a.statusKind !== b.statusKind || a.statusSince !== b.statusSince ||
-    a.statusNote !== b.statusNote || a.subscreen !== b.subscreen || a.errored !== b.errored ||
+    a.statusNote !== b.statusNote || a.subscreen !== b.subscreen || a.errored !== b.errored || a.errorKind !== b.errorKind ||
     a.turn !== b.turn || a.title !== b.title || a.name !== b.name || a.where !== b.where ||
     a.spaceId !== b.spaceId || a.spaceName !== b.spaceName || a.tabId !== b.tabId || a.cwd !== b.cwd || a.model !== b.model || a.thinkingLevel !== b.thinkingLevel ||
     a.preview !== b.preview || a.costUsd !== b.costUsd || a.contextTokens !== b.contextTokens ||
     a.contextLimit !== b.contextLimit || a.cacheHitPct !== b.cacheHitPct ||
-    a.subagents !== b.subagents || a.subagentsWorking !== b.subagentsWorking ||
+    a.subagents !== b.subagents || a.subagentsWorking !== b.subagentsWorking || a.subagentsFailed !== b.subagentsFailed || a.warningNote !== b.warningNote ||
     a.queued !== b.queued || a.queuedText !== b.queuedText || a.queuedSince !== b.queuedSince ||
     a.sessionKey !== b.sessionKey || a.sessionClearedAt !== b.sessionClearedAt ||
     a.harness !== b.harness || a.isShell !== b.isShell || a.exitedToShell !== b.exitedToShell ||

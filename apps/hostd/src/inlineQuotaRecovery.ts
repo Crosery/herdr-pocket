@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isQuotaOrRateLimitErrorText, parseConvPos, type Agent, type ConvEvent } from "@herdr-pocket/protocol";
-import { detectScreenInlineQuotaError, type HcTerminal } from "./hc.ts";
+import { type HcTerminal } from "./hc.ts";
+import { detectScreenInlineError } from "./screenErrorDetector.ts";
 
 /** Local menu commands do not establish a new provider turn. */
 export function foregroundEventRole(ev: ConvEvent) {
@@ -59,7 +60,7 @@ export class InlineQuotaRecovery {
   }
 
   scan(a: Agent, t: HcTerminal, text: string, harness: string) {
-    const error = detectScreenInlineQuotaError(text, { harness });
+    const error = detectScreenInlineError(text, { harness });
     const instance = error && harness === "codex" && owner(a, t);
     if (!instance) {
       this.observations.delete(a.key);

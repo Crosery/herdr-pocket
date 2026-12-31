@@ -118,10 +118,13 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
     deviceName,
     preview: sessionPreview(agent.preview, { completed, errored: Boolean(agent.errored) }),
   });
+  const errorNote = agent.errored ? (agent.statusNote?.trim() || "") : "";
+  const subagentsFailed = Math.max(0, agent.subagentsFailed ?? 0);
   const sub =
-    disambiguated.length > 0
+    errorNote ||
+    (disambiguated.length > 0
       ? disambiguated.join(" · ")
-      : harnessLook(agent.harness, agent.isShell).label;
+      : harnessLook(agent.harness, agent.isShell).label);
   const statusKey = resolveMobileAgentStatusKey(agent, !offline);
   const title = agentTitle(agent);
   const rawStatusText = agentStatusLabel(agent);
@@ -134,7 +137,7 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
           ? "已完成"
           : rawStatusText;
   const workingCobalt = p.dark ? "#60A5FA" : "#2563EB";
-  const hasBadges = Boolean(agent.listeningPorts?.length || agent.subagents || (!offline && agent.queued));
+  const hasBadges = Boolean(agent.listeningPorts?.length || agent.subagents || subagentsFailed > 0 || (!offline && agent.queued));
   return (
     <Pressable
       accessibilityRole="button"
@@ -211,7 +214,7 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
           </View>
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: offline ? p.faint : p.muted }}>
+          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: offline ? p.faint : errorNote ? p.error : p.muted }}>
             {sub}
           </Text>
           <Text numberOfLines={1} style={{ flexShrink: 0, fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
@@ -263,6 +266,27 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
                 {agent.subagentsWorking ? <View style={{ width: 5, height: 5, borderRadius: 3, flexShrink: 0, backgroundColor: workingCobalt }} /> : null}
                 <Text numberOfLines={1} style={{ flexShrink: 1, color: agent.subagentsWorking ? workingCobalt : p.muted, fontFamily: fonts.bodySemi, fontSize: 11 }}>
                   {agent.subagentsWorking ? `子任务 ${agent.subagentsWorking}/${agent.subagents} 运行中` : `子 agent ${agent.subagents}`}
+                </Text>
+              </View>
+            ) : null}
+            {subagentsFailed > 0 ? (
+              <View
+                testID="agent-row-subagents-failed"
+                accessibilityLabel={`${subagentsFailed} 个子任务失败`}
+                style={{
+                  maxWidth: "100%",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 3,
+                  backgroundColor: p.errorContainer,
+                  borderRadius: radius.pill,
+                  paddingHorizontal: 7,
+                  paddingVertical: 2,
+                }}
+              >
+                <MaterialCommunityIcons name="alert-circle-outline" size={11.5} color={p.error} />
+                <Text numberOfLines={1} style={{ flexShrink: 1, color: p.error, fontFamily: fonts.monoBold, fontSize: 11 }}>
+                  {subagentsFailed} 失败
                 </Text>
               </View>
             ) : null}

@@ -35,6 +35,7 @@ import {
 } from "./screenApprovalGuard.ts";
 
 export { encodeFastPtyKeys };
+export { detectScreenInlineError, detectScreenSwarmWarning, type ScreenInlineError, type ScreenSwarmWarning } from "./screenErrorDetector.ts";
 
 /** Subset of a herdr-core (`hc`) terminal object we rely on. */
 export interface HcTerminal {
