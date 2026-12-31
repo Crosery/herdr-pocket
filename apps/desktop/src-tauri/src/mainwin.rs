@@ -759,7 +759,7 @@ pub fn build_web_process_recovery_html(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Herdr Pocket · 渲染进程恢复</title>
+<title>Atmamis · 渲染进程恢复</title>
 <style>
   html, body {{ margin: 0; height: 100%; background: {bg}; color: {ink}; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", sans-serif; }}
   body {{ display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; }}
@@ -1312,11 +1312,11 @@ fn sync_tray(app: &AppHandle) {
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    let show = MenuItem::with_id(app, "tray-show", "显示 Herdr Pocket", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "tray-quit", "退出 Herdr Pocket", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "tray-show", "显示 Atmamis", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "tray-quit", "退出 Atmamis", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &quit])?;
     let mut b = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip("Herdr Pocket")
+        .tooltip("Atmamis")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id().as_ref() {

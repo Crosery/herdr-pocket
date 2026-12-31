@@ -1089,7 +1089,7 @@ fn usage_inner(
         process.footprint_bytes.unwrap_or(process.rss_bytes) + process.webview_bytes.unwrap_or(0);
     if mem > cfg.memory_warn_mb * 1024 * 1024 {
         warnings.push(format!(
-            "Herdr Pocket 占用内存约 {} MB，超过了你设的 {} MB",
+            "Atmamis 占用内存约 {} MB，超过了你设的 {} MB",
             mem / 1024 / 1024,
             cfg.memory_warn_mb
         ));

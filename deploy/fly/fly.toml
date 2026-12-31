@@ -1,20 +1,20 @@
 # Fly.io: one relay machine with a volume for the SQLite database (docs/deploy/fly.md).
 #   fly launch --config deploy/fly/fly.toml --copy-config --no-deploy --ha=false
-#   fly volumes create herdr_pocket_data --size 1 --config deploy/fly/fly.toml
+#   fly volumes create atmamis_data --size 1 --config deploy/fly/fly.toml
 #   fly secrets set POCKET_PUBLIC_URL=https://<your app>.fly.dev --config deploy/fly/fly.toml
 #   fly deploy --config deploy/fly/fly.toml
 # Keep exactly one machine: devices, agents and pending calls live in that one process.
-app = "herdr-pocket-relay-example"
+app = "atmamis-relay-example"
 primary_region = "nrt"
 
 [build]
-  image = "ghcr.io/crosery/herdr-pocket-relay:latest"
+  image = "ghcr.io/crosery/atmamis-relay:latest"
 
 [env]
   POCKET_TRUST_PROXY = "1"
 
 [mounts]
-  source = "herdr_pocket_data"
+  source = "atmamis_data"
   destination = "/data"
 
 [http_service]

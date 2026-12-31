@@ -257,7 +257,7 @@ test("live Relay /tea/invite/:token/ landing page renders 伙伴 copy with 0 ret
     assert.equal(landingRes.status, 200);
     const html = await landingRes.text();
     assert.ok(html.includes("小羊 邀请你加入伙伴"), "Landing page must greet with 伙伴");
-    assert.ok(html.includes("Herdr Pocket · 伙伴"), "Landing brand pill must say Herdr Pocket · 伙伴");
+    assert.ok(html.includes("Atmamis · 伙伴"), "Landing brand pill must say Atmamis · 伙伴");
     assert.ok(
       html.includes(`herdrpocket://tea/invite/${encodeURIComponent(created.invite.token)}`),
       "Landing page must keep backward-compatible herdrpocket://tea/invite/ deep link",
@@ -269,7 +269,7 @@ test("live Relay /tea/invite/:token/ landing page renders 伙伴 copy with 0 ret
     // Expired / invalid invite landing page
     const badRes = await fetch(`${baseUrl}/tea/invite/t_nonexistent_expired_token/`);
     const badHtml = await badRes.text();
-    assert.ok(badHtml.includes("Herdr Pocket 伙伴"), "Expired landing page title must say Herdr Pocket 伙伴");
+    assert.ok(badHtml.includes("Atmamis 伙伴"), "Expired landing page title must say Atmamis 伙伴");
     for (const retired of [RETIRED_PARTNER, RETIRED_FRIEND, RETIRED_GROUP, RETIRED_CONNECTION]) {
       assert.equal(badHtml.includes(retired), false, `Expired landing page must not contain ${retired}`);
     }

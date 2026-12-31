@@ -5,18 +5,18 @@
 ## 一条命令
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-relay.sh | sudo bash -s -- --native --domain pocket.example.com
+curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --native --domain pocket.example.com
 ```
 
 没有 Docker 的机器上不加 `--native` 也会走这条路。脚本会：
 
 | 位置 | 内容 |
 |---|---|
-| `/opt/herdr-pocket/releases/<版本>` | 程序（发布包，已带依赖），`current` 指向正在用的版本，`previous` 指向上一个 |
-| `/opt/herdr-pocket/node` | 只有系统里没有 Node 22.18 以上时才会下载到这里（Node 24，校验 SHA256） |
-| `/etc/herdr-pocket/relay.env` | 设置和管理员令牌，权限 600 |
-| `/var/lib/herdr-pocket` | 数据库，只属于系统用户 `herdr-pocket` |
-| `/etc/systemd/system/herdr-pocket-relay.service` | 服务，以 `herdr-pocket` 用户运行，只能写数据目录 |
+| `/opt/atmamis/releases/<版本>` | 程序（发布包，已带依赖），`current` 指向正在用的版本，`previous` 指向上一个 |
+| `/opt/atmamis/node` | 只有系统里没有 Node 22.18 以上时才会下载到这里（Node 24，校验 SHA256） |
+| `/etc/atmamis/relay.env` | 设置和管理员令牌，权限 600 |
+| `/var/lib/atmamis` | 数据库，只属于系统用户 `atmamis` |
+| `/etc/systemd/system/atmamis-relay.service` | 服务，以 `atmamis` 用户运行，只能写数据目录（安装脚本会自动清理旧服务名） |
 | `/usr/local/bin/herdr-pocket-relay` | 管理命令 |
 
 HTTPS：
@@ -28,7 +28,7 @@ HTTPS：
 
 ```sh
 sudo herdr-pocket-relay status
-sudo herdr-pocket-relay logs                # journalctl -u herdr-pocket-relay -f
+sudo herdr-pocket-relay logs                # journalctl -u atmamis-relay -f
 sudo herdr-pocket-relay restart             # 改了 relay.env 之后
 sudo herdr-pocket-relay update              # 装最新版本并重启
 sudo herdr-pocket-relay update --rollback   # 退回上一个版本
@@ -37,18 +37,18 @@ sudo herdr-pocket-relay setup               # 还没有设备时再显示设置�
 
 `update` 先把新版本解压到 `releases/` 里并试启动一次，没问题才切换 `current` 再重启服务；失败时原来的版本不受影响。
 
-`logs` 是服务进程的输出；设备、助理和各端日志在 `/admin` 控制台和 `herdr-pocket logs` 里看，见 [README.md](README.md#查看运行情况)。
+`logs` 是服务进程的输出；设备、助理和各端日志在 `/admin` 控制台和 `atma logs` 里看，见 [README.md](README.md#查看运行情况)。
 
 ## 不用脚本（git clone）
 
-仓库里的 [deploy/herdr-pocket-relay.service](../../deploy/herdr-pocket-relay.service)、[deploy/Caddyfile](../../deploy/Caddyfile) 和 [deploy/relay.env.example](../../deploy/relay.env.example) 就是手动部署用的：
+仓库里的 [deploy/atmamis-relay.service](../../deploy/atmamis-relay.service)、[deploy/Caddyfile](../../deploy/Caddyfile) 和 [deploy/relay.env.example](../../deploy/relay.env.example) 就是手动部署用的：
 
 ```sh
-git clone https://github.com/Crosery/herdr-pocket /opt/herdr-pocket && cd /opt/herdr-pocket && pnpm install --prod
-sudo useradd -r herdr-pocket && sudo mkdir -p /var/lib/herdr-pocket /etc/herdr-pocket
-sudo chown herdr-pocket /var/lib/herdr-pocket
-sudo cp deploy/relay.env.example /etc/herdr-pocket/relay.env   # 改域名
-sudo cp deploy/herdr-pocket-relay.service /etc/systemd/system/ && sudo systemctl enable --now herdr-pocket-relay
+git clone https://github.com/Crosery/atmamis /opt/atmamis && cd /opt/atmamis && pnpm install --prod
+sudo useradd -r atmamis && sudo mkdir -p /var/lib/atmamis /etc/atmamis
+sudo chown atmamis /var/lib/atmamis
+sudo cp deploy/relay.env.example /etc/atmamis/relay.env   # 改域名
+sudo cp deploy/atmamis-relay.service /etc/systemd/system/ && sudo systemctl enable --now atmamis-relay
 ```
 
-这种安装用 `git pull && pnpm install --prod && sudo systemctl restart herdr-pocket-relay` 更新；`herdr-pocket-relay update` 只管安装脚本装的副本。
+这种安装用 `git pull && pnpm install --prod && sudo systemctl restart atmamis-relay` 更新；`herdr-pocket-relay update` 只管安装脚本装的副本。

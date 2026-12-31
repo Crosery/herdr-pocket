@@ -8,11 +8,11 @@
 #      Exposes Relay ONLY on 127.0.0.1:7420 (for host Nginx) + 3478/udp (STUN).
 #   2. Standalone Caddy (fresh host without existing Nginx on 80/443):
 #        docker compose -f docker-compose.official.yml --profile caddy up -d
-name: herdr-pocket-official
+name: atmamis-official
 
 services:
   relay:
-    image: ${POCKET_IMAGE:-ghcr.io/crosery/herdr-pocket-relay:latest}
+    image: ${POCKET_IMAGE:-ghcr.io/crosery/atmamis-relay:latest}
     restart: unless-stopped
     # Matches the non-root `node` UID/GID (1000:1000) that owns `/data` in Dockerfile.
     user: "1000:1000"
@@ -24,7 +24,7 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
     env_file:
-      - path: /etc/herdr-pocket/relay.env
+      - path: /etc/atmamis/relay.env
         required: true
     environment:
       POCKET_HOST: 0.0.0.0

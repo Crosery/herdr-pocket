@@ -32,7 +32,6 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -43,11 +42,16 @@ import {
   LATEST_SUMS_URL,
   RELEASE_REPO,
   apkAssetName,
+  brandEnv,
+  brandEnvEntry,
+  bundleAssetName,
   compareVersions,
   effectiveUpdateChannel,
   isNewerVersion,
   isPrereleaseVersion,
   isReleaseEligibleForChannel,
+  legacyApkAssetName,
+  legacyBundleAssetName,
   normalizeUpdateChannel,
   parseReleaseManifest,
   parseVersion,
@@ -61,6 +65,14 @@ import {
   type SourceProbe,
   type UpdateChannel,
 } from "@herdr-pocket/protocol";
+import {
+  SERVICE_NAMES,
+  expandMirrorUrlsWithRepoFallback,
+  fetchRepoApiWithFallback,
+  resolveBundleAsset,
+  serviceRestartCandidates,
+  withAlternateReleaseUrl,
+} from "./brandCompat.ts";
 import { extractTarGz, tarVersion } from "./untar.ts";
 import { currentClientConfig } from "./clientconfig.ts";
 import { currentRegion, planUrls, raceSources, sourcePlan, writeSourceCache } from "./sources.ts";
@@ -68,6 +80,7 @@ import { currentRegion, planUrls, raceSources, sourcePlan, writeSourceCache } fr
 export * from "./paths.ts";
 export * from "./clientconfig.ts";
 export * from "./sources.ts";
+export { SERVICE_NAMES, resolveBundleAsset, serviceRestartCandidates } from "./brandCompat.ts";
 export { extractTarGz, readTar, tarVersion, type TarEntry } from "./untar.ts";
 export {
   compareVersions,
@@ -83,7 +96,7 @@ export {
 
 const WINDOWS = process.platform === "win32";
 
-/** The GitHub repository releases come from (set once in the protocol package); HERDR_POCKET_REPO overrides it. */
+/** The GitHub repository releases come from (set once in the protocol package); ATMAMIS_REPO / HERDR_POCKET_REPO overrides it. */
 export const DEFAULT_REPO = RELEASE_REPO;
 
 /** Root of this copy: the folder with the workspace package.json. */
@@ -92,21 +105,17 @@ export const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../
 /** One version for relay, host and app: the root package.json, stamped by the release workflow. */
 export const VERSION = readVersion(APP_ROOT);
 
-/** Release asset names. .github/workflows/release.yml and the app's updater use the same ones. */
+/** Release asset names. .github/workflows/release.yml and the app's updater use the same ones (dual-read compatible with legacy herdr-pocket-*). */
 export const ASSETS = {
-  bundle: (version: string) => `herdr-pocket-${version}.tar.gz`,
+  bundle: bundleAssetName,
+  legacyBundle: legacyBundleAssetName,
   apk: apkAssetName,
+  legacyApk: legacyApkAssetName,
   checksums: "SHA256SUMS",
   manifest: "RELEASE-MANIFEST.json",
 };
 
-export const SERVICES = {
-  hostLaunchd: "com.herdr-pocket.hostd",
-  hostSystemd: "herdr-pocket-hostd.service",
-  relaySystemd: "herdr-pocket-relay.service",
-  /** Windows: the HKCU Run entry that starts `herdr-pocket service` at logon (launcher in <root>\bin). */
-  hostWindows: "HerdrPocket",
-} as const;
+export const SERVICES = SERVICE_NAMES;
 
 export type Service = "host" | "relay";
 
@@ -153,14 +162,15 @@ function readStrictPackageVersion(root: string): string {
   return assertValidReleaseVersion(raw, "package.json version");
 }
 
-export const repo = (): string => process.env.HERDR_POCKET_REPO || DEFAULT_REPO;
-const apiBase = (): string => (process.env.HERDR_POCKET_API || "https://api.github.com").replace(/\/+$/, "");
-const UA = "herdr-pocket-updater";
+export const repo = (): string => brandEnv("REPO") || DEFAULT_REPO;
+const apiBase = (): string => (brandEnv("API") || "https://api.github.com").replace(/\/+$/, "");
+const hasCustomApi = (): boolean => Boolean(brandEnv("API"));
+const UA = "atmamis-updater";
 
-/** Effective update channel for CLI/hostd: explicit arg -> HERDR_POCKET_UPDATE_CHANNEL -> config.json -> prerelease build check. */
+/** Effective update channel for CLI/hostd: explicit arg -> ATMAMIS_UPDATE_CHANNEL / HERDR_POCKET_UPDATE_CHANNEL -> config.json -> prerelease build check. */
 export function currentUpdateChannel(explicit?: UpdateChannel, current = VERSION): UpdateChannel {
   if (explicit === "beta" || explicit === "stable") return explicit;
-  const fromEnv = updateChannelFromEnv(process.env.HERDR_POCKET_UPDATE_CHANNEL);
+  const fromEnv = updateChannelFromEnv(brandEnv("UPDATE_CHANNEL"));
   if (fromEnv) return fromEnv;
   const configured = currentClientConfig().config.update.channel;
   return effectiveUpdateChannel(configured, current);
@@ -208,7 +218,7 @@ export function mirrorsFirst(): boolean {
  * that won the last race first (see sources.ts), the region's order after it.
  */
 export function sourcesFor(url: string): string[] {
-  return url.startsWith("https://github.com/") ? planUrls(sourcePlan(), url) : [url];
+  return url.startsWith("https://github.com/") ? expandMirrorUrlsWithRepoFallback((u) => planUrls(sourcePlan(), u), url) : [url];
 }
 
 async function fetchTaggedRelease(rawVersion: string): Promise<Release> {
@@ -217,7 +227,7 @@ async function fetchTaggedRelease(rawVersion: string): Promise<Release> {
   const clean = parsed.raw;
   const tag = `v${clean}`;
   const t0 = Date.now();
-  if (process.env.HERDR_POCKET_API) {
+  if (hasCustomApi()) {
     return { ...(await releaseFromApiTag(tag)), via: hostOf(apiBase()), ms: Date.now() - t0, how: "api" };
   }
   const manifestUrl = `https://github.com/${repo()}/releases/download/${tag}/${ASSETS.manifest}`;
@@ -269,7 +279,7 @@ export async function latestRelease(opts: LatestReleaseOptions = {}): Promise<Re
   // Callers with a concrete installed version (checkForUpdate / update) pass `current` explicitly.
   const channel = opts.channel ?? currentUpdateChannel(undefined, "");
   const t0 = Date.now();
-  if (process.env.HERDR_POCKET_API) {
+  if (hasCustomApi()) {
     return { ...(await latestFromApi(channel)), channel, via: hostOf(apiBase()), ms: Date.now() - t0, how: "api" };
   }
   const manifestUrl = LATEST_MANIFEST_URL.replace(DEFAULT_REPO, repo());
@@ -357,7 +367,7 @@ function hostOf(url: string): string {
 
 /** The `bundle` channel release named by `RELEASE-MANIFEST.json` (carries forward unchanged versions). */
 async function latestFromManifest(url: string, signal?: AbortSignal): Promise<Release> {
-  const manifest = parseReleaseManifest(await fetchText(url, [url], signal));
+  const manifest = parseReleaseManifest(await withAlternateReleaseUrl(url, (u) => fetchText(u, [u], signal)));
   if (!manifest) throw new Error(`${url} is not a release manifest`);
   const entry = resolveChannelFromManifest(manifest, "bundle");
   if (!entry) throw new Error(`${url} has no bundle channel entry`);
@@ -380,7 +390,7 @@ async function latestFromManifest(url: string, signal?: AbortSignal): Promise<Re
 
 /** The release a SHA256SUMS listing names (fetched from `url`, which may be a mirror). */
 async function latestFromSums(url: string, signal?: AbortSignal): Promise<Release> {
-  const found = releaseFromSums(await fetchText(url, [url], signal));
+  const found = releaseFromSums(await withAlternateReleaseUrl(url, (u) => fetchText(u, [u], signal)));
   if (!found) throw new Error(`${url} is not a release checksum list`);
   const version = assertValidReleaseVersion(found.version, "checksums release version");
   const tag = `v${version}`;
@@ -407,7 +417,7 @@ type GithubApiRelease = {
 function apiHeaders(): Record<string, string> {
   const headers: Record<string, string> = { Accept: "application/vnd.github+json", "User-Agent": UA };
   // A token only raises GitHub's rate limit; it never goes to a custom API address.
-  if (process.env.GITHUB_TOKEN && !process.env.HERDR_POCKET_API) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  if (process.env.GITHUB_TOKEN && !hasCustomApi()) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
   return headers;
 }
 
@@ -425,11 +435,7 @@ function releaseFromApiObject(j: GithubApiRelease): Release {
 }
 
 async function releaseFromApiTag(tag: string): Promise<Release> {
-  const url = `${apiBase()}/repos/${repo()}/releases/tags/${encodeURIComponent(tag)}`;
-  const res = await fetch(url, { headers: apiHeaders(), signal: AbortSignal.timeout(15_000) }).catch((e: Error) => {
-    const cause = (e.cause as Error | undefined)?.message ?? e.message;
-    throw new Error(`could not reach ${apiBase()} (${cause})`);
-  });
+  const { res, url } = await fetchRepoApiWithFallback(apiBase(), repo(), `releases/tags/${encodeURIComponent(tag)}`, apiHeaders());
   if (res.status === 404) throw new Error(`release ${tag} not found for ${repo()}`);
   if (!res.ok) throw new Error(`GitHub answered ${res.status} for ${url}`);
   const j = (await res.json()) as GithubApiRelease;
@@ -438,14 +444,8 @@ async function releaseFromApiTag(tag: string): Promise<Release> {
 }
 
 async function latestFromApi(channel: UpdateChannel = "stable"): Promise<Release> {
-  const url =
-    channel === "beta"
-      ? `${apiBase()}/repos/${repo()}/releases?per_page=15`
-      : `${apiBase()}/repos/${repo()}/releases/latest`;
-  const res = await fetch(url, { headers: apiHeaders(), signal: AbortSignal.timeout(15_000) }).catch((e: Error) => {
-    const cause = (e.cause as Error | undefined)?.message ?? e.message;
-    throw new Error(`could not reach ${apiBase()} (${cause})`);
-  });
+  const suffix = channel === "beta" ? "releases?per_page=15" : "releases/latest";
+  const { res, url } = await fetchRepoApiWithFallback(apiBase(), repo(), suffix, apiHeaders());
   if (res.status === 404) throw new Error(`no published release found for ${repo()}`);
   if (!res.ok) throw new Error(`GitHub answered ${res.status} for ${url}`);
   if (channel === "beta") {
@@ -504,9 +504,9 @@ export function checkSummary(c: Check): Record<string, unknown> {
   };
 }
 
-/** Automatic checks are off with HERDR_POCKET_UPDATE_CHECK=0 or `update.autoCheck: false` in config.json. */
+/** Automatic checks are off with ATMAMIS_UPDATE_CHECK=0 / HERDR_POCKET_UPDATE_CHECK=0 or `update.autoCheck: false` in config.json. */
 export function autoCheckEnabled(): boolean {
-  if (/^(0|false|off|no)$/i.test(process.env.HERDR_POCKET_UPDATE_CHECK ?? "")) return false;
+  if (/^(0|false|off|no)$/i.test(brandEnv("UPDATE_CHECK") ?? "")) return false;
   return currentClientConfig().config.update.autoCheck;
 }
 
@@ -514,11 +514,10 @@ export function autoCheckEnabled(): boolean {
  * Checks for a newer release now and then: first a few minutes after start, then every
  * `update.checkIntervalHours` (default 24), both jittered so many computers do not ask at once.
  * Each check is logged with the source that answered and how long it took; failures as warnings.
- * HERDR_POCKET_UPDATE_CHECK=0 or `update.autoCheck: false` turns it off (the file is read again
- * before each check).
+ * ATMAMIS_UPDATE_CHECK=0 / HERDR_POCKET_UPDATE_CHECK=0 or `update.autoCheck: false` turns it off.
  */
 export function watchForUpdates(log: UpdateLog, command: string, timing: { firstMs?: number; everyMs?: number } = {}): () => void {
-  if (/^(0|false|off|no)$/i.test(process.env.HERDR_POCKET_UPDATE_CHECK ?? "")) return () => {};
+  if (/^(0|false|off|no)$/i.test(brandEnv("UPDATE_CHECK") ?? "")) return () => {};
   let timer: NodeJS.Timeout | undefined;
   let stopped = false;
   const schedule = (ms: number) => {
@@ -563,8 +562,8 @@ export function findLayout(appRoot = APP_ROOT): Layout {
   const releases = dirname(appRoot);
   const root = dirname(releases);
   if (basename(releases) === "releases" && isLink(join(root, "current"))) return { root };
-  if (process.env.HERDR_POCKET_INSTALL === "docker") {
-    throw new Error("this copy runs in Docker: update it with `docker compose pull && docker compose up -d` in its folder (`herdr-pocket-relay update` on the server does that).");
+  if (brandEnv("INSTALL") === "docker") {
+    throw new Error("this copy runs in Docker: update it with `docker compose pull && docker compose up -d` in its folder (`atmamis-relay update` on the server does that).");
   }
   if (existsSync(join(appRoot, ".git"))) throw new Error(`${appRoot} is a git checkout: update it with \`git pull && pnpm install\`.`);
   throw new Error(`${appRoot} was not installed by the install script, so it can't update itself. Run the install script again (docs/deploy).`);
@@ -623,13 +622,12 @@ export async function update(o: UpdateOptions): Promise<UpdateResult> {
     } else if (!isReleaseEligibleForChannel(rel.version, channel, rel.prerelease) || (compareVersions(rel.version, current) <= 0 && !o.force)) {
       return { from: current, to: rel.version, changed: false };
     }
-    const name = ASSETS.bundle(rel.version);
-    const url = rel.assets[name];
-    if (url) {
+    const bundle = resolveBundleAsset(rel.assets, rel.version);
+    if (bundle) {
       const sums = rel.assets[ASSETS.checksums];
-      const sha256 = sums ? sumFor(await fetchText(sums), name) : undefined;
-      if (sums && !sha256) throw new Error(`${ASSETS.checksums} of ${rel.tag} has no line for ${name}`);
-      src = { url, version: rel.version, sha256, kind: "bundle" };
+      const sha256 = sums ? sumFor(await fetchText(sums), bundle.name) : undefined;
+      if (sums && !sha256) throw new Error(`${ASSETS.checksums} of ${rel.tag} has no line for ${bundle.name}`);
+      src = { url: bundle.url, version: rel.version, sha256, kind: "bundle" };
     } else {
       src = { url: rel.tarball, version: rel.version, kind: "source" };
     }
@@ -763,36 +761,13 @@ export function rollback(o: Omit<UpdateOptions, "from" | "force" | "beforeActiva
  * install script, recognised by its file naming this install's folder. Anything else is left alone.
  */
 export function restartService(service: Service, root: string, log: (msg: string) => void): string | undefined {
-  let file: string;
-  let commands: string[][];
-  let name: string;
-  if (service === "relay") {
-    name = SERVICES.relaySystemd;
-    file = `/etc/systemd/system/${name}`;
-    commands = [["systemctl", "restart", name]];
-  } else if (process.platform === "darwin") {
-    name = SERVICES.hostLaunchd;
-    file = join(homedir(), "Library", "LaunchAgents", `${name}.plist`);
-    const domain = `gui/${process.getuid?.() ?? 501}`;
-    // kickstart restarts a loaded agent; bootstrap loads one that is not.
-    commands = [
-      ["launchctl", "kickstart", "-k", `${domain}/${name}`],
-      ["launchctl", "bootstrap", domain, file],
-    ];
-  } else if (WINDOWS) {
-    // The new copy's own `service restart`: the running supervisor hands over to it.
-    name = SERVICES.hostWindows;
-    file = join(root, "bin", "hostd-start.js");
-    commands = [[process.execPath, "--no-warnings", join(root, "current", "apps", "hostd", "src", "cli.ts"), "service", "restart"]];
-  } else {
-    name = SERVICES.hostSystemd;
-    file = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd", "user", name);
-    commands = [["systemctl", "--user", "restart", name]];
-  }
-  if (!fileMentions(file, root)) {
-    log(`no ${name} service runs ${root}; restart it yourself to use the new version`);
+  const candidates = serviceRestartCandidates(service, root);
+  const matched = candidates.find((c) => fileMentions(c.file, root));
+  if (!matched) {
+    log(`no ${candidates[0]!.name} service runs ${root}; restart it yourself to use the new version`);
     return undefined;
   }
+  const { name, commands } = matched;
   let last = "";
   for (const [cmd, ...args] of commands) {
     const r = spawnSync(cmd!, args, { encoding: "utf8", windowsHide: true, timeout: 90_000 });
@@ -873,7 +848,7 @@ export async function updateCommand(argv: string[], info: CommandInfo): Promise<
 }
 
 const REGION_WHY: Record<RegionDecision["reason"], string> = {
-  env: "HERDR_POCKET_MIRROR",
+  env: "ATMAMIS_MIRROR",
   config: "update.region in config.json",
   "time-zone": "time zone",
   "locale-offset": "UTC+8 and a zh-CN locale",
@@ -881,7 +856,8 @@ const REGION_WHY: Record<RegionDecision["reason"], string> = {
 };
 
 function regionLine(d: RegionDecision): string {
-  return `region   ${d.region === "cn" ? "mainland China (mirrors first)" : "global (GitHub first)"} · by ${REGION_WHY[d.reason]}${d.timeZone ? ` · ${d.timeZone}` : ""}`;
+  const why = d.reason === "env" ? (brandEnvEntry("MIRROR")?.name ?? REGION_WHY.env) : REGION_WHY[d.reason];
+  return `region   ${d.region === "cn" ? "mainland China (mirrors first)" : "global (GitHub first)"} · by ${why}${d.timeZone ? ` · ${d.timeZone}` : ""}`;
 }
 
 async function printCheck(info: CommandInfo, channel?: UpdateChannel, version?: string): Promise<void> {
@@ -1175,7 +1151,7 @@ function smokeTest(dir: string, service: Service, version: string): void {
     encoding: "utf8",
     timeout: 60_000,
     windowsHide: true,
-    env: { ...process.env, HERDR_POCKET_UPDATE_CHECK: "0" },
+    env: { ...process.env, ATMAMIS_UPDATE_CHECK: "0", HERDR_POCKET_UPDATE_CHECK: "0" },
   });
   const out = (r.stdout ?? "").trim();
   if (r.status !== 0 || out !== version) {

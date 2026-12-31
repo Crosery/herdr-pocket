@@ -88,7 +88,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: bundle
-          path: dist/herdr-pocket-*.tar.gz
+          path: dist/atmamis-*.tar.gz
           if-no-files-found: error
           retention-days: 3
 
@@ -122,7 +122,7 @@ jobs:
       # service, update in place (junction swap + service hand-over), roll back, remove.
       - name: Install, service, update
         shell: powershell
-        run: .github\windows-install-test.ps1 -Bundle (Get-ChildItem dist\herdr-pocket-*.tar.gz).FullName
+        run: .github\windows-install-test.ps1 -Bundle (Get-ChildItem dist\atmamis-*.tar.gz).FullName
 
   # A Windows computer with herdr, as the phone sees it: list, read, type, keys, pictures,
   # starting agents (no desktop app on Windows: hc run), through a relay on the runner.
@@ -158,7 +158,7 @@ jobs:
           $env:UNIFLO_INSTALL_DIR | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
       - name: Agents through the relay
         shell: powershell
-        run: node --no-warnings .github/windows-agents/e2e.ts (Get-ChildItem dist\herdr-pocket-*.tar.gz).FullName
+        run: node --no-warnings .github/windows-agents/e2e.ts (Get-ChildItem dist\atmamis-*.tar.gz).FullName
 
   mobile:
     name: Android app

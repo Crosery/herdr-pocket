@@ -523,10 +523,10 @@ export function PocketRibbonFooter({ version, protocol }: { version?: string; pr
     <footer className="ribbon-footer">
       <PocketBowMark size={30} />
       <div className="cute-font" style={{ fontSize: 16, color: "var(--accent-text)" }}>
-        Herdr Pocket
+        Atmamis
       </div>
       <div className="faint">
-        {version ? `版本 v${version} · 协议 v${protocol ?? 1}` : "Herdr Pocket Console"}
+        {version ? `版本 v${version} · 协议 v${protocol ?? 1}` : "Atmamis Console"}
       </div>
     </footer>
   );

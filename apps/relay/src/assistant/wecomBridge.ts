@@ -1,5 +1,5 @@
 /**
- * Pure-Node bidirectional WeCom Smart Bot WebSocket bridge for Herdr Pocket Relay.
+ * Pure-Node bidirectional WeCom Smart Bot WebSocket bridge for Atmamis Relay.
  *
  * Architecture:
  * - Zero external SDK dependencies: uses `ws` against official WeCom Smart Bot long connection
@@ -886,7 +886,7 @@ export class WecomBridgeManager {
           this.sendRespondStream(
             rt,
             reqId,
-            "配对成功！我是你的 Herdr Pocket 私人助理，以后直接在企业微信给我发消息就能聊。",
+            "配对成功！我是你的 Atmamis 私人助理，以后直接在企业微信给我发消息就能聊。",
             chatId,
           );
         }
@@ -899,7 +899,7 @@ export class WecomBridgeManager {
           reqId,
           chatId,
           `pair:${rt.connectorId}:${senderUserId}`,
-          "还没有完成主人配对，请在 Herdr Pocket「连接 → 企业微信」复制配对码发给我即可绑定。",
+          "还没有完成主人配对，请在 Atmamis「连接 → 企业微信」复制配对码发给我即可绑定。",
         );
       }
       return;

@@ -1,4 +1,4 @@
-# Herdr Pocket relay with Docker Compose. Put this file, relay.env and .env in one folder
+# Atmamis relay with Docker Compose. Put this file, relay.env and .env in one folder
 # (scripts/install-relay.sh does that), then `docker compose up -d`.
 #
 # How phones reach it is picked by COMPOSE_PROFILES in .env:
@@ -8,11 +8,11 @@
 #   quicktunnel  a temporary *.trycloudflare.com address for trying it out (changes on restart)
 #
 # Update: docker compose pull && docker compose up -d   (the data volume is kept)
-name: herdr-pocket
+name: atmamis
 
 services:
   relay:
-    image: ${POCKET_IMAGE:-ghcr.io/crosery/herdr-pocket-relay:latest}
+    image: ${POCKET_IMAGE:-ghcr.io/crosery/atmamis-relay:latest}
     restart: unless-stopped
     env_file:
       - path: relay.env

@@ -1,6 +1,6 @@
 // Single source of truth for repository URLs, video streams, and shell commands.
 
-const repo = "Crosery/herdr-pocket";
+const repo = "Crosery/atmamis";
 const raw = `https://raw.githubusercontent.com/${repo}/main`;
 
 export const SITE = {
@@ -106,5 +106,5 @@ export function commandHtml(cmd: string, prompt: string): string {
 /** Direct GitHub Release asset download URL for a pinned version + suffix (e.g. "-macos-arm64.dmg"). */
 export function releaseAssetUrl(suffix: string, version: string = SITE.latestVersion): string {
   const clean = version.trim().replace(/^v/i, "") || SITE.latestVersion;
-  return `https://github.com/${SITE.repo}/releases/download/v${clean}/herdr-pocket-${clean}${suffix}`;
+  return `https://github.com/${SITE.repo}/releases/download/v${clean}/atmamis-${clean}${suffix}`;
 }

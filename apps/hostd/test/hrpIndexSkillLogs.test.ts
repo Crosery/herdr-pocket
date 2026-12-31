@@ -283,7 +283,9 @@ describe("dual-side `hrp logs` correlation, filtering, redaction & chaos bounds"
   test("resolveLocalLogPaths resolves macOS, Linux XDG, and Windows AppData paths accurately", () => {
     const mac = resolveLocalLogPaths({ platform: "darwin", homeDir: "/Users/demo", env: {} });
     assert.equal(mac.desktopPath, "/Users/demo/Library/Logs/dev.crosery.herdrpocket.desktop/herdr-pocket-desktop.log");
-    assert.equal(mac.hostdPaths[0], "/Users/demo/.local/state/herdr-pocket/hostd.log");
+    assert.equal(mac.hostdPaths[0], "/Users/demo/.local/state/atmamis/hostd.log");
+    assert.ok(mac.hostdPaths.includes("/Users/demo/.local/state/herdr-pocket/hostd.log"));
+    assert.ok(mac.hostdPaths.includes("/Users/demo/Library/Logs/atmamis/hostd.log"));
     assert.ok(mac.hostdPaths.includes("/Users/demo/Library/Logs/herdr-pocket/hostd.log"));
 
     const linux = resolveLocalLogPaths({
@@ -292,7 +294,8 @@ describe("dual-side `hrp logs` correlation, filtering, redaction & chaos bounds"
       env: { XDG_DATA_HOME: "/xdg/data", XDG_STATE_HOME: "/xdg/state" },
     });
     assert.equal(linux.desktopPath, "/xdg/data/dev.crosery.herdrpocket.desktop/logs/herdr-pocket-desktop.log");
-    assert.equal(linux.hostdPaths[0], "/xdg/state/herdr-pocket/hostd.log");
+    assert.equal(linux.hostdPaths[0], "/xdg/state/atmamis/hostd.log");
+    assert.ok(linux.hostdPaths.includes("/xdg/state/herdr-pocket/hostd.log"));
 
     const win = resolveLocalLogPaths({
       platform: "win32",
@@ -300,7 +303,8 @@ describe("dual-side `hrp logs` correlation, filtering, redaction & chaos bounds"
       env: { LOCALAPPDATA: "C:\\Users\\demo\\AppData\\Local" },
     });
     assert.equal(win.desktopPath, "C:\\Users\\demo\\AppData\\Local\\dev.crosery.herdrpocket.desktop\\logs\\herdr-pocket-desktop.log");
-    assert.equal(win.hostdPaths[0], "C:\\Users\\demo\\AppData\\Local\\herdr-pocket\\hostd.log");
+    assert.equal(win.hostdPaths[0], "C:\\Users\\demo\\AppData\\Local\\atmamis\\hostd.log");
+    assert.ok(win.hostdPaths.includes("C:\\Users\\demo\\AppData\\Local\\herdr-pocket\\hostd.log"));
   });
 
   test("merges desktop + hostd + relay entries in chronological order, redacts secrets, and bounds large files", async () => {

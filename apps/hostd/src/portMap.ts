@@ -484,11 +484,11 @@ export class RouterPortMapper {
       if (!safeCtrl) { this.lastError = "rejected unsafe UPnP controlURL"; continue; }
       const extIp = parseXmlTagValue((await this.upnpSoap(safeCtrl, wan.serviceType, "GetExternalIPAddress", {})) ?? "", "NewExternalIPAddress");
       if (!extIp || !this.acceptExternalIp(extIp)) continue;
-      const tcpMapped = await this.addUpnpPortWithRecovery(safeCtrl, wan.serviceType, "TCP", this.opts.tcpPort, localIp, lease, "Herdr Pocket Direct");
+      const tcpMapped = await this.addUpnpPortWithRecovery(safeCtrl, wan.serviceType, "TCP", this.opts.tcpPort, localIp, lease, "Atmamis Direct");
       if (!tcpMapped) continue;
       let externalUdpPort: number | null = null;
       if (this.opts.udpPort && isValidDirectPort(this.opts.udpPort)) {
-        const udpMapped = await this.addUpnpPortWithRecovery(safeCtrl, wan.serviceType, "UDP", this.opts.udpPort, localIp, lease, "Herdr Pocket UDP");
+        const udpMapped = await this.addUpnpPortWithRecovery(safeCtrl, wan.serviceType, "UDP", this.opts.udpPort, localIp, lease, "Atmamis UDP");
         if (udpMapped) externalUdpPort = udpMapped.externalPort;
       }
       return {

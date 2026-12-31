@@ -74,8 +74,8 @@ const DPDF_SPEC: ModelSpec = ModelSpec {
     size: DPDF_SIZE,
     sha256: DPDF_SHA256,
     urls: &[
-        "https://github.com/Crosery/herdr-pocket/raw/main/apps/mobile/modules/pocket-native/ios/Resources/voice/dpdfnet_baseline.onnx",
-        "https://cdn.jsdelivr.net/gh/Crosery/herdr-pocket@main/apps/mobile/modules/pocket-native/ios/Resources/voice/dpdfnet_baseline.onnx",
+        "https://github.com/Crosery/atmamis/raw/main/apps/mobile/modules/pocket-native/ios/Resources/voice/dpdfnet_baseline.onnx",
+        "https://cdn.jsdelivr.net/gh/Crosery/atmamis@main/apps/mobile/modules/pocket-native/ios/Resources/voice/dpdfnet_baseline.onnx",
     ],
 };
 
@@ -85,8 +85,8 @@ const VAD_SPEC: ModelSpec = ModelSpec {
     size: VAD_SIZE,
     sha256: VAD_SHA256,
     urls: &[
-        "https://github.com/Crosery/herdr-pocket/raw/main/apps/mobile/modules/pocket-native/ios/Resources/voice/silero_vad.onnx",
-        "https://cdn.jsdelivr.net/gh/Crosery/herdr-pocket@main/apps/mobile/modules/pocket-native/ios/Resources/voice/silero_vad.onnx",
+        "https://github.com/Crosery/atmamis/raw/main/apps/mobile/modules/pocket-native/ios/Resources/voice/silero_vad.onnx",
+        "https://cdn.jsdelivr.net/gh/Crosery/atmamis@main/apps/mobile/modules/pocket-native/ios/Resources/voice/silero_vad.onnx",
     ],
 };
 
@@ -395,22 +395,14 @@ fn models_dir() -> Option<PathBuf> {
 }
 
 fn voiceprint_cache_path() -> Option<PathBuf> {
-    if let Some(custom) = std::env::var_os("HERDR_POCKET_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(custom).join("voiceprint-cache.json"));
-    }
-    #[cfg(windows)]
-    {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| crate::home_dir().map(|h| h.join("AppData").join("Local")));
-        return base.map(|d| d.join("herdr-pocket").join("voiceprint-cache.json"));
+    if let Some(custom) = crate::brand::explicit_config_dir_env() {
+        return Some(custom.join("voiceprint-cache.json"));
     }
     #[cfg(not(windows))]
-    {
-        if crate::trial_isolation::is_trial_isolated() { return Some(crate::trial_isolation::trial_root_dir().join("voiceprint-cache.json")); }
-        crate::home_dir().map(|h| h.join(".local").join("state").join("herdr-pocket").join("voiceprint-cache.json"))
+    if crate::trial_isolation::is_trial_isolated() {
+        return Some(crate::trial_isolation::trial_root_dir().join("voiceprint-cache.json"));
     }
+    crate::brand::state_dir().map(|d| d.join("voiceprint-cache.json"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3108,7 +3100,7 @@ const ORIGIN_HOSTS: &[&str] = &[
 const DEAD_MIRROR_HOSTS: &[&str] = &["ghproxy.net"];
 
 pub fn is_mainland_china() -> bool {
-    if let Ok(v) = std::env::var("HERDR_POCKET_MIRROR") {
+    if let Some(v) = crate::brand::brand_env("MIRROR") {
         let lower = v.trim().to_ascii_lowercase();
         if lower == "cn" || lower == "china" {
             return true;
@@ -3370,7 +3362,7 @@ fn ort_library_names() -> &'static [&'static str] {
 }
 
 pub fn discover_ort_library() -> Option<PathBuf> {
-    if let Some(override_path) = std::env::var_os("HERDR_POCKET_ORT_PATH") {
+    if let Some(override_path) = crate::brand::brand_env_os("ORT_PATH") {
         let p = PathBuf::from(override_path);
         if p.is_file() {
             return Some(p);
@@ -4617,7 +4609,7 @@ mod lab {
         use crate::perms::State;
         match crate::perms::status().microphone {
             State::Denied | State::Restricted => Err(
-                "没有麦克风权限，请在系统设置 › 隐私与安全性 › 麦克风里允许 Herdr Pocket".into(),
+                "没有麦克风权限，请在系统设置 › 隐私与安全性 › 麦克风里允许 Atmamis".into(),
             ),
             State::NotDetermined => {
                 let st = crate::perms::request("microphone")?;

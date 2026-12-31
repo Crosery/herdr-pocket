@@ -6,7 +6,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { AcpCatalogAuthority, catalogFailure, emptyHarness } from "./acpCatalogAuthority.ts";
-import { invalidateAcpHarness, type AcpHarnessHealth, snapReasoningLevel, ACP_PROBE_TIMEOUT_MS, type AcpPermissionMode, type AcpProbeStatus, type AcpPromptImageBlock } from "@herdr-pocket/protocol";
+import { brandEnv, invalidateAcpHarness, type AcpHarnessHealth, snapReasoningLevel, ACP_PROBE_TIMEOUT_MS, type AcpPermissionMode, type AcpProbeStatus, type AcpPromptImageBlock } from "@herdr-pocket/protocol";
 import { stateDir } from "@herdr-pocket/update";
 import { BUILTIN_CLI_ACP_BRIDGE_JS, type BuiltinAcpBridgeKind } from "./acpBuiltinBridges.ts";
 import {
@@ -322,7 +322,7 @@ type Limits = typeof ACP_DEFAULT_LIMITS;
 
 /** Dedicated isolated working directory for assistant ACP runs instead of raw homedir(). */
 export function resolveAssistantHome(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.HERDR_POCKET_ASSISTANT_HOME?.trim();
+  const override = brandEnv("ASSISTANT_HOME", env)?.trim();
   if (override && isAbsolute(override)) return override;
   return join(stateDir(env), "assistant-home");
 }
@@ -788,11 +788,11 @@ function finalizeHarnessLaunchEnv(
     if (!env.WORKBUDDY_CONFIG_DIR) env.WORKBUDDY_CONFIG_DIR = wbHome;
   }
   if (resolved.displayArgs.includes("(builtin-acp)")) {
-    if (probe) env.HERDR_POCKET_BRIDGE_PROBE_MODELS = "1";
-    else delete env.HERDR_POCKET_BRIDGE_PROBE_MODELS;
-    if (!env.HERDR_POCKET_BRIDGE_CATALOG_CACHE) {
-      env.HERDR_POCKET_BRIDGE_CATALOG_CACHE = join(stateDir(env), `acp-bridge-catalog-${config.id}.json`);
-    }
+    if (probe) { env.ATMAMIS_BRIDGE_PROBE_MODELS = "1"; env.HERDR_POCKET_BRIDGE_PROBE_MODELS = "1"; }
+    else { delete env.ATMAMIS_BRIDGE_PROBE_MODELS; delete env.HERDR_POCKET_BRIDGE_PROBE_MODELS; }
+    const existingCache = brandEnv("BRIDGE_CATALOG_CACHE", env);
+    const cacheFile = existingCache || join(stateDir(env), `acp-bridge-catalog-${config.id}.json`);
+    env.ATMAMIS_BRIDGE_CATALOG_CACHE = cacheFile; env.HERDR_POCKET_BRIDGE_CATALOG_CACHE = cacheFile;
   }
   return env;
 }
@@ -3101,7 +3101,7 @@ export class AcpAssistantRunner {
 
   private shouldUseDiskCatalogCache(_env?: NodeJS.ProcessEnv): boolean {
     if (!this.deps.spawn) return true;
-    return Boolean(this.deps.env?.HERDR_POCKET_HOME?.trim() || this.deps.env?.HERDR_POCKET_STATE?.trim());
+    return Boolean(this.deps.env?.ATMAMIS_HOME?.trim() || this.deps.env?.ATMA_HOME?.trim() || this.deps.env?.HERDR_POCKET_HOME?.trim() || this.deps.env?.ATMAMIS_STATE?.trim() || this.deps.env?.ATMA_STATE?.trim() || this.deps.env?.HERDR_POCKET_STATE?.trim());
   }
 
   private effectiveAutoReprobeIntervalMs(harnessId: string): number {

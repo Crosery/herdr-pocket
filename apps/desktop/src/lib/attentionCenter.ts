@@ -955,7 +955,7 @@ export function triggerDemoAttentionPreview(): void {
       id: `demo-approval-${now}`,
       agentKey: "demo/hc:approval",
       category: "approval",
-      title: "herdr-pocket · 主干发布",
+      title: "atmamis · 主干发布",
       subtitle: "请求允许运行 cargo test --release",
       ts: now,
     },

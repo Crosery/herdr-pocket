@@ -209,7 +209,7 @@ node --test tests/bugs/protocol-update-bugs.test.ts
 
 - **No real-agent interaction**: never send text, keystrokes, or commands to live user agents during automated tests. Use in-memory doubles or fake agents (see `.github/windows-agents/fake-agent.mjs` for an example).
 - **Public-repository sanitization**: keep test code, bug ledgers, fixtures, snapshots, and comments free of private domains, internal hostnames, private IPs, local filesystem paths, and real credentials. Use placeholder domains such as `pocket.example.com` and loopback addresses (`127.0.0.1`, `localhost`) where needed. Public repository identifiers documented in [AGENTS.md](../AGENTS.md) (`RELEASE_REPO`, container image, Android package ID) are the only permitted real addresses.
-- **AGPL-3.0 compatibility**: Herdr Pocket is licensed under `AGPL-3.0-only` ([LICENSE](../LICENSE)). Prefer Node built-in `node:test` / `node:assert` and Rust's built-in test harness. Any new dev or test dependency must use an AGPL-compatible license (MIT, BSD, ISC, Apache-2.0, MPL-2.0, LGPL/GPL-3.0) and be approved before adding.
+- **AGPL-3.0 compatibility**: Atmamis is licensed under `AGPL-3.0-only` ([LICENSE](../LICENSE)). Prefer Node built-in `node:test` / `node:assert` and Rust's built-in test harness. Any new dev or test dependency must use an AGPL-compatible license (MIT, BSD, ISC, Apache-2.0, MPL-2.0, LGPL/GPL-3.0) and be approved before adding.
 
 ---
 

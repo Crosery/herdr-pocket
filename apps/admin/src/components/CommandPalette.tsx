@@ -50,7 +50,7 @@ export function CommandPalette({
       { id: "go-voice", label: "前往：语音与音色工作室", sub: "切换 marin 等音色与查看通话诊断", icon: <Mic size={15} />, run: () => onNavigate("voice") },
       { id: "go-prompts", label: "前往：提示词工作台", sub: "编辑小羊人设与通话规则", icon: <FileCode2 size={15} />, run: () => onNavigate("prompts") },
       { id: "go-logs", label: "前往：实时日志", sub: "排查 live.ai、rpc 与设备事件", icon: <Activity size={15} />, run: () => onNavigate("logs") },
-      { id: "toggle-theme", label: dark ? "切换到浅色粉白模式" : "切换到暗夜模式", sub: "同步 Herdr Pocket 视觉主题", icon: dark ? <Sun size={15} /> : <Moon size={15} />, run: onToggleTheme },
+      { id: "toggle-theme", label: dark ? "切换到浅色粉白模式" : "切换到暗夜模式", sub: "同步 Atmamis 视觉主题", icon: dark ? <Sun size={15} /> : <Moon size={15} />, run: onToggleTheme },
     ],
     [dark, onNavigate, onOpenPair, onToggleTheme],
   );

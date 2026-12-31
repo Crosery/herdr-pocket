@@ -12,7 +12,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     "nameZh": "极简纯白",
     "version": "1.1.0",
     "author": {
-      "name": "Herdr Pocket",
+      "name": "Atmamis",
       "url": "https://github.com/Crosery/herdr-pocket-themes"
     },
     "license": "MIT",
@@ -223,7 +223,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     "nameZh": "静谧暗灰",
     "version": "1.0.0",
     "author": {
-      "name": "Herdr Pocket",
+      "name": "Atmamis",
       "url": "https://github.com/Crosery/herdr-pocket-themes"
     },
     "license": "MIT",
@@ -432,11 +432,11 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     "nameZh": "樱粉经典",
     "version": "1.0.1",
     "author": {
-      "name": "Herdr Pocket",
+      "name": "Atmamis",
       "url": "https://github.com/Crosery/herdr-pocket-themes"
     },
     "license": "MIT",
-    "description": "Herdr Pocket's classic warm blush pink & lavender light and dark theme.",
+    "description": "Atmamis's classic warm blush pink & lavender light and dark theme.",
     "descriptionZh": "经典樱粉与柔和浅紫配色",
     "tags": [
       "classic",
@@ -642,7 +642,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     "nameZh": "GitHub 工程风",
     "version": "1.0.0",
     "author": {
-      "name": "Herdr Pocket",
+      "name": "Atmamis",
       "url": "https://github.com/Crosery/herdr-pocket-themes"
     },
     "license": "MIT",
@@ -851,7 +851,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     "nameZh": "Catppuccin 小猫柔彩",
     "version": "1.0.1",
     "author": {
-      "name": "Herdr Pocket",
+      "name": "Atmamis",
       "url": "https://github.com/Crosery/herdr-pocket-themes"
     },
     "license": "MIT",
@@ -1061,7 +1061,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     "nameZh": "Gruvbox 复古暖调",
     "version": "1.0.0",
     "author": {
-      "name": "Herdr Pocket",
+      "name": "Atmamis",
       "url": "https://github.com/Crosery/herdr-pocket-themes"
     },
     "license": "MIT",
@@ -1270,7 +1270,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     "nameZh": "东京夜色",
     "version": "1.0.0",
     "author": {
-      "name": "Herdr Pocket",
+      "name": "Atmamis",
       "url": "https://github.com/Crosery/herdr-pocket-themes"
     },
     "license": "MIT",
@@ -1480,7 +1480,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     "nameZh": "One Dark 经典",
     "version": "1.0.0",
     "author": {
-      "name": "Herdr Pocket",
+      "name": "Atmamis",
       "url": "https://github.com/Crosery/herdr-pocket-themes"
     },
     "license": "MIT",
@@ -1691,7 +1691,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     "nameZh": "北欧极光",
     "version": "1.0.0",
     "author": {
-      "name": "Herdr Pocket",
+      "name": "Atmamis",
       "url": "https://github.com/Crosery/herdr-pocket-themes"
     },
     "license": "MIT",
@@ -1900,7 +1900,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     "nameZh": "德古拉暗紫",
     "version": "1.0.0",
     "author": {
-      "name": "Herdr Pocket",
+      "name": "Atmamis",
       "url": "https://github.com/Crosery/herdr-pocket-themes"
     },
     "license": "MIT",
@@ -2109,7 +2109,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     "nameZh": "松雾玫瑰",
     "version": "1.0.0",
     "author": {
-      "name": "Herdr Pocket",
+      "name": "Atmamis",
       "url": "https://github.com/Crosery/herdr-pocket-themes"
     },
     "license": "MIT",
@@ -2318,7 +2318,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     "nameZh": "Solarized 经典",
     "version": "1.0.0",
     "author": {
-      "name": "Herdr Pocket",
+      "name": "Atmamis",
       "url": "https://github.com/Crosery/herdr-pocket-themes"
     },
     "license": "MIT",

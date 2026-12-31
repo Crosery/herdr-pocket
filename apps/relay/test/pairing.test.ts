@@ -143,7 +143,7 @@ test("landing pages open the app, show the code and look nothing up", async () =
     assert.ok(r.html.includes(real.code));
     const app = pairAppLink(PUBLIC, real.code).replace("herdrpocket://", "intent://");
     assert.ok(r.html.includes(`${app.replace(/&/g, "&#38;")}#Intent;scheme=herdrpocket;`), "opens the app through an intent");
-    assert.ok(r.html.includes("https://github.com/Crosery/herdr-pocket/releases/latest"));
+    assert.ok(r.html.includes("https://github.com/Crosery/atmamis/releases/latest"));
 
     // A code that does not exist gets the same page: nothing to learn from it.
     const fake = await page("/p/MEOW-0000");
@@ -210,7 +210,7 @@ test("links: https pages and the app scheme both parse, old links still work", (
 });
 
 test("release helpers: asset name and version order", () => {
-  assert.equal(apkAssetName("v0.2.0"), "herdr-pocket-0.2.0-android-arm64.apk");
+  assert.equal(apkAssetName("v0.2.0"), "atmamis-0.2.0-android-arm64.apk");
   assert.ok(compareVersions("0.2.0", "0.1.9") > 0);
   assert.ok(compareVersions("v0.10.0", "0.9.3") > 0);
   assert.equal(compareVersions("v1.0", "1.0.0"), 0);

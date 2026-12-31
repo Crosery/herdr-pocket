@@ -824,7 +824,7 @@ const { spawnSync } = require("node:child_process");
 
 const tool = process.argv[2] || "open";
 const args = process.argv.slice(3);
-const stateDir = process.env.HERDR_POCKET_STATE || path.dirname(path.dirname(__filename));
+const stateDir = process.env.ATMAMIS_STATE || process.env.ATMA_STATE || process.env.HERDR_POCKET_STATE || path.dirname(path.dirname(__filename));
 const hookPath = path.join(stateDir, "portal-hook.json");
 
 function fallbackReal() {
@@ -853,7 +853,7 @@ function fallbackReal() {
         tool,
         argv: args,
         cwd: process.cwd(),
-        terminalId: process.env.HERDR_POCKET_TERMINAL || undefined,
+        terminalId: process.env.ATMAMIS_TERMINAL || process.env.HERDR_POCKET_TERMINAL || undefined,
         ppid: process.ppid,
       }),
       signal: AbortSignal.timeout(1500),
@@ -891,7 +891,7 @@ export function ensurePortalShims(dir = stateDir()): { shimsDir: string; browser
   const execWrapper = join(shimsDir, "herdr-pocket-exec");
   writeFileSync(
     execWrapper,
-    `#!/bin/sh\nexport PATH="${shimsDir}:$PATH"\nexport BROWSER="${browserShim}"\nexport HERDR_POCKET_STATE="${dir}"\nexec "$@"\n`,
+    `#!/bin/sh\nexport PATH="${shimsDir}:$PATH"\nexport BROWSER="${browserShim}"\nexport ATMAMIS_STATE="${dir}"\nexport HERDR_POCKET_STATE="${dir}"\nexec "$@"\n`,
     { mode: 0o755 },
   );
   chmodSync(execWrapper, 0o755);

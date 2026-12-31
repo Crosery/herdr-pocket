@@ -199,7 +199,7 @@ import { FILES_READ_HARD_DEADLINE_MS, FileReadDeadlineError, withFileReadDeadlin
 import { FalseWorkingHysteresis } from "./inlineQuotaGuard.ts";
 import { SessionBindDiagDeduper, evaluateSessionUnboundDiag } from "./sessionBindDisambig.ts";
 import { binding, ObservedModels, projectModelReadback } from "./observedModels.ts";
-import { buildHostScopedQueueId, checkAgentDeliveryTarget, classifyAgentErrorKind, modelSwitchReceipt, type AgentDeliveryTargetFence, type ModelSwitchOutcome } from "@herdr-pocket/protocol";
+import { buildHostScopedQueueId, brandEnv, checkAgentDeliveryTarget, classifyAgentErrorKind, modelSwitchReceipt, type AgentDeliveryTargetFence, type ModelSwitchOutcome } from "@herdr-pocket/protocol";
 import { defaultListProcessParents } from "./ports.ts";
 import { checkModelComposer } from "./modelComposer.ts";
 import { modelCatalogCache, supportsCatalogProbe } from "./modelCatalogCache.ts";
@@ -1345,7 +1345,7 @@ export class Host {
       autoResumeMode: () => this.restorePolicy().autoResumeMode,
       autoContinueEnabled: () => this.restorePolicy().autoContinueOnRestart,
       maxResumesPerBoot: (() => {
-        const raw = Number(process.env.HERDR_POCKET_MAX_RESUMES_PER_BOOT);
+        const raw = Number(brandEnv("MAX_RESUMES_PER_BOOT"));
         return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : HOST_DEFAULT_MAX_RESUMES_PER_BOOT;
       })(),
       onQuietSessionRestored: ({ address, harness }) => {
@@ -1407,9 +1407,9 @@ export class Host {
     });
   }
 
-  /** Direct links are on unless `"direct": false` in hostd.json or HERDR_POCKET_DIRECT=0. */
+  /** Direct links are on unless `"direct": false` in hostd.json or ATMAMIS_DIRECT=0 / HERDR_POCKET_DIRECT=0. */
   private async startDirect(): Promise<void> {
-    if (this.opts.config.direct === false || process.env.HERDR_POCKET_DIRECT === "0") return;
+    if (this.opts.config.direct === false || brandEnv("DIRECT") === "0") return;
     try {
       await this.direct.start();
       this.log(`direct links on port ${this.direct.port}`);
@@ -1619,7 +1619,7 @@ export class Host {
     }
     this.logTimer = setInterval(() => this.flushLogs(), this.logEveryMs);
     this.logTimer.unref?.();
-    if (!process.env.NODE_TEST_CONTEXT && this.opts.config.direct !== false && process.env.HERDR_POCKET_DIRECT !== "0") {
+    if (!process.env.NODE_TEST_CONTEXT && this.opts.config.direct !== false && brandEnv("DIRECT") !== "0") {
       await this.webrtc.prewarm().catch(() => {});
     }
     this.stopTelemetry = startHostTelemetry(
@@ -1700,7 +1700,7 @@ export class Host {
   private shouldAutoStartUniflo(): boolean {
     if (this.opts.readOnly) return false;
     if (this.opts.autoStartUniflo !== undefined) return this.opts.autoStartUniflo;
-    if (/^(0|false|off|no)$/i.test(process.env.HERDR_POCKET_AUTO_START_UNIFLO ?? "")) return false;
+    if (/^(0|false|off|no)$/i.test(brandEnv("AUTO_START_UNIFLO") ?? "")) return false;
     if (process.env.NODE_TEST_CONTEXT) return false;
     return true;
   }
@@ -5778,8 +5778,8 @@ export class Host {
     if (this.stopped || this.opts.readOnly || this.opts.autoUpgrade === false) return false;
     if (id === "hostd" && !this.isManagedInstall()) return false;
     const disabled = /^(0|false|off|no)$/i;
-    const env = process.env.HERDR_POCKET_AUTO_UPGRADE ?? "";
-    if (disabled.test(env) || disabled.test(process.env.HERDR_POCKET_UPDATE_CHECK ?? "")) return false;
+    const env = brandEnv("AUTO_UPGRADE") ?? "";
+    if (disabled.test(env) || disabled.test(brandEnv("UPDATE_CHECK") ?? "")) return false;
     this.checkSettings();
     const { config: { update }, problems } = this.settings;
     if (!update.autoCheck || (id !== "hostd" && !update.checkTools) || problems.some((p) => p.level === "error")) return false;
@@ -6522,7 +6522,7 @@ export class Host {
       try { return await this.directP2p.handleUdpPunch(from, p); } catch (e) { throw new RpcFailure("bad_request", (e as Error).message); }
     },
     "webrtc.offer": async (p, from) => {
-      if (this.opts.config.direct === false || process.env.HERDR_POCKET_DIRECT === "0") {
+      if (this.opts.config.direct === false || brandEnv("DIRECT") === "0") {
         throw new RpcFailure("unsupported", "这台电脑没有开直连");
       }
       return await this.webrtc.acceptOffer(from, p);

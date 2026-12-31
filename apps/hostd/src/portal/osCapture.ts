@@ -855,7 +855,7 @@ func isLocalPocketFrontmost() -> Bool {
   guard let front = NSWorkspace.shared.frontmostApplication else { return false }
   let bid = front.bundleIdentifier ?? ""
   let name = front.localizedName ?? ""
-  return bid.hasPrefix("dev.crosery.herdrpocket") || name == "Herdr Pocket"
+  return bid.hasPrefix("dev.crosery.herdrpocket") || name == "Atmamis" || name == "Herdr Pocket"
 }
 
 func parseModifierFlags(_ csv: String) -> CGEventFlags {
@@ -950,7 +950,7 @@ func buildWindowListJson() -> Data {
   }
   let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
   let info = (CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]]) ?? []
-  let blockedOwners: Set<String> = ["Window Server", "Dock", "Control Center", "Notification Center", "Spotlight", "Herdr Pocket", "herdr-pocket-desktop"]
+  let blockedOwners: Set<String> = ["Window Server", "Dock", "Control Center", "Notification Center", "Spotlight", "Atmamis", "Herdr Pocket", "herdr-pocket-desktop"]
   var bundleIdByPid: [Int: String] = [:]
   for w in info {
     guard let wid = w[kCGWindowNumber as String] as? Int,
@@ -3047,9 +3047,9 @@ export class OsCaptureDriver {
     }
     if (info.sessionType !== "macos") return null;
     const bridgeLive = this.isPortalBridgeLive();
-    const desktopInstalled = bridgeLive || this.pathExists("/Applications/Herdr Pocket.app");
+    const desktopInstalled = bridgeLive || this.pathExists("/Applications/Atmamis.app") || this.pathExists("/Applications/Herdr Pocket.app");
     const noteMsg = desktopInstalled
-      ? "需开启 Herdr Pocket「屏幕录制」权限以捕获窗口画面"
+      ? "需开启 Atmamis「屏幕录制」权限以捕获窗口画面"
       : "请在系统设置 → 隐私与安全性 → 屏幕录制 中开启抓屏权限";
     const st = await this.refreshMacPerms();
     if (st?.denied) return noteMsg;

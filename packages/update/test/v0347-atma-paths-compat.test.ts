@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { IS_WINDOWS, configDir, stateDir } from "../src/paths.ts";
 
-describe("T-017 Atmamis path compatibility & zero-migration-loss guards", () => {
-  test("returns legacy default paths when no env vars are set", () => {
-    assert.equal(configDir({}, false, "/workspace/demo-user"), "/workspace/demo-user/.config/herdr-pocket");
-    assert.equal(configDir({}, true, "C:\\Users\\demo"), "C:\\Users\\demo\\AppData\\Roaming\\herdr-pocket");
-    assert.equal(stateDir({}, false, "/workspace/demo-user"), "/workspace/demo-user/.local/state/herdr-pocket");
-    assert.equal(stateDir({}, true, "C:\\Users\\demo"), "C:\\Users\\demo\\AppData\\Local\\herdr-pocket");
+describe("T-017/b32 Atmamis path compatibility & non-destructive migration guards", () => {
+  test("returns Atmamis default paths when no env vars or legacy dirs exist", () => {
+    assert.equal(configDir({}, false, "/workspace/demo-user"), "/workspace/demo-user/.config/atmamis");
+    assert.equal(configDir({}, true, "C:\\Users\\demo"), "C:\\Users\\demo\\AppData\\Roaming\\atmamis");
+    assert.equal(stateDir({}, false, "/workspace/demo-user"), "/workspace/demo-user/.local/state/atmamis");
+    assert.equal(stateDir({}, true, "C:\\Users\\demo"), "C:\\Users\\demo\\AppData\\Local\\atmamis");
   });
 
-  test("HERDR_POCKET_HOME and HERDR_POCKET_STATE always take priority over ATMA_* and ATMAMIS_* aliases", () => {
+  test("ATMAMIS_* takes priority over ATMA_* and legacy HERDR_POCKET_* aliases", () => {
     const env = {
       HERDR_POCKET_HOME: "/explicit/herdr-home",
       ATMA_HOME: "/explicit/atma-home",
@@ -22,78 +22,71 @@ describe("T-017 Atmamis path compatibility & zero-migration-loss guards", () => 
       ATMA_STATE: "/explicit/atma-state",
       ATMAMIS_STATE: "/explicit/atmamis-state",
     };
-    assert.equal(configDir(env, false, "/workspace/demo-user"), "/explicit/herdr-home");
-    assert.equal(configDir(env, true, "C:\\Users\\demo"), "/explicit/herdr-home");
-    assert.equal(stateDir(env, false, "/workspace/demo-user"), "/explicit/herdr-state");
-    assert.equal(stateDir(env, true, "C:\\Users\\demo"), "/explicit/herdr-state");
+    assert.equal(configDir(env, false, "/workspace/demo-user"), "/explicit/atmamis-home");
+    assert.equal(configDir(env, true, "C:\\Users\\demo"), "/explicit/atmamis-home");
+    assert.equal(stateDir(env, false, "/workspace/demo-user"), "/explicit/atmamis-state");
+    assert.equal(stateDir(env, true, "C:\\Users\\demo"), "/explicit/atmamis-state");
   });
 
-  test("uses ATMA_HOME / ATMAMIS_HOME when legacy dir has no existing hostd.json or config.json", () => {
+  test("honors ATMAMIS_HOME > ATMA_HOME > HERDR_POCKET_HOME and skips whitespace-only overrides", () => {
     const emptyHome = mkdtempSync(join(tmpdir(), "atma-paths-empty-"));
     try {
       const atmaTarget = join(emptyHome, "custom-atma");
       const atmamisTarget = join(emptyHome, "custom-atmamis");
+      const legacyTarget = join(emptyHome, "custom-legacy");
       const atmaState = join(emptyHome, "custom-atma-state");
       const atmamisState = join(emptyHome, "custom-atmamis-state");
 
-      // ATMA_HOME wins over ATMAMIS_HOME
+      // ATMAMIS_HOME wins over ATMA_HOME and HERDR_POCKET_HOME
       assert.equal(
-        configDir({ ATMA_HOME: atmaTarget, ATMAMIS_HOME: atmamisTarget }, IS_WINDOWS, emptyHome),
-        atmaTarget,
-      );
-      // Whitespace-only ATMA_HOME falls through to ATMAMIS_HOME
-      assert.equal(
-        configDir({ ATMA_HOME: "   ", ATMAMIS_HOME: atmamisTarget }, IS_WINDOWS, emptyHome),
+        configDir({ ATMAMIS_HOME: atmamisTarget, ATMA_HOME: atmaTarget, HERDR_POCKET_HOME: legacyTarget }, IS_WINDOWS, emptyHome),
         atmamisTarget,
       );
-      // Even an empty legacy folder without hostd.json / config.json does not block explicit ATMA_HOME
-      const legacyEmptyDir = IS_WINDOWS
-        ? join(emptyHome, "AppData", "Roaming", "herdr-pocket")
-        : join(emptyHome, ".config", "herdr-pocket");
-      mkdirSync(legacyEmptyDir, { recursive: true });
-      assert.equal(configDir({ ATMA_HOME: atmaTarget }, IS_WINDOWS, emptyHome), atmaTarget);
-
-      // State dir aliases work when legacy state dir does not exist
+      // Whitespace-only ATMAMIS_HOME falls through to ATMA_HOME, then HERDR_POCKET_HOME
       assert.equal(
-        stateDir({ ATMA_STATE: atmaState, ATMAMIS_STATE: atmamisState }, IS_WINDOWS, emptyHome),
-        atmaState,
+        configDir({ ATMAMIS_HOME: "   ", ATMA_HOME: atmaTarget, HERDR_POCKET_HOME: legacyTarget }, IS_WINDOWS, emptyHome),
+        atmaTarget,
       );
       assert.equal(
-        stateDir({ ATMA_STATE: "", ATMAMIS_STATE: atmamisState }, IS_WINDOWS, emptyHome),
+        configDir({ ATMAMIS_HOME: "", ATMA_HOME: "  ", HERDR_POCKET_HOME: legacyTarget }, IS_WINDOWS, emptyHome),
+        legacyTarget,
+      );
+
+      // State dir priority: ATMAMIS_STATE > ATMA_STATE > HERDR_POCKET_STATE
+      assert.equal(
+        stateDir({ ATMAMIS_STATE: atmamisState, ATMA_STATE: atmaState }, IS_WINDOWS, emptyHome),
         atmamisState,
+      );
+      assert.equal(
+        stateDir({ ATMAMIS_STATE: "", ATMA_STATE: atmaState }, IS_WINDOWS, emptyHome),
+        atmaState,
       );
     } finally {
       rmSync(emptyHome, { recursive: true, force: true });
     }
   });
 
-  test("protects existing legacy hostd.json or config.json against accidental ATMA_HOME override", () => {
+  test("copies existing legacy hostd.json or config.json once to atmamis without deleting legacy dir", () => {
     for (const markerFile of ["hostd.json", "config.json"] as const) {
       const homeWithLegacy = mkdtempSync(join(tmpdir(), `atma-paths-legacy-${markerFile}-`));
       try {
         const legacyCfgDir = IS_WINDOWS
           ? join(homeWithLegacy, "AppData", "Roaming", "herdr-pocket")
           : join(homeWithLegacy, ".config", "herdr-pocket");
+        const newCfgDir = IS_WINDOWS
+          ? join(homeWithLegacy, "AppData", "Roaming", "atmamis")
+          : join(homeWithLegacy, ".config", "atmamis");
         mkdirSync(legacyCfgDir, { recursive: true });
-        writeFileSync(join(legacyCfgDir, markerFile), "{}\n", "utf8");
+        writeFileSync(join(legacyCfgDir, markerFile), '{"preserved":true}\n', "utf8");
 
-        const proposedAtma = join(homeWithLegacy, "new-atma-home");
-        // Existing user setting ATMA_HOME or ATMAMIS_HOME keeps legacy dir to prevent credential/config loss
-        assert.equal(
-          configDir({ ATMA_HOME: proposedAtma }, IS_WINDOWS, homeWithLegacy),
-          legacyCfgDir,
-          `legacy ${markerFile} must preserve legacy configDir even when ATMA_HOME is set`,
-        );
-        assert.equal(
-          configDir({ ATMAMIS_HOME: proposedAtma }, IS_WINDOWS, homeWithLegacy),
-          legacyCfgDir,
-          `legacy ${markerFile} must preserve legacy configDir even when ATMAMIS_HOME is set`,
-        );
+        assert.equal(configDir({}, IS_WINDOWS, homeWithLegacy), newCfgDir);
+        assert.equal(readFileSync(join(newCfgDir, markerFile), "utf8"), '{"preserved":true}\n');
+        assert.equal(existsSync(join(legacyCfgDir, markerFile)), true, `legacy ${markerFile} must remain untouched`);
 
-        // Explicit HERDR_POCKET_HOME still overrides everything intentionally
+        // Explicit ATMAMIS_HOME or HERDR_POCKET_HOME still overrides intentionally
         const explicitOverride = join(homeWithLegacy, "explicit-override");
         assert.equal(
-          configDir({ HERDR_POCKET_HOME: explicitOverride, ATMA_HOME: proposedAtma }, IS_WINDOWS, homeWithLegacy),
+          configDir({ ATMAMIS_HOME: explicitOverride, HERDR_POCKET_HOME: "/ignored" }, IS_WINDOWS, homeWithLegacy),
           explicitOverride,
         );
       } finally {
@@ -102,7 +95,7 @@ describe("T-017 Atmamis path compatibility & zero-migration-loss guards", () => 
     }
   });
 
-  test("protects existing legacy stateDir when ATMA_STATE / ATMAMIS_STATE is set", () => {
+  test("falls back to existing legacy stateDir without copying when no env override is set", () => {
     const homeWithState = mkdtempSync(join(tmpdir(), "atma-paths-state-"));
     try {
       const legacyStateDir = IS_WINDOWS
@@ -111,12 +104,9 @@ describe("T-017 Atmamis path compatibility & zero-migration-loss guards", () => 
       mkdirSync(legacyStateDir, { recursive: true });
 
       const proposedState = join(homeWithState, "new-atma-state");
-      assert.equal(stateDir({ ATMA_STATE: proposedState }, IS_WINDOWS, homeWithState), legacyStateDir);
-      assert.equal(stateDir({ ATMAMIS_STATE: proposedState }, IS_WINDOWS, homeWithState), legacyStateDir);
-      assert.equal(
-        stateDir({ HERDR_POCKET_STATE: proposedState, ATMA_STATE: "/ignored" }, IS_WINDOWS, homeWithState),
-        proposedState,
-      );
+      assert.equal(stateDir({}, IS_WINDOWS, homeWithState), legacyStateDir);
+      assert.equal(stateDir({ ATMAMIS_STATE: proposedState }, IS_WINDOWS, homeWithState), proposedState);
+      assert.equal(stateDir({ HERDR_POCKET_STATE: proposedState }, IS_WINDOWS, homeWithState), proposedState);
     } finally {
       rmSync(homeWithState, { recursive: true, force: true });
     }

@@ -1,5 +1,5 @@
 /**
- * Pure-TypeScript offline Mermaid parser & vector SVG renderer for Herdr Pocket Mobile.
+ * Pure-TypeScript offline Mermaid parser & vector SVG renderer for Atmamis Mobile.
  *
  * Zero React Native or WebView runtime dependencies:
  * - Renders `flowchart`/`graph`, `sequenceDiagram`, and `stateDiagram`/`stateDiagram-v2`

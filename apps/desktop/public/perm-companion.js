@@ -60,7 +60,7 @@
     }
 
     bundlePathEl.textContent =
-      typeof s.bundlePath === "string" && s.bundlePath ? s.bundlePath : "/Applications/Herdr Pocket.app";
+      typeof s.bundlePath === "string" && s.bundlePath ? s.bundlePath : "/Applications/Atmamis.app";
     btnReset.hidden = granted || !s.canReset;
     btnRelaunch.hidden = !s.needsRelaunch;
   }

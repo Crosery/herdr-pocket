@@ -139,7 +139,7 @@ export function parseFirewallDiagnosticOutput(
         blockingInbound: true,
         stealthMode: stealth,
         summaryZh: "macOS 防火墙已开启「阻止所有传入连接」",
-        adviceZh: "请在「系统设置 › 网络 › 防火墙」中放行 Herdr Pocket 直连端口",
+        adviceZh: "请在「系统设置 › 网络 › 防火墙」中放行 Atmamis 直连端口",
       };
     }
     if (stealth) {
@@ -215,7 +215,7 @@ export function parseFirewallDiagnosticOutput(
         blockingInbound: true,
         stealthMode: false,
         summaryZh: "Windows Defender 防火墙已启用",
-        adviceZh: "请在 Windows 防火墙中允许 Herdr Pocket 通过专用/公用网络入站",
+        adviceZh: "请在 Windows 防火墙中允许 Atmamis 通过专用/公用网络入站",
       };
     }
     if (/state\s+off/.test(p)) {

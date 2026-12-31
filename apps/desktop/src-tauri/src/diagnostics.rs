@@ -165,7 +165,9 @@ pub fn report_previous_crash_if_any(app: &AppHandle) {
         .map(|e| e.path())
         .filter(|p| {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            (name.starts_with("herdr-pocket-desktop-") || name.starts_with("Herdr Pocket-"))
+            (name.starts_with("Atmamis-")
+                || name.starts_with("herdr-pocket-desktop-")
+                || name.starts_with("Herdr Pocket-"))
                 && name.ends_with(".ips")
         })
         .collect();
@@ -310,7 +312,7 @@ pub fn summary(app: &AppHandle, context: Option<Value>) -> Vec<(&'static str, Va
 
 fn target_path(app: &AppHandle) -> Result<PathBuf, String> {
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let name = format!("herdr-pocket-diagnostics-{stamp}.txt");
+    let name = format!("atmamis-diagnostics-{stamp}.txt");
     let dir = app
         .path()
         .download_dir()
@@ -328,7 +330,7 @@ pub fn export(app: &AppHandle, context: Option<Value>) -> Result<PathBuf, String
     let mut f = fs::File::create(&path).map_err(|e| format!("无法创建诊断文件：{e}"))?;
     let mut w = std::io::BufWriter::new(&mut f);
     let head = format!(
-        "Herdr Pocket 诊断信息 / diagnostics\n生成时间 / generated: {}\n令牌、Cookie、配对码与主目录路径已移除 / tokens, cookies, pair codes and the home folder are removed.\n\n",
+        "Atmamis 诊断信息 / diagnostics\n生成时间 / generated: {}\n令牌、Cookie、配对码与主目录路径已移除 / tokens, cookies, pair codes and the home folder are removed.\n\n",
         logging::local_time(logging::now_ms())
     );
     w.write_all(head.as_bytes()).map_err(|e| e.to_string())?;

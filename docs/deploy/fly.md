@@ -7,7 +7,7 @@
 fly launch --config deploy/fly/fly.toml --copy-config --no-deploy --ha=false
 
 # 2. 建卷（与 primary_region 同一地区）
-fly volumes create herdr_pocket_data --size 1 --config deploy/fly/fly.toml
+fly volumes create atmamis_data --size 1 --config deploy/fly/fly.toml
 
 # 3. 手机和电脑用的地址
 fly secrets set POCKET_PUBLIC_URL=https://<app>.fly.dev --config deploy/fly/fly.toml

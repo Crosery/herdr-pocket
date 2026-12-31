@@ -58,8 +58,8 @@ test("Tea House Desktop & Mobile UI contain ZERO crypto/fingerprint jargon and s
   // Required clean human copy
   assert.ok(desktopSurface.includes("发条消息给好友或对方小羊…"));
   assert.ok(mobileView.includes("发条消息给好友或对方小羊…"));
-  assert.ok(desktopSurface.includes("点一下「邀请好友」发个链接，对方打开 Herdr Pocket 就能加上你的小羊"));
-  assert.ok(mobileView.includes("点一下「邀请好友」发个链接，对方打开 Herdr Pocket 就能加上你的小羊"));
+  assert.ok(desktopSurface.includes("点一下「邀请好友」发个链接，对方打开 Atmamis 就能加上你的小羊"));
+  assert.ok(mobileView.includes("点一下「邀请好友」发个链接，对方打开 Atmamis 就能加上你的小羊"));
   assert.ok(desktopSurface.includes("确认添加"));
   assert.ok(desktopSurface.includes("暂不添加"));
 

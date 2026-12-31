@@ -131,7 +131,7 @@ export interface SpendOverviewPanelProps {
 }
 
 /**
- * Herdr Pocket bespoke API Spend & Project Matrix panel.
+ * Atmamis bespoke API Spend & Project Matrix panel.
  * Strictly separated from time-windowed OAuth subscriptions:
  * - Minimalist tabular hero spend figure + micro token counter
  * - Refined jewel-scale daily micro-square heat-grid with a real floating frosted-glass hover card

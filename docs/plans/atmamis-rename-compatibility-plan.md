@@ -8,9 +8,9 @@
 | :--- | :--- | :--- | :--- |
 | **GitHub 仓库地址与 Release API** | `RELEASE_REPO` 常量用于桌面/移动/CLI 自动检查更新与下载安装包 | 旧客户端（`v0.3.46-beta.29` 及更早版本）仍请求旧仓库 URL；若发生仓库重命名，GitHub 自动保留 301 重定向（前提是不在同组织/账号下新建同名占位仓库） | 1. 依赖 GitHub 原生 301 仓库重定向，**严禁**在同命名空间重用旧名。<br>2. 新版客户端 `RELEASE_REPO` 切为新仓名，并在更新器保留双源回退与 `RELEASE-NOTES.md` 直读。 |
 | **GitHub Pages 与官网** | 官网 `apps/site` 静态站发布路径与历史公开链接 | 路径前缀变化可能导致旧书签/文档 404 | 绑定独立自定义域名（或保留旧 Pages 路径的 HTML meta refresh 跳转到新站），不破坏既有公开说明页。 |
-| **自托管容器镜像（GHCR）** | `ghcr.io/<owner>/herdr-pocket` | 既有 Docker Compose / systemd 自托管用户拉取旧镜像名会报 `manifest unknown` | CI 发布阶段同时推送新镜像名与旧镜像别名 tag（双推至少 2 个大版本周期），并在发布说明给出平滑切换指引。 |
+| **自托管容器镜像（GHCR）** | `ghcr.io/<owner>/herdr-pocket-relay` → `ghcr.io/<owner>/atmamis-relay` | 既有 Docker Compose / systemd 自托管用户拉取旧镜像名会报 `manifest unknown` | CI 发布阶段推送 `ghcr.io/<owner>/atmamis-relay` 并按需保留旧镜像别名过渡，部署模板同步切换新镜像名。 |
 | **Android 包名与签名** | `applicationId`（Android 应用唯一标识）与签名证书 | **修改 Android `applicationId` 会导致现有手机无法覆盖升级**，且与旧数据隔离 | **保持既有 Android `applicationId` 与签名指纹不变**，仅将展示名称（`app_name`）、图标和品牌视觉切为 `Atmamis`（去绿色主题）。 |
-| **本机安装脚本与配置目录** | `~/.config/herdr-pocket/`、`hostd` launchd/systemd 单元、CLI 二进制名 | 强制改配置路径会导致老用户设备离线、配对凭据丢失 | 优先读取新路径，若不存在则无缝兼容读取旧 `~/.config/herdr-pocket/` 并保留旧 CLI 别名软链。 |
+| **本机安装脚本与配置目录** | `~/.config/herdr-pocket/`、`hostd` 旧服务名、CLI 二进制名 | 强制改配置路径会导致老用户设备离线、配对凭据丢失 | 配置目录迁至 `~/.config/atmamis/`（首次启动自动复制旧 `~/.config/herdr-pocket/` 并保留旧目录），状态目录若旧目录存在则直接沿用，安装脚本清理旧服务名并保留 `atma` / `hrp` / `herdr-pocket` 并存。 |
 | **桌面/移动应用内链接与品牌词** | 仓库链接、文档链接、关于页与品牌视觉 | 残留旧绿按钮/旧项目名与新品牌不统一 | 统一由单源常量维护公开仓地址，应用内及官网按钮/宣传交互全部去绿，受 `brand-hygiene-watchdog.mjs` 静态门禁护航。 |
 
 ## 2. 分阶段执行顺序（待用户明确授权后启动）

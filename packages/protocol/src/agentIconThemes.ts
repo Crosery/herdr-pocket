@@ -1,7 +1,7 @@
 /**
  * Agent Icon Theme Pack v1 contracts, strict XSS-safe validator, 5 curated built-in
  * themes (with `default` Official Brand Vectors selected by default), and deterministic
- * multi-platform icon resolver for Herdr Pocket.
+ * multi-platform icon resolver for Atmamis.
  *
  * Mirrors `fileIconThemes.ts`: user-imported packs NEVER contain raw HTML or unsanitized
  * SVG markup. Custom overrides only accept strictly allowlisted `SafeSvgShapeV1` primitives
@@ -588,7 +588,7 @@ export const BUILTIN_AGENT_ICON_THEMES: readonly AgentIconThemePackV1[] = [
     name: "Official",
     nameZh: "官方默认",
     version: "1.0.0",
-    author: { name: "Herdr Pocket" },
+    author: { name: "Atmamis" },
     license: "AGPL-3.0-only",
     description: "Vibrant brand vector icons in soft tinted squircle badges with adaptive light and dark contrast.",
     descriptionZh: "全彩矢量图标配柔光底托",
@@ -604,7 +604,7 @@ export const BUILTIN_AGENT_ICON_THEMES: readonly AgentIconThemePackV1[] = [
     name: "Monochrome",
     nameZh: "极简单色",
     version: "1.0.0",
-    author: { name: "Herdr Pocket" },
+    author: { name: "Atmamis" },
     license: "MIT",
     description: "Clean monochrome 24x24 brand vector glyphs matching sidebar ink hierarchy with zero color noise.",
     descriptionZh: "纯单色矢量轮廓，零色干扰",
@@ -620,7 +620,7 @@ export const BUILTIN_AGENT_ICON_THEMES: readonly AgentIconThemePackV1[] = [
     name: "Kawaii Stickers",
     nameZh: "萌趣贴纸",
     version: "1.0.0",
-    author: { name: "Herdr Pocket" },
+    author: { name: "Atmamis" },
     license: "AGPL-3.0-only",
     description: "Classic hand-drawn pastel circular sticker avatars across all 41 harnesses and terminals.",
     descriptionZh: "经典粉彩手绘圆贴纸风格",
@@ -636,7 +636,7 @@ export const BUILTIN_AGENT_ICON_THEMES: readonly AgentIconThemePackV1[] = [
     name: "Soft Badge",
     nameZh: "柔和色卡",
     version: "1.0.0",
-    author: { name: "Herdr Pocket" },
+    author: { name: "Atmamis" },
     license: "AGPL-3.0-only",
     description: "High-contrast brand vector silhouettes centered inside soft pastel squircle tiles.",
     descriptionZh: "柔彩色卡底块配高对比剪影",
@@ -652,7 +652,7 @@ export const BUILTIN_AGENT_ICON_THEMES: readonly AgentIconThemePackV1[] = [
     name: "Monogram",
     nameZh: "极客字符",
     version: "1.0.0",
-    author: { name: "Herdr Pocket" },
+    author: { name: "Atmamis" },
     license: "AGPL-3.0-only",
     description: "Compact monospace monogram tiles with subtle hairline borders for high-density workspaces.",
     descriptionZh: "等宽字符简标，适合高密侧栏",

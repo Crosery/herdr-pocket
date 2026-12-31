@@ -72,7 +72,7 @@ pub fn app_bundle_from_exe(exe: &std::path::Path) -> Option<std::path::PathBuf> 
     found
 }
 
-/// Resolves the running macOS `.app` bundle, falling back to `/Applications/Herdr Pocket.app` when running unpackaged in dev.
+/// Resolves the running macOS `.app` bundle, falling back to `/Applications/Atmamis.app` (or legacy `Herdr Pocket.app`) when running unpackaged in dev.
 pub fn current_app_bundle() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -86,9 +86,9 @@ pub fn current_app_bundle() -> Option<std::path::PathBuf> {
                 }
             }
         }
-        let installed = std::path::PathBuf::from("/Applications/Herdr Pocket.app");
-        if installed.exists() {
-            return Some(installed);
+        for name in [crate::brand::NEW_APP_BUNDLE_NAME, crate::brand::LEGACY_APP_BUNDLE_NAME] {
+            let installed = std::path::PathBuf::from("/Applications").join(name);
+            if installed.exists() { return Some(installed); }
         }
         None
     }
@@ -585,7 +585,7 @@ pub(crate) fn format_tccutil_error(
     let trimmed = stderr.trim();
     if trimmed.contains("-10814") || trimmed.contains("No such bundle identifier") {
         return format!(
-            "系统尚未登记应用标识（{bundle_id}），无法自动重置 {service} 缓存；请从“应用程序”打开 Herdr Pocket.app 后重试，或点引导中的「在 Finder 中定位应用」手动移除后重新拖入"
+            "系统尚未登记应用标识（{bundle_id}），无法自动重置 {service} 缓存；请从“应用程序”打开 Atmamis.app 后重试，或点引导中的「在 Finder 中定位应用」手动移除后重新拖入"
         );
     }
     if trimmed.is_empty() {
@@ -741,14 +741,14 @@ pub fn reset_mac_permission(app: &tauri::AppHandle, kind: &str) -> Result<Status
 pub fn reveal_app_bundle() -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
-        let bundle = current_app_bundle().ok_or_else(|| "未找到 Herdr Pocket.app 应用包".to_string())?;
+        let bundle = current_app_bundle().ok_or_else(|| "未找到 Atmamis.app 应用包".to_string())?;
         let status = std::process::Command::new("/usr/bin/open")
             .arg("-R")
             .arg(&bundle)
             .status()
             .map_err(|e| format!("无法打开 Finder：{e}"))?;
         if !status.success() {
-            return Err("无法在 Finder 中显示 Herdr Pocket.app".into());
+            return Err("无法在 Finder 中显示 Atmamis.app".into());
         }
         return Ok(bundle.to_string_lossy().into_owned());
     }
@@ -911,7 +911,7 @@ mod mac_drag {
         preferred_window_label: Option<&str>,
     ) -> Result<bool, String> {
         let bundle =
-            current_app_bundle().ok_or_else(|| "未找到 Herdr Pocket.app 应用包".to_string())?;
+            current_app_bundle().ok_or_else(|| "未找到 Atmamis.app 应用包".to_string())?;
         let bundle_str = bundle.to_string_lossy().into_owned();
         if let Some(mtm) = MainThreadMarker::new() {
             return run_drag_on_main(mtm, app, &bundle_str, preferred_window_label);

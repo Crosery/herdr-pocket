@@ -38,7 +38,7 @@ export function permissionGuideSpec(kind: PermissionKind): PermissionGuideSpec {
         why: "如果系统或输入法占用了快捷键，可在系统或输入法设置里调整后重试。",
         actionLabel: "打开输入设置",
         dragSupported: false,
-        steps: ["打开对应设置页面并保存调整后，返回 Herdr Pocket 自动刷新状态。"],
+        steps: ["打开对应设置页面并保存调整后，返回 Atmamis 自动刷新状态。"],
       };
     }
     return {
@@ -63,7 +63,7 @@ export function permissionGuideSpec(kind: PermissionKind): PermissionGuideSpec {
         actionLabel: "打开系统设置「麦克风」",
         dragSupported: true,
         steps: [
-          "打开系统设置「麦克风」并开启 Herdr Pocket 开关。",
+          "打开系统设置「麦克风」并开启 Atmamis 开关。",
           "在列表开启开关；若列表为空，按住下方卡片拖进右侧列表即可。",
         ],
       };
@@ -75,8 +75,8 @@ export function permissionGuideSpec(kind: PermissionKind): PermissionGuideSpec {
         actionLabel: "打开系统设置「辅助功能」",
         dragSupported: true,
         steps: [
-          "打开系统设置「辅助功能」并开启 Herdr Pocket 开关。",
-          "在列表开启开关；或按住下方「Herdr Pocket.app」拖进列表。",
+          "打开系统设置「辅助功能」并开启 Atmamis 开关。",
+          "在列表开启开关；或按住下方「Atmamis.app」拖进列表。",
         ],
       };
     case "inputMonitoring":
@@ -87,8 +87,8 @@ export function permissionGuideSpec(kind: PermissionKind): PermissionGuideSpec {
         actionLabel: "打开系统设置「输入监控」",
         dragSupported: true,
         steps: [
-          "打开系统设置「输入监控」并开启 Herdr Pocket 开关。",
-          "在列表开启开关；或按住下方「Herdr Pocket.app」拖进列表。",
+          "打开系统设置「输入监控」并开启 Atmamis 开关。",
+          "在列表开启开关；或按住下方「Atmamis.app」拖进列表。",
         ],
       };
     case "screenRecording":
@@ -99,8 +99,8 @@ export function permissionGuideSpec(kind: PermissionKind): PermissionGuideSpec {
         actionLabel: "打开系统设置「屏幕录制」",
         dragSupported: true,
         steps: [
-          "打开系统设置「屏幕录制」并开启 Herdr Pocket 开关。",
-          "在列表开启开关；或按住下方「Herdr Pocket.app」拖进列表。",
+          "打开系统设置「屏幕录制」并开启 Atmamis 开关。",
+          "在列表开启开关；或按住下方「Atmamis.app」拖进列表。",
         ],
       };
     case "fullDiskAccess":
@@ -112,7 +112,7 @@ export function permissionGuideSpec(kind: PermissionKind): PermissionGuideSpec {
         dragSupported: true,
         steps: [
           "打开系统设置「完全磁盘访问权限」并开启开关。",
-          "在列表开启开关；或按住下方「Herdr Pocket.app」拖进列表。",
+          "在列表开启开关；或按住下方「Atmamis.app」拖进列表。",
         ],
       };
     case "keyboard":
@@ -168,7 +168,7 @@ export interface PermissionGuideModalProps {
 
 /**
  * Interactive system-permission onboarding dialog: opens the exact OS settings sub-pane,
- * lets macOS users drag `Herdr Pocket.app` straight into System Settings lists, and polls live state.
+ * lets macOS users drag `Atmamis.app` straight into System Settings lists, and polls live state.
  */
 export function PermissionGuideModal({
   kind,
@@ -233,7 +233,7 @@ export function PermissionGuideModal({
   const effectivePerms = livePerms ?? perms;
   const granted = permissionGranted(kind, effectivePerms);
   const state = permissionStateOf(kind, effectivePerms);
-  const bundleLabel = effectivePerms?.appBundlePath || "/Applications/Herdr Pocket.app";
+  const bundleLabel = effectivePerms?.appBundlePath || "/Applications/Atmamis.app";
 
   const handleOpenSettings = async () => {
     if (!native.available()) {
@@ -266,9 +266,9 @@ export function PermissionGuideModal({
     }
     const revealed = await native.revealAppBundle();
     if (!revealed) {
-      toast("未找到应用包，请从“应用程序”目录打开 Herdr Pocket", true);
+      toast("未找到应用包，请从“应用程序”目录打开 Atmamis", true);
     } else {
-      toast("已在 Finder 中高亮定位 Herdr Pocket.app，可直接拖入系统设置列表");
+      toast("已在 Finder 中高亮定位 Atmamis.app，可直接拖入系统设置列表");
     }
   };
 
@@ -332,7 +332,7 @@ export function PermissionGuideModal({
 
   const beginNativeDrag = () => {
     if (!native.available()) {
-      toast("在 macOS 桌面客户端中按住即可将 Herdr Pocket.app 拖入系统设置窗口");
+      toast("在 macOS 桌面客户端中按住即可将 Atmamis.app 拖入系统设置窗口");
       resetPointerDrag();
       return;
     }
@@ -405,7 +405,7 @@ export function PermissionGuideModal({
           <section className="perm-step-card">
             <div className="perm-step-head">
               <span className="perm-step-num">2</span>
-              <span className="perm-step-title">打开开关或将下方 Herdr Pocket.app 卡片拖入列表</span>
+              <span className="perm-step-title">打开开关或将下方 Atmamis.app 卡片拖入列表</span>
             </div>
             <div className="perm-step-desc">{spec.steps[1]}</div>
             <div className="perm-drag-stage">
@@ -413,7 +413,7 @@ export function PermissionGuideModal({
                 role="button"
                 tabIndex={0}
                 className={`perm-drag-chip${dragging ? " dragging" : ""}`}
-                aria-label="按住拖动 Herdr Pocket.app 到系统设置列表"
+                aria-label="按住拖动 Atmamis.app 到系统设置列表"
                 title={`按住并拖入系统设置：${bundleLabel}`}
                 onPointerDown={(e) => {
                   if (e.button !== 0) return;
@@ -448,7 +448,7 @@ export function PermissionGuideModal({
                 <GripVertical size={15} className="perm-drag-grip" />
                 <XiaoyangOrb size={34} mood={granted ? "yay" : "hello"} />
                 <div className="perm-drag-meta">
-                  <div className="perm-drag-name">Herdr Pocket.app</div>
+                  <div className="perm-drag-name">Atmamis.app</div>
                   <div className="perm-drag-path mono truncate">{bundleLabel}</div>
                 </div>
                 <span className="perm-drag-tag">按住拖拽</span>
@@ -460,7 +460,7 @@ export function PermissionGuideModal({
                 <div className="perm-drop-preview-cap">系统设置 · {spec.title}</div>
                 <div className="perm-drop-preview-row">
                   <span className="perm-drop-preview-dot" />
-                  <span className="truncate">Herdr Pocket</span>
+                  <span className="truncate">Atmamis</span>
                   <span className="perm-drop-preview-switch">
                     <span />
                   </span>

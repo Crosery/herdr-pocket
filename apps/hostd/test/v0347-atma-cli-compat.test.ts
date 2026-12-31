@@ -277,15 +277,20 @@ describe("T-017 Atmamis CLI compatibility (atma <-> hrp <-> herdr-pocket)", () =
     const shSrc = readFileSync(INSTALL_SH, "utf8");
     const ps1Src = readFileSync(INSTALL_PS1, "utf8");
 
-    // Hard redline: repo, service names, release archive naming never mutated
-    assert.match(shSrc, /REPO="\$\{HERDR_POCKET_REPO:-Crosery\/herdr-pocket\}"/);
-    assert.match(shSrc, /LABEL=com\.herdr-pocket\.hostd/);
-    assert.match(shSrc, /UNIT=herdr-pocket-hostd\.service/);
+    // Phase 2 rebrand: primary repo moves to Crosery/atmamis with legacy Crosery/herdr-pocket fallback, service names move to Atmamis with legacy cleanup, dual-read archives
+    assert.match(shSrc, /REPO="\$\{ATMAMIS_REPO:-\$\{HERDR_POCKET_REPO:-Crosery\/atmamis\}\}"/);
+    assert.match(shSrc, /LEGACY_REPO="Crosery\/herdr-pocket"/);
+    assert.match(shSrc, /LABEL=com\.atmamis\.hostd/);
+    assert.match(shSrc, /LEGACY_LABEL=com\.herdr-pocket\.hostd/);
+    assert.match(shSrc, /UNIT=atmamis-hostd\.service/);
+    assert.match(shSrc, /LEGACY_UNIT=herdr-pocket-hostd\.service/);
+    assert.match(shSrc, /atmamis-\$ver\.tar\.gz/);
     assert.match(shSrc, /herdr-pocket-\$ver\.tar\.gz/);
     assert.match(shSrc, /ATMA_HOME/);
     assert.match(shSrc, /ATMAMIS_HOME/);
 
     assert.match(ps1Src, /Crosery\/herdr-pocket/);
+    assert.match(ps1Src, /atmamis-\$ver\.tar\.gz/);
     assert.match(ps1Src, /herdr-pocket-\$ver\.tar\.gz/);
     assert.match(ps1Src, /Name = "hrp"/);
     assert.match(ps1Src, /Name = "atma"/);

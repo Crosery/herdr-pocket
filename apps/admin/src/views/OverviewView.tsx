@@ -331,7 +331,7 @@ export function OverviewView({
           <EmptyState
             mood="sleepy"
             title="暂时没有符合条件的在线 Agent"
-            hint={statusFilter || hostFilter ? "点上面的筛选胶囊即可查看全部在线会话。" : "电脑端 herdr-pocket 连上来以后，所有会话都会在这里亮起来。"}
+            hint={statusFilter || hostFilter ? "点上面的筛选胶囊即可查看全部在线会话。" : "电脑端 Atmamis 连上来以后，所有会话都会在这里亮起来。"}
           />
         )}
       </PocketCard>

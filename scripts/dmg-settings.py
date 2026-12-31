@@ -1,10 +1,10 @@
-"""Headless dmgbuild configuration for Herdr Pocket macOS DMG installers."""
+"""Headless dmgbuild configuration for Atmamis macOS DMG installers."""
 
 import os
 
 _APP_PATH = defines.get("app")
 if not _APP_PATH:
-    raise RuntimeError("Missing -D app=/path/to/Herdr Pocket.app")
+    raise RuntimeError("Missing -D app=/path/to/Atmamis.app")
 _APP_NAME = os.path.basename(_APP_PATH.rstrip("/"))
 
 
@@ -21,7 +21,7 @@ def _find_repo_root() -> str:
             if parent == cur:
                 break
             cur = parent
-    raise RuntimeError("Unable to locate repository root (pass -D repo=/path/to/herdr-pocket)")
+    raise RuntimeError("Unable to locate repository root (pass -D repo=/path/to/atmamis)")
 
 
 _ROOT = _find_repo_root()

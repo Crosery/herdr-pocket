@@ -499,6 +499,6 @@ describe("Transcribe, static asset path-traversal guards, releases validators, a
 
     const j = joinLanding(xssServer, 'id"><img src=x onerror=alert(1)>');
     assert.equal(j.html.includes("<img src=x"), false);
-    assert.ok(notFoundLanding().html.includes("Herdr Pocket"));
+    assert.ok(notFoundLanding().html.includes("Atmamis"));
   });
 });

@@ -1,5 +1,5 @@
 /**
- * Pure-Node bidirectional DingTalk Stream WebSocket bridge for Herdr Pocket Relay.
+ * Pure-Node bidirectional DingTalk Stream WebSocket bridge for Atmamis Relay.
  *
  * Architecture:
  * - Zero external SDK dependencies: uses `ws` + native `fetch` against official DingTalk Stream v1.0:
@@ -866,7 +866,7 @@ export class DingtalkBridgeManager {
           await this.postSessionWebhook(
             rt,
             validHook,
-            "配对成功！我是你的 Herdr Pocket 私人助理，以后直接在钉钉给我发消息就能聊。",
+            "配对成功！我是你的 Atmamis 私人助理，以后直接在钉钉给我发消息就能聊。",
           );
         }
         this.deps.onEvent?.("info", "dingtalk owner paired", { connectorId: rt.connectorId });
@@ -877,7 +877,7 @@ export class DingtalkBridgeManager {
           rt,
           validHook,
           `pair:${rt.connectorId}:${senderId}`,
-          "还没有完成主人配对，请在 Herdr Pocket「连接 → 钉钉」复制配对码发给我即可绑定。",
+          "还没有完成主人配对，请在 Atmamis「连接 → 钉钉」复制配对码发给我即可绑定。",
         );
       }
       return;

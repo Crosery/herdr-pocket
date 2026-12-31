@@ -19,7 +19,7 @@ describe("T-032 Atmamis unified brand display name", () => {
     assert.equal(PRODUCT_DISPLAY_NAME, "Atmamis");
     assert.equal(PRODUCT_LEGACY_NAME, "Herdr Pocket");
     assert.equal(PRODUCT_RELEASE_TITLE_PREFIX, "Atmamis");
-    assert.equal(RELEASE_REPO, "Crosery/herdr-pocket");
+    assert.equal(RELEASE_REPO, "Crosery/atmamis");
   });
 
   test("desktop HTML, PWA manifest, voice HUD, Tauri window title & macOS Info.plist display Atmamis", () => {
@@ -139,10 +139,10 @@ describe("T-032 100% backward-compatibility anchors (zero breaking migration)", 
     const harmonyAppJson = readJson<{ app: { bundleName: string } }>("apps/harmony/AppScope/app.json5");
     assert.equal(harmonyAppJson.app.bundleName, "dev.crosery.herdrpocket");
 
-    // 2. Tauri identifier & on-disk productName (preserves in-place auto-updater & macOS TCC permissions)
+    // 2. Tauri identifier remains anchored while productName upgrades to Atmamis (with updater dual-read & macOS bundle migration)
     const tauriConf = readJson<{ productName: string; identifier: string }>("apps/desktop/src-tauri/tauri.conf.json");
     assert.equal(tauriConf.identifier, "dev.crosery.herdrpocket.desktop");
-    assert.equal(tauriConf.productName, "Herdr Pocket");
+    assert.equal(tauriConf.productName, "Atmamis");
 
     const plist = readRepo("apps/desktop/src-tauri/Info.plist");
     assert.ok(plist.includes("<string>dev.crosery.herdrpocket.desktop</string>"));

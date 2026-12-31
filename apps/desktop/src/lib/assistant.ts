@@ -1262,7 +1262,7 @@ export async function ackAssistantIncident(
   assistantStore.set((prev) => {
     const nextItems = prev.items.map((it) => {
       if (!matchesKey(it)) return it;
-      const patch = { acknowledged: true, acknowledgedAt: nowTs, acknowledgedBy: "Herdr Pocket" };
+      const patch = { acknowledged: true, acknowledgedAt: nowTs, acknowledgedBy: "Atmamis" };
       return { ...it, ...patch, ...(it.notice ? { notice: { ...it.notice, ...patch } } : {}) };
     });
     return { ...prev, items: nextItems, ...reconcileDesktopUnread(prev, nextItems) };

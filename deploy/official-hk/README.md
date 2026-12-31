@@ -1,4 +1,4 @@
-# Herdr Pocket Official Relay Hardened Deployment (4 vCPU · 4 GiB RAM · 20 Mbps)
+# Atmamis Official Relay Hardened Deployment (4 vCPU · 4 GiB RAM · 20 Mbps)
 
 本目录提供面向 **4 核 4G、20 Mbps 公网带宽** 官方中继节点（Relay）的生产加固部署模板，全部使用中性占位域名与变量（`official.atmamis.example`、`cdn.official.atmamis.example`、`example-e2ee-private-bucket`），严禁将任何真实密钥、域名、IP 或服务器凭据提交进仓库。
 
@@ -18,11 +18,11 @@
 2. **跨租户设备绑定归属强校验**：
    - 启用 `RELAY_REQUIRE_DEVICE_BIND_PROOF=1` 后，`POST /v1/tenant/devices/bind` 必须提供匹配 `devices` 表的设备令牌（`deviceToken` 或 `X-Pocket-Device-Token`）或设备自认证，阻断跨租户设备抢注。
 3. **边缘限流、内存与连接保护**：
-   - `nginx.official-coexist.conf` 在边缘侧强制单 IP 最大并发连接 `limit_conn herdr_pocket_conn 24`、控制面 `64k` body 封顶与限流、`client_max_body_size 32m`，并对 `/v1/portal-fs/stream` 与 `/v1/files-fast/` 关闭缓冲和 `gzip`（保真强 `ETag` / `Range 206`）。
+   - `nginx.official-coexist.conf` 在边缘侧强制单 IP 最大并发连接 `limit_conn atmamis_conn 24`、控制面 `64k` body 封顶与限流、`client_max_body_size 32m`，并对 `/v1/portal-fs/stream` 与 `/v1/files-fast/` 关闭缓冲和 `gzip`（保真强 `ETag` / `Range 206`）。
    - `POCKET_CONN_BUFFER_MB=8` 与 `RELAY_OSS_MAX_QUOTA_TENANTS=4096` 防止慢连接与内存 Map 无限膨胀拖垮 4 GiB 宿主机。
 4. **容器与进程最小权限**：
    - Docker 模板以非 root UID `1000:1000`（与镜像 `/data` 属主一致）+ `HOME=/data` + `read_only: true` + `cap_drop: [ALL]` + `no-new-privileges` 运行，并开放 RFC 5389 UDP STUN（`3478/udp`）。
-   - systemd 模板以 `StateDirectory=herdr-pocket` + `Environment=HOME=/var/lib/herdr-pocket` 与 `ProtectHome=true` 保持状态目录一致性。
+   - systemd 模板以 `StateDirectory=atmamis` + `Environment=HOME=/var/lib/atmamis` 与 `ProtectHome=true` 保持状态目录一致性。
 
 ## 3. 快速部署（优先：已有 Nginx 主机零冲突共存模式）
 
@@ -30,14 +30,14 @@
 
 ```sh
 # 1) 应用内核网络加固（BBR / SYN Cookies / 4G 缓冲封顶）
-sudo cp sysctl-limits.conf /etc/sysctl.d/99-herdr-pocket-relay.conf
+sudo cp sysctl-limits.conf /etc/sysctl.d/99-atmamis-relay.conf
 sudo sysctl --system
 
 # 2) 仅在目标主机准备机密环境文件（权限 600，替换为真实域名与凭据）
-sudo install -d -m 750 /etc/herdr-pocket
-sudo cp relay.official.env.example /etc/herdr-pocket/relay.env
-sudo chmod 600 /etc/herdr-pocket/relay.env
-# 编辑 /etc/herdr-pocket/relay.env：替换 official.atmamis.example 并填入 POCKET_ADMIN_TOKEN 等
+sudo install -d -m 750 /etc/atmamis
+sudo cp relay.official.env.example /etc/atmamis/relay.env
+sudo chmod 600 /etc/atmamis/relay.env
+# 编辑 /etc/atmamis/relay.env：替换 official.atmamis.example 并填入 POCKET_ADMIN_TOKEN 等
 
 # 3) 启动 Relay（默认仅监听 127.0.0.1:7420 + 3478/udp，不启动 Caddy，零 80/443 冲突）
 docker compose -f docker-compose.official.yml up -d
@@ -45,10 +45,10 @@ docker compose -f docker-compose.official.yml up -d
 # 4) 放行 STUN UDP 3478（如启用防火墙）
 sudo ufw allow 3478/udp
 
-# 5) 接入现有宿主机 Nginx（独立 server 块，所有 zone/map/upstream 带 herdr_pocket_ 前缀零冲突）
-sudo cp nginx.official-coexist.conf /etc/nginx/sites-available/herdr-pocket-official.conf
+# 5) 接入现有宿主机 Nginx（独立 server 块，所有 zone/map/upstream 带 atmamis_ 前缀零冲突）
+sudo cp nginx.official-coexist.conf /etc/nginx/sites-available/atmamis-official.conf
 # 将文件中的 official.atmamis.example 与证书路径替换为生产域名后再启用：
-sudo ln -sf /etc/nginx/sites-available/herdr-pocket-official.conf /etc/nginx/sites-enabled/
+sudo ln -sf /etc/nginx/sites-available/atmamis-official.conf /etc/nginx/sites-enabled/
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
@@ -61,8 +61,8 @@ sudo nginx -t && sudo systemctl reload nginx
   ```
 - **宿主机 systemd 直跑模式**（要求宿主机安装 `/usr/bin/node >= 22.18` 与完整 workspace 依赖）：
   ```sh
-  sudo cp herdr-pocket-relay.official.service /etc/systemd/system/herdr-pocket-relay.service
-  sudo systemctl daemon-reload && sudo systemctl enable --now herdr-pocket-relay
+  sudo cp atmamis-relay.official.service /etc/systemd/system/atmamis-relay.service
+  sudo systemctl daemon-reload && sudo systemctl enable --now atmamis-relay
   ```
   若宿主机同时用 bare-metal Caddy 反代 systemd Relay，请将 `Caddyfile.official` 中 `relay:7420` 改为 `127.0.0.1:7420`。
 

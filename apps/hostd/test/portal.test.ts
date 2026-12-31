@@ -1065,7 +1065,7 @@ test(
   });
 
   const deniedNote = await driver.checkPermissionNote();
-  assert.ok(deniedNote?.includes("Herdr Pocket"));
+  assert.ok(deniedNote?.includes("Atmamis"));
   assert.equal(localExecCalled, 0);
 
   const wins = await driver.listWindows();

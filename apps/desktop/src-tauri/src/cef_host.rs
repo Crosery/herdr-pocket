@@ -1,4 +1,4 @@
-//! Standalone CEF 158 native browser plugin host for Herdr Pocket Desktop.
+//! Standalone CEF 158 native browser plugin host for Atmamis Desktop.
 //!
 //! Design invariant: `herdr-pocket-desktop` (`src-tauri`) NEVER statically links
 //! Chromium/CEF. All Chromium binaries live strictly in the optional CEF plugin
@@ -402,7 +402,7 @@ pub struct CefNavigateTabRequest {
 fn cef_data_dir() -> PathBuf {
     if crate::trial_isolation::is_trial_isolated() { return crate::trial_isolation::trial_root_dir().join("cef"); }
     #[cfg(windows)]
-    { if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) { return PathBuf::from(local).join("herdr-pocket"); } }
+    { if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) { let b = PathBuf::from(local); return crate::brand::resolve_existing_or_new_dir(b.join("atmamis"), b.join("herdr-pocket")); } }
     if let Some(home) = crate::home_dir() { return home.join(".local").join("share").join("herdr-pocket"); }
     std::env::temp_dir().join("herdr-pocket")
 }
@@ -531,7 +531,7 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 fn discover_binary() -> Option<(PathBuf, &'static str)> {
-    if let Some(env_bin) = std::env::var_os("HERDR_POCKET_CEF_BIN").filter(|v| !v.is_empty()) {
+    if let Some(env_bin) = crate::brand::brand_env_os("CEF_BIN") {
         let p = PathBuf::from(env_bin);
         if is_executable_file(&p) {
             return Some((p, "dev"));
@@ -692,7 +692,7 @@ async fn current_status_inner() -> CefRuntimeInstallStatus {
 
 /// Builds CLI launch arguments for the standalone CEF 158 AI Browser engine.
 /// Enforces `--mute-audio` by default so background AI browser operations stay silent
-/// unless the user explicitly sets `HERDR_POCKET_BROWSER_UNMUTE=1`.
+/// unless the user explicitly sets `ATMAMIS_BROWSER_UNMUTE=1` (or legacy `HERDR_POCKET_BROWSER_UNMUTE=1`).
 pub fn build_cef_engine_launch_args(
     cfg_dir: &Path,
     data_dir: &Path,
@@ -749,7 +749,7 @@ async fn ensure_running_bridge() -> Result<CefBridgeFile, String> {
     let (bin, src) = discover_binary()
         .ok_or_else(|| "CEF 158 浏览器内核尚未安装，请先在插件市场下载内核".to_string())?;
     let cfg_dir = crate::hostd_config_dir()
-        .ok_or_else(|| "无法定位本机 herdr-pocket 配置目录".to_string())?;
+        .ok_or_else(|| "无法定位本机 Atmamis 配置目录".to_string())?;
     let data_dir = cef_data_dir();
     let profile_dir = data_dir.join("cef-profile");
     let shm_dir = data_dir.join("cef-shm");
@@ -759,7 +759,7 @@ async fn ensure_running_bridge() -> Result<CefBridgeFile, String> {
     let _ = fs::create_dir_all(&shm_dir);
 
     let log_file = File::create(data_dir.join("cef-engine.log")).ok();
-    let unmute_env = std::env::var("HERDR_POCKET_BROWSER_UNMUTE").ok();
+    let unmute_env = crate::brand::brand_env("BROWSER_UNMUTE");
     let launch_args = build_cef_engine_launch_args(
         &cfg_dir,
         &data_dir,
@@ -3618,7 +3618,7 @@ mod tests {
         assert!(urls
             .last()
             .unwrap()
-            .starts_with("https://github.com/Crosery/herdr-pocket/releases/download/cef-v0.1.0/"));
+            .starts_with("https://github.com/Crosery/atmamis/releases/download/cef-v0.1.0/"));
     }
 
     #[cfg(target_os = "macos")]

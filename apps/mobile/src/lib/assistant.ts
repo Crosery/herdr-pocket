@@ -1790,7 +1790,7 @@ export async function ackIncident(
   useAssistant.setState((prev) => {
     const nextItems = prev.items.map((it) => {
       if (!matchesKey(it)) return it;
-      const patch = { acknowledged: true, acknowledgedAt: nowTs, acknowledgedBy: "Herdr Pocket" };
+      const patch = { acknowledged: true, acknowledgedAt: nowTs, acknowledgedBy: "Atmamis" };
       return { ...it, ...patch, ...(it.notice ? { notice: { ...it.notice, ...patch } } : {}) };
     });
     return { items: nextItems, ...reconcileMobileUnread(prev, nextItems) };

@@ -1066,7 +1066,7 @@ export const native = {
       inputMonitoring: mac ? (kind === "inputMonitoring" ? "notDetermined" : "denied") : "notApplicable",
       screenRecording: mac ? (kind === "screenRecording" ? "notDetermined" : "denied") : "notApplicable",
       fullDiskAccess: mac ? (kind === "fullDiskAccess" ? "notDetermined" : "denied") : "notApplicable",
-      appBundlePath: mac ? "/Applications/Herdr Pocket.app" : undefined,
+      appBundlePath: mac ? "/Applications/Atmamis.app" : undefined,
       notes: [],
     };
   },

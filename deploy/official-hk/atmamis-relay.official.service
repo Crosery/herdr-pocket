@@ -1,19 +1,19 @@
 [Unit]
-Description=Herdr Pocket Official Relay (Hardened 4C4G 20Mbps)
+Description=Atmamis Official Relay (Hardened 4C4G 20Mbps)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=herdr-pocket
-Group=herdr-pocket
-# Requires Node.js >= 22.18 at /usr/bin/node and installed workspace deps in /opt/herdr-pocket.
-WorkingDirectory=/opt/herdr-pocket
-EnvironmentFile=/etc/herdr-pocket/relay.env
+User=atmamis
+Group=atmamis
+# Requires Node.js >= 22.18 at /usr/bin/node and installed workspace deps in /opt/atmamis.
+WorkingDirectory=/opt/atmamis
+EnvironmentFile=/etc/atmamis/relay.env
 # Align HOME with systemd StateDirectory so ProtectHome=true never blocks os.homedir()
-# paths (e.g. ~/.herdr-pocket/assistant) while keeping /home/* fully isolated.
-Environment=HOME=/var/lib/herdr-pocket
-StateDirectory=herdr-pocket
+# paths (e.g. ~/.config/atmamis) while keeping /home/* fully isolated.
+Environment=HOME=/var/lib/atmamis
+StateDirectory=atmamis
 StateDirectoryMode=0750
 ExecStart=/usr/bin/node --no-warnings apps/relay/src/main.ts
 Restart=always
@@ -40,7 +40,7 @@ RestrictSUIDSGID=true
 LockPersonality=true
 RestrictNamespaces=true
 SystemCallArchitectures=native
-ReadWritePaths=/var/lib/herdr-pocket
+ReadWritePaths=/var/lib/atmamis
 
 [Install]
 WantedBy=multi-user.target

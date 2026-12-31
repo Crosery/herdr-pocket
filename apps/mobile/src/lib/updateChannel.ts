@@ -12,6 +12,7 @@ import {
   isReleaseEligibleForChannel,
   parseReleaseManifest,
   parseVersion,
+  pickPreferredChannelAsset,
   releaseAssetUrl,
   resolveChannelFromManifest,
   shouldAutoPromptUpdate,
@@ -149,21 +150,20 @@ export function selectAndroidReleaseFromGithubList(
     const tagParsed = parseVersion(json.tag_name ?? "");
     const tagVersion = tagParsed?.raw ?? "";
     const assets = json.assets ?? [];
-    const want = tagVersion ? apkAssetName(tagVersion) : "";
-    const apk =
-      (want ? assets.find((a) => a.name === want && a.browser_download_url) : undefined) ??
-      assets.find((a) => a.name && /^herdr-pocket-.+-android-arm64\.apk$/.test(a.name) && a.browser_download_url);
-    if (!apk?.browser_download_url) continue;
-    const verMatch = apk.name
-      ? /^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-android-arm64\.apk$/.exec(apk.name)
-      : null;
-    const version = verMatch?.[1] || tagVersion;
+    const downloadable = assets.filter((a) => Boolean(a.name && a.browser_download_url));
+    const picked =
+      (tagVersion ? pickPreferredChannelAsset(downloadable, "android-arm64", tagVersion) : null) ??
+      pickPreferredChannelAsset(downloadable, "android-arm64");
+    const downloadUrl = picked?.asset.browser_download_url;
+    if (!picked || !downloadUrl) continue;
+    const apk = picked.asset;
+    const version = picked.version || tagVersion;
     if (!version) continue;
     const isPre = Boolean(json.prerelease) || isPrereleaseVersion(version) || isPrereleaseVersion(tagVersion);
     if (!isReleaseEligibleForChannel(version, channel, isPre)) continue;
     const candidate: MobileReleaseCandidate = {
       version,
-      url: apk.browser_download_url,
+      url: downloadUrl,
       fileName: apk.name ?? apkAssetName(version),
       size: apk.size ?? 0,
       sha256: /^sha256:([0-9a-f]{64})$/i.exec(apk.digest ?? "")?.[1]?.toLowerCase(),

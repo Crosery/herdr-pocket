@@ -135,7 +135,7 @@ if (!isPrerelease) {
     const prev = readFileSync(path, "utf8");
     const next = prev
       .replace(/(releases\/(?:download|tag)\/v)\d+\.\d+\.\d+/g, `$1${version}`)
-      .replace(/(herdr-pocket-)\d+\.\d+\.\d+(?=(?:-[a-z0-9-]+)?\.(?:dmg|exe|msi|AppImage|deb|apk|ipa|hap|tar\.gz))/g, `$1${version}`)
+      .replace(/(?:atmamis|herdr-pocket)-\d+\.\d+\.\d+(?=(?:-[a-z0-9-]+)?\.(?:dmg|exe|msi|AppImage|deb|apk|ipa|hap|tar\.gz))/g, `atmamis-${version}`)
       .replace(/(\bDownload v|\*\*v|最新版本[:：]\s*`?v|id="dl-version-pill">v)\d+\.\d+\.\d+/g, `$1${version}`);
     if (next !== prev) {
       writeFileSync(path, next);

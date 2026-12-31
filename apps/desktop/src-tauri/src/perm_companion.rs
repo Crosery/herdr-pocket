@@ -1,7 +1,7 @@
 //! Floating macOS companion window for side-by-side permission authorization.
 //!
 //! Automatically docks next to macOS System Settings -> Privacy & Security so the user can
-//! flip the toggle or drag `Herdr Pocket.app` straight across in one short motion, watches
+//! flip the toggle or drag `Atmamis.app` straight across in one short motion, watches
 //! live grant state without blocking dialogs, and closes automatically once granted.
 
 use serde::{Deserialize, Serialize};
@@ -294,7 +294,7 @@ mod mac {
         let (title, can_reset, needs_relaunch) = meta_for(kind);
         let bundle_path = perms::current_app_bundle()
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/Applications/Herdr Pocket.app".to_string());
+            .unwrap_or_else(|| "/Applications/Atmamis.app".to_string());
         serde_json::to_value(CompanionState {
             kind: kind.to_string(),
             title,
@@ -345,7 +345,7 @@ mod mac {
         let app_nav = app.clone();
         let builder =
             WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("perm-companion.html".into()))
-                .title("Herdr Pocket · 授权拖拽")
+                .title("Atmamis · 授权拖拽")
                 .inner_size(WIDTH, HEIGHT)
                 .resizable(false)
                 .decorations(false)

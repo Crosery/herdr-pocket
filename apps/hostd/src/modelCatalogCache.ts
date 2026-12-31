@@ -263,7 +263,7 @@ export class ModelCatalogCache {
     const env = { ...(query.env ?? process.env) };
     // Only the digest leaves this call. Never persist provider URLs or credentials.
     const envKey = hash(JSON.stringify(Object.entries(env)
-      .filter(([key]) => /^(?:ANTHROPIC|CLAUDE|CODEX|GOOGLE|GEMINI|OPENAI|OPENCODE|AGY|OMP|PI|XDG|HERDR_POCKET)_|^(?:PATH|HOME|USERPROFILE|SystemRoot|SYSTEMROOT|LANG|LC_ALL|HTTPS?_PROXY|NO_PROXY)$/.test(key))
+      .filter(([key]) => /^(?:ANTHROPIC|CLAUDE|CODEX|GOOGLE|GEMINI|OPENAI|OPENCODE|AGY|OMP|PI|XDG|ATMAMIS|ATMA|HERDR_POCKET)_|^(?:PATH|HOME|USERPROFILE|SystemRoot|SYSTEMROOT|LANG|LC_ALL|HTTPS?_PROXY|NO_PROXY)$/.test(key))
       .sort(([a], [b]) => a.localeCompare(b))));
     const scope = hash(JSON.stringify([harness, resolve(query.cwd || env.HOME || env.USERPROFILE || homedir()), query.executable, envKey]));
     const key = scope + ":" + !!query.refresh + ":" + !!query.waitForFresh;

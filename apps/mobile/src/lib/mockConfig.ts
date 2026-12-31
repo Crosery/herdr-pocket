@@ -831,7 +831,7 @@ function ensureDemoMemories(): void {
       createdAt: now - 14 * d,
       updatedAt: now - 3 * d,
       sourceQuote: "以后每次只要我说了，你才发正式版本；没说的话，默认只发测试版本就行了。",
-      appliesTo: "Herdr Pocket 多端发版流程",
+      appliesTo: "Atmamis 多端发版流程",
       sources: [
         {
           kind: "chat",

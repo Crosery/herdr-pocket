@@ -1,5 +1,5 @@
 /**
- * Purely opt-in CLI & dynamic index Skill helper snippets and 1-click readiness helpers for Herdr Pocket (`hrp`).
+ * Purely opt-in CLI & dynamic index Skill helper snippets and 1-click readiness helpers for Atmamis (`atma` / `hrp`).
  *
  * Design rules:
  * - Never auto-installs any CLI or Skill; never nags.
@@ -19,10 +19,10 @@ export const SKILL_STATUS_RPC_TIMEOUT_MS = 8_000;
 export const SKILL_INSTALL_RPC_TIMEOUT_MS = 12_000;
 
 export const HRP_NO_SERVICE_INSTALL_POSIX =
-  "curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.sh | bash -s -- --no-service";
+  "curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.sh | bash -s -- --no-service";
 
 export const HRP_NO_SERVICE_INSTALL_WIN =
-  "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.ps1))) -NoService";
+  "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.ps1))) -NoService";
 
 export function hrpNoServiceInstallCommand(platform?: string): string {
   return platform === "windows" ? HRP_NO_SERVICE_INSTALL_WIN : HRP_NO_SERVICE_INSTALL_POSIX;

@@ -12,8 +12,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Crosery/herdr-pocket/releases"><img alt="最新版本" src="https://img.shields.io/github/v/release/Crosery/herdr-pocket?style=flat-square&label=release&color=111215" /></a>
-  <a href="https://github.com/Crosery/herdr-pocket/actions/workflows/ci.yml"><img alt="CI 构建状态" src="https://img.shields.io/github/actions/workflow/status/Crosery/herdr-pocket/ci.yml?branch=main&style=flat-square&label=ci" /></a>
+  <a href="https://github.com/Crosery/atmamis/releases"><img alt="最新版本" src="https://img.shields.io/github/v/release/Crosery/atmamis?style=flat-square&label=release&color=111215" /></a>
+  <a href="https://github.com/Crosery/atmamis/actions/workflows/ci.yml"><img alt="CI 构建状态" src="https://img.shields.io/github/actions/workflow/status/Crosery/atmamis/ci.yml?branch=main&style=flat-square&label=ci" /></a>
   <a href="LICENSE"><img alt="开源协议 AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-27272a?style=flat-square" /></a>
   <a href="#安装包下载"><img alt="支持平台" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android%20%7C%20HarmonyOS%20NEXT-3f3f46?style=flat-square" /></a>
 </p>
@@ -67,16 +67,14 @@
 
 三样东西、两分钟跑通：**你的中转服务器**、**每台电脑的守护进程**、**任意客户端**。
 
-### 品牌升级说明（Herdr Pocket → Atmamis）
-
-**Atmamis** 为原 **Herdr Pocket** 的全新品牌名，老用户可无感原地升级：`atma` 与 `hrp` / `herdr-pocket` 命令长期并存，`~/.config/herdr-pocket` 与 `~/.local/state/herdr-pocket` 配置目录及多端应用包名保持 100% 兼容（详见 [品牌过渡与 CLI 兼容指南](docs/migration/atmamis-cli-compatibility.md)）。
+> **Atmamis**（原名 Herdr Pocket）支持老版本无感原地升级：配置目录首次启动自动复制迁移至 `~/.config/atmamis`（旧目录保留），`atma` 与 `hrp` / `herdr-pocket` 命令长期并存，多端应用包名保持不变（详见 [品牌过渡与 CLI 兼容指南](docs/migration/atmamis-cli-compatibility.md)）。
 
 ### 1. 部署自托管中转服务器
 
 支持 Docker Compose、原生 Node + systemd、Fly.io、Render、Kubernetes 及免开端口的 Cloudflare Tunnel（详见 [部署文档](docs/deploy/README.md)）：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
+curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
 ```
 
 ### 2. 在受控电脑接入 `hostd`
@@ -84,37 +82,37 @@ curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/i
 **macOS / Linux：**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
+curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
 ```
 
 **Windows (PowerShell)：**
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.ps1))) -Server https://pocket.example.com
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.ps1))) -Server https://pocket.example.com
 ```
 
-> **中国大陆加速提示：** 在上述脚本地址前拼接 `https://ghfast.top/` 即可加速拉取；安装后运行 `atma update --probe`（兼容旧命令 `herdr-pocket update --probe`）可自动测速并记住最快的镜像源。
+> **中国大陆加速提示：** 在上述脚本地址前拼接 `https://ghfast.top/` 即可加速拉取；安装后运行 `atma update --probe` 可自动测速并记住最快的镜像源。
 
 ### 3. 在桌面、手机或浏览器配对
 
-从下方 [安装包下载](#安装包下载) 安装对应客户端，运行 `atma pair`（兼容 `herdr-pocket pair`）扫码或打开一次性配对链接加入，或直接在任意浏览器访问 `https://<你的中转域名>/app/`。
+从下方 [安装包下载](#安装包下载) 安装对应客户端，运行 `atma pair` 扫码或打开一次性配对链接加入，或直接在任意浏览器访问 `https://<你的中转域名>/app/`。
 
 ## 安装包下载
 
-全部多端产物均由 GitHub Actions 自动构建、公证签名并附带 `SHA256SUMS` 与中文更新日志，完整正式版与 `beta` 预发布版见 [GitHub Releases](https://github.com/Crosery/herdr-pocket/releases)。
+全部多端产物均由 GitHub Actions 自动构建、公证签名并附带 `SHA256SUMS` 与中文更新日志，完整正式版与 `beta` 预发布版见 [GitHub Releases](https://github.com/Crosery/atmamis/releases)。
 
 | 平台 | 架构 / 格式 | 正式版直链 | 说明 |
 | --- | --- | --- | --- |
-| **macOS** | Apple Silicon (`arm64`) `.dmg` | [herdr-pocket-0.3.45-macos-arm64.dmg](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-arm64.dmg) | 公证签名 Tauri v2 原生桌面端 |
-| **macOS** | Intel (`x64`) `.dmg` | [herdr-pocket-0.3.45-macos-x64.dmg](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-x64.dmg) | 公证签名 Intel Mac 桌面端 |
-| **Windows** | `x64` NSIS 安装器 `.exe` | [herdr-pocket-0.3.45-windows-x64-setup.exe](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64-setup.exe) | 推荐的标准安装向导 |
-| **Windows** | `x64` `.msi` 安装包 | [herdr-pocket-0.3.45-windows-x64.msi](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64.msi) | 静默 / 批量部署包 |
-| **Linux** | `x64` `.AppImage` | [herdr-pocket-0.3.45-linux-x64.AppImage](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.AppImage) | 免安装 X11 / Wayland 便携镜像 |
-| **Linux** | `x64` Debian / Ubuntu `.deb` | [herdr-pocket-0.3.45-linux-x64.deb](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.deb) | `apt` / `dpkg` 安装包 |
-| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.45-android-arm64.apk](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-android-arm64.apk) | 原生 WebRTC 直连、应用内更新与语音通话 |
-| **HarmonyOS NEXT** | `arm64` `.hap` | [herdr-pocket-0.3.45-harmonyos-arm64.hap](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-harmonyos-arm64.hap) | Stage 模型 ArkTS 原生外壳 |
-| **iOS** | `arm64` `.ipa` | [herdr-pocket-0.3.45-ios-arm64.ipa](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-ios-arm64.ipa) | AltStore / SideStore / TrollStore 侧载 |
-| **中转与守护进程** | 跨平台源码包 `.tar.gz` | [herdr-pocket-0.3.45.tar.gz](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45.tar.gz) | 供 `install-host` 与 `herdr-pocket update` 使用 |
+| **macOS** | Apple Silicon (`arm64`) `.dmg` | [herdr-pocket-0.3.45-macos-arm64.dmg](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-arm64.dmg) | 公证签名 Tauri v2 原生桌面端 |
+| **macOS** | Intel (`x64`) `.dmg` | [herdr-pocket-0.3.45-macos-x64.dmg](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-x64.dmg) | 公证签名 Intel Mac 桌面端 |
+| **Windows** | `x64` NSIS 安装器 `.exe` | [herdr-pocket-0.3.45-windows-x64-setup.exe](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64-setup.exe) | 推荐的标准安装向导 |
+| **Windows** | `x64` `.msi` 安装包 | [herdr-pocket-0.3.45-windows-x64.msi](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64.msi) | 静默 / 批量部署包 |
+| **Linux** | `x64` `.AppImage` | [herdr-pocket-0.3.45-linux-x64.AppImage](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.AppImage) | 免安装 X11 / Wayland 便携镜像 |
+| **Linux** | `x64` Debian / Ubuntu `.deb` | [herdr-pocket-0.3.45-linux-x64.deb](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.deb) | `apt` / `dpkg` 安装包 |
+| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.45-android-arm64.apk](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-android-arm64.apk) | 原生 WebRTC 直连、应用内更新与语音通话 |
+| **HarmonyOS NEXT** | `arm64` `.hap` | [herdr-pocket-0.3.45-harmonyos-arm64.hap](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-harmonyos-arm64.hap) | Stage 模型 ArkTS 原生外壳 |
+| **iOS** | `arm64` `.ipa` | [herdr-pocket-0.3.45-ios-arm64.ipa](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-ios-arm64.ipa) | AltStore / SideStore / TrollStore 侧载 |
+| **中转与守护进程** | 跨平台源码包 `.tar.gz` | [herdr-pocket-0.3.45.tar.gz](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45.tar.gz) | 供 `install-host` 与 `atma update` 使用 |
 
 ## 系统架构与安全边界
 
@@ -154,7 +152,7 @@ flowchart LR
 <details>
 <summary>按需浏览器操控 CLI（<code>atma browser</code>）与跨电脑命令编排</summary>
 
-开启 `plugins.aiBrowser` 后，Agent 或自动化脚本可通过标准 CLI 驱动 Space 浏览器（`herdr-pocket` / `hrp` 旧命令 100% 向下兼容）：
+开启 `plugins.aiBrowser` 后，Agent 或自动化脚本可通过标准 CLI 驱动 Space 浏览器：
 
 ```sh
 atma browser status --json
@@ -205,12 +203,12 @@ pnpm --dir apps/mobile typecheck
 
 Copyright © 2026 Crosery
 
-Atmamis（原 Herdr Pocket）以 [GNU Affero General Public License v3.0 only](LICENSE)（AGPL-3.0-only）发布：
+Atmamis 以 [GNU Affero General Public License v3.0 only](LICENSE)（AGPL-3.0-only）发布：
 
 - 可以自由使用、学习、修改和再分发，包括商用。
 - 分发修改版（安装包、镜像、压缩包），必须以同样的协议附上完整源码。
 - 只把修改过的中转服务或 App 部署出去让别人通过网络使用、不分发程序，也必须向这些用户公开修改后的源码。这一条是 AGPL 比 GPL 更严格的地方。
 - 不能把它或它的一部分并进闭源产品。
-- 本协议不授予 “Atmamis” 与 “Herdr Pocket” 名称和 Logo 的商标使用权。发布修改版请换一个名字和包名，不要让人误以为是官方版本。
+- 本协议不授予 “Atmamis” 名称和 Logo 的商标使用权。发布修改版请换一个名字和包名，不要让人误以为是官方版本。
 
 **Additional permission under AGPL-3.0 section 7.** The website in `apps/site` may be combined with GSAP (distributed under its own “Standard no-charge” license), and the intro video project in `apps/site/video` with Remotion (distributed under the Remotion License), without those libraries falling under the AGPL. They keep their own terms: Remotion, for example, requires a paid company license above a certain team size. Neither library is used by the relay, the computer daemon or the mobile and desktop client apps.

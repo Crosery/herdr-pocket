@@ -255,7 +255,7 @@ function ConsoleInner() {
             <XiaoyangOrb mood="hello" size={102} />
           </div>
           <h1 className="cute-font" style={{ fontSize: 30, margin: "0 0 6px" }}>
-            Herdr Pocket
+            Atmamis
           </h1>
           <div className="muted" style={{ fontSize: 13.5, marginBottom: 20 }}>
             小羊控制台 · 输入管理员令牌进入（仅保存在当前标签页）
@@ -320,9 +320,9 @@ function ConsoleInner() {
       <aside className={`sidebar${drawerOpen ? " open" : ""}`}>
         <div className="sidebar-panel">
           <div className="brand-header">
-            <img className="brand-logo" src={assetUrl("brand/logo-160.webp")} alt="Herdr Pocket" />
+            <img className="brand-logo" src={assetUrl("brand/logo-160.webp")} alt="Atmamis" />
             <div className="grow">
-              <h1 className="brand-title">Herdr Pocket</h1>
+              <h1 className="brand-title">Atmamis</h1>
               <div className="faint num">
                 {overview ? `v${overview.uiVersion || overview.version} · 已运行 ${fmtUptime(overview.startedAt)}` : "连接中…"}
               </div>

@@ -235,7 +235,7 @@ pub fn start_live_call_mic(app: &AppHandle) -> Result<(), String> {
             use crate::perms::State;
             match crate::perms::status().microphone {
                 State::Denied | State::Restricted => {
-                    return Err("请在 系统设置 → 隐私与安全性 → 麦克风 里允许 Herdr Pocket".into());
+                    return Err("请在 系统设置 → 隐私与安全性 → 麦克风 里允许 Atmamis".into());
                 }
                 State::NotDetermined => {
                     let after = crate::perms::request("microphone")?;
@@ -827,7 +827,7 @@ impl Controller {
             match crate::perms::status().microphone {
                 State::Denied | State::Restricted => {
                     self.show_error(
-                        "请在 系统设置 → 隐私与安全性 → 麦克风 里允许 Herdr Pocket",
+                        "请在 系统设置 → 隐私与安全性 → 麦克风 里允许 Atmamis",
                         "microphone denied",
                         3000,
                     );

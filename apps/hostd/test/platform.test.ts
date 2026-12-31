@@ -10,10 +10,10 @@ describe("platform paths", () => {
   const win = { APPDATA: "C:\\Users\\张三\\AppData\\Roaming", LOCALAPPDATA: "C:\\Users\\张三\\AppData\\Local" };
 
   test("settings and state folders per OS", () => {
-    assert.equal(configDir({}, false, "/home/a"), "/home/a/.config/herdr-pocket");
-    assert.equal(stateDir({}, false, "/home/a"), "/home/a/.local/state/herdr-pocket");
-    assert.equal(configDir(win, true, "C:\\Users\\张三"), "C:\\Users\\张三\\AppData\\Roaming\\herdr-pocket");
-    assert.equal(stateDir(win, true, "C:\\Users\\张三"), "C:\\Users\\张三\\AppData\\Local\\herdr-pocket");
+    assert.equal(configDir({}, false, "/home/a"), "/home/a/.config/atmamis");
+    assert.equal(stateDir({}, false, "/home/a"), "/home/a/.local/state/atmamis");
+    assert.equal(configDir(win, true, "C:\\Users\\张三"), "C:\\Users\\张三\\AppData\\Roaming\\atmamis");
+    assert.equal(stateDir(win, true, "C:\\Users\\张三"), "C:\\Users\\张三\\AppData\\Local\\atmamis");
     assert.equal(configDir({ HERDR_POCKET_HOME: "/x" }, true), "/x");
   });
 

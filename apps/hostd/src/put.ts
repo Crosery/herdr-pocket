@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { copyFile, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DIRECT_PUT_PREFIX, LARGE_PUT_LIMITS, PUT_LIMITS } from "@herdr-pocket/protocol";
+import { DIRECT_PUT_PREFIX, LARGE_PUT_LIMITS, PUT_LIMITS, brandEnv } from "@herdr-pocket/protocol";
 import { emitHostDirectPutDiagnostic } from "./fileTransferDiagnostics.ts";
 import { stateDir } from "./platform.ts";
 
@@ -130,7 +130,7 @@ export async function putThrough(files: CheckedFile[], put: (file: string) => Pr
 }
 
 /** Where pictures for agents of the herdr terminal app are kept (it has no `hc put`). */
-export const FILES_DIR = process.env.HERDR_POCKET_FILES ?? join(stateDir(), "files");
+export const FILES_DIR = brandEnv("FILES") ?? join(stateDir(), "files");
 
 /** Hard per-file ceiling enforced by `hc put --json` (`at most 8 MB per put`). */
 export const HC_PUT_MAX_BYTES = 8 * 1024 * 1024;

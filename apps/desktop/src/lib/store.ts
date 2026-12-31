@@ -82,7 +82,7 @@ export interface AppSettings {
   alertSound: boolean;
   /** Only chime for completed tasks that ran >= 45s (blocked/permission always chime when alertSound is on). */
   alertChimeOnlyLongTasks: boolean;
-  /** Suppress OS system notification banners while the Herdr Pocket window is focused. */
+  /** Suppress OS system notification banners while the Atmamis window is focused. */
   notifySuppressWhenFocused: boolean;
   /** Selected notification sound ID for approval / question alerts ("auto" | "system:*" | "chime:*" | "none"). */
   alertSoundBlocked: string;

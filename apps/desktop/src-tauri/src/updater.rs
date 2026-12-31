@@ -1,8 +1,13 @@
 //! Native GitHub Release metadata lookup, streamed asset download with SHA-256
 //! verification, OS installer staging, and detached restart-to-apply helper.
 
+pub(crate) mod macos_bundle;
 pub(crate) mod release_sources;
-pub use release_sources::{is_allowed_release_asset_url, is_valid_asset_name};
+pub use macos_bundle::{pick_dmg_app_bundle, resolve_macos_update_targets};
+pub use release_sources::{
+    asset_brand_priority, is_allowed_release_asset_url, is_valid_asset_name,
+    select_preferred_release_asset,
+};
 
 use crate::updater_prune::{
     compare_semver_str, insert_running_exe_if_inside, is_valid_semver_tag,
@@ -20,11 +25,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
-const GITHUB_LATEST_API: &str = "https://api.github.com/repos/Crosery/herdr-pocket/releases/latest";
-const GITHUB_RELEASES_LIST_API: &str = "https://api.github.com/repos/Crosery/herdr-pocket/releases?per_page=15";
 const MAX_ASSET_BYTES: u64 = 450 * 1024 * 1024;
-#[cfg(target_os = "macos")]
-const LOCAL_SIGNER_CN: &str = "Herdr Pocket Local Signer";
+#[cfg(any(target_os = "macos", test))]
+const LOCAL_SIGNER_CN: &str = "Atmamis Local Signer";
+#[cfg(any(target_os = "macos", test))]
+const LEGACY_LOCAL_SIGNER_CN: &str = "Herdr Pocket Local Signer";
 const PROBE_TIMEOUT_MS: u64 = 2_500;
 const PARALLEL_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 const PARALLEL_WORKERS: usize = 4;
@@ -118,19 +123,21 @@ TARGET_APP="${3:-}"
 DMG_PATH="${4:-}"
 LOG_FILE="${5:-}"
 LOCK_DIR="${6:-}"
+LEGACY_APP="${7:-}"
+[ "$LEGACY_APP" = "$TARGET_APP" ] && LEGACY_APP=""
 
 SCRIPT_DIR=$(dirname "$0")
 [ -z "$LOG_FILE" ] && LOG_FILE="${SCRIPT_DIR}/apply-update.log"
 [ -z "$LOCK_DIR" ] && LOCK_DIR="${SCRIPT_DIR}/apply-update.lock"
 
-OPEN_BIN="${HERDR_UPDATE_OPEN_BIN:-/usr/bin/open}"
-LSREGISTER_BIN="${HERDR_UPDATE_LSREGISTER_BIN:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
-DITTO_BIN="${HERDR_UPDATE_DITTO_BIN:-/usr/bin/ditto}"
+OPEN_BIN="${ATMAMIS_UPDATE_OPEN_BIN:-${HERDR_UPDATE_OPEN_BIN:-/usr/bin/open}}"
+LSREGISTER_BIN="${ATMAMIS_UPDATE_LSREGISTER_BIN:-${HERDR_UPDATE_LSREGISTER_BIN:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}}"
+DITTO_BIN="${ATMAMIS_UPDATE_DITTO_BIN:-${HERDR_UPDATE_DITTO_BIN:-/usr/bin/ditto}}"
 [ ! -x "$DITTO_BIN" ] && DITTO_BIN="ditto"
-GRACE_TICKS="${HERDR_UPDATE_GRACE_TICKS:-50}"
-TERM_TICKS="${HERDR_UPDATE_TERM_TICKS:-30}"
-KILL_TICKS="${HERDR_UPDATE_KILL_TICKS:-30}"
-SETTLE_SECS="${HERDR_UPDATE_SETTLE_SECS:-0.4}"
+GRACE_TICKS="${ATMAMIS_UPDATE_GRACE_TICKS:-${HERDR_UPDATE_GRACE_TICKS:-50}}"
+TERM_TICKS="${ATMAMIS_UPDATE_TERM_TICKS:-${HERDR_UPDATE_TERM_TICKS:-30}}"
+KILL_TICKS="${ATMAMIS_UPDATE_KILL_TICKS:-${HERDR_UPDATE_KILL_TICKS:-30}}"
+SETTLE_SECS="${ATMAMIS_UPDATE_SETTLE_SECS:-${HERDR_UPDATE_SETTLE_SECS:-0.4}}"
 
 SELF_PID="$$"
 PARENT_PID="${PPID:-0}"
@@ -168,11 +175,18 @@ cleanup_lock() {
 }
 trap cleanup_lock EXIT INT TERM HUP
 
-log "start old_pid=${OLD_PID} staged=${STAGED_APP} target=${TARGET_APP}"
+log "start old_pid=${OLD_PID} staged=${STAGED_APP} target=${TARGET_APP} legacy=${LEGACY_APP:-<none>}"
 
 REAL_TARGET=$(cd "$TARGET_APP" 2>/dev/null && pwd -P || printf '%s' "$TARGET_APP")
 PREFIX_RAW="${TARGET_APP%/}/Contents/MacOS/"
 PREFIX_REAL="${REAL_TARGET%/}/Contents/MacOS/"
+LEGACY_PREFIX_RAW=""
+LEGACY_PREFIX_REAL=""
+if [ -n "$LEGACY_APP" ]; then
+  REAL_LEGACY=$(cd "$LEGACY_APP" 2>/dev/null && pwd -P || printf '%s' "$LEGACY_APP")
+  LEGACY_PREFIX_RAW="${LEGACY_APP%/}/Contents/MacOS/"
+  LEGACY_PREFIX_REAL="${REAL_LEGACY%/}/Contents/MacOS/"
+fi
 
 pid_alive() {
   p="$1"
@@ -180,13 +194,15 @@ pid_alive() {
 }
 
 bundle_pids() {
-  ps -axww -o pid=,command= 2>/dev/null | awk -v self="$SELF_PID" -v parent="$PARENT_PID" -v r="$PREFIX_RAW" -v p="$PREFIX_REAL" '
+  ps -axww -o pid=,command= 2>/dev/null | awk -v self="$SELF_PID" -v parent="$PARENT_PID" -v r="$PREFIX_RAW" -v p="$PREFIX_REAL" -v lr="$LEGACY_PREFIX_RAW" -v lp="$LEGACY_PREFIX_REAL" '
     {
       pid = $1
       if (pid !~ /^[0-9]+$/ || pid == self || pid == parent) next
       sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
       if (index($0, r) == 1 || index($0, "/bin/sh " r) == 1 || index($0, "/bin/bash " r) == 1 ||
-          index($0, p) == 1 || index($0, "/bin/sh " p) == 1 || index($0, "/bin/bash " p) == 1) {
+          index($0, p) == 1 || index($0, "/bin/sh " p) == 1 || index($0, "/bin/bash " p) == 1 ||
+          (lr != "" && (index($0, lr) == 1 || index($0, "/bin/sh " lr) == 1 || index($0, "/bin/bash " lr) == 1)) ||
+          (lp != "" && (index($0, lp) == 1 || index($0, "/bin/sh " lp) == 1 || index($0, "/bin/bash " lp) == 1))) {
         print pid
       }
     }
@@ -259,16 +275,20 @@ fi
 
 TMP_APP="${TARGET_APP}.updating-${SELF_PID}"
 BACKUP_APP="${TARGET_APP}.backup-${SELF_PID}"
+LEGACY_BACKUP=""
+[ -n "$LEGACY_APP" ] && LEGACY_BACKUP="${LEGACY_APP}.legacy-backup-${SELF_PID}"
 rm -rf "$TMP_APP" "$BACKUP_APP" 2>/dev/null || true
+[ -n "$LEGACY_BACKUP" ] && rm -rf "$LEGACY_BACKUP" 2>/dev/null || true
 
 SWAPPED=0
+HAD_TARGET=0
 if "$DITTO_BIN" "$STAGED_APP" "$TMP_APP" 2>>"$LOG_FILE"; then
   xattr -dr com.apple.quarantine "$TMP_APP" 2>/dev/null || true
   if [ -e "$TARGET_APP" ]; then
+    HAD_TARGET=1
     if mv "$TARGET_APP" "$BACKUP_APP" 2>>"$LOG_FILE"; then
       if mv "$TMP_APP" "$TARGET_APP" 2>>"$LOG_FILE"; then
         SWAPPED=1
-        rm -rf "$BACKUP_APP" 2>/dev/null || true
       else
         log "mv tmp->target failed; rolling back backup"
         mv "$BACKUP_APP" "$TARGET_APP" 2>>"$LOG_FILE" || true
@@ -277,27 +297,42 @@ if "$DITTO_BIN" "$STAGED_APP" "$TMP_APP" 2>>"$LOG_FILE"; then
     else
       rm -rf "$TMP_APP" 2>/dev/null || true
     fi
+  elif mv "$TMP_APP" "$TARGET_APP" 2>>"$LOG_FILE"; then
+    SWAPPED=1
   else
-    if mv "$TMP_APP" "$TARGET_APP" 2>>"$LOG_FILE"; then
-      SWAPPED=1
+    rm -rf "$TMP_APP" 2>/dev/null || true
+  fi
+  if [ "$SWAPPED" -eq 1 ] && [ -n "$LEGACY_APP" ] && [ -e "$LEGACY_APP" ]; then
+    if mv "$LEGACY_APP" "$LEGACY_BACKUP" 2>>"$LOG_FILE"; then
+      rm -rf "$LEGACY_BACKUP" 2>/dev/null || true
     else
-      rm -rf "$TMP_APP" 2>/dev/null || true
+      log "mv legacy->backup failed; rolling back target"
+      rm -rf "$TARGET_APP" 2>/dev/null || true
+      [ "$HAD_TARGET" -eq 1 ] && mv "$BACKUP_APP" "$TARGET_APP" 2>>"$LOG_FILE" || true
+      SWAPPED=0
     fi
   fi
+  [ "$SWAPPED" -eq 1 ] && [ "$HAD_TARGET" -eq 1 ] && rm -rf "$BACKUP_APP" 2>/dev/null || true
 else
   rm -rf "$TMP_APP" 2>/dev/null || true
 fi
 
-if [ "$SWAPPED" -ne 1 ] && [ "${HERDR_UPDATE_SKIP_ADMIN_PROMPT:-0}" != "1" ]; then
+if [ "$SWAPPED" -ne 1 ] && [ "${ATMAMIS_UPDATE_SKIP_ADMIN_PROMPT:-${HERDR_UPDATE_SKIP_ADMIN_PROMPT:-0}}" != "1" ]; then
   log "direct swap failed; retrying via administrator privileges"
-  if osascript - "$STAGED_APP" "$TARGET_APP" "$SELF_PID" >>"$LOG_FILE" 2>&1 <<'APPLESCRIPT'
+  if osascript - "$STAGED_APP" "$TARGET_APP" "$SELF_PID" "$LEGACY_APP" >>"$LOG_FILE" 2>&1 <<'APPLESCRIPT'
 on run argv
   set srcApp to item 1 of argv
   set dstApp to item 2 of argv
   set helperPid to item 3 of argv
+  set legApp to item 4 of argv
   set tmpApp to dstApp & ".updating-" & helperPid
   set bakApp to dstApp & ".backup-" & helperPid
-  set cmd to "set -e; rm -rf " & quoted form of tmpApp & " " & quoted form of bakApp & "; ditto " & quoted form of srcApp & " " & quoted form of tmpApp & "; (xattr -dr com.apple.quarantine " & quoted form of tmpApp & " || true); if [ -e " & quoted form of dstApp & " ]; then mv " & quoted form of dstApp & " " & quoted form of bakApp & "; if ! mv " & quoted form of tmpApp & " " & quoted form of dstApp & "; then mv " & quoted form of bakApp & " " & quoted form of dstApp & " || true; rm -rf " & quoted form of tmpApp & "; exit 1; fi; rm -rf " & quoted form of bakApp & "; else mv " & quoted form of tmpApp & " " & quoted form of dstApp & "; fi"
+  set cmd to "set -e; HAD_TARGET=0; rm -rf " & quoted form of tmpApp & " " & quoted form of bakApp & "; ditto " & quoted form of srcApp & " " & quoted form of tmpApp & "; (xattr -dr com.apple.quarantine " & quoted form of tmpApp & " || true); if [ -e " & quoted form of dstApp & " ]; then HAD_TARGET=1; mv " & quoted form of dstApp & " " & quoted form of bakApp & "; if ! mv " & quoted form of tmpApp & " " & quoted form of dstApp & "; then mv " & quoted form of bakApp & " " & quoted form of dstApp & " || true; rm -rf " & quoted form of tmpApp & "; exit 1; fi; else mv " & quoted form of tmpApp & " " & quoted form of dstApp & "; fi"
+  if legApp is not "" and legApp is not dstApp then
+    set legBak to legApp & ".legacy-backup-" & helperPid
+    set cmd to cmd & "; if [ -e " & quoted form of legApp & " ]; then rm -rf " & quoted form of legBak & "; if mv " & quoted form of legApp & " " & quoted form of legBak & "; then rm -rf " & quoted form of legBak & "; else rm -rf " & quoted form of dstApp & " || true; [ \"$HAD_TARGET\" -eq 1 ] && mv " & quoted form of bakApp & " " & quoted form of dstApp & " || true; exit 1; fi; fi"
+  end if
+  set cmd to cmd & "; [ \"$HAD_TARGET\" -eq 1 ] && rm -rf " & quoted form of bakApp & " || true"
   do shell script cmd with administrator privileges
 end run
 APPLESCRIPT
@@ -322,6 +357,7 @@ if [ -n "$DMG_PATH" ]; then
 fi
 
 if [ -x "$LSREGISTER_BIN" ]; then
+  [ -n "$LEGACY_APP" ] && "$LSREGISTER_BIN" -u "$LEGACY_APP" >>"$LOG_FILE" 2>&1 || true
   "$LSREGISTER_BIN" -f "$TARGET_APP" >>"$LOG_FILE" 2>&1 || true
 fi
 
@@ -356,12 +392,12 @@ SCRIPT_DIR=$(dirname "$0")
 [ -z "$LOG_FILE" ] && LOG_FILE="${SCRIPT_DIR}/relaunch.log"
 [ -z "$LOCK_DIR" ] && LOCK_DIR="${SCRIPT_DIR}/relaunch.lock"
 
-OPEN_BIN="${HERDR_UPDATE_OPEN_BIN:-/usr/bin/open}"
-LSREGISTER_BIN="${HERDR_UPDATE_LSREGISTER_BIN:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
-GRACE_TICKS="${HERDR_UPDATE_GRACE_TICKS:-50}"
-TERM_TICKS="${HERDR_UPDATE_TERM_TICKS:-30}"
-KILL_TICKS="${HERDR_UPDATE_KILL_TICKS:-30}"
-SETTLE_SECS="${HERDR_UPDATE_SETTLE_SECS:-0.3}"
+OPEN_BIN="${ATMAMIS_UPDATE_OPEN_BIN:-${HERDR_UPDATE_OPEN_BIN:-/usr/bin/open}}"
+LSREGISTER_BIN="${ATMAMIS_UPDATE_LSREGISTER_BIN:-${HERDR_UPDATE_LSREGISTER_BIN:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}}"
+GRACE_TICKS="${ATMAMIS_UPDATE_GRACE_TICKS:-${HERDR_UPDATE_GRACE_TICKS:-50}}"
+TERM_TICKS="${ATMAMIS_UPDATE_TERM_TICKS:-${HERDR_UPDATE_TERM_TICKS:-30}}"
+KILL_TICKS="${ATMAMIS_UPDATE_KILL_TICKS:-${HERDR_UPDATE_KILL_TICKS:-30}}"
+SETTLE_SECS="${ATMAMIS_UPDATE_SETTLE_SECS:-${HERDR_UPDATE_SETTLE_SECS:-0.3}}"
 
 SELF_PID="$$"
 
@@ -500,18 +536,20 @@ SCRIPT_DIR=$(dirname "$0")
 
 mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$LOCK_DIR")" 2>/dev/null || true
 
-MV_BIN="${HERDR_UPDATE_MV_BIN:-mv}"
-GRACE_TICKS="${HERDR_UPDATE_GRACE_TICKS:-100}"
-TERM_TICKS="${HERDR_UPDATE_TERM_TICKS:-50}"
-KILL_TICKS="${HERDR_UPDATE_KILL_TICKS:-30}"
-SETTLE_SECS="${HERDR_UPDATE_SETTLE_SECS:-0.2}"
+MV_BIN="${ATMAMIS_UPDATE_MV_BIN:-${HERDR_UPDATE_MV_BIN:-mv}}"
+GRACE_TICKS="${ATMAMIS_UPDATE_GRACE_TICKS:-${HERDR_UPDATE_GRACE_TICKS:-100}}"
+TERM_TICKS="${ATMAMIS_UPDATE_TERM_TICKS:-${HERDR_UPDATE_TERM_TICKS:-50}}"
+KILL_TICKS="${ATMAMIS_UPDATE_KILL_TICKS:-${HERDR_UPDATE_KILL_TICKS:-30}}"
+SETTLE_SECS="${ATMAMIS_UPDATE_SETTLE_SECS:-${HERDR_UPDATE_SETTLE_SECS:-0.2}}"
 
-if [ -n "${HERDR_POCKET_LAUNCH_PROBE_TICKS:-}" ]; then
-  PROBE_TICKS="$HERDR_POCKET_LAUNCH_PROBE_TICKS"
-elif [ -n "${HERDR_POCKET_LAUNCH_PROBE_MS:-}" ]; then
-  case "$HERDR_POCKET_LAUNCH_PROBE_MS" in
+_PROBE_TICKS_ENV="${ATMAMIS_LAUNCH_PROBE_TICKS:-${HERDR_POCKET_LAUNCH_PROBE_TICKS:-}}"
+_PROBE_MS_ENV="${ATMAMIS_LAUNCH_PROBE_MS:-${HERDR_POCKET_LAUNCH_PROBE_MS:-}}"
+if [ -n "$_PROBE_TICKS_ENV" ]; then
+  PROBE_TICKS="$_PROBE_TICKS_ENV"
+elif [ -n "$_PROBE_MS_ENV" ]; then
+  case "$_PROBE_MS_ENV" in
     ''|*[!0-9]*) PROBE_TICKS=15 ;;
-    *) PROBE_TICKS=$(( (HERDR_POCKET_LAUNCH_PROBE_MS + 99) / 100 )) ;;
+    *) PROBE_TICKS=$(( (_PROBE_MS_ENV + 99) / 100 )) ;;
   esac
 else
   PROBE_TICKS=15
@@ -524,7 +562,7 @@ case "$PROBE_TICKS" in ''|*[!0-9]*) PROBE_TICKS=15 ;; esac
 
 SELF_PID="$$"
 DST_TMP=""
-CHILD_LOG="${HERDR_POCKET_CHILD_LOG:-$(dirname "$LOG_FILE")/last-launch.log}"
+CHILD_LOG="${ATMAMIS_CHILD_LOG:-${HERDR_POCKET_CHILD_LOG:-$(dirname "$LOG_FILE")/last-launch.log}}"
 LAST_CHILD_RC=0
 HOLDER=""
 
@@ -750,11 +788,18 @@ launch_and_probe() {
 }
 
 USE_LAUNCHER=0
-LAUNCHER="${HERDR_POCKET_DESKTOP_LAUNCHER:-}"
+LAUNCHER="${ATMAMIS_DESKTOP_LAUNCHER:-${HERDR_POCKET_DESKTOP_LAUNCHER:-}}"
 LAUNCHER_SOURCE="env"
 if [ -z "$LAUNCHER" ]; then
   _cfg_base="${XDG_CONFIG_HOME:-${HOME:-}/.config}"
-  LAUNCHER_FILE="${HERDR_POCKET_LAUNCHER_FILE:-${_cfg_base}/herdr-pocket/desktop-launcher}"
+  LAUNCHER_FILE="${ATMAMIS_LAUNCHER_FILE:-${HERDR_POCKET_LAUNCHER_FILE:-}}"
+  if [ -z "$LAUNCHER_FILE" ]; then
+    if [ -f "${_cfg_base}/atmamis/desktop-launcher" ]; then
+      LAUNCHER_FILE="${_cfg_base}/atmamis/desktop-launcher"
+    else
+      LAUNCHER_FILE="${_cfg_base}/herdr-pocket/desktop-launcher"
+    fi
+  fi
   if [ -n "$LAUNCHER_FILE" ] && [ -f "$LAUNCHER_FILE" ] && [ -r "$LAUNCHER_FILE" ]; then
     LAUNCHER=$(sed -n '/^[[:space:]]*#/d; /[^[:space:]]/{s/^[[:space:]]*//;s/[[:space:]]*$//;p;q;}' "$LAUNCHER_FILE" 2>/dev/null || true)
     LAUNCHER_SOURCE="file:${LAUNCHER_FILE}"
@@ -763,13 +808,14 @@ fi
 if [ -n "$LAUNCHER" ]; then
   if [ -f "$LAUNCHER" ] && [ -x "$LAUNCHER" ]; then
     USE_LAUNCHER=1
-    log "launch: custom HERDR_POCKET_DESKTOP_LAUNCHER=${LAUNCHER} accepted (source=${LAUNCHER_SOURCE})"
+    log "launch: custom ATMAMIS_DESKTOP_LAUNCHER=${LAUNCHER} accepted (source=${LAUNCHER_SOURCE})"
   else
-    log "WARN: ignoring invalid/non-executable HERDR_POCKET_DESKTOP_LAUNCHER=${LAUNCHER} (source=${LAUNCHER_SOURCE}); falling back to direct launch"
+    log "WARN: ignoring invalid/non-executable HERDR_POCKET_DESKTOP_LAUNCHER (ATMAMIS_DESKTOP_LAUNCHER)=${LAUNCHER} (source=${LAUNCHER_SOURCE}); falling back to direct launch"
   fi
 fi
 
 if [ "$USE_LAUNCHER" -eq 1 ]; then
+  export ATMAMIS_DESKTOP_LAUNCHER="$LAUNCHER"
   export HERDR_POCKET_DESKTOP_LAUNCHER="$LAUNCHER"
   if ! launch_and_probe direct "$LAUNCHER" "$LAUNCH_TARGET"; then
     log "FATAL: custom launcher exited early with rc=${LAST_CHILD_RC}"
@@ -984,7 +1030,7 @@ fn api_release_to_github_latest(parsed: ApiRelease) -> Option<GithubLatestReleas
         return None;
     }
     let prerelease = parsed.prerelease == Some(true) || version.contains('-');
-    let assets = parsed
+    let mut assets: Vec<GithubReleaseAsset> = parsed
         .assets
         .unwrap_or_default()
         .into_iter()
@@ -1005,6 +1051,7 @@ fn api_release_to_github_latest(parsed: ApiRelease) -> Option<GithubLatestReleas
             })
         })
         .collect();
+    assets.sort_by_key(|a| release_sources::asset_brand_priority(&a.name));
     Some(GithubLatestRelease {
         version,
         tag_name,
@@ -1040,27 +1087,14 @@ pub fn macos_current_app_bundle(exe: &Path) -> Option<PathBuf> {
 }
 
 fn updates_dir() -> Result<PathBuf, String> {
-    let base = if let Some(dir) = std::env::var_os("HERDR_POCKET_STATE").filter(|v| !v.is_empty()) {
-        PathBuf::from(dir)
-    } else {
-        #[cfg(windows)]
-        {
-            std::env::var_os("LOCALAPPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("USERPROFILE")
-                        .map(|h| PathBuf::from(h).join("AppData").join("Local"))
-                })
-                .ok_or_else(|| "无法定位本地更新目录".to_string())?
-                .join("herdr-pocket")
-        }
-        #[cfg(not(windows))]
-        {
-            if crate::trial_isolation::is_trial_isolated() { return Err("本地隔离试用包已禁用应用更新".to_string()); }
-            crate::home_dir().ok_or_else(|| "无法定位主目录".to_string())?.join(".local/state/herdr-pocket")
-        }
-    };
+    if let Some(dir) = crate::brand::explicit_state_dir_env() {
+        return Ok(dir.join("updates"));
+    }
+    #[cfg(not(windows))]
+    if crate::trial_isolation::is_trial_isolated() {
+        return Err("本地隔离试用包已禁用应用更新".to_string());
+    }
+    let base = crate::brand::state_dir().ok_or_else(|| "无法定位本地更新目录".to_string())?;
     Ok(base.join("updates"))
 }
 
@@ -1100,27 +1134,25 @@ pub async fn update_fetch_github_latest(
         .as_deref()
         .map(|s| s.trim().eq_ignore_ascii_case("beta"))
         .unwrap_or(false);
-    let endpoint = if is_beta {
-        GITHUB_RELEASES_LIST_API
-    } else {
-        GITHUB_LATEST_API
-    };
     let timeout = Duration::from_millis(timeout_ms.unwrap_or(4500).clamp(1000, 15_000));
-    let res = crate::net::client()
-        .get(endpoint)
-        .header("Accept", "application/vnd.github+json")
-        .header("Cache-Control", "no-cache")
-        .header("Pragma", "no-cache")
-        .timeout(timeout)
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "GitHub Release 查询超时".to_string()
-            } else {
-                format!("GitHub Release 查询失败: {e}")
-            }
-        })?;
+    let [primary, fallback] = release_sources::github_api_urls(is_beta);
+    let send = |url: &str| {
+        crate::net::client()
+            .get(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("Cache-Control", "no-cache")
+            .header("Pragma", "no-cache")
+            .timeout(timeout)
+            .send()
+    };
+    let res = match send(&primary).await {
+        Ok(r) if matches!(r.status().as_u16(), 404 | 410) => send(&fallback).await,
+        Err(_) => send(&fallback).await,
+        ok => ok,
+    }
+    .map_err(|e| {
+        if e.is_timeout() { "GitHub Release 查询超时".to_string() } else { format!("GitHub Release 查询失败: {e}") }
+    })?;
     if !res.status().is_success() {
         return Err(format!("GitHub API HTTP {}", res.status().as_u16()));
     }
@@ -1193,22 +1225,16 @@ fn stage_macos_dmg(dmg_path: &Path, stage_root: &Path) -> Result<PathBuf, String
     }
     let _guard = MountGuard(mnt.clone());
 
-    let preferred = mnt.join("Herdr Pocket.app");
-    let src_app = if preferred.is_dir() {
-        preferred
-    } else {
-        fs::read_dir(&mnt)
-            .ok()
-            .and_then(|rd| {
-                rd.flatten()
-                    .map(|e| e.path())
-                    .find(|p| p.is_dir() && p.extension().and_then(|x| x.to_str()) == Some("app"))
-            })
-            .ok_or_else(|| "安装包内未找到 Herdr Pocket.app".to_string())?
-    };
-
+    let src_app = macos_bundle::pick_dmg_app_bundle(&mnt)
+        .ok_or_else(|| "安装包内未找到 Atmamis.app".to_string())?;
+    let bundle_name = src_app
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(crate::brand::NEW_APP_BUNDLE_NAME);
     let staged_dir = stage_root.join("staged");
-    let staged_app = staged_dir.join("Herdr Pocket.app");
+    let _ = fs::remove_dir_all(staged_dir.join(crate::brand::NEW_APP_BUNDLE_NAME));
+    let _ = fs::remove_dir_all(staged_dir.join(crate::brand::LEGACY_APP_BUNDLE_NAME));
+    let staged_app = staged_dir.join(bundle_name);
     let _ = fs::remove_dir_all(&staged_app);
     fs::create_dir_all(&staged_dir).map_err(|e| format!("创建暂存目录失败: {e}"))?;
 
@@ -1242,8 +1268,9 @@ fn stage_macos_dmg(dmg_path: &Path, stage_root: &Path) -> Result<PathBuf, String
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn pick_preferred_codesign_identity(find_identity_stdout: &str) -> Option<String> {
+pub fn pick_preferred_codesign_identity(find_identity_stdout: &str) -> Option<String> {
     let mut local_signer: Option<String> = None;
+    let mut legacy_local_signer: Option<String> = None;
     let mut dev_id: Option<String> = None;
     let mut apple_dev: Option<String> = None;
 
@@ -1263,8 +1290,10 @@ pub(crate) fn pick_preferred_codesign_identity(find_identity_stdout: &str) -> Op
         }
         let label = parts.next().unwrap_or("").trim();
         let sha_upper = sha.to_ascii_uppercase();
-        if label.contains("Herdr Pocket Local Signer") && local_signer.is_none() {
+        if label.contains(LOCAL_SIGNER_CN) && local_signer.is_none() {
             local_signer = Some(sha_upper);
+        } else if label.contains(LEGACY_LOCAL_SIGNER_CN) && legacy_local_signer.is_none() {
+            legacy_local_signer = Some(sha_upper);
         } else if label.contains("Developer ID Application:") && dev_id.is_none() {
             dev_id = Some(sha_upper);
         } else if label.contains("Apple Development:") && apple_dev.is_none() {
@@ -1272,7 +1301,7 @@ pub(crate) fn pick_preferred_codesign_identity(find_identity_stdout: &str) -> Op
         }
     }
 
-    local_signer.or(dev_id).or(apple_dev)
+    local_signer.or(legacy_local_signer).or(dev_id).or(apple_dev)
 }
 
 #[cfg(target_os = "macos")]
@@ -1770,10 +1799,11 @@ pub fn update_restart_and_apply(app: AppHandle) -> Result<(), String> {
         let script_path = dir.join("apply-update.sh");
         let log_path = dir.join("apply-update.log");
         let lock_path = dir.join("apply-update.lock");
-        let target_app = std::env::current_exe()
+        let current_app = std::env::current_exe()
             .ok()
-            .and_then(|p| macos_current_app_bundle(&p))
-            .unwrap_or_else(|| PathBuf::from("/Applications/Herdr Pocket.app"));
+            .and_then(|p| macos_current_app_bundle(&p));
+        let (target_app, legacy_app) =
+            macos_bundle::resolve_macos_update_targets(current_app.as_deref(), &staged.staged_path);
         fs::write(&script_path, macos_apply_update_script())
             .map_err(|e| format!("写入更新脚本失败: {e}"))?;
         fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700))
@@ -1787,6 +1817,10 @@ pub fn update_restart_and_apply(app: AppHandle) -> Result<(), String> {
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let legacy_arg = legacy_app
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let args = vec![
             std::process::id().to_string(),
             staged.staged_path.to_string_lossy().into_owned(),
@@ -1794,6 +1828,7 @@ pub fn update_restart_and_apply(app: AppHandle) -> Result<(), String> {
             dmg_arg,
             log_path.to_string_lossy().into_owned(),
             lock_path.to_string_lossy().into_owned(),
+            legacy_arg,
         ];
         spawn_detached_shell_script(&script_path, &args)?;
     }

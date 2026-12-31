@@ -28,8 +28,8 @@ export function pairLanding(server: string, code: string): LandingPage {
   const app = pairAppLink(server, code);
   const cleanServer = server.replace(/\/+$/, "");
   return page({
-    title: "连接 Herdr Pocket",
-    lead: "可以用网页版直接打开，或者打开已安装的 Herdr Pocket App。",
+    title: "连接 Atmamis",
+    lead: "可以用网页版直接打开，或者打开已安装的 Atmamis App。",
     open: intentUrl(app),
     web: `${cleanServer}/app/?pair=${encodeURIComponent(code)}`,
     manual: `
@@ -54,7 +54,7 @@ export function joinLanding(server: string, id: string): LandingPage {
     manual: `
       <section class="manual">
         <div class="label">也可以这样</div>
-        <p class="plain">在已经连上的手机上打开 Herdr Pocket，点“设备 → 扫一扫”，扫那台设备上显示的二维码。</p>
+        <p class="plain">在已经连上的手机上打开 Atmamis，点“设备 → 扫一扫”，扫那台设备上显示的二维码。</p>
       </section>`,
     tips: ["这个请求几分钟后就会失效，失效了让对方重新显示二维码。"],
   });
@@ -73,7 +73,7 @@ function page(o: { title: string; lead: string; open?: string; web?: string; man
   const actions = o.open
     ? `
       ${o.web ? `<a class="btn" href="${esc(o.web)}">直接打开网页版 (H5)</a>` : ""}
-      <a class="${o.web ? "btn secondary" : "btn"}" href="${esc(o.open)}">用 Herdr Pocket 打开</a>
+      <a class="${o.web ? "btn secondary" : "btn"}" href="${esc(o.open)}">用 Atmamis 打开</a>
       <a class="ghost" href="${esc(RELEASES_PAGE)}" rel="noreferrer noopener">还没装？下载安卓 App</a>`
     : "";
   const tips = [
@@ -88,7 +88,7 @@ function page(o: { title: string; lead: string; open?: string; web?: string; man
 <meta name="robots" content="noindex, nofollow">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
-<title>${esc(o.title)} · Herdr Pocket</title>
+<title>${esc(o.title)} · Atmamis</title>
 <style>
 :root{--page:#FBF4FC;--top:#FFF6F9;--bottom:#F7F2FF;--surface:#FFFFFF;--surface2:#FFF9FB;--ink:#4A3B5C;--muted:#6E6280;--faint:#746A83;--divider:#F1E4EC;--primary:#FF8FB3;--onPrimary:#4A3B5C;--accent:#B8336A;--chip:#FFE3EC;--shadow:rgba(229,138,174,.22)}
 @media (prefers-color-scheme:dark){:root{--page:#1E1A26;--top:#221D2B;--bottom:#1E1A26;--surface:#27212F;--surface2:#312A3B;--ink:#F3EDF7;--muted:#CFC5DA;--faint:#A79DB5;--divider:#3A3246;--primary:#FF7EA8;--onPrimary:#1E1A26;--accent:#FF9DBD;--chip:#4A2B3A;--shadow:rgba(0,0,0,.3)}}
@@ -125,7 +125,7 @@ button.link{border:0;background:none;color:var(--accent);font-size:13.5px;paddin
   <h1>${esc(o.title)}</h1>
   <p class="lead">${esc(o.lead)}</p>${actions}${o.manual ?? ""}
   ${tips.length ? `<ul class="tips">${tips.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}
-  <div class="brand">Herdr Pocket</div>
+  <div class="brand">Atmamis</div>
 </main>
 <script nonce="${nonce}">
 document.addEventListener("click",function(e){

@@ -56,7 +56,7 @@ function resolveLiveCliUpstream(
   status?: { installed?: boolean; enabled?: boolean; version?: string; upstream?: typeof OPENCU_UPSTREAM } | null,
   opts?: { preserveIsolatedDefault?: boolean },
 ): typeof OPENCU_UPSTREAM {
-  if (opts?.preserveIsolatedDefault && process.env.HERDR_POCKET_HOME && !process.env.HERDR_POCKET_CU_DIR && !status?.enabled && !hasLiveComputerUseBridge()) {
+  if (opts?.preserveIsolatedDefault && (process.env.ATMAMIS_HOME || process.env.ATMA_HOME || process.env.HERDR_POCKET_HOME) && !(process.env.ATMAMIS_CU_DIR || process.env.HERDR_POCKET_CU_DIR) && !status?.enabled && !hasLiveComputerUseBridge()) {
     return OPENCU_UPSTREAM;
   }
   if (status?.upstream?.version) return status.upstream;
@@ -66,7 +66,7 @@ function resolveLiveCliUpstream(
 }
 
 export const COMPUTER_USE_SKILL_GUIDE = [
-  "# Herdr Pocket Computer Use (`hrp plugin computer-use` / `hrp cu`)",
+  "# Atmamis Computer Use (`hrp plugin computer-use` / `hrp cu`)",
   `Powered by ${OPENCU_UPSTREAM.name} v${OPENCU_CURRENT_UPSTREAM.version} (${OPENCU_UPSTREAM.license}, ${OPENCU_UPSTREAM.repoUrl})`,
   "",
   "## Routing Boundary",
@@ -160,7 +160,7 @@ const CU_SUBCOMMAND_HELP: Record<string, string> = {
 const AGENT_INSTALL_DENY_ENV_KEYS = [
   "HERDR_AGENT_KEY",
   "HERDR_TERMINAL",
-  "HC_TERMINAL",
+  "HC_TERMINAL", "ATMAMIS_TERMINAL",
   "HERDR_POCKET_TERMINAL",
   "HC_TERMINAL_ID",
   "CLAUDECODE",
@@ -453,7 +453,7 @@ async function runStdioMcpProxy(opts: {
     try {
       if (method === "initialize") {
         const liveUpstream = resolveLiveCliUpstream();
-        let instructions = `Herdr Pocket Computer Use MCP proxy powered by ${liveUpstream.name} v${liveUpstream.version} (${liveUpstream.license}, ${liveUpstream.repoUrl}). Read get_app_state before input. Never retry STOPPED_BY_PERSON or USER_STOPPED.`;
+        let instructions = `Atmamis Computer Use MCP proxy powered by ${liveUpstream.name} v${liveUpstream.version} (${liveUpstream.license}, ${liveUpstream.repoUrl}). Read get_app_state before input. Never retry STOPPED_BY_PERSON or USER_STOPPED.`;
         try {
           const info = await listComputerUseTools({
             sessionId: activeSessionId,
@@ -1246,7 +1246,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
           "bridge_unavailable",
           `未检测到运行中的 hostd 常驻桥 (hostd-cu.json)。有状态 CLI 命令 "${sub}" 在 standalone 模式下退出即销毁 OpenCU 会话、元素索引与虚拟桌面；请先启动 hostd，或改用 ${cctx.prefix} mcp，或传 --allow-standalone 强制单次运行。`,
           EXIT_FAIL,
-          ["herdr-pocket hostd (或启动 Herdr Pocket 桌面端)", `${cctx.prefix} mcp`],
+          ["herdr-pocket hostd (或启动 Atmamis 桌面端)", `${cctx.prefix} mcp`],
         );
       }
       process.stderr.write(

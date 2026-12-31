@@ -1,4 +1,4 @@
-//! Local macOS portal execution bridge (`~/.local/state/herdr-pocket/desktop-portal.sock`).
+//! Local macOS portal execution bridge (`~/.local/state/atmamis/desktop-portal.sock`).
 //!
 //! Spawns `hp-mac-portal-v3` directly from the signed `Herdr Pocket.app` bundle instead of the
 //! background `node` LaunchAgent so macOS TCC attributes Screen Recording and Accessibility to
@@ -1062,11 +1062,7 @@ mod mac {
     }
 
     pub(super) fn hostd_state_dir() -> Option<PathBuf> {
-        if let Some(dir) = std::env::var_os("HERDR_POCKET_STATE").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(dir));
-        }
-        let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-        Some(PathBuf::from(home).join(".local/state/herdr-pocket"))
+        crate::brand::state_dir()
     }
 
     fn default_helper_path() -> Option<PathBuf> {

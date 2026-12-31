@@ -72,7 +72,7 @@ const NAV_BTN_BASE: CSSProperties = {
 };
 
 /**
- * Reusable, self-contained in-pane Find bar styled exclusively with Herdr Pocket
+ * Reusable, self-contained in-pane Find bar styled exclusively with Atmamis
  * theme tokens (`--panel`/`--surface`, `--line`/`--divider`, `--ink`, `--accent`).
  *
  * Handles auto-focus + select on open, focus restoration on close, global active-find

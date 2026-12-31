@@ -2237,7 +2237,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                     lineHeight: 18,
                   }}
                 >
-                  点一下「邀请好友」发个链接，对方打开 Herdr Pocket 就能加上你的小羊。
+                  点一下「邀请好友」发个链接，对方打开 Atmamis 就能加上你的小羊。
                 </Text>
                 <PocketButton
                   size="sm"
@@ -2785,7 +2785,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                     </View>
                   ) : (
                     <Text style={{ fontFamily: fonts.body, fontSize: 12.5, lineHeight: 18, color: p.muted }}>
-                      点一下「邀请好友」发个链接，对方打开 Herdr Pocket 就能加上你的小羊（{TEA_INVITE_TTL_MINUTES} 分钟内单次有效）。
+                      点一下「邀请好友」发个链接，对方打开 Atmamis 就能加上你的小羊（{TEA_INVITE_TTL_MINUTES} 分钟内单次有效）。
                     </Text>
                   )}
                   <View testID="tea-invite-generate-btn">

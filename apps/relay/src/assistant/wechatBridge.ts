@@ -1,5 +1,5 @@
 /**
- * Pure-Node bidirectional WeChat iLink Bot long-polling bridge for Herdr Pocket Relay.
+ * Pure-Node bidirectional WeChat iLink Bot long-polling bridge for Atmamis Relay.
  *
  * Architecture:
  * - Zero external SDK dependencies: uses native `fetch` + `node:crypto` against the official
@@ -770,7 +770,7 @@ export class WechatBridgeManager {
         await this.sendTextChunks(
           rt,
           fromUserId,
-          "认主绑定成功！我是你的 Herdr Pocket 私人助理，以后直接在微信给我发消息就能聊。",
+          "认主绑定成功！我是你的 Atmamis 私人助理，以后直接在微信给我发消息就能聊。",
           ctxTok,
         );
         this.deps.onEvent?.("info", "wechat owner paired", { connectorId: rt.connectorId });
@@ -781,7 +781,7 @@ export class WechatBridgeManager {
         fromUserId,
         ctxTok,
         `pair:${rt.connectorId}:${fromUserId}`,
-        "尚未完成主人绑定，请在 Herdr Pocket「连接 → 微信」复制 6 位认主口令发送给我即可完成绑定。",
+        "尚未完成主人绑定，请在 Atmamis「连接 → 微信」复制 6 位认主口令发送给我即可完成绑定。",
       );
       return;
     }

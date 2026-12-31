@@ -91,7 +91,7 @@ export function formatOpenCuDiagnosticHint(
     )
   ) {
     return platform === "macos"
-      ? "请在 macOS「系统设置 → 隐私与安全性 → 辅助功能 / 屏幕录制」中勾选 Herdr Pocket 与 OpenCU，授权后即可正常操控。"
+      ? "请在 macOS「系统设置 → 隐私与安全性 → 辅助功能 / 屏幕录制」中勾选 Atmamis 与 OpenCU，授权后即可正常操控。"
       : "当前系统缺少桌面操控或录屏权限，请在系统安全设置中授予权限后重试。";
   }
   if (
@@ -100,7 +100,7 @@ export function formatOpenCuDiagnosticHint(
       combined,
     )
   ) {
-    return "请在 macOS「系统设置 → 隐私与安全性 → 屏幕录制」中开启授权，然后重启 Herdr Pocket 生效。";
+    return "请在 macOS「系统设置 → 隐私与安全性 → 屏幕录制」中开启授权，然后重启 Atmamis 生效。";
   }
   if (/consent|授权窗口|agent.?desktop.*approv/i.test(combined)) {
     return "macOS 正在等待你在桌面弹窗中点击同意授权该应用加入虚拟桌面（系统安全机制不支持绕过弹窗自动点击同意）。";

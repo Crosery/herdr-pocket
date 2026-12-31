@@ -108,7 +108,8 @@ describe("config file schema", () => {
     assert.ok("error" in parseConfigText("nope.key", "1"));
     assert.equal(isMirrorPrefix("https://ghfast.top/"), true);
     assert.equal(isMirrorPrefix("https://ghfast.top"), false);
-    assert.equal(configKeySpec("update.region")?.env, "HERDR_POCKET_MIRROR");
+    assert.equal(configKeySpec("update.region")?.env, "ATMAMIS_MIRROR");
+    assert.equal(configKeySpec("update.region")?.legacyEnv, "HERDR_POCKET_MIRROR");
   });
 
   test("hotkeys: a shortcut with a modifier, or one modifier key alone; aliases stored under one name", () => {

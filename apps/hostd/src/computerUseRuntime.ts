@@ -339,7 +339,7 @@ export function resolveManagedOpenCuDir(opts?: {
 }): string {
   if (opts?.installDir?.trim()) return resolve(opts.installDir.trim());
   const env = opts?.env ?? process.env;
-  if (env.HERDR_POCKET_CU_DIR?.trim()) return resolve(env.HERDR_POCKET_CU_DIR.trim());
+  const cuDirEnv = env.ATMAMIS_CU_DIR?.trim() || env.HERDR_POCKET_CU_DIR?.trim(); if (cuDirEnv) return resolve(cuDirEnv);
   const platform = opts?.platform ?? process.platform;
   const home = opts?.homeDir ?? env.HOME ?? env.USERPROFILE ?? homedir();
   if (platform === "win32") {

@@ -19,7 +19,8 @@ import { IS_WINDOWS, stateDir } from "./platform.ts";
 import { lineSplitter } from "./util.ts";
 
 const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RUN_VALUE = "HerdrPocket";
+const RUN_VALUE = "Atmamis";
+const LEGACY_RUN_VALUE = "HerdrPocket";
 export const SERVICE_LOG = join(stateDir(), "hostd.log");
 const LOG_MAX = 10 * 1024 * 1024;
 
@@ -109,13 +110,16 @@ async function install(args: string[]): Promise<void> {
   writeFileSync(launcher, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(launcherScript(process.execPath, cli, args), "utf16le")]));
   const r = spawnSync("reg", ["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", runEntry(launcher), "/f"], { encoding: "utf8", windowsHide: true });
   if (r.status !== 0) fail(`could not add the logon entry: ${(r.stderr || r.error?.message || "").trim()}`);
-  console.log("✓ herdr-pocket starts at logon (no window)");
+  // Clean up legacy HerdrPocket Run entry so upgrading users do not get duplicate logon launches.
+  spawnSync("reg", ["delete", RUN_KEY, "/v", LEGACY_RUN_VALUE, "/f"], { windowsHide: true });
+  console.log("✓ Atmamis starts at logon (no window)");
   await restart();
 }
 
 async function remove(): Promise<void> {
   await stop();
   spawnSync("reg", ["delete", RUN_KEY, "/v", RUN_VALUE, "/f"], { windowsHide: true });
+  spawnSync("reg", ["delete", RUN_KEY, "/v", LEGACY_RUN_VALUE, "/f"], { windowsHide: true });
   const root = installRoot();
   if (root) rmSync(launcherPath(root), { force: true });
   console.log("✓ removed: herdr-pocket no longer starts at logon");
@@ -153,7 +157,9 @@ async function restart(): Promise<void> {
 
 async function status(): Promise<void> {
   const root = installRoot();
-  const registered = spawnSync("reg", ["query", RUN_KEY, "/v", RUN_VALUE], { windowsHide: true }).status === 0;
+  const registered =
+    spawnSync("reg", ["query", RUN_KEY, "/v", RUN_VALUE], { windowsHide: true }).status === 0 ||
+    spawnSync("reg", ["query", RUN_KEY, "/v", LEGACY_RUN_VALUE], { windowsHide: true }).status === 0;
   console.log(`logon    ${registered && root && existsSync(launcherPath(root)) ? "starts at logon" : "not set up (herdr-pocket service install)"}`);
   const s = await ask({ op: "status" }).catch(() => null);
   if (!s) return void console.log("service  not running");
@@ -187,7 +193,7 @@ async function supervise(daemonArgs: string[]): Promise<void> {
       cwd: homedir(),
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
-      env: { ...process.env, HERDR_POCKET_SERVICE: "1" },
+      env: { ...process.env, ATMAMIS_SERVICE: "1", HERDR_POCKET_SERVICE: "1" },
     });
     child = c;
     c.stdout!.on("data", lineSplitter(writeLog));

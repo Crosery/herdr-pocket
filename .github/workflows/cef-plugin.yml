@@ -142,7 +142,7 @@ jobs:
           else
             TAG="cef-v${INPUT_VERSION}"
           fi
-          NOTES="Herdr Pocket standalone CEF 158 native browser engine plugin (${TAG}). Downloaded on demand when the AI Browser plugin is installed; main desktop installer stays zero-CEF."
+          NOTES="Atmamis standalone CEF 158 native browser engine plugin (${TAG}). Downloaded on demand when the AI Browser plugin is installed; main desktop installer stays zero-CEF."
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist/herdr-pocket-cef-* dist/SHA256SUMS --clobber
           else

@@ -595,8 +595,8 @@ describe("safety: modelsMeta, modelIcons, switch commands & updateSelect", () =>
     assert.equal(isRecommendedSourceForRegion(baseCn[2]!, "cn", baseCn, 1), true);
     assert.equal(isRecommendedSourceForRegion(baseCn[3]!, "cn", baseCn, 1), false);
 
-    // Release asset naming & all 10 channel regexes
-    assert.equal(apkAssetName("v1.2.3"), "herdr-pocket-1.2.3-android-arm64.apk");
+    // Release asset naming & all 10 channel regexes (new atmamis-* primary + legacy herdr-pocket-* dual-read)
+    assert.equal(apkAssetName("v1.2.3"), "atmamis-1.2.3-android-arm64.apk");
     assert.match(releaseAssetUrl("v1.2.3", "SHA256SUMS"), /\/releases\/download\/v1\.2\.3\/SHA256SUMS$/);
     const allAssets: Array<[string, string]> = [
       ["herdr-pocket-1.0.0-android-arm64.apk", "android-arm64"],

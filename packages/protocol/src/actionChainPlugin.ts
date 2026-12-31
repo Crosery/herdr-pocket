@@ -31,7 +31,7 @@ export const ACTION_CHAIN_PLUGIN_PACK: PluginPackV1 = {
   name: "Action-Chain Fast Decision",
   nameZh: "行动链快决策",
   version: "1.0.0",
-  author: { name: "Herdr Pocket" },
+  author: { name: "Atmamis" },
   license: "AGPL-3.0-only",
   category: "capability",
   icon: "sparkles",

@@ -209,7 +209,7 @@ def draw_brand_sidebar_panel(src: Image.Image, width: int, height: int) -> Image
     f_sub = load_font(12, bold=False)
     f_tag = load_font(11, bold=False)
 
-    title = "Herdr Pocket"
+    title = "Atmamis"
     bbox = draw.textbbox((0, 0), title, font=f_title)
     tw = bbox[2] - bbox[0]
     draw.text(((width - tw) // 2, 162), title, fill=(59, 34, 48), font=f_title)
@@ -305,7 +305,7 @@ def render_dmg_bg(src: Image.Image, scale: int) -> Image.Image:
     # Top header badge & centered title
     f_title = load_font(22 * scale, bold=True)
     f_hint = load_font(13 * scale, bold=False, cjk=True)
-    title = "Herdr Pocket"
+    title = "Atmamis"
     tb = draw.textbbox((0, 0), title, font=f_title)
     tw = tb[2] - tb[0]
     icon_sz = 34 * scale
@@ -316,7 +316,7 @@ def render_dmg_bg(src: Image.Image, scale: int) -> Image.Image:
     layer.paste(mini, (start_x, 36 * scale), mini)
     draw.text((start_x + icon_sz + gap, 40 * scale), title, fill=(59, 34, 48, 255), font=f_title)
 
-    hint = "将 Herdr Pocket 拖入右侧 Applications 文件夹完成安装"
+    hint = "将 Atmamis 拖入右侧 Applications 文件夹完成安装"
     hb = draw.textbbox((0, 0), hint, font=f_hint)
     hw = hb[2] - hb[0]
     draw.text(((w - hw) // 2, 348 * scale), hint, fill=(142, 102, 124, 255), font=f_hint)

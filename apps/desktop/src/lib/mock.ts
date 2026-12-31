@@ -1342,7 +1342,7 @@ const demoBrowserSpaces: DemoBrowserSpaceRecord[] = [
     createdAt: now - 22 * min,
     updatedAt: now - 45_000,
     pages: [
-      { label: "p1", title: "Herdr Pocket Releases", url: "https://github.com/herdr-pocket/releases", openedBy: "user" },
+      { label: "p1", title: "Atmamis Releases", url: "https://github.com/Crosery/atmamis/releases", openedBy: "user" },
       { label: "p2", title: "React 19 Reference", url: "https://react.dev/reference/react", openedBy: "user" },
       { label: "p3", title: "Local Storybook · Demo App", url: "http://localhost:5173/docs", openedBy: "user" },
     ],

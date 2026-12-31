@@ -68,7 +68,7 @@ function buildInitialDemoMemoryMesh(baseNow: number): {
     },
     {
       id: "mem-02",
-      fact: "Herdr Pocket 正在推进云端网状记忆与多端一致性体验，桌面端与移动端共享同一套云端记忆库与关联图谱。",
+      fact: "Atmamis 正在推进云端网状记忆与多端一致性体验，桌面端与移动端共享同一套云端记忆库与关联图谱。",
       summary: "Pocket 云端网状记忆主线",
       category: "项目",
       tags: ["Pocket", "网状记忆", "多端同步", "云端"],
@@ -88,7 +88,7 @@ function buildInitialDemoMemoryMesh(baseNow: number): {
       lastRecalledAt: baseNow - 18 * MIN_MS,
       lastUsedAt: baseNow - 22 * MIN_MS,
       sourceQuote: "记忆要存在云端统一维护，桌面端和手机端看到的是同一张网。",
-      appliesTo: "Herdr Pocket 研发协同",
+      appliesTo: "Atmamis 研发协同",
       topicKey: "space:herdr-pocket:memory-mesh",
       sources: [
         {

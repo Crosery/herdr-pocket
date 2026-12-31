@@ -1,4 +1,4 @@
-import { isKnownAgentHarness, type Agent, type PeerAgentRef } from "@herdr-pocket/protocol";
+import { brandEnv, isKnownAgentHarness, type Agent, type PeerAgentRef } from "@herdr-pocket/protocol";
 import { ptyLaunchGeneration } from "./agentPty.ts";
 import type { HcTerminal } from "./hc.ts";
 import { HRP_INSTANCE_ENV, HRP_OWNER_ENV, inPlaceLaunch, isLaunchGeneration, newLaunchGeneration } from "./hrpLaunch.ts";
@@ -17,14 +17,14 @@ export function selfHintFromEnv(env = process.env): SelfHint {
   const ptyOwner = env[HRP_OWNER_ENV] || undefined;
   // Discard the transport details (which can contain private network addresses).
   const remote = !!(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY || env.MOSH_CONNECTION) || undefined;
-  const explicitTerminal = env.HERDR_POCKET_AGENT_KEY || env.HERDR_POCKET_TERMINAL;
+  const explicitTerminal = brandEnv("AGENT_KEY", env) || brandEnv("TERMINAL", env);
   const terminal = explicitTerminal || env.HERDR_AGENT_KEY || env.HC_TERMINAL_ID || env.HC_TERMINAL || env.HERDR_TERMINAL_ID || env.HERDR_TERMINAL;
-  const session = env.HERDR_POCKET_SESSION_KEY || env.UNIFLO_SESSION_KEY;
+  const session = brandEnv("SESSION_KEY", env) || env.UNIFLO_SESSION_KEY;
   // Never promote a native thread to the legacy "session" field: older hosts
   // treat it as a full instance identity even for writes. A managed child
   // always checks its own thread, even if it inherited an explicit marker.
   const thread = env.CODEX_THREAD_ID?.trim();
-  const nativeSession = thread && (generation || !(explicitTerminal || env.HERDR_POCKET_SESSION_KEY))
+  const nativeSession = thread && (generation || !(explicitTerminal || brandEnv("SESSION_KEY", env)))
     ? "codex:" + thread : undefined;
   return { terminal, pane: env.HERDR_PANE, remote, session, nativeSession, generation, ptyOwner, pid: process.ppid, cwd: process.cwd() };
 }

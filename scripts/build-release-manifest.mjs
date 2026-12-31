@@ -10,16 +10,16 @@ import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
 
 const RULES = [
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-android-arm64\.apk$/, "android-arm64"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-ios-arm64\.ipa$/, "ios-arm64"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-harmonyos-arm64\.hap$/, "harmonyos-arm64"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-arm64\.dmg$/, "macos-arm64"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-x64\.dmg$/, "macos-x64"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-windows-x64-setup\.exe$/, "windows-x64-setup"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-windows-x64\.msi$/, "windows-x64-msi"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.AppImage$/, "linux-x64-appimage"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.deb$/, "linux-x64-deb"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.tar\.gz$/, "bundle"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-android-arm64\.apk$/, "android-arm64"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-ios-arm64\.ipa$/, "ios-arm64"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-harmonyos-arm64\.hap$/, "harmonyos-arm64"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-arm64\.dmg$/, "macos-arm64"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-x64\.dmg$/, "macos-x64"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-windows-x64-setup\.exe$/, "windows-x64-setup"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-windows-x64\.msi$/, "windows-x64-msi"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.AppImage$/, "linux-x64-appimage"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.deb$/, "linux-x64-deb"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.tar\.gz$/, "bundle"],
 ];
 
 function channelOf(name) {
@@ -78,24 +78,44 @@ if (values.prev && existsSync(values.prev)) {
 }
 
 if (values.dist && existsSync(values.dist)) {
-  for (const entry of readdirSync(values.dist)) {
+  const byChannel = new Map();
+  for (const entry of readdirSync(values.dist).sort()) {
     const info = channelOf(entry);
     if (!info) continue;
     const full = join(values.dist, entry);
     const st = statSync(full);
     if (!st.isFile() || st.size === 0) continue;
     const sha256 = createHash("sha256").update(readFileSync(full)).digest("hex");
-    const prevEntry = channels[info.channel];
+    const list = byChannel.get(info.channel) ?? [];
+    list.push({ entry, version: info.version, sha256, size: st.size });
+    byChannel.set(info.channel, list);
+  }
+  for (const [channel, items] of byChannel.entries()) {
+    const canonical = items.find((i) => i.entry.startsWith("atmamis-"));
+    const legacy = items.find(
+      (i) =>
+        i.entry.startsWith("herdr-pocket-") &&
+        (!canonical || (i.version === canonical.version && i.sha256 === canonical.sha256)),
+    );
+    const primary = canonical ?? legacy ?? items[0];
+    if (!primary) continue;
+    const prevEntry = channels[channel];
     const isCarried =
       Boolean(prevEntry) &&
-      prevEntry.version === info.version &&
-      prevEntry.sha256 === sha256;
-    channels[info.channel] = {
-      version: info.version,
-      tag: isCarried ? (prevEntry.tag || `v${info.version}`) : `v${info.version}`,
-      fileName: entry,
-      sha256,
-      size: st.size,
+      prevEntry.version === primary.version &&
+      prevEntry.sha256 === primary.sha256;
+    // When both canonical `atmamis-*` and byte-identical transition alias `herdr-pocket-*`
+    // exist in dist/, keep `fileName` as `herdr-pocket-*` so shipped <= v0.3.46-beta.31 clients
+    // (whose parser requires `herdr-pocket-*`) upgrade cleanly, and advertise `atmamisFileName`
+    // which >= beta.32 clients automatically promote into `entry.fileName`.
+    const pairedTransition = Boolean(canonical && legacy && canonical.sha256 === legacy.sha256 && canonical.version === legacy.version);
+    channels[channel] = {
+      version: primary.version,
+      tag: isCarried ? (prevEntry.tag || `v${primary.version}`) : `v${primary.version}`,
+      fileName: pairedTransition ? legacy.entry : primary.entry,
+      ...(pairedTransition ? { atmamisFileName: canonical.entry } : {}),
+      sha256: primary.sha256,
+      size: primary.size,
       updatedAt: isCarried ? (prevEntry.updatedAt || nowIso) : nowIso,
     };
   }

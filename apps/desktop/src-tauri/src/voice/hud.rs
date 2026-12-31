@@ -136,7 +136,7 @@ fn ensure(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     }
     let app_nav = app.clone();
     let builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("voice-hud.html".into()))
-        .title("Herdr Pocket · 小羊实时通话")
+        .title("Atmamis · 小羊实时通话")
         .inner_size(WIDTH, HEIGHT)
         .resizable(false)
         .decorations(false)

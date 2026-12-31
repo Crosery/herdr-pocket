@@ -291,7 +291,7 @@ export function renderSystemdUserUnit(
   const safeLabel = escapeSystemdValue(spec.label || spec.id);
   const safeLog = escapeSystemdValue(logPath);
   return [
-    "[Unit]", `Description=Herdr Pocket Assistant Service (${safeLabel})`, "After=network.target", "",
+    "[Unit]", `Description=Atmamis Assistant Service (${safeLabel})`, "After=network.target", "",
     "[Service]", "Type=simple", `WorkingDirectory=${quoteSystemdArg(spec.cwd)}`, `ExecStart=${execStart}`,
     `Restart=${spec.autoRestart ? "on-failure" : "no"}`, `RestartSec=${SYSTEMD_RESTART_SEC}`,
     `StandardOutput=append:${safeLog}`, `StandardError=append:${safeLog}`, ...envLines, "",

@@ -885,7 +885,7 @@ function terminalQr(text: string): Promise<string> {
 /** Ask the relay to let this computer in; a phone that is already connected scans the QR and approves. */
 async function joinByScan(server: string, name: string, prevToken?: string): Promise<PairResponse> {
   const t = await http<JoinTicket>(server, "/v1/join", { token: prevToken, body: { name, kind: "host", platform: platform() } });
-  console.log(`\n  Scan this with a phone that is already connected: the Herdr Pocket app`);
+  console.log(`\n  Scan this with a phone that is already connected: the Atmamis app`);
   console.log(`  (设备 → 扫一扫) or the camera. Then tap 允许加入 to let "${name}" in.\n`);
   console.log(await terminalQr(t.link));
   console.log(`  ${t.link}`);
@@ -937,7 +937,7 @@ async function pair(argv: string[]): Promise<void> {
   console.log(`\n  Invite code:  ${r.code}    (one use, expires in ${mins} min)\n`);
   if (kind !== "host") {
     console.log(await terminalQr(r.link));
-    console.log(`  Phone: scan it with the camera or the Herdr Pocket app, or open the link on the phone:`);
+    console.log(`  Phone: scan it with the camera or the Atmamis app, or open the link on the phone:`);
     console.log(`  ${r.link}\n`);
   }
   if (kind !== "viewer") console.log(`  Computer:  hrp up ${r.link}\n`);
@@ -4748,6 +4748,7 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
     values.agent?.trim() ||
     process.env.HERDR_AGENT_KEY?.trim() ||
     process.env.HERDR_TERMINAL?.trim() ||
+    process.env.ATMAMIS_TERMINAL?.trim() ||
     process.env.HERDR_POCKET_TERMINAL?.trim() ||
     process.env.HC_TERMINAL_ID?.trim() ||
     undefined;
@@ -5833,7 +5834,7 @@ export async function runBrowserStdioMcpServer(opts: BrowserStdioMcpOptions = {}
             capabilities: { tools: {} },
             serverInfo: { name: "herdr-pocket-browser", version: HOSTD_VERSION },
             instructions:
-              "Herdr Pocket AI Browser MCP server. Use browser_observe for compact @eN snapshots, browser_batch to chain 1..16 steps in 1 call, browser_visual_tags / browser_visual_diff for canvas/visual grounding, and browser_stop for immediate control-lane abort.",
+              "Atmamis AI Browser MCP server. Use browser_observe for compact @eN snapshots, browser_batch to chain 1..16 steps in 1 call, browser_visual_tags / browser_visual_diff for canvas/visual grounding, and browser_stop for immediate control-lane abort.",
           },
         });
         return;
@@ -6314,7 +6315,7 @@ async function openPortalCli(argv: string[]): Promise<void> {
       tool: "herdr-pocket-open",
       argv,
       cwd: process.cwd(),
-      terminalId: process.env.HERDR_POCKET_TERMINAL || undefined,
+      terminalId: process.env.ATMAMIS_TERMINAL || process.env.HERDR_POCKET_TERMINAL || undefined,
       ppid: process.ppid,
     }),
     signal: AbortSignal.timeout(5000),

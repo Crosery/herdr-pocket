@@ -151,7 +151,7 @@ describe("portalClient local binary capture resilience & permission verification
         stop2();
 
         // 3) status=0 immediately clears any prior stale streamError via portal_event updated
-        seedPortal("p-recover", "需开启 Herdr Pocket「屏幕录制」权限以捕获窗口画面");
+        seedPortal("p-recover", "需开启 Atmamis「屏幕录制」权限以捕获窗口画面");
         assert.ok(portalStore.get().itemsById["p-recover"]?.streamError);
         native.localPortalCaptureFrame = async () =>
           encodeLocalCapturePacket(0, "dims:1024x768\nseq:7\n", new Uint8Array([0xff, 0xd8, 0xaa, 0xff, 0xd9]));
@@ -179,7 +179,7 @@ describe("portalClient local binary capture resilience & permission verification
         await sleep(40);
         assert.equal(
           portalStore.get().itemsById["p-denied"]?.streamError,
-          "需开启 Herdr Pocket「屏幕录制」权限以捕获窗口画面",
+          "需开启 Atmamis「屏幕录制」权限以捕获窗口画面",
         );
         stop4();
 

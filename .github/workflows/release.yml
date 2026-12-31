@@ -1,16 +1,17 @@
 # A tag vX.Y.Z builds and publishes a release:
-#   herdr-pocket-X.Y.Z.tar.gz                     relay + host bundle (installers & `update`)
-#   herdr-pocket-X.Y.Z-android-arm64.apk          Android app
-#   herdr-pocket-X.Y.Z-ios-arm64.ipa              iOS unsigned sideload package
-#   herdr-pocket-X.Y.Z-harmonyos-arm64.hap        HarmonyOS NEXT unsigned HAP
-#   herdr-pocket-X.Y.Z-macos-{arm64,x64}.dmg      macOS desktop installers
-#   herdr-pocket-X.Y.Z-windows-x64-setup.exe      Windows desktop NSIS installer
-#   herdr-pocket-X.Y.Z-windows-x64.msi            Windows desktop MSI installer
-#   herdr-pocket-X.Y.Z-linux-x64.{deb,AppImage}   Linux desktop packages
-#   RELEASE-NOTES.md                              Chinese release announcement
-#   RELEASE-MANIFEST.json                         per-channel version/asset/sha256 manifest
-#   SHA256SUMS                                    checksums of all artifacts
-#   ghcr.io/<owner>/herdr-pocket-relay:X.Y.Z, :X.Y and :latest
+#   atmamis-X.Y.Z.tar.gz                     relay + host bundle (installers & `update`)
+#   atmamis-X.Y.Z-android-arm64.apk          Android app
+#   atmamis-X.Y.Z-ios-arm64.ipa              iOS unsigned sideload package
+#   atmamis-X.Y.Z-harmonyos-arm64.hap        HarmonyOS NEXT unsigned HAP
+#   atmamis-X.Y.Z-macos-{arm64,x64}.dmg      macOS desktop installers
+#   atmamis-X.Y.Z-windows-x64-setup.exe      Windows desktop NSIS installer
+#   atmamis-X.Y.Z-windows-x64.msi            Windows desktop MSI installer
+#   atmamis-X.Y.Z-linux-x64.{deb,AppImage}   Linux desktop packages
+#   herdr-pocket-X.Y.Z*                      byte-identical transition aliases for <= v0.3.46-beta.31 clients
+#   RELEASE-NOTES.md                         Chinese release announcement
+#   RELEASE-MANIFEST.json                    per-channel version/asset/sha256 manifest
+#   SHA256SUMS                               checksums of all artifacts
+#   ghcr.io/<owner>/atmamis-relay:X.Y.Z, :X.Y and :latest (plus transition alias herdr-pocket-relay)
 name: Release
 
 on:
@@ -175,7 +176,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: bundle
-          path: dist/herdr-pocket-${{ needs.meta.outputs.version }}.tar.gz
+          path: dist/atmamis-${{ needs.meta.outputs.version }}.tar.gz
           if-no-files-found: error
 
   image:
@@ -195,7 +196,9 @@ jobs:
           ref: ${{ needs.meta.outputs.tag }}
       - run: node scripts/set-version.mjs "$VERSION"
       - id: name
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/herdr-pocket-relay" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/atmamis-relay" >> "$GITHUB_OUTPUT"
+          echo "legacy_image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/herdr-pocket-relay" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -205,7 +208,10 @@ jobs:
       - id: tags
         uses: docker/metadata-action@v6
         with:
-          images: ${{ steps.name.outputs.image }}
+          # Primary Atmamis image + transition alias for existing <= beta.31 Docker relay deployments.
+          images: |
+            ${{ steps.name.outputs.image }}
+            ${{ steps.name.outputs.legacy_image }}
           flavor: latest=auto
           tags: |
             type=semver,pattern={{version}},value=${{ needs.meta.outputs.tag }}
@@ -271,7 +277,7 @@ jobs:
           fi
           ./gradlew assembleRelease --no-daemon -I ../deps/local-maven.gradle -PreactNativeArchitectures=arm64-v8a -Pexpo.webp.animated=true -Pexpo.useLegacyPackaging=true -Pandroid.enableBundleCompression=true -Pandroid.enableMinifyInReleaseBuilds=true -Pandroid.enableShrinkResourcesInReleaseBuilds=true "${signing[@]}"
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          apk="$GITHUB_WORKSPACE/dist/herdr-pocket-$VERSION-android-arm64.apk"
+          apk="$GITHUB_WORKSPACE/dist/atmamis-$VERSION-android-arm64.apk"
           cp app/build/outputs/apk/release/app-release.apk "$apk"
           bt_dir=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
           apksigner="$bt_dir/apksigner"
@@ -344,7 +350,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: apk
-          path: dist/herdr-pocket-${{ needs.meta.outputs.version }}-android-arm64.apk
+          path: dist/atmamis-${{ needs.meta.outputs.version }}-android-arm64.apk
           if-no-files-found: error
 
   ios:
@@ -399,11 +405,11 @@ jobs:
           fi
           codesign --force --sign - --timestamp=none "$app_dst"
           codesign -dv "$app_dst" 2>&1 | grep -E "^(Identifier|Signature)"
-          (cd "$RUNNER_TEMP/ipa" && ditto -c -k --sequesterRsrc --keepParent Payload "$GITHUB_WORKSPACE/dist/herdr-pocket-$VERSION-ios-arm64.ipa")
+          (cd "$RUNNER_TEMP/ipa" && ditto -c -k --sequesterRsrc --keepParent Payload "$GITHUB_WORKSPACE/dist/atmamis-$VERSION-ios-arm64.ipa")
       - uses: actions/upload-artifact@v7
         with:
           name: ios
-          path: dist/herdr-pocket-${{ needs.meta.outputs.version }}-ios-arm64.ipa
+          path: dist/atmamis-${{ needs.meta.outputs.version }}-ios-arm64.ipa
           if-no-files-found: error
       - name: Sign and upload to TestFlight
         if: github.event_name == 'push' || inputs.upload_testflight == true || inputs.upload_testflight == 'true'
@@ -470,11 +476,11 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/dist"
           hap=$(find entry/build -name "*.hap" | head -n 1)
           test -n "$hap"
-          cp "$hap" "$GITHUB_WORKSPACE/dist/herdr-pocket-$VERSION-harmonyos-arm64.hap"
+          cp "$hap" "$GITHUB_WORKSPACE/dist/atmamis-$VERSION-harmonyos-arm64.hap"
       - uses: actions/upload-artifact@v7
         with:
           name: harmony
-          path: dist/herdr-pocket-${{ needs.meta.outputs.version }}-harmonyos-arm64.hap
+          path: dist/atmamis-${{ needs.meta.outputs.version }}-harmonyos-arm64.hap
           if-no-files-found: error
 
   desktop:
@@ -629,7 +635,7 @@ jobs:
               codesign --verify --deep --strict "$app"
             fi
             # Notarize + staple the .app itself BEFORE it is packed into the DMG.
-            # Users drag "Herdr Pocket.app" out of the DMG; if only the DMG carries
+            # Users drag "Atmamis.app" out of the DMG; if only the DMG carries
             # a ticket, offline / CloudKit-blocked Macs fail Gatekeeper on the app.
             notarize=0
             p8=""
@@ -663,14 +669,14 @@ jobs:
                 echo "syspolicy_check not available on this runner; relying on stapler validate"
               fi
             fi
-            dmg="dist/herdr-pocket-$VERSION-macos-${{ matrix.arch }}.dmg"
+            dmg="dist/atmamis-$VERSION-macos-${{ matrix.arch }}.dmg"
             python3 -m venv "$RUNNER_TEMP/dmg-venv"
             "$RUNNER_TEMP/dmg-venv/bin/pip" install --quiet dmgbuild==2.0.0
             "$RUNNER_TEMP/dmg-venv/bin/dmgbuild" \
               -s scripts/dmg-settings.py \
               -D "app=$app" \
               -D "repo=$GITHUB_WORKSPACE" \
-              "Herdr Pocket" \
+              "Atmamis" \
               "$dmg"
             if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
               codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
@@ -721,8 +727,8 @@ jobs:
               }
             fi
             rm -rf "$verify_dir"
-            cp "$deb" "dist/herdr-pocket-$VERSION-linux-x64.deb"
-            cp "$appimg" "dist/herdr-pocket-$VERSION-linux-x64.AppImage"
+            cp "$deb" "dist/atmamis-$VERSION-linux-x64.deb"
+            cp "$appimg" "dist/atmamis-$VERSION-linux-x64.AppImage"
           fi
       - name: Cleanup macOS signing keychain
         if: always() && runner.os == 'macOS'
@@ -737,17 +743,17 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $base = "apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
           $exe = Get-ChildItem "$base/nsis/*.exe" | Select-Object -First 1
-          Copy-Item $exe.FullName "dist/herdr-pocket-$env:VERSION-windows-x64-setup.exe"
+          Copy-Item $exe.FullName "dist/atmamis-$env:VERSION-windows-x64-setup.exe"
           if (Test-Path "$base/msi") {
             $msi = Get-ChildItem "$base/msi/*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($msi) {
-              Copy-Item $msi.FullName "dist/herdr-pocket-$env:VERSION-windows-x64.msi"
+              Copy-Item $msi.FullName "dist/atmamis-$env:VERSION-windows-x64.msi"
             }
           }
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
-          path: dist/herdr-pocket-*
+          path: dist/atmamis-*
           if-no-files-found: error
 
   release:
@@ -770,7 +776,7 @@ jobs:
       TAG: ${{ needs.meta.outputs.tag }}
       VERSION: ${{ needs.meta.outputs.version }}
       PRERELEASE: ${{ needs.meta.outputs.prerelease }}
-      IMAGE: ${{ needs.image.outputs.image || format('ghcr.io/{0}/herdr-pocket-relay', github.repository_owner) }}
+      IMAGE: ${{ needs.image.outputs.image || format('ghcr.io/{0}/atmamis-relay', github.repository_owner) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -814,24 +820,24 @@ jobs:
           retry_gh() { local n=0; until "$@"; do n=$((n+1)); [ "$n" -ge 4 ] && return 1; sleep $((n * 4)); done; }
           if retry_gh gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             mkdir -p dist-pre
-            if retry_gh gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "herdr-pocket-$VERSION*" --dir dist-pre 2>/dev/null; then
-              for f in dist-pre/herdr-pocket-"$VERSION"*; do
-                [ -s "$f" ] || continue
-                base="$(basename "$f")"
-                case "$base" in
-                  herdr-pocket-"$VERSION"-macos-*.dmg)
+            retry_gh gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "atmamis-$VERSION*" --dir dist-pre 2>/dev/null || true
+            retry_gh gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "herdr-pocket-$VERSION*" --dir dist-pre 2>/dev/null || true
+            for f in dist-pre/atmamis-"$VERSION"* dist-pre/herdr-pocket-"$VERSION"*; do
+              [ -s "$f" ] || continue
+              base="$(basename "$f")"
+              case "$base" in
+                atmamis-"$VERSION"-macos-*.dmg | herdr-pocket-"$VERSION"-macos-*.dmg)
+                  cp -f "$f" "dist/$base"
+                  echo "Preserved notarized asset: $base"
+                  ;;
+                *)
+                  if [ ! -s "dist/$base" ]; then
                     cp -f "$f" "dist/$base"
-                    echo "Preserved notarized asset: $base"
-                    ;;
-                  *)
-                    if [ ! -s "dist/$base" ]; then
-                      cp -f "$f" "dist/$base"
-                      echo "Preserved existing $TAG asset: $base"
-                    fi
-                    ;;
-                esac
-              done
-            fi
+                    echo "Preserved existing $TAG asset: $base"
+                  fi
+                  ;;
+              esac
+            done
           fi
       - name: Carry forward unchanged client packages
         run: |
@@ -861,6 +867,19 @@ jobs:
           fi
           node repo-src/scripts/verify/brand-hygiene-watchdog.mjs
           cp announcement.md dist/RELEASE-NOTES.md
+      - name: Emit transition legacy herdr-pocket-* artifact aliases
+        run: |
+          # Publish byte-identical legacy `herdr-pocket-*` aliases alongside canonical `atmamis-*`
+          # artifacts during the transition window so already-installed <= v0.3.46-beta.31 clients
+          # (desktop, mobile, hostd, relay) auto-upgrade cleanly in place.
+          shopt -s nullglob
+          for f in dist/atmamis-*; do
+            [ -s "$f" ] || continue
+            base="$(basename "$f")"
+            legacy="dist/herdr-pocket-${base#atmamis-}"
+            cp -f "$f" "$legacy"
+            echo "Emitted transition alias: $(basename "$legacy") -> $base"
+          done
       - name: Build per-channel RELEASE-MANIFEST.json & SHA256SUMS
         run: |
           prev_flag=""
@@ -878,7 +897,7 @@ jobs:
           cat SHA256SUMS
       - name: Publish
         run: |
-          if ls dist/herdr-pocket-*-ios-arm64.ipa >/dev/null 2>&1; then
+          if ls dist/atmamis-*-ios-arm64.ipa dist/herdr-pocket-*-ios-arm64.ipa >/dev/null 2>&1; then
             mobile_line='- **Mobile clients**: Android (`.apk`), iOS (`.ipa` unsigned sideload), HarmonyOS NEXT (`.hap` unsigned)'
           else
             mobile_line='- **Mobile clients**: Android (`.apk`), HarmonyOS NEXT (`.hap` unsigned)'
@@ -893,13 +912,13 @@ jobs:
           cat download-table.md >> notes.md
           printf '\n' >> notes.md
           cat >> notes.md <<EOF
-          Relay image: \`${IMAGE,,}:$VERSION\` (per-channel metadata in \`RELEASE-MANIFEST.json\`)
+          Relay image: \`${IMAGE,,}:$VERSION\` (transition alias: \`ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/herdr-pocket-relay:$VERSION\`; per-channel metadata in \`RELEASE-MANIFEST.json\`, byte-identical \`herdr-pocket-*\` transition aliases included for \`<= v0.3.46-beta.31\` in-place upgrades)
 
           - **Server**: \`curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com\`
           - **Computer daemon**: \`curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com\` (Windows: \`install-host.ps1\`)
           $mobile_line
           - **Desktop clients**: macOS (\`arm64\`/\`x64\` \`.dmg\`), Windows (\`-setup.exe\`/\`.msi\`), Linux (\`.AppImage\`/\`.deb\`)
-          - **Update**: \`herdr-pocket update\` on computers, \`sudo herdr-pocket-relay update\` on the server, or check inside the client settings.
+          - **Update**: \`atma update\` (or \`hrp update\`) on computers, \`sudo atmamis-relay update\` (or \`sudo herdr-pocket-relay update\`) on the server, or check inside the client settings.
           EOF
           flags=()
           [ "$PRERELEASE" = true ] && flags+=(--prerelease)

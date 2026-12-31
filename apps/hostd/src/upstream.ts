@@ -17,7 +17,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { compareVersions, updateCheckDelays, type ClientConfig, type HostTools, type LogLevel, type UpstreamLatest } from "@herdr-pocket/protocol";
+import { brandEnv, compareVersions, updateCheckDelays, type ClientConfig, type HostTools, type LogLevel, type UpstreamLatest } from "@herdr-pocket/protocol";
 import { currentClientConfig, stateDir } from "@herdr-pocket/update";
 import { run } from "./util.ts";
 
@@ -266,9 +266,9 @@ export function writeUpstreamCache(cache: UpstreamCache, path = upstreamCachePat
 
 // --- When -------------------------------------------------------------------------------------
 
-/** The settings: HERDR_POCKET_UPDATE_CHECK=0, `update.autoCheck: false` or `update.checkTools: false` turn it off. */
+/** The settings: ATMAMIS_UPDATE_CHECK=0 / HERDR_POCKET_UPDATE_CHECK=0, `update.autoCheck: false` or `update.checkTools: false` turn it off. */
 export function upstreamCheckEnabled(env: NodeJS.ProcessEnv = process.env, config: ClientConfig = currentClientConfig().config): boolean {
-  if (/^(0|false|off|no)$/i.test(env.HERDR_POCKET_UPDATE_CHECK ?? "")) return false;
+  if (/^(0|false|off|no)$/i.test(brandEnv("UPDATE_CHECK", env) ?? "")) return false;
   return config.update.autoCheck && config.update.checkTools;
 }
 

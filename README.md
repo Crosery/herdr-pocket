@@ -12,8 +12,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Crosery/herdr-pocket/releases"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Crosery/herdr-pocket?style=flat-square&label=release&color=111215" /></a>
-  <a href="https://github.com/Crosery/herdr-pocket/actions/workflows/ci.yml"><img alt="CI Status" src="https://img.shields.io/github/actions/workflow/status/Crosery/herdr-pocket/ci.yml?branch=main&style=flat-square&label=ci" /></a>
+  <a href="https://github.com/Crosery/atmamis/releases"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Crosery/atmamis?style=flat-square&label=release&color=111215" /></a>
+  <a href="https://github.com/Crosery/atmamis/actions/workflows/ci.yml"><img alt="CI Status" src="https://img.shields.io/github/actions/workflow/status/Crosery/atmamis/ci.yml?branch=main&style=flat-square&label=ci" /></a>
   <a href="LICENSE"><img alt="License AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-27272a?style=flat-square" /></a>
   <a href="#downloads"><img alt="Platforms" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android%20%7C%20HarmonyOS%20NEXT-3f3f46?style=flat-square" /></a>
 </p>
@@ -67,16 +67,14 @@
 
 Three parts, under two minutes: **your relay**, **each computer**, and **any client**.
 
-### Herdr Pocket → Atmamis
-
-Atmamis is the new brand name of Herdr Pocket. All existing installations upgrade in place with 100% backward compatibility: the `atma` and `hrp` / `herdr-pocket` CLIs coexist, existing `~/.config/herdr-pocket` and `~/.local/state/herdr-pocket` directories are preserved, and app package identifiers stay unchanged (see [CLI Compatibility Guide](docs/migration/atmamis-cli-compatibility.md)).
+> Atmamis (formerly Herdr Pocket) upgrades existing installations in place: config migrates automatically to `~/.config/atmamis` (keeping the legacy folder), `atma` / `hrp` / `herdr-pocket` CLIs coexist, and app identifiers stay unchanged (see [CLI Compatibility Guide](docs/migration/atmamis-cli-compatibility.md)).
 
 ### 1. Deploy Your Self-Hosted Relay
 
 Supports Docker Compose, native Node + systemd, Fly.io, Render, Kubernetes, and Cloudflare Tunnel with zero open firewall ports (see [Deployment Guide](docs/deploy/README.md)):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
+curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
 ```
 
 ### 2. Connect Each Computer (`hostd`)
@@ -84,37 +82,37 @@ curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/i
 **macOS / Linux:**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
+curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.ps1))) -Server https://pocket.example.com
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.ps1))) -Server https://pocket.example.com
 ```
 
-> **Mainland China mirror tip:** prepend `https://ghfast.top/` before the script URL, or run `atma update --probe` (legacy alias `herdr-pocket update --probe`) to benchmark and pin the fastest release mirror automatically.
+> **Mainland China mirror tip:** prepend `https://ghfast.top/` before the script URL, or run `atma update --probe` to benchmark and pin the fastest release mirror automatically.
 
 ### 3. Pair Any Client
 
-Install a native app from [Downloads](#downloads), scan the one-time QR code printed by `atma pair` (or `herdr-pocket pair`), or open `https://<your-relay>/app/` in any desktop or mobile browser.
+Install a native app from [Downloads](#downloads), scan the one-time QR code printed by `atma pair`, or open `https://<your-relay>/app/` in any desktop or mobile browser.
 
 ## Downloads
 
-Signed desktop installers, mobile packages, `SHA256SUMS`, and full release notes are published automatically on [GitHub Releases](https://github.com/Crosery/herdr-pocket/releases) (including `beta` prereleases for early adopters).
+Signed desktop installers, mobile packages, `SHA256SUMS`, and full release notes are published automatically on [GitHub Releases](https://github.com/Crosery/atmamis/releases) (including `beta` prereleases for early adopters).
 
 | Platform | Target / Format | Stable Direct Download | Notes |
 | --- | --- | --- | --- |
-| **macOS** | Apple Silicon (`arm64`) `.dmg` | [herdr-pocket-0.3.45-macos-arm64.dmg](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-arm64.dmg) | Notarized Tauri v2 desktop app |
-| **macOS** | Intel (`x64`) `.dmg` | [herdr-pocket-0.3.45-macos-x64.dmg](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-x64.dmg) | Notarized Tauri v2 desktop app |
-| **Windows** | `x64` NSIS Installer `.exe` | [herdr-pocket-0.3.45-windows-x64-setup.exe](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64-setup.exe) | Recommended desktop installer |
-| **Windows** | `x64` MSI Package `.msi` | [herdr-pocket-0.3.45-windows-x64.msi](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64.msi) | Silent / enterprise rollout |
-| **Linux** | `x64` `.AppImage` | [herdr-pocket-0.3.45-linux-x64.AppImage](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.AppImage) | Portable X11 / Wayland bundle |
-| **Linux** | `x64` Debian / Ubuntu `.deb` | [herdr-pocket-0.3.45-linux-x64.deb](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.deb) | `apt` / `dpkg` package |
-| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.45-android-arm64.apk](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-android-arm64.apk) | Native WebRTC direct link, in-app updates & voice |
-| **HarmonyOS NEXT** | `arm64` `.hap` | [herdr-pocket-0.3.45-harmonyos-arm64.hap](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-harmonyos-arm64.hap) | Stage-model ArkTS shell |
-| **iOS** | `arm64` `.ipa` | [herdr-pocket-0.3.45-ios-arm64.ipa](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-ios-arm64.ipa) | AltStore / SideStore / TrollStore |
-| **Relay & Hostd** | Cross-platform `.tar.gz` | [herdr-pocket-0.3.45.tar.gz](https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45.tar.gz) | Used by `install-host` & `herdr-pocket update` |
+| **macOS** | Apple Silicon (`arm64`) `.dmg` | [herdr-pocket-0.3.45-macos-arm64.dmg](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-arm64.dmg) | Notarized Tauri v2 desktop app |
+| **macOS** | Intel (`x64`) `.dmg` | [herdr-pocket-0.3.45-macos-x64.dmg](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-x64.dmg) | Notarized Tauri v2 desktop app |
+| **Windows** | `x64` NSIS Installer `.exe` | [herdr-pocket-0.3.45-windows-x64-setup.exe](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64-setup.exe) | Recommended desktop installer |
+| **Windows** | `x64` MSI Package `.msi` | [herdr-pocket-0.3.45-windows-x64.msi](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64.msi) | Silent / enterprise rollout |
+| **Linux** | `x64` `.AppImage` | [herdr-pocket-0.3.45-linux-x64.AppImage](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.AppImage) | Portable X11 / Wayland bundle |
+| **Linux** | `x64` Debian / Ubuntu `.deb` | [herdr-pocket-0.3.45-linux-x64.deb](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.deb) | `apt` / `dpkg` package |
+| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.45-android-arm64.apk](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-android-arm64.apk) | Native WebRTC direct link, in-app updates & voice |
+| **HarmonyOS NEXT** | `arm64` `.hap` | [herdr-pocket-0.3.45-harmonyos-arm64.hap](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-harmonyos-arm64.hap) | Stage-model ArkTS shell |
+| **iOS** | `arm64` `.ipa` | [herdr-pocket-0.3.45-ios-arm64.ipa](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-ios-arm64.ipa) | AltStore / SideStore / TrollStore |
+| **Relay & Hostd** | Cross-platform `.tar.gz` | [herdr-pocket-0.3.45.tar.gz](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45.tar.gz) | Used by `install-host` & `atma update` |
 
 ## Architecture & Security
 
@@ -152,12 +150,12 @@ flowchart LR
 - **Zero-trust plugin defaults**: AI Browser, OpenCU (`computer-use`), `webfetch`, and webhook tools stay disabled (`false`) out of the box; outbound web fetches enforce DNS/IP SSRF blocking against loopback, link-local, and private ranges; human takeover halts agent automation immediately.
 
 <details>
-<summary>Opt-in Browser CLI (<code>herdr-pocket browser</code>) &amp; Xiaoyang Plugins</summary>
+<summary>Opt-in Browser CLI (<code>atma browser</code>) &amp; Xiaoyang Plugins</summary>
 
-Drive Space Browser sessions from scripts or agent hooks once `plugins.aiBrowser` is enabled (`herdr-pocket` / `hrp` aliases remain 100% compatible):
+Drive Space Browser sessions from scripts or agent hooks once `plugins.aiBrowser` is enabled:
 
 ```sh
-atma browser status --json        # legacy alias: herdr-pocket browser status --json
+atma browser status --json
 atma browser open http://localhost:3000 --space work --page app
 atma browser snapshot --space work --json
 atma browser click @e12 --space work --label "Submit login form"
@@ -205,12 +203,12 @@ See [AGENTS.md](AGENTS.md), [docs/README.md](docs/README.md), [docs/testing-and-
 
 Copyright © 2026 Crosery
 
-Atmamis (formerly Herdr Pocket) is released under the [GNU Affero General Public License v3.0 only](LICENSE) (AGPL-3.0-only):
+Atmamis is released under the [GNU Affero General Public License v3.0 only](LICENSE) (AGPL-3.0-only):
 
 - You may freely use, study, modify and redistribute it, including commercially.
 - If you distribute a modified version (an installer, an image, an archive), you must include the complete source under the same license.
 - Even if you only deploy a modified relay or app for others to use over a network, without distributing the program, you must make the modified source available to those users. This is where the AGPL is stricter than the GPL.
 - You may not fold it, or any part of it, into a closed-source product.
-- This license grants no trademark rights to the “Atmamis” or “Herdr Pocket” name or logo. If you publish a modified version, give it a different name and package name, so nobody mistakes it for the official one.
+- This license grants no trademark rights to the “Atmamis” name or logo. If you publish a modified version, give it a different name and package name, so nobody mistakes it for the official one.
 
 **Additional permission under AGPL-3.0 section 7.** The website in `apps/site` may be combined with GSAP (distributed under its own “Standard no-charge” license), and the intro video project in `apps/site/video` with Remotion (distributed under the Remotion License), without those libraries falling under the AGPL. They keep their own terms: Remotion, for example, requires a paid company license above a certain team size. Neither library is used by the relay, the computer daemon or the mobile and desktop client apps.

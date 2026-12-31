@@ -422,42 +422,26 @@ pub async fn clear_caches(app: AppHandle) -> Result<u64, String> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateEnv {
-    /// HERDR_POCKET_MIRROR as the app was started with (decideRegion reads it).
+    /// ATMAMIS_MIRROR / HERDR_POCKET_MIRROR as the app was started with (decideRegion reads it).
     #[serde(skip_serializing_if = "Option::is_none")]
     mirror: Option<String>,
 }
 
 #[tauri::command]
 pub fn update_env() -> UpdateEnv {
-    UpdateEnv {
-        mirror: std::env::var("HERDR_POCKET_MIRROR")
-            .ok()
-            .filter(|v| !v.trim().is_empty()),
-    }
+    UpdateEnv { mirror: crate::brand::brand_env("MIRROR") }
 }
 
 /// `sources.json` in the state folder (packages/update/src/paths.ts `stateDir`).
 fn source_cache_path() -> Option<std::path::PathBuf> {
-    if let Some(dir) = std::env::var_os("HERDR_POCKET_STATE").filter(|v| !v.is_empty()) {
-        return Some(std::path::PathBuf::from(dir).join("sources.json"));
-    }
-    #[cfg(windows)]
-    {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .map(|h| std::path::PathBuf::from(h).join("AppData").join("Local"))
-            })?;
-        Some(base.join("herdr-pocket").join("sources.json"))
+    if let Some(dir) = crate::brand::explicit_state_dir_env() {
+        return Some(dir.join("sources.json"));
     }
     #[cfg(not(windows))]
-    {
-        if crate::trial_isolation::is_trial_isolated() { return Some(crate::trial_isolation::trial_root_dir().join("sources.json")); }
-        let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-        Some(std::path::PathBuf::from(home).join(".local/state/herdr-pocket").join("sources.json"))
+    if crate::trial_isolation::is_trial_isolated() {
+        return Some(crate::trial_isolation::trial_root_dir().join("sources.json"));
     }
+    crate::brand::state_dir().map(|d| d.join("sources.json"))
 }
 
 /// What `update_fetch_sums` may fetch: the latest or tagged release's SHA256SUMS or RELEASE-NOTES.md
@@ -1116,25 +1100,14 @@ const LOCAL_ATTACHMENT_KEEP_SECS: u64 = 7 * 24 * 3600;
 const MAX_LOCAL_STAGE_BYTES: usize = 512 * 1024 * 1024;
 
 fn local_attachments_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("HERDR_POCKET_STATE").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join("attachments");
-    }
-    #[cfg(windows)]
-    {
-        if let Some(base) = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| crate::home_dir().map(|h| h.join("AppData").join("Local")))
-        {
-            return base.join("herdr-pocket").join("attachments");
-        }
-    }
+    if let Some(dir) = crate::brand::explicit_state_dir_env() { return dir.join("attachments"); }
     #[cfg(not(windows))]
-    {
-        if crate::trial_isolation::is_trial_isolated() { return crate::trial_isolation::trial_root_dir().join("attachments"); }
-        if let Some(home) = crate::home_dir() { return home.join(".local/state/herdr-pocket/attachments"); }
+    if crate::trial_isolation::is_trial_isolated() {
+        return crate::trial_isolation::trial_root_dir().join("attachments");
     }
-    std::env::temp_dir().join("herdr-pocket-attachments")
+    crate::brand::state_dir()
+        .map(|d| d.join("attachments"))
+        .unwrap_or_else(|| std::env::temp_dir().join("atmamis-attachments"))
 }
 
 fn safe_attachment_ext(raw_name: &str, mime: Option<&str>) -> String {
@@ -1467,7 +1440,7 @@ fn is_path_blocked_by_security(
     }
     if let Some(cfg) = real_cfg {
         if canon.starts_with(cfg) {
-            return Err("这是 herdr-pocket 自己的设置目录，不在这里显示".into());
+            return Err("这是 Atmamis 自己的设置目录，不在这里显示".into());
         }
     }
     Ok(())
@@ -1890,6 +1863,7 @@ fn find_artifact_file_by_suffix(
     }
     let home = crate::home_dir()?;
     let roots = [
+        home.join(".local/state/atmamis/files"), home.join(".local/state/atmamis/attachments"),
         home.join(".local/state/herdr-pocket/files"), home.join(".local/state/herdr-pocket/attachments"),
         home.join(".local/state/herdr-core/default/files"), home.join(".local/state/herdr-core"),
         home.join(".gemini/antigravity-cli/brain"), home.join(".gemini/antigravity/brain"),
@@ -2575,7 +2549,7 @@ pub(crate) fn resolve_cap_preview_file(token: &str, rel_path: &str) -> Result<Re
             }
         }
     }
-    if let Some(cfg_dir) = crate::hostd_config_dir() {
+    for cfg_dir in [crate::hostd_config_dir(), crate::brand::legacy_config_dir()].into_iter().flatten() {
         if let Ok(cfg_canon) = fs::canonicalize(&cfg_dir) {
             if canon.starts_with(&cfg_canon) {
                 return Err(403);
@@ -3992,7 +3966,7 @@ fn check_local_write_path_policy_with_home(
     }
     if let Some(cfg) = raw_cfg {
         if path.starts_with(cfg) {
-            return Err("这是 herdr-pocket 自己的设置目录，禁止写入".into());
+            return Err("这是 Atmamis 自己的设置目录，禁止写入".into());
         }
     }
     is_path_blocked_by_security(path, real_cfg)?;
@@ -5531,7 +5505,7 @@ pub(crate) fn local_list_files_sync_with_roots(
         }
         if let Some(ref cfg) = real_cfg {
             if candidate.starts_with(cfg) {
-                return Err("FORBIDDEN:这是 herdr-pocket 自己的设置目录，不在这里显示".into());
+                return Err("FORBIDDEN:这是 Atmamis 自己的设置目录，不在这里显示".into());
             }
         }
         for pdir in &protected_dirs {
@@ -6493,7 +6467,7 @@ pub(crate) fn read_local_direct_bootstrap(dir: &Path) -> Option<LocalDirectBoots
     parse_local_direct_bootstrap(&raw)
 }
 
-/// Reads `~/.config/herdr-pocket/hostd-direct.json` so the webview can dial `127.0.0.1` directly.
+/// Reads `~/.config/atmamis/hostd-direct.json` (or legacy `~/.config/herdr-pocket/hostd-direct.json`) so the webview can dial `127.0.0.1` directly.
 #[tauri::command]
 pub fn local_direct_bootstrap() -> Option<LocalDirectBootstrap> {
     let dir = crate::hostd_config_dir()?;

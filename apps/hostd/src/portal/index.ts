@@ -972,14 +972,14 @@ export class PortalManager {
     const curPath = process.env.PATH ?? "";
     const out: Record<string, string> = {
       BROWSER: this.shimsInfo.browserShim,
-      HERDR_POCKET_STATE: dir,
+      ATMAMIS_STATE: dir, HERDR_POCKET_STATE: dir,
       PATH: curPath.startsWith(this.shimsInfo.shimsDir) ? curPath : `${this.shimsInfo.shimsDir}${sep}${curPath}`,
     };
     const zshEnv = buildZshTtyctlEnv();
     if (zshEnv) {
       Object.assign(out, zshEnv);
     }
-    if (terminalId) out.HERDR_POCKET_TERMINAL = terminalId;
+    if (terminalId) { out.ATMAMIS_TERMINAL = terminalId; out.HERDR_POCKET_TERMINAL = terminalId; }
     return out;
   }
 
@@ -2740,8 +2740,8 @@ export class PortalManager {
   ): RemoteWindowInfo | undefined {
     const visible = windows.filter((w) => !w.isScreen && (w.bounds?.width ?? 200) >= 140 && (w.bounds?.height ?? 200) >= 100);
     const expandedHints = expandAppHints(hints);
-    const allowPocket = expandedHints.some((h) => h.includes("herdr pocket"));
-    const candidates = visible.filter((w) => allowPocket || !w.appName.toLowerCase().includes("herdr pocket"));
+    const allowPocket = expandedHints.some((h) => h.includes("atmamis") || h.includes("herdr pocket"));
+    const candidates = visible.filter((w) => allowPocket || (!w.appName.toLowerCase().includes("atmamis") && !w.appName.toLowerCase().includes("herdr pocket")));
 
     const isFreshOrRetitled = (w: RemoteWindowInfo): boolean => {
       if (beforeIds && !beforeIds.has(w.id)) return true;
@@ -2783,7 +2783,7 @@ export class PortalManager {
     if ((w.bounds?.width ?? 200) < 160 || (w.bounds?.height ?? 200) < 120) return false;
     const app = w.appName.trim().toLowerCase();
     if (!app) return false;
-    if (TERMINAL_APP_NAMES.has(app) || app.includes("herdr pocket")) return false;
+    if (TERMINAL_APP_NAMES.has(app) || app.includes("atmamis") || app.includes("herdr pocket")) return false;
     if (
       app === "system settings" ||
       app === "系统设置" ||
@@ -3347,7 +3347,7 @@ export class PortalManager {
 
       for (const w of visible) {
         const appLower = w.appName.toLowerCase();
-        if (TERMINAL_APP_NAMES.has(appLower) || appLower.includes("herdr pocket") || /ego\s*lite/i.test(w.appName)) {
+        if (TERMINAL_APP_NAMES.has(appLower) || appLower.includes("atmamis") || appLower.includes("herdr pocket") || /ego\s*lite/i.test(w.appName)) {
           continue;
         }
         const isNewWindow = !(this.baselineWindowIds?.has(w.id));

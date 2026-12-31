@@ -27,29 +27,13 @@ pub struct ClipboardAttachment {
     pub base64: Option<String>,
 }
 
-/// Resolves the owner-only local attachments staging directory (`~/.local/state/herdr-pocket/attachments`).
+/// Resolves the owner-only local attachments staging directory (`~/.local/state/atmamis/attachments`,
+/// falling back to legacy `~/.local/state/herdr-pocket/attachments`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn local_attachments_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("HERDR_POCKET_STATE").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join("attachments");
-    }
-    #[cfg(windows)]
-    {
-        if let Some(base) = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| crate::home_dir().map(|h| h.join("AppData").join("Local")))
-        {
-            return base.join("herdr-pocket").join("attachments");
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(home) = crate::home_dir() {
-            return home.join(".local/state/herdr-pocket/attachments");
-        }
-    }
-    std::env::temp_dir().join("herdr-pocket-attachments")
+    crate::brand::state_dir()
+        .map(|d| d.join("attachments"))
+        .unwrap_or_else(|| std::env::temp_dir().join("atmamis-attachments"))
 }
 
 /// Percent-decodes RFC 3986 `%HH` UTF-8 bytes without turning literal `+` into space.

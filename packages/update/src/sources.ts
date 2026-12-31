@@ -8,6 +8,7 @@ import {
   DIRECT_SOURCE,
   SOURCE_PROBE_SLACK_MS,
   SOURCE_PROBE_TIMEOUT_MS,
+  brandEnv,
   cachedWinner,
   decideRegion,
   isMirrorPrefix,
@@ -23,9 +24,9 @@ import {
 import { currentClientConfig } from "./clientconfig.ts";
 import { stateDir, type Env } from "./paths.ts";
 
-/** This machine's region now: HERDR_POCKET_MIRROR, then `update.region` in config.json, then the time zone. */
+/** This machine's region now: ATMAMIS_MIRROR / HERDR_POCKET_MIRROR, then `update.region` in config.json, then the time zone. */
 export function currentRegion(env: Env = process.env): RegionDecision {
-  return decideRegion({ env: env.HERDR_POCKET_MIRROR, setting: currentClientConfig(undefined, env).config.update.region });
+  return decideRegion({ env: brandEnv("MIRROR", env), setting: currentClientConfig(undefined, env).config.update.region });
 }
 
 export interface SourcePlan {

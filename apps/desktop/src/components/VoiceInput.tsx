@@ -149,7 +149,7 @@ const DEMO_PERMS: Permissions = {
   inputMonitoring: "notDetermined",
   screenRecording: MAC ? "notDetermined" : "notApplicable",
   fullDiskAccess: "denied",
-  appBundlePath: "/Applications/Herdr Pocket.app",
+  appBundlePath: "/Applications/Atmamis.app",
   notes: [],
 };
 

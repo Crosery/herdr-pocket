@@ -124,7 +124,7 @@ mod platform {
         if unsafe { AXIsProcessTrusted() } {
             Ok(())
         } else {
-            Err("需要在 系统设置 → 隐私与安全性 → 辅助功能 里允许 Herdr Pocket".into())
+            Err("需要在 系统设置 → 隐私与安全性 → 辅助功能 里允许 Atmamis".into())
         }
     }
 

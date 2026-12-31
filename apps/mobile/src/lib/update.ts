@@ -20,7 +20,7 @@ import {
   RELEASES_LIST_API_URL,
   RELEASE_REPO,
   allReleaseSources,
-  apkAssetName,
+  alternateReleaseUrl,
   compareVersions,
   inMainlandChina,
   isPrereleaseVersion,
@@ -28,6 +28,7 @@ import {
   normalizeUpdateChannel,
   parseReleaseManifest,
   parseVersion,
+  pickPreferredChannelAssetFromSums,
   releaseAssetUrl,
   releaseFromSums,
   releaseSources,
@@ -148,6 +149,10 @@ async function fetchFromManifest(url: string, channel: UpdateChannel): Promise<L
   let res: Response;
   try {
     res = await fetchWithin(url, 10_000, { headers: { "Cache-Control": "no-cache" } });
+    if (res.status === 404 || res.status === 410) {
+      const alt = alternateReleaseUrl(url);
+      if (alt) res = await fetchWithin(alt, 10_000, { headers: { "Cache-Control": "no-cache" } });
+    }
   } catch {
     return { kind: "unknown", why: "offline" };
   }
@@ -166,21 +171,19 @@ async function fetchFromSums(url: string, channel: UpdateChannel): Promise<Lates
   let res: Response;
   try {
     res = await fetchWithin(url, 10_000);
+    if (res.status === 404 || res.status === 410) {
+      const alt = alternateReleaseUrl(url);
+      if (alt) res = await fetchWithin(alt, 10_000);
+    }
   } catch {
     return { kind: "unknown", why: "offline" };
   }
   if (!res.ok) return { kind: "unknown", why: res.status === 404 ? "missing" : res.status === 403 || res.status === 429 ? "limited" : "offline" };
   const found = releaseFromSums(await res.text().catch(() => ""));
   if (!found) return { kind: "unknown", why: "offline" };
-  const exact = apkAssetName(found.version);
-  const matchedEntry = found.sums[exact]
-    ? { fileName: exact, version: found.version, sha256: found.sums[exact]! }
-    : Object.entries(found.sums)
-        .map(([fileName, sha256]) => {
-          const m = /^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-android-arm64\.apk$/.exec(fileName);
-          return m?.[1] ? { fileName, version: m[1], sha256 } : null;
-        })
-        .find((x): x is { fileName: string; version: string; sha256: string } => Boolean(x));
+  const matchedEntry =
+    pickPreferredChannelAssetFromSums(found.sums, "android-arm64", found.version) ??
+    pickPreferredChannelAssetFromSums(found.sums, "android-arm64");
   if (!matchedEntry) return { kind: "unknown", why: "missing" };
   if (!isReleaseEligibleForChannel(matchedEntry.version, channel)) return { kind: "none" };
   return {
@@ -306,11 +309,14 @@ async function fetchLatest(
 
 /** The GitHub API: scans recent non-draft releases to find the newest eligible release that ships an Android APK. */
 async function fetchFromApi(channel: UpdateChannel = "stable"): Promise<Latest> {
+  const apiHeaders = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
   let res: Response;
   try {
-    res = await fetchWithin(RELEASES_LIST_API_URL, 12_000, {
-      headers: { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
-    });
+    res = await fetchWithin(RELEASES_LIST_API_URL, 12_000, { headers: apiHeaders });
+    if (res.status === 404 || res.status === 410) {
+      const alt = alternateReleaseUrl(RELEASES_LIST_API_URL);
+      if (alt) res = await fetchWithin(alt, 12_000, { headers: apiHeaders });
+    }
   } catch {
     return { kind: "unknown", why: "offline" };
   }
@@ -438,7 +444,11 @@ export async function downloadUpdate(): Promise<void> {
   try {
     let path: string | null = null;
     let failed: unknown;
-    const urls = allReleaseSources(r.url, inMainlandChina());
+    const china = inMainlandChina();
+    const altUrl = alternateReleaseUrl(r.url);
+    const urls = Array.from(
+      new Set([...allReleaseSources(r.url, china), ...(altUrl ? allReleaseSources(altUrl, china) : [])]),
+    );
     if (native.downloadUpdateUrls) {
       path = await native.downloadUpdateUrls(urls, r.fileName, r.size, r.sha256 ?? "");
     } else {

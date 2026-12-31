@@ -1,6 +1,6 @@
 /**
  * Pure, framework-agnostic virtualization, search, selection, minimap, and
- * scroll-memory primitives for Herdr Pocket's zero-flicker text/code reader
+ * scroll-memory primitives for Atmamis's zero-flicker text/code reader
  * (`VirtualizedCodeViewer`).
  *
  * Zero React or DOM globals required at import time so Node unit & chaos tests

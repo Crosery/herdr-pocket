@@ -1,7 +1,7 @@
 import { isBenignMonacoCanceledRejection } from "./monacoCancelGuard";
 import { hasGlobalErrorEventBeenHandled, isActionErrorReporterActive } from "./globalErrorDedup";
 import {
-  LATEST_MANIFEST_URL, LATEST_SUMS_URL, RELEASES_LIST_API_URL, RELEASE_REPO,
+  LATEST_MANIFEST_URL, LATEST_SUMS_URL, RELEASES_LIST_API_URL, RELEASE_REPO, alternateReleaseUrl,
   SOURCE_PROBE_SLACK_MS, SOURCE_PROBE_TIMEOUT_MS,
   cachedWinner,
   compareVersions,
@@ -14,6 +14,9 @@ import {
   parseReleaseManifest,
   parseVersion,
   pickLowestLatency,
+  pickPreferredChannelAsset,
+  pickPreferredChannelAssetFromSums,
+  releaseAssetNameForChannel,
   releaseFromSums,
   resolveChannelFromManifest,
   resolvePreferredSource,
@@ -761,19 +764,7 @@ export function platformAssetNameHint(version: string): string {
 }
 
 function platformDownloadAsset(version: string, platform: PlatformKind, macArch: "arm64" | "x64"): string {
-  const clean = version.trim().replace(/^v/i, "");
-  switch (platform) {
-    case "openharmony":
-      return `herdr-pocket-${clean}-harmonyos-arm64.hap`;
-    case "macos":
-      return `herdr-pocket-${clean}-macos-${macArch}.dmg`;
-    case "windows":
-      return `herdr-pocket-${clean}-windows-x64-setup.exe`;
-    case "linux":
-      return `herdr-pocket-${clean}-linux-x64.AppImage`;
-    default:
-      return `herdr-pocket-${clean}.tar.gz`;
-  }
+  return releaseAssetNameForChannel(version, desktopReleaseChannel(platform, macArch));
 }
 
 /** Writes one line to the desktop log file (and the relay, when it qualifies); no-op elsewhere. */
@@ -895,7 +886,7 @@ async function updateRegion(
 }
 
 /** The listing's text. In the desktop app natively: github.com's redirect carries no CORS headers. */
-async function fetchListing(url: string, signal: AbortSignal, timeoutMs: number): Promise<string> {
+async function fetchListingOnce(url: string, signal: AbortSignal, timeoutMs: number): Promise<string> {
   if (!isTauri()) {
     const res = await fetch(url, { signal, cache: "no-store" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -907,16 +898,17 @@ async function fetchListing(url: string, signal: AbortSignal, timeoutMs: number)
     if (signal.aborted) return onAbort();
     signal.addEventListener("abort", onAbort, { once: true });
     tauriInvoke<string>("update_fetch_sums", { url, timeoutMs }).then(
-      (t) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(t);
-      },
-      (e: unknown) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(new Error(errorText(e)));
-      },
+      (t) => { signal.removeEventListener("abort", onAbort); resolve(t); },
+      (e: unknown) => { signal.removeEventListener("abort", onAbort); reject(new Error(errorText(e))); },
     );
   });
+}
+async function fetchListing(url: string, signal: AbortSignal, timeoutMs: number): Promise<string> {
+  try { return await fetchListingOnce(url, signal, timeoutMs); } catch (e) {
+    const alt = !signal.aborted ? alternateReleaseUrl(url) : null;
+    if (alt) return fetchListingOnce(alt, signal, timeoutMs);
+    throw e;
+  }
 }
 
 interface ParsedReleaseSource {
@@ -1187,11 +1179,10 @@ async function fetchGithubReleasesListWeb(timeoutMs = 4500): Promise<GithubLates
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
-    const res = await fetch(RELEASES_LIST_API_URL, {
-      signal: ac.signal,
-      headers: { Accept: "application/vnd.github+json" },
-      cache: "no-store",
-    });
+    const reqInit: RequestInit = { signal: ac.signal, headers: { Accept: "application/vnd.github+json" }, cache: "no-store" };
+    let res = await fetch(RELEASES_LIST_API_URL, reqInit);
+    const altApi = (res.status === 404 || res.status === 410) ? alternateReleaseUrl(RELEASES_LIST_API_URL) : null;
+    if (altApi) res = await fetch(altApi, reqInit);
     if (!res.ok) return null;
     const list = (await res.json().catch(() => null)) as Array<{
       tag_name?: string;
@@ -1388,8 +1379,8 @@ export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<Rel
     sawIneligiblePrerelease = true;
   }
   const ghEligible = Boolean(gh && isReleaseEligibleForChannel(gh.version, updateChannel));
-  const ghExpectedAsset = gh ? platformDownloadAsset(gh.version, platform, macArch) : "";
-  const ghHasPlatformAsset = Boolean(gh && gh.assets.some((a) => a.name === ghExpectedAsset));
+  const ghMatchedAsset = gh ? pickPreferredChannelAsset(gh.assets, channel, gh.version) : null;
+  const ghHasPlatformAsset = Boolean(ghMatchedAsset);
 
   let newestHint: string | undefined;
   for (const cand of [
@@ -1455,7 +1446,8 @@ export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<Rel
   const candidateVersion = manifest ? (chEntry?.version ?? current) : version;
   const resolvedEligible = isReleaseEligibleForChannel(candidateVersion, updateChannel);
   const resolvedVersion = resolvedEligible ? candidateVersion : current;
-  const assetName = chEntry?.fileName ?? platformDownloadAsset(resolvedVersion, platform, macArch);
+  const sumsHit = sumsMap ? (pickPreferredChannelAssetFromSums(sumsMap, channel, resolvedVersion) ?? pickPreferredChannelAssetFromSums(sumsMap, channel)) : null;
+  const assetName = chEntry?.fileName ?? sumsHit?.fileName ?? (gh && gh.version === resolvedVersion ? ghMatchedAsset?.fileName : undefined) ?? platformDownloadAsset(resolvedVersion, platform, macArch);
   const rawUrl = `https://github.com/${RELEASE_REPO}/releases/download/v${resolvedVersion}/${assetName}`;
 
   const winner = source ?? "";
@@ -1473,7 +1465,8 @@ export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<Rel
     explicitSource !== undefined && winner !== explicitSource
       ? withWinnerFirst(base, winner)
       : orderWithPreferredSource(base, preferredSource, winner);
-  const downloadUrls = Array.from(new Set(orderedSources.map((s) => sourceUrl(s, rawUrl))));
+  const altRawUrl = alternateReleaseUrl(rawUrl);
+  const downloadUrls = Array.from(new Set([...orderedSources.map((s) => sourceUrl(s, rawUrl)), ...(altRawUrl ? orderedSources.map((s) => sourceUrl(s, altRawUrl)) : [])]));
 
   const ghMatch = gh && compareVersions(gh.version, resolvedVersion) === 0 ? gh : null;
   const ghAsset = ghMatch?.assets.find((a) => a.name === assetName);

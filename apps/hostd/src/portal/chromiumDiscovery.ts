@@ -1,6 +1,7 @@
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { brandEnv } from "@herdr-pocket/protocol";
 import { findPrograms } from "../create.ts";
 
 export interface FindChromiumOptions {
@@ -65,8 +66,9 @@ export async function findChromiumBinary(
   env: NodeJS.ProcessEnv = process.env,
   opts: FindChromiumOptions = {},
 ): Promise<string | null> {
-  if (env.HERDR_POCKET_CHROME_BIN && existsSync(env.HERDR_POCKET_CHROME_BIN)) {
-    return env.HERDR_POCKET_CHROME_BIN;
+  const chromeOverride = brandEnv("CHROME_BIN", env);
+  if (chromeOverride && existsSync(chromeOverride)) {
+    return chromeOverride;
   }
   const home = env.HOME || homedir();
   const pwRoots = resolvePlaywrightBrowserRoots(platform, env, home);

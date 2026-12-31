@@ -1,18 +1,24 @@
 #!/usr/bin/env bash
-# Build the relay + host bundle a release ships, herdr-pocket-<version>.tar.gz: the runtime
+# Build the relay + host bundle a release ships, atmamis-<version>.tar.gz: the runtime
 # sources with production node_modules, so installs and `update` need neither git nor pnpm.
 # The dependencies are plain JavaScript, so one bundle serves macOS and Linux on any CPU.
 #
-# Usage: scripts/pack-release.sh [out-dir]     (default dist/; version from package.json,
-#                                              stamp it first with scripts/set-version.mjs)
+# Usage: scripts/pack-release.sh [--with-legacy-alias] [out-dir]
+#   (default out-dir: dist/; version from package.json, stamp it first with scripts/set-version.mjs)
 set -euo pipefail
+
+with_legacy_alias="${ATMAMIS_EMIT_LEGACY_ALIAS:-0}"
+if [ "${1:-}" = "--with-legacy-alias" ]; then
+  with_legacy_alias=1
+  shift
+fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 version=$(node -p "require('$root/package.json').version")
 out="${1:-$root/dist}"
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
-name="herdr-pocket-$version"
+name="atmamis-$version"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -50,5 +56,8 @@ if tar --version 2>/dev/null | grep -q GNU; then
   tar -czf "$file" -C "$tmp" --owner=0 --group=0 --numeric-owner --sort=name "$name"
 else
   COPYFILE_DISABLE=1 tar -czf "$file" -C "$tmp" --uid 0 --gid 0 --numeric-owner "$name"
+fi
+if [ "$with_legacy_alias" = "1" ]; then
+  cp -f "$file" "$out/herdr-pocket-$version.tar.gz"
 fi
 echo "$file"

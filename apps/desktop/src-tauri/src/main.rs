@@ -6,16 +6,17 @@ fn main() {
     // return directly to the OS via munmap (Issue #40). Raising the default from 64 KiB to 1 MiB
     // (1_048_576 bytes, Issue #98) lets 64 KiB–1 MiB WebKit2GTK Cairo frame/tile buffers reuse
     // the hot heap arena without 130k–140k minor page faults/sec. Respect explicit overrides and
-    // HERDR_POCKET_DISABLE_LINUX_MALLOC_TUNE.
+    // ATMAMIS_DISABLE_LINUX_MALLOC_TUNE / HERDR_POCKET_DISABLE_LINUX_MALLOC_TUNE.
     #[cfg(target_os = "linux")]
     {
+        use herdr_pocket_desktop_lib::brand::{brand_env, brand_env_os};
         use herdr_pocket_desktop_lib::linux_env::{
             collect_current_linux_webkit_env_warnings, resolve_linux_malloc_mmap_threshold,
-            ENV_DISABLE_LINUX_MALLOC_TUNE, ENV_MALLOC_MMAP_THRESHOLD,
+            ENV_MALLOC_MMAP_THRESHOLD,
         };
         sanitize_appimage_gtk_environment();
         let existing_mmap = std::env::var(ENV_MALLOC_MMAP_THRESHOLD).ok();
-        let disable_tune = std::env::var(ENV_DISABLE_LINUX_MALLOC_TUNE).ok();
+        let disable_tune = brand_env("DISABLE_LINUX_MALLOC_TUNE");
         if let Some(threshold_bytes) = resolve_linux_malloc_mmap_threshold(
             existing_mmap.as_deref(),
             disable_tune.as_deref(),
@@ -26,7 +27,7 @@ fn main() {
         // structured telemetry and Settings warnings are also emitted in `resources.rs`.
         for warning in collect_current_linux_webkit_env_warnings() {
             eprintln!(
-                "[herdr-pocket][linux-env][{}] {}={}: {}",
+                "[atmamis][linux-env][{}] {}={}: {}",
                 warning.code,
                 warning.env_var,
                 warning.detected_value,
@@ -35,8 +36,9 @@ fn main() {
         }
         // AppImage's linuxdeploy-plugin-gtk hook forces `GTK_THEME=Adwaita:light` unconditionally
         // (exposing a bare `#F6F5F4` background during WebView init/reload). Allow an explicit
-        // user override via `HERDR_POCKET_GTK_THEME` or `APPIMAGE_GTK_THEME` before GTK initializes (#48).
-        if let Some(theme_override) = std::env::var_os("HERDR_POCKET_GTK_THEME")
+        // user override via `ATMAMIS_GTK_THEME`, legacy `HERDR_POCKET_GTK_THEME`, or
+        // `APPIMAGE_GTK_THEME` before GTK initializes (#48).
+        if let Some(theme_override) = brand_env_os("GTK_THEME")
             .or_else(|| std::env::var_os("APPIMAGE_GTK_THEME"))
             .filter(|v| !v.is_empty())
         {

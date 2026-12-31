@@ -1,5 +1,5 @@
 /**
- * Downloadable Plugin Packs client for the unified Herdr Pocket Extensions Marketplace
+ * Downloadable Plugin Packs client for the unified Atmamis Extensions Marketplace
  * (https://github.com/Crosery/herdr-pocket-extensions).
  *
  * Reuses the shared extension sources, mirror racing, and SHA-256 verification from `themes.ts`.

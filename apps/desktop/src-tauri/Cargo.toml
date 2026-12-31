@@ -1,10 +1,10 @@
 [package]
 name = "herdr-pocket-desktop"
 version = "0.3.46-beta.31"
-description = "Herdr Pocket Desktop Client"
-authors = ["Herdr Pocket <noreply@users.noreply.github.com>"]
-homepage = "https://github.com/Crosery/herdr-pocket"
-repository = "https://github.com/Crosery/herdr-pocket"
+description = "Atmamis Desktop Client"
+authors = ["Atmamis <noreply@users.noreply.github.com>"]
+homepage = "https://github.com/Crosery/atmamis"
+repository = "https://github.com/Crosery/atmamis"
 license = "AGPL-3.0-only"
 edition = "2021"
 

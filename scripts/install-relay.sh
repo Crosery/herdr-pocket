@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Herdr Pocket relay installer for a Linux server: Docker when it is there, otherwise Node + systemd.
+# Atmamis (formerly Herdr Pocket) relay installer for a Linux server: Docker when it is there, otherwise Node + systemd.
 #
-#   curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
+#   curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
 #
 # How phones reach the relay (pick one):
 #   --domain <host>       HTTPS for your domain through Caddy. Point the DNS record at this server
@@ -14,28 +14,31 @@
 #
 # Other options:
 #   --docker | --native   force how it runs
-#   --dir <path>          install folder (default /opt/herdr-pocket)
+#   --dir <path>          install folder (default /opt/atmamis, or /opt/herdr-pocket if already present)
 #   --version <x.y.z>     a given release instead of the latest
-#   --image <ref>         Docker image (default ghcr.io/<owner>/herdr-pocket-relay:latest)
+#   --image <ref>         Docker image (default ghcr.io/<owner>/atmamis-relay:latest)
 #   --public-url <url>    the address phones use, when the flags above don't imply it
 #   --source <path>       install from a local checkout or release bundle instead of GitHub
 #   --with-node           native: use a private Node in <dir>/node even if one is installed
 #   --no-start            write everything, start nothing
 #
 # Running it again changes settings or repairs the install; relay.env (admin token, assistant keys)
-# is kept. Afterwards `herdr-pocket-relay status|logs|update|setup` manages it.
+# is kept. Afterwards `atmamis-relay status|logs|update|setup` (alias: `herdr-pocket-relay`) manages it.
 #
 # In mainland China (by the time zone) GitHub and nodejs.org are slow or out of reach, so
 # downloads go through mirrors first: ghfast.top / gh-proxy.com for the release, npmmirror.com
 # for Node. Checksums still decide. Servers often run on UTC: then say so with
-#   curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-relay.sh | sudo HERDR_POCKET_MIRROR=1 bash -s -- ...
-# (=0 turns the mirrors off anywhere).
+#   curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-relay.sh | sudo ATMAMIS_MIRROR=1 bash -s -- ...
+# (=0 turns the mirrors off anywhere; HERDR_POCKET_MIRROR is also honored).
 set -euo pipefail
 # Also stop on errors inside $(...) where bash supports it (4.4+).
 shopt -s inherit_errexit 2>/dev/null || true
 
-REPO="${HERDR_POCKET_REPO:-Crosery/herdr-pocket}"
+REPO="${ATMAMIS_REPO:-${HERDR_POCKET_REPO:-Crosery/atmamis}}"
+LEGACY_REPO="Crosery/herdr-pocket"
 NODE_MAJOR=24
+RELAY_UNIT=atmamis-relay.service
+LEGACY_RELAY_UNIT=herdr-pocket-relay.service
 
 say() { printf '\033[1;35m==>\033[0m %s\n' "$*" >&2; }
 warn() { printf '\033[1;33m!\033[0m %s\n' "$*" >&2; }
@@ -43,9 +46,10 @@ die() { printf '\033[1;31mx\033[0m %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 fetch() { curl -fsSL --retry 3 --connect-timeout 20 -o "$2" "$1"; }
 
-# Mainland China by the time zone (TZ, /etc/localtime, /etc/timezone); HERDR_POCKET_MIRROR forces it.
+# Mainland China by the time zone (TZ, /etc/localtime, /etc/timezone); ATMAMIS_MIRROR (or HERDR_POCKET_MIRROR) forces it.
 in_china() {
-  case "${HERDR_POCKET_MIRROR:-}" in 1 | true | on | yes) return 0 ;; 0 | false | off | no) return 1 ;; esac
+  local mirror_env="${ATMAMIS_MIRROR:-${HERDR_POCKET_MIRROR:-}}"
+  case "$mirror_env" in 1 | true | on | yes | cn) return 0 ;; 0 | false | off | no | global) return 1 ;; esac
   local tz=${TZ:-}
   [ -n "$tz" ] || tz=$(readlink /etc/localtime 2>/dev/null || true)
   [ -n "$tz" ] || tz=$(cat /etc/timezone 2>/dev/null || true)
@@ -58,10 +62,15 @@ in_china && CHINA=1
 # A GitHub file (github.com or raw.githubusercontent.com) from wherever answers first: the mirrors
 # first in China, last elsewhere. A source slower than 20 KB/s for 20 s gives way to the next.
 gh_fetch() {
-  local u sources="$1 https://ghfast.top/$1 https://gh-proxy.com/$1"
-  [ "$CHINA" = 1 ] && sources="https://ghfast.top/$1 https://gh-proxy.com/$1 $1"
-  for u in $sources; do
-    curl -fsSL --retry 2 --connect-timeout 15 --speed-limit 20000 --speed-time 20 -o "$2" "$u" && return 0
+  local sources u candidate alt=""
+  case "$1" in */Crosery/atmamis/*) alt="${1/\/Crosery\/atmamis\///$LEGACY_REPO/}" ;; esac
+  for candidate in "$1" "$alt"; do
+    [ -n "$candidate" ] || continue
+    sources="$candidate https://ghfast.top/$candidate https://gh-proxy.com/$candidate"
+    [ "$CHINA" = 1 ] && sources="https://ghfast.top/$candidate https://gh-proxy.com/$candidate $candidate"
+    for u in $sources; do
+      curl -fsSL --retry 2 --connect-timeout 15 --speed-limit 20000 --speed-time 20 -o "$2" "$u" && return 0
+    done
   done
   return 1
 }
@@ -85,15 +94,20 @@ get_env() { [ -f "$1" ] && sed -n "s/^$2=//p" "$1" | tail -n 1; return 0; }
 # The newest release tag: the version its SHA256SUMS names (mirrors carry that file), else
 # github.com's redirect (no API rate limit). Empty when there is none.
 latest_tag() {
-  local url sums ver=""
+  local r url sums ver=""
   sums=$(mktemp)
   if gh_fetch "https://github.com/$REPO/releases/latest/download/SHA256SUMS" "$sums" 2>/dev/null; then
-    ver=$(sed -n 's/^[0-9a-fA-F]\{64\}[ *]*herdr-pocket-\([^ ]*\)\.tar\.gz$/\1/p' "$sums" | head -n 1)
+    ver=$(sed -n 's/^[0-9a-fA-F]\{64\}[ *]*atmamis-\([^ ]*\)\.tar\.gz$/\1/p' "$sums" | head -n 1)
+    [ -n "$ver" ] || ver=$(sed -n 's/^[0-9a-fA-F]\{64\}[ *]*herdr-pocket-\([^ ]*\)\.tar\.gz$/\1/p' "$sums" | head -n 1)
   fi
   rm -f "$sums"
   [ -z "$ver" ] || { echo "v$ver"; return; }
-  url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" 2>/dev/null || true)
-  case "$url" in */releases/tag/*) echo "${url##*/}" ;; *) echo "" ;; esac
+  for r in "$REPO" "$LEGACY_REPO"; do
+    [ "$r" = "$REPO" ] || [ "$REPO" = "Crosery/atmamis" ] || continue
+    url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$r/releases/latest" 2>/dev/null || true)
+    case "$url" in */releases/tag/*) echo "${url##*/}"; return ;; esac
+  done
+  echo ""
 }
 
 release_tag() {
@@ -161,7 +175,7 @@ find_node() {
 
 # Unpack the release bundle into $DIR/releases/<version> and point $DIR/current at it.
 install_bundle() {
-  local tmp file tag ver want
+  local tmp file tag ver want bundle_name=""
   tmp=$(mktemp -d)
   if [ -n "$SOURCE" ] && [ -d "$SOURCE" ]; then
     say "packing $SOURCE"
@@ -172,12 +186,17 @@ install_bundle() {
     tag=$(release_tag)
     [ -n "$tag" ] || die "$REPO has no release yet: use --source <checkout or bundle>"
     ver=${tag#v}
-    say "downloading Herdr Pocket $ver"
-    file="$tmp/herdr-pocket-$ver.tar.gz"
-    gh_fetch "https://github.com/$REPO/releases/download/$tag/herdr-pocket-$ver.tar.gz" "$file" || die "downloading herdr-pocket-$ver.tar.gz failed; run the installer again"
+    say "downloading Atmamis $ver"
+    bundle_name="atmamis-$ver.tar.gz"
+    file="$tmp/$bundle_name"
+    if ! gh_fetch "https://github.com/$REPO/releases/download/$tag/$bundle_name" "$file"; then
+      bundle_name="herdr-pocket-$ver.tar.gz"
+      file="$tmp/$bundle_name"
+      gh_fetch "https://github.com/$REPO/releases/download/$tag/$bundle_name" "$file" || die "downloading atmamis-$ver.tar.gz (and legacy herdr-pocket-$ver.tar.gz) failed; run the installer again"
+    fi
     if gh_fetch "https://github.com/$REPO/releases/download/$tag/SHA256SUMS" "$tmp/SHA256SUMS" 2>/dev/null; then
-      want=$(awk -v f="herdr-pocket-$ver.tar.gz" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")
-      [ "$(sha256 "$file")" = "$want" ] || die "checksum mismatch for herdr-pocket-$ver.tar.gz"
+      want=$(awk -v f="$bundle_name" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")
+      [ "$(sha256 "$file")" = "$want" ] || die "checksum mismatch for $bundle_name"
     fi
   fi
   mkdir -p "$tmp/x"
@@ -185,7 +204,7 @@ install_bundle() {
   ver=$("$NODE" -p "require('$tmp/x/package.json').version")
   mkdir -p "$DIR/releases"
   if [ "$(readlink "$DIR/current" 2>/dev/null || true)" = "releases/$ver" ]; then
-    say "Herdr Pocket $ver is already installed"
+    say "Atmamis $ver is already installed"
   else
     rm -rf "$DIR/releases/$ver"
     mv "$tmp/x" "$DIR/releases/$ver"
@@ -208,7 +227,8 @@ wait_health() {
 # ----------------------------------------------------------------------------------------------------------------------------------
 
 ARGS="$*"
-DOMAIN="" TUNNEL="" PORT="" MODE="" DIR="/opt/herdr-pocket" VERSION="" IMAGE="" PUBLIC_URL="" SOURCE=""
+DOMAIN="" TUNNEL="" PORT="" MODE="" DIR="/opt/atmamis" VERSION="" IMAGE="" PUBLIC_URL="" SOURCE=""
+[ ! -d /opt/atmamis ] && [ -d /opt/herdr-pocket ] && DIR="/opt/herdr-pocket"
 WITH_NODE=0 NO_START=0 REACH_GIVEN=0 INSTALLED=""
 
 while [ $# -gt 0 ]; do
@@ -257,18 +277,20 @@ if [ "$(id -u)" != 0 ] && { [ "$MODE" = native ] || [ ! -w "$(dirname "$DIR")" ]
 fi
 mkdir -p "$DIR"
 DIR=$(cd "$DIR" && pwd -P)
-say "installing the Herdr Pocket relay in $DIR ($MODE, $FRONT)"
+say "installing the Atmamis relay in $DIR ($MODE, $FRONT)"
 
 # ----------------------------------------------------------------------------------------------------------------------------------
 
 link_command() {
-  # The management command: $DIR/herdr-pocket-relay, linked into /usr/local/bin when possible.
-  chmod 755 "$DIR/herdr-pocket-relay"
+  # The management command: $DIR/atmamis-relay, linked into /usr/local/bin (plus legacy herdr-pocket-relay alias).
+  chmod 755 "$DIR/atmamis-relay"
+  ln -sfn "$DIR/atmamis-relay" "$DIR/herdr-pocket-relay"
   if [ "$(id -u)" = 0 ] && mkdir -p /usr/local/bin; then
-    ln -sfn "$DIR/herdr-pocket-relay" /usr/local/bin/herdr-pocket-relay
-    MANAGE=herdr-pocket-relay
+    ln -sfn "$DIR/atmamis-relay" /usr/local/bin/atmamis-relay
+    ln -sfn "$DIR/atmamis-relay" /usr/local/bin/herdr-pocket-relay
+    MANAGE=atmamis-relay
   else
-    MANAGE="$DIR/herdr-pocket-relay"
+    MANAGE="$DIR/atmamis-relay"
   fi
 }
 
@@ -276,9 +298,9 @@ new_relay_env() {
   # Secrets and relay settings; kept on later runs.
   local f=$1
   (umask 077 && cat >"$f" <<EOF
-# Herdr Pocket relay settings. Every option (assistant models and keys, voice calls):
+# Atmamis relay settings. Every option (assistant models and keys, voice calls):
 # deploy/relay.env.example and docs/config.md in the repository.
-# After editing: herdr-pocket-relay restart
+# After editing: atmamis-relay restart
 # Optional: only the /admin dashboard and the admin APIs use it; pairing does not.
 POCKET_ADMIN_TOKEN=$(token)
 
@@ -298,7 +320,7 @@ run_docker() {
   [ -f "$DIR/relay.env" ] || new_relay_env "$DIR/relay.env"
   chmod 600 "$DIR/relay.env"
   owner=$(echo "${REPO%%/*}" | tr '[:upper:]' '[:lower:]')
-  image=${IMAGE:-ghcr.io/$owner/herdr-pocket-relay:${VERSION:+${VERSION#v}}}
+  image=${IMAGE:-ghcr.io/$owner/atmamis-relay:${VERSION:+${VERSION#v}}}
   image=${image%:}
   case "$image" in *:*) ;; *) image="$image:latest" ;; esac
   if [ "$REACH_GIVEN" = 1 ] || [ ! -f "$DIR/.env" ]; then
@@ -324,9 +346,9 @@ EOF
   PUBLIC_URL=$(get_env "$DIR/relay.env" POCKET_PUBLIC_URL)
   chmod 600 "$DIR/.env"
 
-  cat >"$DIR/herdr-pocket-relay" <<EOF
+  cat >"$DIR/atmamis-relay" <<EOF
 #!/bin/sh
-# Manage the Herdr Pocket relay in $DIR (Docker). Written by install-relay.sh.
+# Manage the Atmamis relay in $DIR (Docker). Written by install-relay.sh.
 set -e
 cd "$DIR"
 case "\${1:-help}" in
@@ -341,7 +363,7 @@ case "\${1:-help}" in
   stop) exec docker compose stop ;;
   start) exec docker compose up -d ;;
   setup | version) exec docker compose exec -T relay herdr-pocket-relay "\$@" ;;
-  *) echo "usage: herdr-pocket-relay update | status | logs | restart | stop | start | setup [--new] | version [--check]" ;;
+  *) echo "usage: atmamis-relay update | status | logs | restart | stop | start | setup [--new] | version [--check]" ;;
 esac
 EOF
   link_command
@@ -364,7 +386,7 @@ EOF
       (cd "$DIR" && docker compose up -d --force-recreate relay)
       wait_health "http://127.0.0.1:$PORT" || die "the relay did not come back"
     else
-      warn "no trycloudflare.com address yet: see herdr-pocket-relay logs, or docker compose logs quicktunnel"
+      warn "no trycloudflare.com address yet: see atmamis-relay logs, or docker compose logs quicktunnel"
     fi
   fi
   SETUP_CMD=(sh -c "cd '$DIR' && docker compose exec -T relay herdr-pocket-relay setup")
@@ -375,14 +397,22 @@ run_native() {
   [ "$FRONT" = quicktunnel ] && die "--tunnel quick needs Docker; use a tunnel token, or --docker"
   NODE=$(find_node)
   install_bundle
-  say "Herdr Pocket $INSTALLED is in $DIR/current (Node: $NODE)"
+  say "Atmamis $INSTALLED is in $DIR/current (Node: $NODE)"
 
-  local user=herdr-pocket data=/var/lib/herdr-pocket env=/etc/herdr-pocket/relay.env host=0.0.0.0
+  local user=atmamis data=/var/lib/atmamis env=/etc/atmamis/relay.env host=0.0.0.0
+  # Preserve existing legacy server user/data/env paths in place when upgrading.
+  if [ ! -f "$env" ] && [ -f /etc/herdr-pocket/relay.env ]; then
+    env=/etc/herdr-pocket/relay.env
+  fi
+  if [ ! -d "$data" ] && [ -d /var/lib/herdr-pocket ]; then
+    data=/var/lib/herdr-pocket
+    id herdr-pocket >/dev/null 2>&1 && user=herdr-pocket
+  fi
   if ! id "$user" >/dev/null 2>&1; then
     if have useradd; then useradd --system --home-dir "$data" --shell /usr/sbin/nologin "$user"
     else adduser -S -D -H -h "$data" "$user"; fi
   fi
-  mkdir -p "$data" /etc/herdr-pocket
+  mkdir -p "$data" "$(dirname "$env")"
   chown "$user:$(id -gn "$user")" "$data"
   chmod 700 "$data"
   [ -f "$env" ] || new_relay_env "$env"
@@ -397,12 +427,17 @@ run_native() {
   set_env "$env" POCKET_DB "$data/relay.db"
   PORT=$(get_env "$env" POCKET_PORT)
   PUBLIC_URL=$(get_env "$env" POCKET_PUBLIC_URL)
+  NATIVE_ENV="$env"
 
   mkdir -p /etc/systemd/system
-  cat >/etc/systemd/system/herdr-pocket-relay.service <<EOF
+  if [ -d /run/systemd/system ] && [ -f "/etc/systemd/system/$LEGACY_RELAY_UNIT" ]; then
+    systemctl disable --now "$LEGACY_RELAY_UNIT" >/dev/null 2>&1 || true
+    rm -f "/etc/systemd/system/$LEGACY_RELAY_UNIT"
+  fi
+  cat >"/etc/systemd/system/$RELAY_UNIT" <<EOF
 # Written by install-relay.sh. Settings: $env
 [Unit]
-Description=Herdr Pocket relay
+Description=Atmamis relay
 After=network-online.target
 Wants=network-online.target
 
@@ -427,20 +462,20 @@ EOF
   local as_user="runuser -u $user --"
   have runuser || as_user="sudo -E -u $user"
   # The database belongs to the service user: `setup` and `run` act as that user.
-  cat >"$DIR/herdr-pocket-relay" <<EOF
+  cat >"$DIR/atmamis-relay" <<EOF
 #!/bin/sh
-# Manage the Herdr Pocket relay in $DIR (Node + systemd). Written by install-relay.sh.
+# Manage the Atmamis relay in $DIR (Node + systemd). Written by install-relay.sh.
 set -e
 if [ -r $env ]; then set -a; . $env; set +a; fi
 cli="$NODE --no-warnings $DIR/current/apps/relay/src/cli.ts"
 case "\${1:-help}" in
   update | version) exec \$cli "\$@" ;;
   setup) exec $as_user \$cli "\$@" ;;
-  status) systemctl status herdr-pocket-relay --no-pager || true; curl -fsS "http://127.0.0.1:\${POCKET_PORT:-7420}/v1/health"; echo ;;
-  logs) exec journalctl -u herdr-pocket-relay -f -n 100 ;;
-  restart | stop | start) exec systemctl "\$1" herdr-pocket-relay ;;
+  status) systemctl status atmamis-relay --no-pager || true; curl -fsS "http://127.0.0.1:\${POCKET_PORT:-7420}/v1/health"; echo ;;
+  logs) exec journalctl -u atmamis-relay -f -n 100 ;;
+  restart | stop | start) exec systemctl "\$1" atmamis-relay ;;
   run) exec $as_user $NODE --no-warnings $DIR/current/apps/relay/src/main.ts ;;
-  *) echo "usage: herdr-pocket-relay update [--check|--rollback] | status | logs | restart | stop | start | setup [--new] | version [--check] | run" ;;
+  *) echo "usage: atmamis-relay update [--check|--rollback] | status | logs | restart | stop | start | setup [--new] | version [--check] | run" ;;
 esac
 EOF
   link_command
@@ -466,17 +501,17 @@ EOF
   [ "$NO_START" = 1 ] && return 0
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
-    systemctl enable herdr-pocket-relay >/dev/null 2>&1
-    systemctl restart herdr-pocket-relay
+    systemctl enable "$RELAY_UNIT" >/dev/null 2>&1
+    systemctl restart "$RELAY_UNIT"
   else
-    warn "systemd is not running here: run the relay in the foreground with  $DIR/herdr-pocket-relay run"
+    warn "systemd is not running here: run the relay in the foreground with  $DIR/atmamis-relay run"
     return 0
   fi
-  wait_health "http://127.0.0.1:$PORT" || { journalctl -u herdr-pocket-relay -n 40 --no-pager >&2 || true; die "the relay did not become healthy"; }
-  SETUP_CMD=("$DIR/herdr-pocket-relay" setup)
+  wait_health "http://127.0.0.1:$PORT" || { journalctl -u "$RELAY_UNIT" -n 40 --no-pager >&2 || true; die "the relay did not become healthy"; }
+  SETUP_CMD=("$DIR/atmamis-relay" setup)
 }
 
-SETUP_CMD=() MANAGE=herdr-pocket-relay
+SETUP_CMD=() MANAGE=atmamis-relay NATIVE_ENV=/etc/atmamis/relay.env
 if [ "$MODE" = docker ]; then run_docker; else run_native; fi
 
 if [ "$NO_START" = 1 ]; then
@@ -487,7 +522,7 @@ fi
 
 version=$(curl -fsS "http://127.0.0.1:$PORT/v1/health" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')
 echo >&2
-say "Herdr Pocket relay ${version:-} is running ($MODE, $FRONT)"
+say "Atmamis relay ${version:-} is running ($MODE, $FRONT)"
 if [ -n "$PUBLIC_URL" ] && [ "$FRONT" != plain ]; then
   if wait_health "$PUBLIC_URL"; then
     say "reachable at $PUBLIC_URL"
@@ -497,10 +532,10 @@ if [ -n "$PUBLIC_URL" ] && [ "$FRONT" != plain ]; then
 fi
 echo >&2
 # First start: a one-time code (and QR when the address is known) for the first phone or computer.
-phone="Install the Herdr Pocket app and scan the QR code above (or enter the address and code)."
-"${SETUP_CMD[@]}" || phone="Invite more from a connected device: App -> 设备 -> 邀请设备, or herdr-pocket pair."
+phone="Install the Atmamis app and scan the QR code above (or enter the address and code)."
+"${SETUP_CMD[@]}" || phone="Invite more from a connected device: App -> 设备 -> 邀请设备, or atma pair."
 address=${PUBLIC_URL:-"<this relay's address>"}
-settings=/etc/herdr-pocket/relay.env
+settings="$NATIVE_ENV"
 [ "$MODE" = docker ] && settings="$DIR/relay.env"
 cat >&2 <<EOF
 

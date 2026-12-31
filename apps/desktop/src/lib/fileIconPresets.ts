@@ -1,5 +1,5 @@
 /**
- * Built-in file icon theme packs shipped offline with Herdr Pocket.
+ * Built-in file icon theme packs shipped offline with Atmamis.
  *
  * Additional downloadable packs (Symbols, Tokyo Night, Gruvbox, Nord, Dracula, ...)
  * are distributed through https://github.com/Crosery/herdr-pocket-extensions and
@@ -640,7 +640,7 @@ export const BUILTIN_FILE_ICON_THEMES: readonly FileIconThemePackV1[] = [
     name: "Color file icons",
     nameZh: "多彩图标",
     version: "1.0.0",
-    author: { name: "Herdr Pocket", url: "https://github.com/Crosery/herdr-pocket-extensions" },
+    author: { name: "Atmamis", url: "https://github.com/Crosery/herdr-pocket-extensions" },
     license: "MIT",
     description: "Color-coded file and folder icons tuned for crisp readability in both light and dark modes.",
     descriptionZh: "按类型着色的亮暗清晰图标",
@@ -676,7 +676,7 @@ export const BUILTIN_FILE_ICON_THEMES: readonly FileIconThemePackV1[] = [
     name: "Classic file icons",
     nameZh: "经典图标",
     version: "1.0.0",
-    author: { name: "Herdr Pocket", url: "https://github.com/Crosery/herdr-pocket-extensions" },
+    author: { name: "Atmamis", url: "https://github.com/Crosery/herdr-pocket-extensions" },
     license: "MIT",
     description: "Two-tone folders and high-contrast colors distinguish file types.",
     descriptionZh: "双色文件夹与高对比文件图标",
@@ -786,7 +786,7 @@ export const BUILTIN_FILE_ICON_THEMES: readonly FileIconThemePackV1[] = [
     name: "Catppuccin Icons",
     nameZh: "Catppuccin 柔彩图标",
     version: "1.0.0",
-    author: { name: "Herdr Pocket", url: "https://github.com/Crosery/herdr-pocket-extensions" },
+    author: { name: "Atmamis", url: "https://github.com/Crosery/herdr-pocket-extensions" },
     license: "MIT",
     description: "Soothing pastel file and folder icons calibrated to Catppuccin Latte (light) and Mocha (dark).",
     descriptionZh: "柔和粉彩语义文件图标",
@@ -924,7 +924,7 @@ export const BUILTIN_FILE_ICON_THEMES: readonly FileIconThemePackV1[] = [
     name: "Minimal Mono",
     nameZh: "极简线框",
     version: "1.0.0",
-    author: { name: "Herdr Pocket", url: "https://github.com/Crosery/herdr-pocket-extensions" },
+    author: { name: "Atmamis", url: "https://github.com/Crosery/herdr-pocket-extensions" },
     license: "MIT",
     description: "Quiet monochrome outline icons that distinguish file types by shape without adding color noise.",
     descriptionZh: "安静克制的单色线框图标",

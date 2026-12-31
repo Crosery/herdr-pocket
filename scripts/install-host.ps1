@@ -1,9 +1,9 @@
-# Herdr Pocket / Atmamis for a Windows computer: installs the `hrp`, `atma`, and `herdr-pocket`
+# Atmamis (formerly Herdr Pocket) for a Windows computer: installs the `atma`, `hrp`, and `herdr-pocket`
 # commands (all pointing to the same CLI), registers this computer with your relay and keeps it
 # online in the background (starts hidden at logon).
 # Runs as your user; no administrator rights. Windows 10 1809+ or 11, x64 or ARM64.
 #
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.ps1))) -Server https://pocket.example.com
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.ps1))) -Server https://pocket.example.com
 #
 # or, from a saved copy:  powershell -ExecutionPolicy Bypass -File install-host.ps1 -Server https://pocket.example.com
 #
@@ -14,24 +14,24 @@
 #   -ReadOnly           phones and other computers may look but not type
 #   -Version <x.y.z>    a given release instead of the latest
 #   -Dir <path>         install folder (default %LOCALAPPDATA%\Programs\herdr-pocket)
-#   -From <file>        install from a local release bundle (herdr-pocket-<x.y.z>.tar.gz) instead of GitHub
-#   -NoService          install the command only; then run `hrp up` yourself
+#   -From <file>        install from a local release bundle (atmamis-<x.y.z>.tar.gz) instead of GitHub
+#   -NoService          install the command only; then run `atma up` yourself
 #
-# With `irm ... | iex` (no parameters), set $env:HERDR_POCKET_SERVER first instead.
+# With `irm ... | iex` (no parameters), set $env:ATMAMIS_SERVER (or $env:HERDR_POCKET_SERVER) first instead.
 #
 # In mainland China (by the time zone) GitHub and nodejs.org are slow or out of reach, so
 # downloads go through mirrors first: ghfast.top / gh-proxy.com for the release, npmmirror.com
-# for Node. Checksums still decide. $env:HERDR_POCKET_MIRROR = "1" turns that on anywhere,
-# "0" turns it off; so does "update": {"region": "cn"|"global"} in an existing config.json
-# (docs/config.md). Release sources are raced first and the fastest is used.
+# for Node. Checksums still decide. $env:ATMAMIS_MIRROR = "1" (or $env:HERDR_POCKET_MIRROR = "1")
+# turns that on anywhere, "0" turns it off; so does "update": {"region": "cn"|"global"} in an
+# existing config.json (docs/config.md). Release sources are raced first and the fastest is used.
 # From China, fetch the script itself through a mirror too:
-#   & ([scriptblock]::Create((irm https://ghfast.top/https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.ps1))) -Server https://pocket.example.com
-# Later: `hrp update` / `atma update` installs new releases, `hrp status` / `atma status` shows the state (`herdr-pocket` alias also works).
+#   & ([scriptblock]::Create((irm https://ghfast.top/https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.ps1))) -Server https://pocket.example.com
+# Later: `atma update` / `hrp update` installs new releases, `atma status` / `hrp status` shows the state (`herdr-pocket` alias also works).
 
 [CmdletBinding()]
 param(
   [Parameter(Position = 0)][string]$Link = "",
-  [string]$Server = $env:HERDR_POCKET_SERVER,
+  [string]$Server = $(if ($env:ATMAMIS_SERVER) { $env:ATMAMIS_SERVER } else { $env:HERDR_POCKET_SERVER }),
   [string]$Code = "",
   [string]$Name = "",
   [switch]$ReadOnly,
@@ -45,7 +45,8 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue" # Windows PowerShell downloads crawl with the progress bar on
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$Repo = if ($env:HERDR_POCKET_REPO) { $env:HERDR_POCKET_REPO } else { "Crosery/herdr-pocket" }
+$Repo = if ($env:ATMAMIS_REPO) { $env:ATMAMIS_REPO } elseif ($env:HERDR_POCKET_REPO) { $env:HERDR_POCKET_REPO } else { "Crosery/atmamis" }
+$LegacyRepo = "Crosery/herdr-pocket"
 $NodeMajor = 24
 
 function Say([string]$m) { Write-Host "==> $m" -ForegroundColor Magenta }
@@ -55,7 +56,7 @@ function Die([string]$m) { Write-Host "x $m" -ForegroundColor Red; throw $m }
 function Fetch([string]$url, [string]$out) {
   for ($i = 1; $i -le 3; $i++) {
     try {
-      Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $out -Headers @{ "User-Agent" = "herdr-pocket-installer" }
+      Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $out -Headers @{ "User-Agent" = "atmamis-installer" }
       return
     } catch {
       if ($i -eq 3) { throw }
@@ -64,21 +65,56 @@ function Fetch([string]$url, [string]$out) {
   }
 }
 
-# Resolve settings folder matching packages/update/src/paths.ts:
-# HERDR_POCKET_HOME > existing %APPDATA%\herdr-pocket > ATMA_HOME / ATMAMIS_HOME > %APPDATA%\herdr-pocket.
-function ResolveConfigDir {
-  if ($env:HERDR_POCKET_HOME) { return $env:HERDR_POCKET_HOME }
-  $legacy = Join-Path $env:APPDATA "herdr-pocket"
-  $atmaHome = if ($env:ATMA_HOME) { $env:ATMA_HOME } elseif ($env:ATMAMIS_HOME) { $env:ATMAMIS_HOME } else { "" }
-  if ($atmaHome -and -not (Test-Path -LiteralPath (Join-Path $legacy "hostd.json")) -and -not (Test-Path -LiteralPath (Join-Path $legacy "config.json"))) {
-    return $atmaHome
+# Copy only regular directories and files (strictly skipping symlinks/junctions, *.sock, and *.tmp.*).
+function CopyConfigTreeSafe([string]$srcRoot, [string]$dstRoot) {
+  New-Item -ItemType Directory -Path $dstRoot -Force | Out-Null
+  foreach ($item in Get-ChildItem -LiteralPath $srcRoot -Force) {
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+    if ($item.Name -like "*.sock" -or $item.Name -like "*.tmp.*") { continue }
+    $dstPath = Join-Path $dstRoot $item.Name
+    if ($item.PSIsContainer) {
+      CopyConfigTreeSafe $item.FullName $dstPath
+    } else {
+      Copy-Item -LiteralPath $item.FullName -Destination $dstPath -Force
+    }
   }
-  return $legacy
 }
 
-# Mainland China by the time zone; HERDR_POCKET_MIRROR forces it either way, then `update.region`
-# in config.json (the same order as `herdr-pocket`, docs/config.md).
+# Resolve settings folder matching packages/update/src/paths.ts:
+# ATMAMIS_HOME > ATMA_HOME > HERDR_POCKET_HOME > %APPDATA%\atmamis (one-time copy migration from
+# %APPDATA%\herdr-pocket when present, never deleting the legacy directory).
+function ResolveConfigDir {
+  if ($env:ATMAMIS_HOME) { return $env:ATMAMIS_HOME }
+  if ($env:ATMA_HOME) { return $env:ATMA_HOME }
+  if ($env:HERDR_POCKET_HOME) { return $env:HERDR_POCKET_HOME }
+  $primary = Join-Path $env:APPDATA "atmamis"
+  $legacy = Join-Path $env:APPDATA "herdr-pocket"
+  if (Test-Path -LiteralPath $primary) { return $primary }
+  if (Test-Path -LiteralPath $legacy) {
+    $stage = Join-Path $env:APPDATA (".atmamis-migrate-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+    try {
+      CopyConfigTreeSafe $legacy $stage
+      # [IO.Directory]::Move throws if $primary was created concurrently, never nesting $stage inside $primary.
+      [IO.Directory]::Move($stage, $primary)
+      return $primary
+    } catch {
+      if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+      if (Test-Path -LiteralPath $primary) { return $primary }
+      return $legacy
+    }
+  }
+  return $primary
+}
+
+# Mainland China by the time zone; ATMAMIS_MIRROR (or HERDR_POCKET_MIRROR) forces it either way,
+# then `update.region` in config.json (docs/config.md).
 function InChina {
+  if ($env:ATMAMIS_MIRROR) {
+    switch -regex ("$env:ATMAMIS_MIRROR") {
+      "^(1|true|on|yes|cn)$" { $script:RegionWhy = "ATMAMIS_MIRROR"; return $true }
+      "^(0|false|off|no|global)$" { $script:RegionWhy = "ATMAMIS_MIRROR"; return $false }
+    }
+  }
   switch -regex ("$env:HERDR_POCKET_MIRROR") {
     "^(1|true|on|yes|cn)$" { $script:RegionWhy = "HERDR_POCKET_MIRROR"; return $true }
     "^(0|false|off|no|global)$" { $script:RegionWhy = "HERDR_POCKET_MIRROR"; return $false }
@@ -116,7 +152,7 @@ function RaceSources {
     Add-Type -AssemblyName System.Net.Http
     $client = New-Object System.Net.Http.HttpClient
     $client.Timeout = [TimeSpan]::FromSeconds(4)
-    $client.DefaultRequestHeaders.UserAgent.ParseAdd("herdr-pocket-installer")
+    $client.DefaultRequestHeaders.UserAgent.ParseAdd("atmamis-installer")
     $url = "https://github.com/$Repo/releases/latest/download/SHA256SUMS"
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $tasks = @($script:Prefixes | ForEach-Object { $client.GetStringAsync($_ + $url) })
@@ -133,7 +169,7 @@ function RaceSources {
     }
     $best = -1
     for ($i = 0; $i -lt $tasks.Count; $i++) {
-      if (-not $ms.ContainsKey($i) -or $tasks[$i].Status -ne "RanToCompletion" -or $tasks[$i].Result -notmatch "herdr-pocket-") { continue }
+      if (-not $ms.ContainsKey($i) -or $tasks[$i].Status -ne "RanToCompletion" -or $tasks[$i].Result -notmatch "(atmamis|herdr-pocket)-") { continue }
       if ($best -lt 0 -or $ms[$i] + 150 -lt $ms[$best]) { $best = $i }
     }
     if ($best -lt 0) { return }
@@ -148,15 +184,19 @@ function RaceSources {
   }
 }
 
-# A github.com file from the first source that delivers, in $script:Prefixes order.
+# A github.com file from the first source that delivers, in $script:Prefixes order (with legacy repo fallback).
 function GhFetch([string]$url, [string]$out) {
   $last = $null
-  foreach ($p in $script:Prefixes) {
-    try {
-      Invoke-WebRequest -UseBasicParsing -Uri ($p + $url) -OutFile $out -Headers @{ "User-Agent" = "herdr-pocket-installer" }
-      return
-    } catch {
-      $last = $_
+  $candidates = @($url)
+  if ($url -match "/Crosery/atmamis/") { $candidates += ($url -replace "/Crosery/atmamis/", "/$LegacyRepo/") }
+  foreach ($candidate in $candidates) {
+    foreach ($p in $script:Prefixes) {
+      try {
+        Invoke-WebRequest -UseBasicParsing -Uri ($p + $candidate) -OutFile $out -Headers @{ "User-Agent" = "atmamis-installer" }
+        return
+      } catch {
+        $last = $_
+      }
     }
   }
   throw $last
@@ -173,7 +213,7 @@ function SumFor([string]$listing, [string]$file) {
 }
 
 function NewTemp {
-  $t = Join-Path ([IO.Path]::GetTempPath()) ("herdr-pocket-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+  $t = Join-Path ([IO.Path]::GetTempPath()) ("atmamis-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
   New-Item -ItemType Directory -Path $t | Out-Null
   return $t
 }
@@ -243,12 +283,17 @@ function PrivateNode {
 }
 
 function LatestTag {
-  try {
-    $r = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "herdr-pocket-installer" }
-    return [string]$r.tag_name
-  } catch {
-    return ""
+  $repos = @($Repo)
+  if ($Repo -ieq "Crosery/atmamis") { $repos += $LegacyRepo }
+  foreach ($r in $repos) {
+    try {
+      $rObj = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$r/releases/latest" -Headers @{ "User-Agent" = "atmamis-installer" }
+      if ($rObj.tag_name) { return [string]$rObj.tag_name }
+    } catch {
+      # try fallback repo
+    }
   }
+  return ""
 }
 
 # Unpack the release bundle into <Dir>\releases\<version> and point <Dir>\current at it.
@@ -261,6 +306,7 @@ function InstallBundle {
       $sumsFile = Join-Path $tmp "SHA256SUMS"
       $tag = ""
       RaceSources
+      $bundleName = ""
       if ($Version) {
         $tag = "v" + $Version.TrimStart("v")
         GhFetch "https://github.com/$Repo/releases/download/$tag/SHA256SUMS" $sumsFile
@@ -268,7 +314,9 @@ function InstallBundle {
         # The newest release is the one its checksum list names (mirrors carry this file, not the API).
         try {
           GhFetch "https://github.com/$Repo/releases/latest/download/SHA256SUMS" $sumsFile
-          if ((Get-Content -Raw -LiteralPath $sumsFile) -match "herdr-pocket-([0-9][^\s]*)\.tar\.gz") { $tag = "v" + $Matches[1] }
+          $sumsText = Get-Content -Raw -LiteralPath $sumsFile
+          if ($sumsText -match "atmamis-([0-9][^\s]*)\.tar\.gz") { $tag = "v" + $Matches[1]; $bundleName = "atmamis-$($Matches[1]).tar.gz" }
+          elseif ($sumsText -match "herdr-pocket-([0-9][^\s]*)\.tar\.gz") { $tag = "v" + $Matches[1]; $bundleName = "herdr-pocket-$($Matches[1]).tar.gz" }
         } catch { }
         if (-not $tag) {
           $tag = LatestTag
@@ -277,17 +325,32 @@ function InstallBundle {
       }
       if (-not $tag) { Die "$Repo has no release yet (or GitHub is unreachable): use -From <bundle>" }
       $ver = $tag.TrimStart("v")
-      $name = "herdr-pocket-$ver.tar.gz"
-      Say "downloading Herdr Pocket $ver"
+      $sumsRaw = if (Test-Path -LiteralPath $sumsFile) { Get-Content -Raw -LiteralPath $sumsFile } else { "" }
+      if (-not $bundleName -and $sumsRaw) {
+        if (SumFor $sumsRaw "atmamis-$ver.tar.gz") { $bundleName = "atmamis-$ver.tar.gz" }
+        elseif (SumFor $sumsRaw "herdr-pocket-$ver.tar.gz") { $bundleName = "herdr-pocket-$ver.tar.gz" }
+      }
+      $name = if ($bundleName) { $bundleName } else { "atmamis-$ver.tar.gz" }
+      Say "downloading Atmamis $ver"
       $file = Join-Path $tmp $name
-      GhFetch "https://github.com/$Repo/releases/download/$tag/$name" $file
-      $want = SumFor (Get-Content -Raw -LiteralPath "$tmp\SHA256SUMS") $name
+      try {
+        GhFetch "https://github.com/$Repo/releases/download/$tag/$name" $file
+      } catch {
+        if ($name -eq "atmamis-$ver.tar.gz" -and -not $bundleName) {
+          $name = "herdr-pocket-$ver.tar.gz"
+          $file = Join-Path $tmp $name
+          GhFetch "https://github.com/$Repo/releases/download/$tag/$name" $file
+        } else {
+          throw
+        }
+      }
+      $want = SumFor $sumsRaw $name
       if (-not $want -or (Sha256 $file) -ne $want) { Die "checksum mismatch for $name" }
     }
     # The bundle's own unpacker: tar.exe can't make its links without Developer Mode.
     & $Tar -xzf $file -C $tmp "*/packages/update/src/untar.ts"
     $untar = Get-ChildItem -LiteralPath $tmp -Recurse -Filter "untar.ts" | Select-Object -First 1
-    if ($LASTEXITCODE -ne 0 -or -not $untar) { Die "this bundle has no Windows unpacker: Windows needs Herdr Pocket 0.1.2 or newer" }
+    if ($LASTEXITCODE -ne 0 -or -not $untar) { Die "this bundle has no Windows unpacker: Windows needs Atmamis 0.1.2 or newer" }
     $ver = (& $Node --no-warnings $untar.FullName $file | Select-Object -Last 1)
     if ($LASTEXITCODE -ne 0 -or -not $ver) { Die "could not read the bundle's version" }
     $releases = Join-Path $Dir "releases"
@@ -295,7 +358,7 @@ function InstallBundle {
     $current = Join-Path $Dir "current"
     $before = LinkTarget $current
     if ($before -and ($before.TrimEnd("\") -ieq $target) -and (Test-Path -LiteralPath $target)) {
-      Say "Herdr Pocket $ver is already installed"
+      Say "Atmamis $ver is already installed"
     } else {
       New-Item -ItemType Directory -Force -Path $releases | Out-Null
       RemoveTree $target
@@ -326,8 +389,8 @@ function AddToPath([string]$bin) {
     if ($parts -notcontains $bin) {
       $key.SetValue("Path", (($parts + $bin) -join ";"), [Microsoft.Win32.RegistryValueKind]::ExpandString)
       # Tell Explorer, so new terminals see it.
-      [Environment]::SetEnvironmentVariable("HERDR_POCKET_PATH_SET", "1", "User")
-      [Environment]::SetEnvironmentVariable("HERDR_POCKET_PATH_SET", $null, "User")
+      [Environment]::SetEnvironmentVariable("ATMAMIS_PATH_SET", "1", "User")
+      [Environment]::SetEnvironmentVariable("ATMAMIS_PATH_SET", $null, "User")
       Say "added $bin to your PATH (new terminals have it)"
     }
   } finally {
@@ -352,7 +415,7 @@ $Dir = (Resolve-Path -LiteralPath $Dir).Path
 
 $Node = PrivateNode
 $Installed = InstallBundle
-Say "Herdr Pocket $Installed is in $Dir"
+Say "Atmamis $Installed is in $Dir"
 
 # Primary commands (`hrp.cmd`, `atma.cmd`) and compatibility alias (`herdr-pocket.cmd`), with paths
 # relative to themselves (any user name works) and HRP_INVOKED_AS preserved per command.
@@ -414,7 +477,7 @@ if ($NoService -or -not $registered) {
 }
 
 if ((DaemonRunning) -and -not (ServiceRunning)) {
-  Warn "herdr-pocket is already running in a terminal: stop it (Ctrl+C) so the background service can take over"
+  Warn "Atmamis is already running in a terminal: stop it (Ctrl+C) so the background service can take over"
 }
 $svc = @("service", "install")
 if ($ReadOnly) { $svc += "--read-only" }
@@ -427,11 +490,14 @@ for ($i = 0; $i -lt 15; $i++) {
 }
 Write-Host ""
 HP status
-$log = Join-Path $env:LOCALAPPDATA "herdr-pocket\hostd.log"
+$primaryState = Join-Path $env:LOCALAPPDATA "atmamis"
+$legacyState = Join-Path $env:LOCALAPPDATA "herdr-pocket"
+$stateLogDir = if ((Test-Path -LiteralPath $primaryState) -or -not (Test-Path -LiteralPath $legacyState)) { $primaryState } else { $legacyState }
+$log = Join-Path $stateLogDir "hostd.log"
 Write-Host ""
-Write-Host "Herdr Pocket runs in the background and starts when you log on."
+Write-Host "Atmamis runs in the background and starts when you log on."
 Write-Host "  Logs     $log"
-Write-Host "  Update   hrp update"
-Write-Host "  Invite   hrp pair     (QR code for a phone or another computer)"
-Write-Host "  Stop     hrp service remove"
-Write-Host "  Aliases  atma, herdr-pocket (compatibility shims)"
+Write-Host "  Update   atma update"
+Write-Host "  Invite   atma pair     (QR code for a phone or another computer)"
+Write-Host "  Stop     atma service remove"
+Write-Host "  Aliases  hrp, herdr-pocket (compatibility shims)"

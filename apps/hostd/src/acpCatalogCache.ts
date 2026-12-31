@@ -348,7 +348,7 @@ function safeAtomicWriteNoFollow(filePath: string, serialized: string, rootDir?:
 }
 
 function resolveAcpCatalogBaseDir(env: NodeJS.ProcessEnv = process.env): string {
-  return env.HERDR_POCKET_HOME?.trim() ? configDir(env) : stateDir(env);
+  return (env.ATMAMIS_HOME?.trim() || env.ATMA_HOME?.trim() || env.HERDR_POCKET_HOME?.trim()) ? configDir(env) : stateDir(env);
 }
 
 /**

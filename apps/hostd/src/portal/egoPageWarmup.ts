@@ -8,7 +8,7 @@ import type { PortalEgoSpaceState, PortalFramePayload, PortalItem, RemoteWindowI
 import { EGO_PAGE_FIRST_FRAME_QUALITY, EGO_PAGE_PREWARM_FRESH_MS } from "./egoPage.ts";
 
 export const BROWSER_WINDOW_HINTS = ["ego lite", "google chrome", "safari", "tabbit", "arc", "microsoft edge", "brave browser", "firefox", "chromium"];
-export const TERMINAL_APP_NAMES = new Set(["herdr", "herdr pocket", "ghostty", "iterm2", "terminal", "终端", "wezterm", "alacritty", "kitty", "warp", "windowsterminal", "conhost", "cmd", "powershell", "pwsh"]);
+export const TERMINAL_APP_NAMES = new Set(["herdr", "atmamis", "herdr pocket", "ghostty", "iterm2", "terminal", "终端", "wezterm", "alacritty", "kitty", "warp", "windowsterminal", "conhost", "cmd", "powershell", "pwsh"]);
 export const APP_ALIASES: Record<string, string[]> = {
   "ego lite": ["ego lite", "ego"],
   chrome: ["google chrome", "chrome", "chromium"],

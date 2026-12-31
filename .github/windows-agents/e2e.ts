@@ -1,7 +1,7 @@
 // CI on windows-latest: a Windows computer with herdr, as the phone sees it.
 //
 // The workflow installs herdr-core (hc). This script starts a relay on this machine,
-// installs Herdr Pocket from the release bundle with scripts/install-host.ps1 (registered
+// installs Atmamis from the release bundle with scripts/install-host.ps1 (registered
 // with a pair code, running as the hidden logon service), pairs a stand-in phone and
 // drives agents through the relay with the same RPCs the app sends. The agent is
 // fake-agent.mjs, also installed as `claude.cmd` so it can be started from the "phone";

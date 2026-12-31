@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Herdr Pocket / Atmamis for a computer (macOS or Linux): installs the `hrp`, `atma`, and
+# Atmamis (formerly Herdr Pocket) for a computer (macOS or Linux): installs the `atma`, `hrp`, and
 # `herdr-pocket` commands (all pointing to the same CLI), registers this computer with your relay
 # and keeps it online in the background (launchd, or systemd --user).
 # Runs as your user; no sudo.
 #
-#   curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
+#   curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
 #
 #   --server <url>      your relay. A phone that is already connected scans the QR code shown and approves.
 #   --code <CODE>       register with an invite or setup code instead (first computer on a new relay)
@@ -15,25 +15,28 @@
 #   --dir <path>        install folder (default ~/.local/share/herdr-pocket)
 #   --source <path>     install from a local checkout or release bundle instead of GitHub
 #   --with-node         use a private Node in <dir>/node even if one is installed
-#   --no-service        install the command only; then run `hrp up` yourself
+#   --no-service        install the command only; then run `atma up` yourself
 #
 # In mainland China (by the time zone) GitHub and nodejs.org are slow or out of reach, so
 # downloads go through mirrors first: ghfast.top / gh-proxy.com for the release, npmmirror.com
-# for Node. Checksums still decide. HERDR_POCKET_MIRROR=1 turns that on anywhere (a server
-# on UTC), =0 turns it off; so does "update": {"region": "cn"|"global"} in an existing
-# config.json (docs/config.md). Release sources are raced first and the fastest is used.
+# for Node. Checksums still decide. ATMAMIS_MIRROR=1 (or HERDR_POCKET_MIRROR=1) turns that on
+# anywhere (a server on UTC), =0 turns it off; so does "update": {"region": "cn"|"global"} in an
+# existing config.json (docs/config.md). Release sources are raced first and the fastest is used.
 # From China, the script itself also comes through a mirror:
-#   curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.sh | bash -s -- ...
+#   curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.sh | bash -s -- ...
 #
-# Later: `hrp update` / `atma update` installs new releases, `hrp status` / `atma status` shows the state (`herdr-pocket` alias also works).
+# Later: `atma update` / `hrp update` installs new releases, `atma status` / `hrp status` shows the state (`herdr-pocket` alias also works).
 set -euo pipefail
 # Also stop on errors inside $(...) where bash supports it (4.4+).
 shopt -s inherit_errexit 2>/dev/null || true
 
-REPO="${HERDR_POCKET_REPO:-Crosery/herdr-pocket}"
+REPO="${ATMAMIS_REPO:-${HERDR_POCKET_REPO:-Crosery/atmamis}}"
+LEGACY_REPO="Crosery/herdr-pocket"
 NODE_MAJOR=24
-LABEL=com.herdr-pocket.hostd
-UNIT=herdr-pocket-hostd.service
+LABEL=com.atmamis.hostd
+LEGACY_LABEL=com.herdr-pocket.hostd
+UNIT=atmamis-hostd.service
+LEGACY_UNIT=herdr-pocket-hostd.service
 
 say() { printf '\033[1;35m==>\033[0m %s\n' "$*" >&2; }
 warn() { printf '\033[1;33m!\033[0m %s\n' "$*" >&2; }
@@ -43,32 +46,103 @@ fetch() { curl -fsSL --retry 3 --connect-timeout 20 -o "$2" "$1"; }
 sha256() { if have sha256sum; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
 latest_tag() {
-  local url
-  url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" 2>/dev/null || true)
-  case "$url" in */releases/tag/*) echo "${url##*/}" ;; *) echo "" ;; esac
+  local r url
+  for r in "$REPO" "$LEGACY_REPO"; do
+    [ "$r" = "$REPO" ] || [ "$REPO" = "Crosery/atmamis" ] || continue
+    url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$r/releases/latest" 2>/dev/null || true)
+    case "$url" in */releases/tag/*) echo "${url##*/}"; return ;; esac
+  done
+  echo ""
 }
 
 # Resolve settings folder matching packages/update/src/paths.ts:
-# HERDR_POCKET_HOME > existing ~/.config/herdr-pocket > ATMA_HOME / ATMAMIS_HOME > ~/.config/herdr-pocket.
+# ATMAMIS_HOME > ATMA_HOME > HERDR_POCKET_HOME > ~/.config/atmamis (one-time copy migration from
+# ~/.config/herdr-pocket when present, never deleting the legacy directory).
 resolve_config_dir() {
-  if [ -n "${HERDR_POCKET_HOME:-}" ]; then
-    printf '%s\n' "$HERDR_POCKET_HOME"
+  local explicit="${ATMAMIS_HOME:-${ATMA_HOME:-${HERDR_POCKET_HOME:-}}}"
+  if [ -n "$explicit" ]; then
+    printf '%s\n' "$explicit"
     return
   fi
+  local primary="$HOME/.config/atmamis"
   local legacy="$HOME/.config/herdr-pocket"
-  local atma_home="${ATMA_HOME:-${ATMAMIS_HOME:-}}"
-  if [ -n "$atma_home" ] && [ ! -f "$legacy/hostd.json" ] && [ ! -f "$legacy/config.json" ]; then
-    printf '%s\n' "$atma_home"
+  if [ -d "$primary" ]; then
+    printf '%s\n' "$primary"
     return
   fi
-  printf '%s\n' "$legacy"
+  if [ -d "$legacy" ]; then
+    local cfg_root="$HOME/.config" lock_dir stage stage_base copy_ok rel waited
+    mkdir -p "$cfg_root" 2>/dev/null || true
+    lock_dir="$cfg_root/.atmamis-migrate.lock"
+    if mkdir "$lock_dir" 2>/dev/null; then
+      if [ -d "$primary" ]; then
+        rmdir "$lock_dir" 2>/dev/null || true
+        printf '%s\n' "$primary"
+        return
+      fi
+      stage=$(mktemp -d "$cfg_root/.atmamis-migrate.XXXXXX" 2>/dev/null || true)
+      if [ -n "$stage" ]; then
+        chmod 700 "$stage" 2>/dev/null || true
+        copy_ok=1
+        # Copy only regular directories and regular files (strictly skipping symlinks, sockets, and *.tmp.*).
+        while IFS= read -r -d '' rel; do
+          rel="${rel#./}"
+          case "$rel" in *.sock | *.tmp.*) continue ;; esac
+          mkdir -p "$stage/$rel" 2>/dev/null || { copy_ok=0; break; }
+        done < <(cd "$legacy" && find . -mindepth 1 -type d -print0 2>/dev/null)
+        if [ "$copy_ok" = 1 ]; then
+          while IFS= read -r -d '' rel; do
+            rel="${rel#./}"
+            case "$rel" in *.sock | *.tmp.*) continue ;; esac
+            [ ! -L "$legacy/$rel" ] && [ -f "$legacy/$rel" ] || continue
+            mkdir -p "$stage/$(dirname "$rel")" 2>/dev/null || { copy_ok=0; break; }
+            cp -p "$legacy/$rel" "$stage/$rel" 2>/dev/null || { copy_ok=0; break; }
+          done < <(cd "$legacy" && find . -mindepth 1 -type f -print0 2>/dev/null)
+        fi
+        stage_base=$(basename "$stage")
+        if [ "$copy_ok" = 1 ] && [ ! -e "$primary" ] && mv "$stage" "$primary" 2>/dev/null; then
+          # Guard against an external process creating $primary right before mv (POSIX mv would nest $stage inside $primary).
+          [ ! -d "${primary:?}/${stage_base:?}" ] || rm -rf "${primary:?}/${stage_base:?}" 2>/dev/null || true
+          chmod 700 "$primary" 2>/dev/null || true
+          rmdir "$lock_dir" 2>/dev/null || true
+          printf '%s\n' "$primary"
+          return
+        fi
+        rm -rf "$stage" 2>/dev/null || true
+      fi
+      rmdir "$lock_dir" 2>/dev/null || true
+      if [ -d "$primary" ]; then
+        printf '%s\n' "$primary"
+        return
+      fi
+    else
+      waited=0
+      while [ ! -d "$primary" ] && [ -d "$lock_dir" ] && [ "$waited" -lt 50 ]; do
+        sleep 0.1 2>/dev/null || sleep 1
+        waited=$((waited + 1))
+      done
+      if [ -d "$primary" ]; then
+        printf '%s\n' "$primary"
+        return
+      fi
+    fi
+    printf '%s\n' "$legacy"
+    return
+  fi
+  printf '%s\n' "$primary"
 }
 
-# Mainland China by the time zone (TZ, /etc/localtime, /etc/timezone); HERDR_POCKET_MIRROR forces
-# it, then `update.region` in config.json (the same order as `herdr-pocket`, docs/config.md).
+# Mainland China by the time zone (TZ, /etc/localtime, /etc/timezone); ATMAMIS_MIRROR (or legacy
+# HERDR_POCKET_MIRROR) forces it, then `update.region` in config.json (docs/config.md).
 in_china() {
-  REGION_WHY="HERDR_POCKET_MIRROR"
-  case "${HERDR_POCKET_MIRROR:-}" in 1 | true | on | yes | cn) return 0 ;; 0 | false | off | no | global) return 1 ;; esac
+  if [ -n "${ATMAMIS_MIRROR:-}" ]; then
+    REGION_WHY="ATMAMIS_MIRROR"
+    case "${ATMAMIS_MIRROR}" in 1 | true | on | yes | cn) return 0 ;; 0 | false | off | no | global) return 1 ;; esac
+  fi
+  if [ -n "${HERDR_POCKET_MIRROR:-}" ]; then
+    REGION_WHY="HERDR_POCKET_MIRROR"
+    case "${HERDR_POCKET_MIRROR}" in 1 | true | on | yes | cn) return 0 ;; 0 | false | off | no | global) return 1 ;; esac
+  fi
   local cfg region=""
   cfg="$(resolve_config_dir)/config.json"
   [ -f "$cfg" ] && region=$(tr -d '\n' <"$cfg" | sed -n 's/.*"region"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p')
@@ -101,7 +175,7 @@ race_sources() {
     (
       u="https://github.com/$REPO/releases/latest/download/SHA256SUMS"
       [ "$p" = direct ] || u="$p$u"
-      t=$(curl -fsSL --max-time 4 -o "$dir/$i" -w '%{time_total}' "$u" 2>/dev/null) && grep -q 'herdr-pocket-' "$dir/$i" && echo "$t" >"$dir/$i.t"
+      t=$(curl -fsSL --max-time 4 -o "$dir/$i" -w '%{time_total}' "$u" 2>/dev/null) && grep -qE '(atmamis|herdr-pocket)-' "$dir/$i" && echo "$t" >"$dir/$i.t"
     ) &
   done
   wait
@@ -122,13 +196,18 @@ race_sources() {
 }
 
 # A github.com file from the first source that delivers, in PREFIXES order.
-# A source slower than 20 KB/s for 20 s gives way to the next.
+# A source slower than 20 KB/s for 20 s gives way to the next; falls back to legacy repo during transition.
 gh_fetch() {
-  local p u
-  for p in $PREFIXES; do
-    u=$1
-    [ "$p" = direct ] || u="$p$1"
-    curl -fsSL --retry 2 --connect-timeout 15 --speed-limit 20000 --speed-time 20 -o "$2" "$u" && return 0
+  local p u candidate alt
+  alt=""
+  case "$1" in */Crosery/atmamis/*) alt="${1/\/Crosery\/atmamis\///$LEGACY_REPO/}" ;; esac
+  for candidate in "$1" "$alt"; do
+    [ -n "$candidate" ] || continue
+    for p in $PREFIXES; do
+      u=$candidate
+      [ "$p" = direct ] || u="$p$candidate"
+      curl -fsSL --retry 2 --connect-timeout 15 --speed-limit 20000 --speed-time 20 -o "$2" "$u" && return 0
+    done
   done
   return 1
 }
@@ -180,7 +259,7 @@ find_node() {
 
 # Unpack the release bundle into $DIR/releases/<version> and point $DIR/current at it.
 install_bundle() {
-  local tmp file tag ver want
+  local tmp file tag ver want bundle_name=""
   tmp=$(mktemp -d)
   if [ -n "$SOURCE" ] && [ -d "$SOURCE" ]; then
     say "packing $SOURCE"
@@ -194,20 +273,44 @@ install_bundle() {
       gh_fetch "https://github.com/$REPO/releases/download/$tag/SHA256SUMS" "$tmp/SHA256SUMS" 2>/dev/null || rm -f "$tmp/SHA256SUMS"
     elif gh_fetch "https://github.com/$REPO/releases/latest/download/SHA256SUMS" "$tmp/SHA256SUMS" 2>/dev/null; then
       # The newest release is the one its checksum list names (mirrors carry this file, not the API).
-      tag=v$(sed -n 's/^[0-9a-fA-F]\{64\}[ *]*herdr-pocket-\([^ ]*\)\.tar\.gz$/\1/p' "$tmp/SHA256SUMS" | head -n 1)
-      [ "$tag" != v ] || tag=""
+      # Accept both atmamis-*.tar.gz (preferred) and legacy herdr-pocket-*.tar.gz.
+      ver=$(sed -n 's/^[0-9a-fA-F]\{64\}[ *]*atmamis-\([^ ]*\)\.tar\.gz$/\1/p' "$tmp/SHA256SUMS" | head -n 1)
+      if [ -n "$ver" ]; then
+        bundle_name="atmamis-$ver.tar.gz"
+      else
+        ver=$(sed -n 's/^[0-9a-fA-F]\{64\}[ *]*herdr-pocket-\([^ ]*\)\.tar\.gz$/\1/p' "$tmp/SHA256SUMS" | head -n 1)
+        [ -n "$ver" ] && bundle_name="herdr-pocket-$ver.tar.gz"
+      fi
+      tag="${ver:+v$ver}"
     else
       rm -f "$tmp/SHA256SUMS"
       tag=$(latest_tag)
     fi
     [ -n "$tag" ] || die "$REPO has no release yet, or GitHub$([ "$CHINA" = 1 ] && echo " and its mirrors are" || echo " is") out of reach: use --source <checkout or bundle>"
     ver=${tag#v}
-    say "downloading Herdr Pocket $ver"
-    file="$tmp/herdr-pocket-$ver.tar.gz"
-    gh_fetch "https://github.com/$REPO/releases/download/$tag/herdr-pocket-$ver.tar.gz" "$file" || die "downloading herdr-pocket-$ver.tar.gz failed; run the installer again"
+    if [ -z "$bundle_name" ] && [ -s "$tmp/SHA256SUMS" ]; then
+      if awk -v f="atmamis-$ver.tar.gz" '$2 == f || $2 == "*" f { found=1 } END { exit !found }' "$tmp/SHA256SUMS"; then
+        bundle_name="atmamis-$ver.tar.gz"
+      elif awk -v f="herdr-pocket-$ver.tar.gz" '$2 == f || $2 == "*" f { found=1 } END { exit !found }' "$tmp/SHA256SUMS"; then
+        bundle_name="herdr-pocket-$ver.tar.gz"
+      fi
+    fi
+    say "downloading Atmamis $ver"
+    if [ -n "$bundle_name" ]; then
+      file="$tmp/$bundle_name"
+      gh_fetch "https://github.com/$REPO/releases/download/$tag/$bundle_name" "$file" || die "downloading $bundle_name failed; run the installer again"
+    else
+      bundle_name="atmamis-$ver.tar.gz"
+      file="$tmp/$bundle_name"
+      if ! gh_fetch "https://github.com/$REPO/releases/download/$tag/$bundle_name" "$file"; then
+        bundle_name="herdr-pocket-$ver.tar.gz"
+        file="$tmp/$bundle_name"
+        gh_fetch "https://github.com/$REPO/releases/download/$tag/$bundle_name" "$file" || die "downloading atmamis-$ver.tar.gz (and legacy herdr-pocket-$ver.tar.gz) failed; run the installer again"
+      fi
+    fi
     if [ -s "$tmp/SHA256SUMS" ]; then
-      want=$(awk -v f="herdr-pocket-$ver.tar.gz" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")
-      [ "$(sha256 "$file")" = "$want" ] || die "checksum mismatch for herdr-pocket-$ver.tar.gz"
+      want=$(awk -v f="$bundle_name" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")
+      [ "$(sha256 "$file")" = "$want" ] || die "checksum mismatch for $bundle_name"
     fi
   fi
   mkdir -p "$tmp/x"
@@ -215,7 +318,7 @@ install_bundle() {
   ver=$("$NODE" -p "require('$tmp/x/package.json').version")
   mkdir -p "$DIR/releases"
   if [ "$(readlink "$DIR/current" 2>/dev/null || true)" = "releases/$ver" ]; then
-    say "Herdr Pocket $ver is already installed"
+    say "Atmamis $ver is already installed"
   else
     rm -rf "$DIR/releases/$ver"
     mv "$tmp/x" "$DIR/releases/$ver"
@@ -242,6 +345,12 @@ launchd_load() {
   launchctl print "$domain" >/dev/null 2>&1 || domain="user/$uid"
   target="$domain/$LABEL"
   plutil -lint -s "$plist" || die "$plist is not a valid property list"
+  # Clean up legacy com.herdr-pocket.hostd agent before starting com.atmamis.hostd.
+  if [ "$LEGACY_LABEL" != "$LABEL" ]; then
+    launchctl bootout "gui/$uid/$LEGACY_LABEL" >/dev/null 2>&1 || true
+    launchctl bootout "user/$uid/$LEGACY_LABEL" >/dev/null 2>&1 || true
+    rm -f "$HOME/Library/LaunchAgents/$LEGACY_LABEL.plist"
+  fi
   launchctl enable "$target" >/dev/null 2>&1 || true
   for try in 1 2 3 4 5; do
     launchctl bootout "gui/$uid/$LABEL" >/dev/null 2>&1 || true
@@ -252,10 +361,10 @@ launchd_load() {
       waited=$((waited + 1))
     done
     err=$(launchctl bootstrap "$domain" "$plist" 2>&1) && return 0
-    [ "$try" = 1 ] && say "waiting for the previous Herdr Pocket to stop"
+    [ "$try" = 1 ] && say "waiting for the previous Atmamis daemon to stop"
     sleep 2
   done
-  die "launchd would not start Herdr Pocket: ${err%%$'\n'*}
+  die "launchd would not start Atmamis: ${err%%$'\n'*}
   Run the same command again in a minute. If it fails the same way, send this output and:
     launchctl print $target"
 }
@@ -295,7 +404,7 @@ for given in "$SERVER" "$LINK"; do
   esac
 done
 
-case "$(uname -s)" in Darwin) OS=macos ;; Linux) OS=linux ;; *) die "Herdr Pocket runs on macOS and Linux" ;; esac
+case "$(uname -s)" in Darwin) OS=macos ;; Linux) OS=linux ;; *) die "Atmamis runs on macOS and Linux" ;; esac
 [ "$(id -u)" != 0 ] || warn "running as root: the computer is registered for root, not for your user"
 have curl || die "curl is needed"
 mkdir -p "$DIR" "$BIN_DIR"
@@ -303,7 +412,7 @@ DIR=$(cd "$DIR" && pwd -P)
 
 NODE=$(find_node)
 install_bundle
-say "Herdr Pocket $INSTALLED is in $DIR (Node: $NODE)"
+say "Atmamis $INSTALLED is in $DIR (Node: $NODE)"
 
 # Primary commands (`hrp`, `atma`) and compatibility alias (`herdr-pocket`), with fixed paths
 # so they work without Node on PATH and preserve the invoked CLI name via HRP_INVOKED_AS.
@@ -378,17 +487,17 @@ fi
 
 if [ "$OS" = macos ]; then
   # A daemon started by hand would make the service exit with "already running".
-  if daemon_running && ! launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
-    warn "herdr-pocket is already running in a terminal: stop it (Ctrl+C) so the background service can take over"
+  if daemon_running && ! launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 && ! launchctl print "gui/$(id -u)/$LEGACY_LABEL" >/dev/null 2>&1; then
+    warn "Atmamis is already running in a terminal: stop it (Ctrl+C) so the background service can take over"
   fi
   plist="$HOME/Library/LaunchAgents/$LABEL.plist"
-  log_dir="$HOME/Library/Logs/herdr-pocket"
+  log_dir="$HOME/Library/Logs/atmamis"
   mkdir -p "$(dirname "$plist")" "$log_dir"
   {
     cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Written by install-host.sh: keeps Herdr Pocket online. -->
+<!-- Written by install-host.sh: keeps Atmamis online. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>$LABEL</string>
@@ -415,15 +524,20 @@ EOF
   launchd_load "$plist"
   logs="$log_dir/hostd.log"
 else
-  if daemon_running && ! systemctl --user is-active --quiet "$UNIT" 2>/dev/null; then
-    warn "herdr-pocket is already running in a terminal: stop it (Ctrl+C) so the background service can take over"
+  if daemon_running && ! systemctl --user is-active --quiet "$UNIT" 2>/dev/null && ! systemctl --user is-active --quiet "$LEGACY_UNIT" 2>/dev/null; then
+    warn "Atmamis is already running in a terminal: stop it (Ctrl+C) so the background service can take over"
   fi
   unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   mkdir -p "$unit_dir"
+  # Clean up legacy herdr-pocket-hostd.service before enabling atmamis-hostd.service.
+  if [ "$LEGACY_UNIT" != "$UNIT" ]; then
+    systemctl --user disable --now "$LEGACY_UNIT" >/dev/null 2>&1 || true
+    rm -f "$unit_dir/$LEGACY_UNIT"
+  fi
   cat >"$unit_dir/$UNIT" <<EOF
-# Written by install-host.sh: keeps Herdr Pocket online.
+# Written by install-host.sh: keeps Atmamis online.
 [Unit]
-Description=Herdr Pocket host
+Description=Atmamis host
 After=network-online.target
 
 [Service]
@@ -451,9 +565,9 @@ echo >&2
 "$CMD" status || true
 cat >&2 <<EOF
 
-Herdr Pocket runs in the background and starts with your session.
+Atmamis runs in the background and starts with your session.
   Logs     $logs
-  Update   hrp update
-  Invite   hrp pair     (QR code for a phone or another computer)
-  Aliases  atma, herdr-pocket (compatibility symlinks -> hrp)
+  Update   atma update
+  Invite   atma pair     (QR code for a phone or another computer)
+  Aliases  hrp, herdr-pocket (compatibility symlinks -> hrp)
 EOF

@@ -1,5 +1,5 @@
 /**
- * The Herdr Pocket mascot — the anime sheep girl from docs/brand/.
+ * The Atmamis mascot — the anime sheep girl from docs/brand/.
  * Each mood maps to a trimmed transparent sticker (≤512px) in assets/mascot/.
  * `size` is the side of the square box the sticker is fitted into (aspect ratio kept).
  */

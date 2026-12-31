@@ -25,16 +25,16 @@ export const ALL_RELEASE_CHANNELS = [
 ];
 
 const CHANNEL_ASSET_RULES = [
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-android-arm64\.apk$/, "android-arm64"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-ios-arm64\.ipa$/, "ios-arm64"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-harmonyos-arm64\.hap$/, "harmonyos-arm64"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-arm64\.dmg$/, "macos-arm64"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-x64\.dmg$/, "macos-x64"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-windows-x64-setup\.exe$/, "windows-x64-setup"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-windows-x64\.msi$/, "windows-x64-msi"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.AppImage$/, "linux-x64-appimage"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.deb$/, "linux-x64-deb"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.tar\.gz$/, "bundle"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-android-arm64\.apk$/, "android-arm64"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-ios-arm64\.ipa$/, "ios-arm64"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-harmonyos-arm64\.hap$/, "harmonyos-arm64"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-arm64\.dmg$/, "macos-arm64"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-x64\.dmg$/, "macos-x64"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-windows-x64-setup\.exe$/, "windows-x64-setup"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-windows-x64\.msi$/, "windows-x64-msi"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.AppImage$/, "linux-x64-appimage"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.deb$/, "linux-x64-deb"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.tar\.gz$/, "bundle"],
 ];
 
 const CHANNEL_LABELS = {
@@ -49,6 +49,12 @@ const CHANNEL_LABELS = {
   "linux-x64-deb": "Linux Debian / Ubuntu（`.deb`）",
   bundle: "中转服务端与电脑守护进程包（`.tar.gz`）",
 };
+
+function pickPreferredAsset(assets, predicate) {
+  if (!Array.isArray(assets)) return undefined;
+  const matches = assets.filter((a) => predicate(a));
+  return matches.find((a) => String(a?.name ?? "").startsWith("atmamis-")) ?? matches[0];
+}
 
 function matchAssetChannel(fileName) {
   for (const [re, channel] of CHANNEL_ASSET_RULES) {
@@ -108,7 +114,7 @@ export function planCarriedReleaseAssets({
     // release tag, preserve any already-published currentVersion assets from that same tag
     // FIRST before falling back to prevManifest / older releases.
     if (existingCurrentRelease && Array.isArray(existingCurrentRelease.assets)) {
-      const sameTagAsset = existingCurrentRelease.assets.find((a) => {
+      const sameTagAsset = pickPreferredAsset(existingCurrentRelease.assets, (a) => {
         const hit = matchAssetChannel(String(a?.name ?? ""));
         return hit?.channel === channel && hit.version === currentVersion;
       });
@@ -129,8 +135,9 @@ export function planCarriedReleaseAssets({
     }
 
     const prevEntry = prevManifest?.channels?.[channel];
-    if (prevEntry && prevEntry.fileName) {
-      const hit = matchAssetChannel(prevEntry.fileName);
+    const prevFileName = prevEntry?.atmamisFileName || prevEntry?.fileName;
+    if (prevEntry && prevFileName) {
+      const hit = matchAssetChannel(prevFileName);
       const entryVersion = prevEntry.version || hit?.version || "";
       const entryTag = prevEntry.tag || (entryVersion ? `v${entryVersion}` : "");
       const entryIsPrerelease = entryVersion.includes("-");
@@ -139,7 +146,7 @@ export function planCarriedReleaseAssets({
           channel,
           version: entryVersion,
           tag: entryTag,
-          fileName: prevEntry.fileName,
+          fileName: prevFileName,
           ...(prevEntry.sha256 ? { sha256: String(prevEntry.sha256).toLowerCase() } : {}),
         });
         continue;
@@ -151,9 +158,10 @@ export function planCarriedReleaseAssets({
       if (!currentIsPrerelease && rel.prerelease) continue;
       const relTag = String(rel.tag_name ?? "").trim();
       if (!relTag || relTag === currentTag) continue;
-      const asset = Array.isArray(rel.assets)
-        ? rel.assets.find((a) => matchAssetChannel(String(a?.name ?? ""))?.channel === channel)
-        : undefined;
+      const asset = pickPreferredAsset(
+        rel.assets,
+        (a) => matchAssetChannel(String(a?.name ?? ""))?.channel === channel,
+      );
       if (!asset?.name) continue;
       const hit = matchAssetChannel(asset.name);
       if (!hit) continue;
@@ -193,11 +201,12 @@ export function renderLatestDownloadsMarkdown({ manifest, repo, releaseTag }) {
 
   for (const channel of ALL_RELEASE_CHANNELS) {
     const entry = channels[channel];
-    if (!entry?.fileName || !entry?.version) continue;
+    const displayFile = entry?.atmamisFileName || entry?.fileName;
+    if (!displayFile || !entry?.version) continue;
     const label = CHANNEL_LABELS[channel] ?? channel;
     const ver = entry.version.startsWith("v") ? entry.version : `v${entry.version}`;
-    const url = `https://github.com/${repo}/releases/download/${cleanTag}/${entry.fileName}`;
-    lines.push(`| ${label} | \`${ver}\` | \`${entry.fileName}\` | [下载](${url}) |`);
+    const url = `https://github.com/${repo}/releases/download/${cleanTag}/${displayFile}`;
+    lines.push(`| ${label} | \`${ver}\` | \`${displayFile}\` | [下载](${url}) |`);
   }
 
   lines.push("");

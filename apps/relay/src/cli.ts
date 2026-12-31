@@ -4,7 +4,7 @@
 import { UPDATE_HELP, VERSION, updateCommand, versionCommand } from "@herdr-pocket/update";
 
 const BIN = "herdr-pocket-relay";
-const HELP = `${BIN} ${VERSION} — the Herdr Pocket relay
+const HELP = `${BIN} ${VERSION} — the Atmamis relay
 
   start               Run the relay (settings from the environment, see deploy/relay.env.example).
   setup [--new]       Show the one-time code + QR for the first phone or computer (only while

@@ -2084,7 +2084,7 @@ const LOCAL_CAPTURE_DENIED_RETRY_MS = 1_200;
 /** Non-permission retry copy when macOS TCC Screen Recording is already granted. */
 const LOCAL_CAPTURE_TEMP_UNAVAILABLE_MSG = "窗口暂时不可捕获，正在重试";
 /** Permission prompt copy when macOS TCC Screen Recording is not granted. */
-const LOCAL_CAPTURE_PERM_DENIED_MSG = "需开启 Herdr Pocket「屏幕录制」权限以捕获窗口画面";
+const LOCAL_CAPTURE_PERM_DENIED_MSG = "需开启 Atmamis「屏幕录制」权限以捕获窗口画面";
 
 let localBinaryCaptureSupported = true;
 

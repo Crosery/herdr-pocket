@@ -3,7 +3,7 @@
 param([Parameter(Mandatory = $true)][string]$Bundle)
 
 $ErrorActionPreference = "Stop"
-$env:HERDR_POCKET_UPDATE_CHECK = "0"
+$env:ATMAMIS_UPDATE_CHECK = "0"
 
 function Check([bool]$ok, [string]$what) {
   if (-not $ok) { throw "FAILED: $what" }
@@ -18,7 +18,7 @@ function Run([string]$exe) {
 }
 function Target([string]$path) { [string]((Get-Item -LiteralPath $path).Target | Select-Object -First 1) }
 
-$config = Join-Path $env:APPDATA "herdr-pocket"
+$config = Join-Path $env:APPDATA "atmamis"
 New-Item -ItemType Directory -Force -Path $config | Out-Null
 '{"server":"http://127.0.0.1:9","token":"ci","deviceId":"ci","name":"ci"}' | Set-Content -Encoding ascii -LiteralPath (Join-Path $config "hostd.json")
 
@@ -31,7 +31,7 @@ $current = Join-Path $root "current"
 $version = (Get-Content -Raw (Join-Path $current "package.json") | ConvertFrom-Json).version
 Check ((((Get-Item -LiteralPath $current).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) "current is a junction"
 Check ((Run $cmd --version).Trim() -eq $version) "herdr-pocket.cmd runs version $version"
-Check ([string](Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").HerdrPocket -match "wscript\.exe") "logon entry runs the hidden launcher"
+Check ([string](Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").Atmamis -match "wscript\.exe") "logon entry runs the hidden launcher"
 Check (Test-Path -LiteralPath (Join-Path $current "apps\hostd\node_modules\ws\package.json")) "dependency links inside the bundle resolve"
 
 Check ((Run $cmd status) -match "(?m)^daemon\s+running") "the daemon answers on its named pipe"
@@ -41,7 +41,7 @@ $before = [regex]::Match($svc, "running \(pid (\d+)\)").Groups[1].Value
 
 # Update in place: a new folder, junction swap, the service hands over to the new copy.
 $up = Run $cmd update --from $Bundle --force
-Check ($up -match "restarted HerdrPocket") "update switches and restarts the service"
+Check ($up -match "restarted Atmamis") "update switches and restarts the service"
 $now = Target $current
 Check ($now -match "releases\\$([regex]::Escape($version))\+") "current points at the new copy ($now)"
 Check ((Get-ChildItem (Join-Path $root "releases")).Count -eq 2) "two copies kept"
@@ -57,7 +57,7 @@ Run $cmd update --rollback --no-restart | Out-Null
 Check ((Target $current) -match "releases\\$([regex]::Escape($version))\\?$") "rollback switches back"
 
 Run $cmd service remove | Out-Null
-Check (-not (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").PSObject.Properties["HerdrPocket"]) "service remove drops the logon entry"
+Check (-not (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").PSObject.Properties["Atmamis"]) "service remove drops the logon entry"
 Check (-not ((Run $cmd service status) -match "(?m)^service\s+running")) "the supervisor is gone"
 
 # The online path -From skips: config.json's region, the source race, the ordered fallback and the
@@ -70,8 +70,8 @@ $online = & ([scriptblock]::Create((Get-Content -Raw -LiteralPath (Join-Path $PS
 Write-Host $online
 Check ($online -match "download region: cn \(config\.json") "config.json's update.region picked the region"
 Check ($online -match "fastest download source: ") "the download sources were raced"
-Check ($online -match "downloading Herdr Pocket ") "the release came through the raced sources, checksum checked"
+Check ($online -match "downloading Atmamis ") "the release came through the raced sources, checksum checked"
 Remove-Item -LiteralPath (Join-Path $config "config.json")
 
 Write-Host "--- service log"
-Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA "herdr-pocket\hostd.log") | Write-Host
+Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA "atmamis\hostd.log") | Write-Host

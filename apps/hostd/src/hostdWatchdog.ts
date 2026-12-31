@@ -36,7 +36,7 @@ const PROBE_TIMEOUT_MS = 2_000;
 const FIRST_PROBE_MS = 250;
 const READY_POLL_MS = 50;
 const run = promisify(execFile);
-const label = (id: string) => `com.herdr-pocket.update-${id}`;
+const label = (id: string) => `com.atmamis.update-${id}`;
 
 export interface RuntimeHealth {
   ok: boolean;
@@ -68,7 +68,7 @@ export const FAILED_WATCHDOG_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 
 function entrypoints(cli: string): string[] {
   const bin = posix.join(posix.dirname(posix.dirname(cli)), "bin");
-  return [cli, posix.join(bin, "herdr-pocket"), posix.join(bin, "hrp")];
+  return [cli, posix.join(bin, "atma"), posix.join(bin, "herdr-pocket"), posix.join(bin, "hrp")];
 }
 
 // The watcher runs from a real path, while launchd/systemd may preserve the installer’s alias.
@@ -160,25 +160,27 @@ export async function supervised(root: string, pid: number): Promise<boolean> {
       return typeof status?.cli === "string" && serviceIsOwner("win32", status, cli, pid);
     }
     if (process.platform === "darwin") {
-      const file = join(homedir(), "Library", "LaunchAgents", `${SERVICES.hostLaunchd}.plist`);
-      if (!configuredEntry(file, cli)) return false;
-      const { stdout } = await run("launchctl", ["print", `gui/${process.getuid!()}/${SERVICES.hostLaunchd}`], opts);
-      return serviceIsOwner("darwin", stdout, cli, pid);
+      for (const svc of [SERVICES.hostLaunchd, SERVICES.legacyHostLaunchd]) {
+        const file = join(homedir(), "Library", "LaunchAgents", `${svc}.plist`);
+        if (!existsSync(file) || !configuredEntry(file, cli)) continue;
+        const { stdout } = await run("launchctl", ["print", `gui/${process.getuid!()}/${svc}`], opts);
+        if (serviceIsOwner("darwin", stdout, cli, pid)) return true;
+      }
+      return false;
     }
     if (process.platform === "linux") {
-      const file = join(
-        process.env.XDG_CONFIG_HOME || join(homedir(), ".config"),
-        "systemd",
-        "user",
-        SERVICES.hostSystemd,
-      );
-      if (!configuredEntry(file, cli)) return false;
-      const { stdout } = await run(
-        "systemctl",
-        ["--user", "show", SERVICES.hostSystemd, "--property=MainPID,ActiveState,Restart,ExecStart"],
-        opts,
-      );
-      return serviceIsOwner("linux", stdout, cli, pid);
+      const unitDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd", "user");
+      for (const svc of [SERVICES.hostSystemd, SERVICES.legacyHostSystemd]) {
+        const file = join(unitDir, svc);
+        if (!existsSync(file) || !configuredEntry(file, cli)) continue;
+        const { stdout } = await run(
+          "systemctl",
+          ["--user", "show", svc, "--property=MainPID,ActiveState,Restart,ExecStart"],
+          opts,
+        );
+        if (serviceIsOwner("linux", stdout, cli, pid)) return true;
+      }
+      return false;
     }
   } catch {
     /* fail closed if the service manager does not answer */

@@ -1,5 +1,5 @@
 import {
-  RELEASE_REPO,
+  RELEASE_REPO, alternateReleaseUrl,
   compareVersions,
   decideRegion,
   effectiveUpdateChannel,
@@ -191,7 +191,7 @@ export function sourceOrder(region: RegionDecision["region"]): string[] {
 export function regionReason(d: RegionDecision): string {
   switch (d.reason) {
     case "env":
-      return "由环境变量 HERDR_POCKET_MIRROR 决定";
+      return "由环境变量 ATMAMIS_MIRROR / HERDR_POCKET_MIRROR 决定";
     case "config":
       return "按你在这里的选择";
     case "time-zone":
@@ -733,10 +733,10 @@ export async function fetchReleaseNotes(timeoutMs = 4000, version?: string): Pro
       target && isPrereleaseVersion(target)
         ? `https://api.github.com/repos/${RELEASE_REPO}/releases/tags/v${encodeURIComponent(target)}`
         : `https://api.github.com/repos/${RELEASE_REPO}/releases/latest`;
-    const res = await fetch(endpoint, {
-      signal: abort.signal,
-      headers: { Accept: "application/vnd.github+json" },
-    });
+    const reqInit = { signal: abort.signal, headers: { Accept: "application/vnd.github+json" } };
+    let res = await fetch(endpoint, reqInit);
+    const alt = (res.status === 404 || res.status === 410) ? alternateReleaseUrl(endpoint) : null;
+    if (alt) res = await fetch(alt, reqInit);
     if (!res.ok) return null;
     const j = (await res.json()) as { body?: string; html_url?: string; published_at?: string };
     const cleanBody = j.body ? stripInstallFooter(j.body) : "";

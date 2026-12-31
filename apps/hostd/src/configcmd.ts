@@ -33,11 +33,15 @@ function show(v: ConfigValue | undefined): string {
   return Array.isArray(v) ? (v.length ? v.join(",") : "[]") : typeof v === "string" ? (v === "" ? '""' : v) : String(v);
 }
 
-/** An environment variable that wins over the file right now, e.g. "HERDR_POCKET_MIRROR=1". */
+/** An environment variable that wins over the file right now, e.g. "ATMAMIS_MIRROR=1" (or legacy "HERDR_POCKET_MIRROR=1"). */
 function envOverride(key: string, env = process.env): string | undefined {
-  const name = configKeySpec(key)?.env;
-  const v = name ? env[name] : undefined;
-  return name && v !== undefined && v !== "" ? `${name}=${v}` : undefined;
+  const spec = configKeySpec(key);
+  for (const name of [spec?.env, spec?.legacyEnv]) {
+    if (!name) continue;
+    const v = env[name];
+    if (v !== undefined && v !== "") return `${name}=${v}`;
+  }
+  return undefined;
 }
 
 function printProblems(problems: ConfigProblem[]): void {

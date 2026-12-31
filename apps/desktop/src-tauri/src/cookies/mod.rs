@@ -1659,7 +1659,7 @@ mod read {
         })?;
         std::fs::read(&path).map_err(|e| {
             if is_permission_denied(&e) {
-                CookieReadError::PermissionDenied("无法读取 Safari 的 Cookies.binarycookies：请先在「系统设置 › 隐私与安全性 › 完全磁盘访问权限」中允许 Herdr Pocket 后重试".to_string())
+                CookieReadError::PermissionDenied("无法读取 Safari 的 Cookies.binarycookies：请先在「系统设置 › 隐私与安全性 › 完全磁盘访问权限」中允许 Atmamis 后重试".to_string())
             } else if e.kind() == std::io::ErrorKind::NotFound {
                 CookieReadError::NoSource("没有找到 Safari 的 Cookies.binarycookies 文件".to_string())
             } else {
@@ -2582,7 +2582,7 @@ struct LocalCookieImportReply {
 
 fn read_local_browser_bridge() -> Result<HostdBrowserBridgeInfo, String> {
     let dir = crate::hostd_config_dir()
-        .ok_or_else(|| "无法定位本机 herdr-pocket 配置目录".to_string())?;
+        .ok_or_else(|| "无法定位本机 Atmamis 配置目录".to_string())?;
     let path = dir.join("hostd-browser.json");
     let raw = std::fs::read_to_string(&path).map_err(|_| {
         "未找到本机 AI 浏览器桥接信息（请确认本机 hostd 正在运行且已开启 AI 浏览器引擎）"

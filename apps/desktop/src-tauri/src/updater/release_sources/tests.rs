@@ -1,6 +1,6 @@
 use super::*;
 
-const REPOSITORIES: [&str; 2] = ["Crosery/herdr-pocket", "Crosery/Atmamis"];
+const REPOSITORIES: [&str; 3] = ["Crosery/atmamis", "Crosery/herdr-pocket", "Crosery/Atmamis"];
 const PLATFORMS: [&str; 4] = [
     "macos-arm64.dmg",
     "macos-x64.dmg",
@@ -107,7 +107,7 @@ fn only_an_explicit_direct_github_candidate_gets_a_last_resort_alias() {
 fn cef_archive_and_official_sums_have_identical_coordinates_on_both_names() {
     let tag = "cef-v0.1.1";
     let package = "herdr-pocket-cef-0.1.1-macos-arm64.tar.gz";
-    for (i, repo) in REPOSITORIES.iter().enumerate() {
+    for (i, repo) in [CANONICAL_REPO, LEGACY_REPO].iter().enumerate() {
         let root = format!("https://github.com/{repo}/releases/download/{tag}");
         assert_eq!(
             official_urls(tag, "SHA256SUMS")[i],
@@ -121,15 +121,15 @@ fn cef_archive_and_official_sums_have_identical_coordinates_on_both_names() {
 fn only_repository_hosted_voice_files_get_alternate_urls_without_rewriting_proxies() {
     for filename in ["dpdfnet_baseline.onnx", "silero_vad.onnx"] {
         let path = format!("apps/mobile/modules/pocket-native/ios/Resources/voice/{filename}");
-        let github = format!("https://github.com/Crosery/herdr-pocket/raw/main/{path}");
-        let cdn = format!("https://cdn.jsdelivr.net/gh/Crosery/herdr-pocket@main/{path}");
+        let github = format!("https://github.com/Crosery/atmamis/raw/main/{path}");
+        let cdn = format!("https://cdn.jsdelivr.net/gh/Crosery/atmamis@main/{path}");
         let originals = vec![format!("https://ghfast.top/{github}"), github, cdn];
         let mut expected = originals.clone();
         expected.push(format!(
-            "https://github.com/Crosery/Atmamis/raw/main/{path}"
+            "https://github.com/Crosery/herdr-pocket/raw/main/{path}"
         ));
         expected.push(format!(
-            "https://cdn.jsdelivr.net/gh/Crosery/Atmamis@main/{path}"
+            "https://cdn.jsdelivr.net/gh/Crosery/herdr-pocket@main/{path}"
         ));
         assert_eq!(voice_sources(originals, filename), expected);
         assert_eq!(voice_sources(expected.clone(), filename), expected);

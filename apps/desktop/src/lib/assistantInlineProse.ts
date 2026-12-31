@@ -328,7 +328,7 @@ export function formatOriginSourceBadge(origin: AssistantOrigin | undefined | nu
  * - User inbound: `微信` / `微信群 · 张三` / `微信 · 酒馆店长` (opaque protocol IDs omitted).
  * - Assistant outbound reply: `同步回微信` / `同步回飞书`.
  * - Assistant outbound reachout: `发往 QQ` / `发往 微信`.
- * - Default Herdr Pocket (`app`) turns: `null` (0 channel label).
+ * - Default Atmamis (`app`) turns: `null` (0 channel label).
  */
 export function formatOriginMicroIndicator(
   origin: AssistantOrigin | undefined | null,

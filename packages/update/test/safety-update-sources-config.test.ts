@@ -88,14 +88,14 @@ describe("safety: paths & cross-OS folder resolution", () => {
   test("configDir, stateDir, appData, and localAppData honor overrides and platform defaults", () => {
     assert.equal(configDir({ HERDR_POCKET_HOME: "/custom/cfg" }, false, "/srv/user"), "/custom/cfg");
     assert.equal(configDir({ HERDR_POCKET_HOME: "D:\\cfg" }, true, "C:\\Users\\example"), "D:\\cfg");
-    assert.equal(configDir({}, false, "/srv/user"), "/srv/user/.config/herdr-pocket");
-    assert.equal(configDir({}, true, "C:\\Users\\example"), "C:\\Users\\example\\AppData\\Roaming\\herdr-pocket");
-    assert.equal(configDir({ APPDATA: "E:\\Roaming" }, true, "C:\\Users\\example"), "E:\\Roaming\\herdr-pocket");
+    assert.equal(configDir({}, false, "/srv/user"), "/srv/user/.config/atmamis");
+    assert.equal(configDir({}, true, "C:\\Users\\example"), "C:\\Users\\example\\AppData\\Roaming\\atmamis");
+    assert.equal(configDir({ APPDATA: "E:\\Roaming" }, true, "C:\\Users\\example"), "E:\\Roaming\\atmamis");
 
     assert.equal(stateDir({ HERDR_POCKET_STATE: "/custom/state" }, false, "/srv/user"), "/custom/state");
-    assert.equal(stateDir({}, false, "/srv/user"), "/srv/user/.local/state/herdr-pocket");
-    assert.equal(stateDir({}, true, "C:\\Users\\example"), "C:\\Users\\example\\AppData\\Local\\herdr-pocket");
-    assert.equal(stateDir({ LOCALAPPDATA: "E:\\Local" }, true, "C:\\Users\\example"), "E:\\Local\\herdr-pocket");
+    assert.equal(stateDir({}, false, "/srv/user"), "/srv/user/.local/state/atmamis");
+    assert.equal(stateDir({}, true, "C:\\Users\\example"), "C:\\Users\\example\\AppData\\Local\\atmamis");
+    assert.equal(stateDir({ LOCALAPPDATA: "E:\\Local" }, true, "C:\\Users\\example"), "E:\\Local\\atmamis");
 
     assert.equal(appData({ APPDATA: "" }, "C:\\Users\\example"), "C:\\Users\\example\\AppData\\Roaming");
     assert.equal(localAppData({ LOCALAPPDATA: "" }, "C:\\Users\\example"), "C:\\Users\\example\\AppData\\Local");

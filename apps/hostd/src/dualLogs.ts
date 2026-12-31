@@ -149,21 +149,29 @@ export function resolveLocalLogPaths(opts?: {
     desktopPath = candidates.find((p) => existsSync(p)) ?? candidates[0]!;
   }
 
-  // 2) Hostd log paths (primary: stateDir/hostd.log, e.g. ~/.local/state/herdr-pocket/hostd.log;
-  //    plus macOS launchd ~/Library/Logs/herdr-pocket/hostd.log and /tmp/herdr-pocket-hostd.log if present).
+  // 2) Hostd log paths (primary: stateDir/hostd.log, e.g. ~/.local/state/atmamis/hostd.log with
+  //    legacy ~/.local/state/herdr-pocket/hostd.log fallback; plus macOS launchd ~/Library/Logs/{atmamis,herdr-pocket}/hostd.log).
   const hostdCandidates: string[] = [];
   const envHostd = env.HRP_HOSTD_LOG_PATH?.trim();
   if (envHostd) {
     hostdCandidates.push(envHostd);
   } else {
-    const primaryHostd = env.HERDR_POCKET_STATE?.trim()
-      ? (plat === "win32" ? win32.join : posix.join)(env.HERDR_POCKET_STATE.trim(), "hostd.log")
-      : plat === "win32"
-        ? win32.join(localAppData(env, home), "herdr-pocket", "hostd.log")
-        : posix.join(env.XDG_STATE_HOME?.trim() || posix.join(home, ".local", "state"), "herdr-pocket", "hostd.log");
-    hostdCandidates.push(primaryHostd);
+    const explicitState = env.ATMAMIS_STATE?.trim() || env.ATMA_STATE?.trim() || env.HERDR_POCKET_STATE?.trim();
+    if (explicitState) {
+      hostdCandidates.push((plat === "win32" ? win32.join : posix.join)(explicitState, "hostd.log"));
+    } else if (plat === "win32") {
+      const localBase = localAppData(env, home);
+      hostdCandidates.push(win32.join(localBase, "atmamis", "hostd.log"));
+      hostdCandidates.push(win32.join(localBase, "herdr-pocket", "hostd.log"));
+    } else {
+      const stateBase = env.XDG_STATE_HOME?.trim() || posix.join(home, ".local", "state");
+      hostdCandidates.push(posix.join(stateBase, "atmamis", "hostd.log"));
+      hostdCandidates.push(posix.join(stateBase, "herdr-pocket", "hostd.log"));
+    }
     if (plat === "darwin") {
+      hostdCandidates.push(posix.join(home, "Library", "Logs", "atmamis", "hostd.log"));
       hostdCandidates.push(posix.join(home, "Library", "Logs", "herdr-pocket", "hostd.log"));
+      hostdCandidates.push("/tmp/atmamis-hostd.log");
       hostdCandidates.push("/tmp/herdr-pocket-hostd.log");
     }
   }

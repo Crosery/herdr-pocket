@@ -5,12 +5,13 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { stateDir } from "@herdr-pocket/update";
 import { WebSocket } from "ws";
-import type {
-  BrowserCursorOverlay,
-  BrowserNetworkBodyResult,
-  BrowserNetworkEntry,
-  PortalFramePayload,
-  PortalInputAction,
+import {
+  brandEnv,
+  type BrowserCursorOverlay,
+  type BrowserNetworkBodyResult,
+  type BrowserNetworkEntry,
+  type PortalFramePayload,
+  type PortalInputAction,
 } from "@herdr-pocket/protocol";
 import { CONFIG_DIR } from "../config.ts";
 import { findPrograms } from "../create.ts";
@@ -1408,9 +1409,8 @@ export async function findFullCodecChromiumBinary(
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string | null> {
-  if (env.HERDR_POCKET_CHROME_BIN && existsSync(env.HERDR_POCKET_CHROME_BIN)) {
-    return env.HERDR_POCKET_CHROME_BIN;
-  }
+  const chromeOverride = brandEnv("CHROME_BIN", env);
+  if (chromeOverride && existsSync(chromeOverride)) return chromeOverride;
   const home = env.HOME || homedir();
 
   if (platform === "darwin") {
@@ -4551,7 +4551,8 @@ export class CdpBrowserPool {
   }
 
   private hasExplicitChromeOverride(): boolean {
-    return Boolean(process.env.HERDR_POCKET_CHROME_BIN && existsSync(process.env.HERDR_POCKET_CHROME_BIN));
+    const bin = brandEnv("CHROME_BIN");
+    return Boolean(bin && existsSync(bin));
   }
 
   async hasBrowser(): Promise<boolean> {
@@ -4567,8 +4568,8 @@ export class CdpBrowserPool {
     fullCodecSystemBin: string | null;
     fallbackChromiumBin: string | null;
   }> {
-    const explicitChromeBin = this.hasExplicitChromeOverride() ? process.env.HERDR_POCKET_CHROME_BIN! : null;
-    const enginePreference = process.env.HERDR_POCKET_BROWSER_ENGINE ?? "auto";
+    const explicitChromeBin = this.hasExplicitChromeOverride() ? brandEnv("CHROME_BIN")! : null;
+    const enginePreference = brandEnv("BROWSER_ENGINE") ?? "auto";
     const key = `${process.platform}|${explicitChromeBin ?? ""}|${enginePreference}|${this.preferHeadlessShell ? "1" : "0"}`;
     const now = Date.now();
     if (
@@ -4857,8 +4858,8 @@ export class CdpBrowserPool {
       this.cleanupSharedBrowser(true);
 
       // Codec-aware backend selection (cached with short TTL to eliminate repeated 700ms probes).
-      const explicitChromeBin = this.hasExplicitChromeOverride() ? process.env.HERDR_POCKET_CHROME_BIN! : null;
-      const enginePreference = process.env.HERDR_POCKET_BROWSER_ENGINE ?? "auto";
+      const explicitChromeBin = this.hasExplicitChromeOverride() ? brandEnv("CHROME_BIN")! : null;
+      const enginePreference = brandEnv("BROWSER_ENGINE") ?? "auto";
       const cacheKey = `${process.platform}|${explicitChromeBin ?? ""}|${enginePreference}|${this.preferHeadlessShell ? "1" : "0"}`;
       const now = Date.now();
       let cefEndpoint: RunningCefEndpoint | null;
@@ -4938,7 +4939,7 @@ export class CdpBrowserPool {
           needsNoSandbox,
           headed: false,
           backingScale: this.backingScale,
-          muteAudio: process.env.HERDR_POCKET_BROWSER_UNMUTE !== "1",
+          muteAudio: brandEnv("BROWSER_UNMUTE") !== "1",
         });
         const proc = /\.[mc]?js$/i.test(bin)
           ? spawn(process.execPath, [bin, ...args], { stdio: ["ignore", "ignore", "pipe"], windowsHide: true })
@@ -5175,7 +5176,7 @@ export class CdpBrowserPool {
   ): Promise<void> {
     const defaultMute = this.browserProc
       ? this.browserProc.spawnargs?.includes("--mute-audio") === true
-      : process.env.HERDR_POCKET_BROWSER_UNMUTE !== "1";
+      : brandEnv("BROWSER_UNMUTE") !== "1";
     const connectOpts = {
       ...opts,
       // Use the actual launch policy for managed Chromium and default-mute external CEF unless explicitly unmuted.
@@ -5595,7 +5596,7 @@ export class CdpBrowserPool {
         const currentCaps = classifyBrowserMediaCapabilities(this.browserBinPath);
         const nextBackend = selectCdpBrowserBackend({
           explicitChromeBin: null,
-          enginePreference: process.env.HERDR_POCKET_BROWSER_ENGINE ?? "auto",
+          enginePreference: brandEnv("BROWSER_ENGINE") ?? "auto",
           cefEndpoint: cefNow,
           fullCodecSystemBin: currentCaps.proprietaryCodecs ? this.browserBinPath : null,
           fallbackChromiumBin: currentCaps.proprietaryCodecs ? null : this.browserBinPath,

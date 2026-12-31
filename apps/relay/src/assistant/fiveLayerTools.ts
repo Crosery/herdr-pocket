@@ -247,7 +247,7 @@ export function createLlmSubagentRunner(
     const res = await llm({
       ...(preview ? { onText: preview.onText, onAttemptStart: preview.reset, requireFinalEvent: true } : {}),
       system: direct ??
-        "你是 Herdr Pocket 主助理派发的独立后台子任务执行器。仅针对给定任务输出简明、严谨、可直接交给主助理汇总的结论；严禁编造事实或执行未授权外部写操作。",
+        "你是 Atmamis 主助理派发的独立后台子任务执行器。仅针对给定任务输出简明、严谨、可直接交给主助理汇总的结论；严禁编造事实或执行未授权外部写操作。",
       messages: subagentMessages(job),
       tools,
       toolChoice: tools.length ? "auto" : "none",

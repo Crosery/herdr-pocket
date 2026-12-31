@@ -40,7 +40,7 @@ Link previews (Open Graph, X/Twitter cards) need an absolute image URL. Set `SIT
 Cloudflare Pages: create a Pages project from the repository with root directory `apps/site`, build command `pnpm install && pnpm build`, output directory `dist`. Or upload a local build:
 
 ```sh
-pnpm build && npx wrangler pages deploy dist --project-name herdr-pocket
+pnpm build && npx wrangler pages deploy dist --project-name atmamis
 ```
 
 GitHub Pages: publish `apps/site/dist` with the official Pages actions:

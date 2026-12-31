@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { brandEnv } from "@herdr-pocket/protocol";
 import { configDir, controlAddress } from "./platform.ts";
 
 export interface HostConfig {
@@ -32,10 +33,10 @@ export interface RestoreSettingsState extends Required<RestoreSettingsPatch> {
 }
 
 export function restoreSettings(config: HostConfig, readOnly = false): RestoreSettingsState {
-  const mode = process.env.HERDR_POCKET_AUTO_RESUME_MODE?.trim();
+  const mode = brandEnv("AUTO_RESUME_MODE")?.trim();
   const forcedMode = mode === "working_first" || mode === "working_only" ? mode : undefined;
-  const autoResumeLocked = readOnly || process.env.HERDR_POCKET_AUTO_RESUME === "0";
-  const autoContinueLocked = readOnly || process.env.HERDR_POCKET_AUTO_CONTINUE === "0";
+  const autoResumeLocked = readOnly || brandEnv("AUTO_RESUME") === "0";
+  const autoContinueLocked = readOnly || brandEnv("AUTO_CONTINUE") === "0";
   return {
     autoResume: !autoResumeLocked && config.autoResume !== false,
     autoResumeMode: forcedMode ?? (config.autoResumeMode === "working_only" ? "working_only" : "working_first"),

@@ -515,7 +515,7 @@ function readCodexLocalCatalogFiles(cfgInfo) {
         if (!entry || typeof entry !== "object") continue;
         // During discovery only list visible cache rows. A non-probing bridge
         // also consumes legacy rows locally to *restrict* actual CLI flags.
-        if (process.env.HERDR_POCKET_BRIDGE_PROBE_MODELS === "1" && file !== cfgInfo.catalogPath && entry.visibility !== "list") continue;
+        if ((process.env.ATMAMIS_BRIDGE_PROBE_MODELS || process.env.HERDR_POCKET_BRIDGE_PROBE_MODELS) === "1" && file !== cfgInfo.catalogPath && entry.visibility !== "list") continue;
         const slug = typeof entry.slug === "string" ? entry.slug.trim() : "";
         if (!slug || seen.has(slug)) continue;
         seen.add(slug);
@@ -585,7 +585,7 @@ const BRIDGE_NON_REASONING_RE =
 
 function readBridgeCatalogCache() {
   try {
-    const cachePath = process.env.HERDR_POCKET_BRIDGE_CATALOG_CACHE;
+    const cachePath = process.env.ATMAMIS_BRIDGE_CATALOG_CACHE || process.env.HERDR_POCKET_BRIDGE_CATALOG_CACHE;
     if (!cachePath || !existsSync(cachePath)) return [];
     const parsed = JSON.parse(readFileSync(cachePath, "utf8"));
     return Array.isArray(parsed && parsed.options) ? parsed.options : [];
@@ -596,7 +596,7 @@ function readBridgeCatalogCache() {
 
 function writeBridgeCatalogCache(options) {
   try {
-    const cachePath = process.env.HERDR_POCKET_BRIDGE_CATALOG_CACHE;
+    const cachePath = process.env.ATMAMIS_BRIDGE_CATALOG_CACHE || process.env.HERDR_POCKET_BRIDGE_CATALOG_CACHE;
     if (!cachePath || !Array.isArray(options) || options.length === 0) return;
     mkdirSync(dirname(cachePath), { recursive: true, mode: 0o700 });
     const tmpFile = cachePath + "." + String(process.pid) + ".tmp";
@@ -1000,7 +1000,7 @@ function probePiListModelsFallback() {
 }
 
 async function discoverModelCatalog() {
-  const probeLive = process.env.HERDR_POCKET_BRIDGE_PROBE_MODELS === "1";
+  const probeLive = (process.env.ATMAMIS_BRIDGE_PROBE_MODELS || process.env.HERDR_POCKET_BRIDGE_PROBE_MODELS) === "1";
 
   if (kind === "claude-cli") {
     const live = probeLive ? await probeClaudeLiveModels() : [];
@@ -1313,7 +1313,7 @@ function runPromptTurn(reqId, params) {
     const fullPrompt = session.systemPrompt && !session.hasTurn
       ? session.systemPrompt + "\n\n" + userText
       : userText;
-    const piSessionDir = process.env.HERDR_POCKET_PI_SESSION_DIR || join(session.cwd, ".pi-sessions");
+    const piSessionDir = process.env.ATMAMIS_PI_SESSION_DIR || process.env.HERDR_POCKET_PI_SESSION_DIR || join(session.cwd, ".pi-sessions");
     try {
       mkdirSync(piSessionDir, { recursive: true, mode: 0o700 });
     } catch {}

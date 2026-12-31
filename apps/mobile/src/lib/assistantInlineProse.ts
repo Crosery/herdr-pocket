@@ -302,7 +302,7 @@ export function formatMobileOriginBadge(origin: AssistantOrigin | undefined | nu
  * - User inbound: `微信` / `微信群 · 张三` / `微信 · 酒馆店长` (opaque protocol IDs stripped).
  * - Assistant outbound reply: `同步回微信` / `同步回飞书`.
  * - Assistant outbound reachout: `发往 QQ` / `发往 微信`.
- * - Default Herdr Pocket (`app`) turns: `null`.
+ * - Default Atmamis (`app`) turns: `null`.
  */
 export function formatMobileOriginMicroIndicator(
   origin: AssistantOrigin | undefined | null,

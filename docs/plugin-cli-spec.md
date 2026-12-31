@@ -26,7 +26,7 @@ hrp plugin <cli-name> <verb> [args...] [flags...]
   - `doctor` — environment/runtime diagnostics with actionable next steps.
   - `skill` — on-demand concise operating guide for AI agents (never loaded into global prompts by default).
   - `--help` / `-h` — grouped plugin home & command guide (or single-verb details).
-- **Top-level aliases**: Reserved strictly for first-party core plugins (e.g. `hrp browser` / `herdr-pocket browser` aliases `hrp plugin browser`). Third-party plugins MUST stay scoped under `hrp plugin <cli-name>`.
+- **Top-level aliases**: Reserved strictly for first-party core plugins (e.g. `atma browser` / `hrp browser`, with legacy alias `herdr-pocket browser`, aliases `hrp plugin browser`). Third-party plugins MUST stay scoped under `hrp plugin <cli-name>`.
 - **Unknown plugin error**: `hrp plugin <unknown>` exits with code `2` and lists registered `hrp plugin <cli-name>` prefixes plus `hrp plugin list`.
 
 ---
@@ -132,7 +132,7 @@ skills/hrp/
 ### Mandatory Rules
 
 1. **Hard index budget**: `SKILL.md` MUST stay **<= 40 lines**. It contains ONLY trigger boundaries, a live intent-to-reference routing table (marking each registered plugin's live `enabled` / `disabled` status), sync hint, and exit codes. Detailed recipes live in `reference/*.md` and behind `hrp plugin <cli-name> skill`.
-2. **Strict negative triggers**: Frontmatter `description` and body MUST explicitly forbid activation on general coding, shell commands, file editing, or generic web search; activate ONLY on explicit Herdr Pocket (`hrp`) or enabled `hrp plugin` requests.
+2. **Strict negative triggers**: Frontmatter `description` and body MUST explicitly forbid activation on general coding, shell commands, file editing, or generic web search; activate ONLY on explicit Atmamis (`atma` / `hrp`) or enabled `hrp plugin` requests.
 3. **Never auto-installed**: Installers (`install-host.sh`, `install-host.ps1`), daemon startup, and desktop plugin installs MUST NEVER write into `~/.claude`, `~/.codex`, `~/.agents`, or `~/.gemini` automatically.
 4. **Opt-in sync (`hrp skill sync`)**:
    - `hrp skill sync` refreshes `SKILL.md` + `reference/*.md` **ONLY** in harness directories where `hrp/SKILL.md` is ALREADY installed; uninstalled harnesses are strictly skipped.
@@ -150,7 +150,7 @@ hrp logs [--side local|relay|both] [--limit 50] [--since 15m] [--kind <prefix>] 
 - Default `--side both`, `--limit 50`, `--since 1h`.
 - Correlates and chronologically merges three tagged sources:
   - `desktop`: local Desktop NDJSON log (`~/Library/Logs/dev.crosery.herdrpocket.desktop/herdr-pocket-desktop.log` on macOS; XDG/AppData equivalents on Linux/Windows).
-  - `hostd`: local host daemon log (`~/.local/state/herdr-pocket/hostd.log`, plus macOS launchd log when present).
+  - `hostd`: local host daemon log (`~/.local/state/atmamis/hostd.log` — or legacy `~/.local/state/herdr-pocket/hostd.log` when already present — plus macOS launchd log when present).
   - `relay`: Relay `/v1/logs` queried via Bearer token from `hostd.json` when configured (degrades cleanly with a non-fatal warning when `--side both` runs offline or unconfigured).
 - All entries are redacted before emission so Bearer tokens, `hp_*` / `sk-*` keys, and secret query parameters are never printed.
 

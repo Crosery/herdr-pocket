@@ -7,6 +7,7 @@ use std::time::Duration;
 use tauri::Manager;
 
 mod agent_pty;
+pub mod brand;
 pub mod browser;
 pub mod browser_ai;
 pub mod cef_host;
@@ -59,7 +60,7 @@ pub struct SavedSession {
     pub last_server: Option<String>,
 }
 
-/// A program this computer needs before its agents show up in Herdr Pocket.
+/// A program this computer needs before its agents show up in Atmamis.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalDep {
@@ -178,17 +179,7 @@ fn clear_auth(app: tauri::AppHandle) -> Result<(), String> {
 /// Same folder as the daemon's `configDir()` in apps/hostd/src/platform.ts.
 pub(crate) fn hostd_config_dir() -> Option<PathBuf> {
     if trial_isolation::is_trial_isolated() { return None; }
-    if let Some(custom) = std::env::var_os("HERDR_POCKET_HOME").filter(|v| !v.is_empty()) { return Some(PathBuf::from(custom)); }
-    #[cfg(windows)]
-    {
-        let base = std::env::var_os("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from)
-            .or_else(|| home_dir().map(|h| h.join("AppData").join("Roaming")));
-        return base.map(|dir| dir.join("herdr-pocket"));
-    }
-    #[cfg(not(windows))]
-    {
-        home_dir().map(|h| h.join(".config").join("herdr-pocket"))
-    }
+    brand::config_dir()
 }
 
 #[cfg(unix)]
@@ -863,7 +854,7 @@ async fn hostd_local_pair_code() -> Result<LocalPairCode, CmdError> {
     .await
     .ok()
     .flatten()
-    .ok_or_else(|| CmdError::new("not_logged_in", "这台电脑还没有登录 herdr-pocket"))?;
+    .ok_or_else(|| CmdError::new("not_logged_in", "这台电脑还没有登录 Atmamis"))?;
     let (Some(server), Some(token)) = (config_str(&cfg, &["server"]), config_str(&cfg, &["token"]))
     else {
         logging::warn(
@@ -905,7 +896,7 @@ async fn hostd_local_pair_code() -> Result<LocalPairCode, CmdError> {
         if status == 401 || code == Some("unauthorized") {
             return Err(CmdError::new(
                 "unauthorized",
-                "这台电脑的 herdr-pocket 登录已失效：在终端运行 herdr-pocket up 重新登录，或在下面手动连接",
+                "这台电脑的 Atmamis 登录已失效：在终端运行 herdr-pocket up 重新登录，或在下面手动连接",
             ));
         }
         return Err(CmdError::new(
@@ -1462,7 +1453,7 @@ pub fn run() {
             tea_keys::tea_keys_read, tea_keys::tea_keys_write, tea_keys::tea_keys_remove,
         ])
         .build(context)
-        .expect("error while building Herdr Pocket desktop application");
+        .expect("error while building Atmamis desktop application");
     app.run(|handle, event| match event {
         tauri::RunEvent::ExitRequested { .. } => on_quit(handle, "exit requested"),
         // macOS's terminate: path (Cmd+Q, Dock > Quit, logout, another app asking it to quit)

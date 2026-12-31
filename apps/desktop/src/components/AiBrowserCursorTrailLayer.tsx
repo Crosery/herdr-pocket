@@ -26,7 +26,7 @@ const CURSOR_TRAIL_ORIGIN_OFFSET_MS = 60;
 const CURSOR_TRAIL_DOUBLE_RING_DELAY_MS = 120;
 /** Minimum normalized travel distance required to record an intermediate drag/motion hop. */
 const CURSOR_TRAIL_MIN_DELTA = 1e-4;
-/** Default Herdr Pocket primary pink accent used when CSS custom properties are unavailable (e.g. offscreen canvas tests). */
+/** Default Atmamis primary pink accent used when CSS custom properties are unavailable (e.g. offscreen canvas tests). */
 const DEFAULT_TRAIL_ACCENT = "#ec4899";
 
 const useIsomorphicLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : useEffect;

@@ -1,6 +1,6 @@
-# Herdr Pocket relay. Node runs the TypeScript directly; the image adds production deps only.
-#   docker build -t herdr-pocket-relay .
-#   docker run -d -p 7420:7420 -v herdr-pocket-data:/data herdr-pocket-relay
+# Atmamis relay. Node runs the TypeScript directly; the image adds production deps only.
+#   docker build -t atmamis-relay .
+#   docker run -d -p 7420:7420 -v atmamis-data:/data atmamis-relay
 # deploy/docker/compose.yml runs it with HTTPS (Caddy) or a Cloudflare Tunnel.
 # Any Node >= 22.18 image with a `node` user (uid 1000) works as the base (--build-arg NODE_IMAGE=...).
 ARG NODE_IMAGE=node:24-alpine
@@ -24,7 +24,7 @@ RUN --mount=type=cache,id=herdr-pocket-pnpm,target=/pnpm-store \
 
 FROM ${NODE_IMAGE}
 LABEL org.opencontainers.image.licenses="AGPL-3.0-only" \
-      org.opencontainers.image.source="https://github.com/Crosery/herdr-pocket"
+      org.opencontainers.image.source="https://github.com/Crosery/atmamis"
 ENV NODE_ENV=production \
     POCKET_HOST=0.0.0.0 \
     POCKET_PORT=7420 \

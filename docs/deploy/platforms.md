@@ -1,10 +1,10 @@
 # Railway、Render、Zeabur、Kubernetes
 
-这些平台都能直接跑发布好的镜像 `ghcr.io/crosery/herdr-pocket-relay:latest`。不管哪个平台，设置都一样：
+这些平台都能直接跑发布好的镜像 `ghcr.io/crosery/atmamis-relay:latest`。不管哪个平台，设置都一样：
 
 | 项目 | 值 |
 |---|---|
-| 镜像 | `ghcr.io/crosery/herdr-pocket-relay:latest` |
+| 镜像 | `ghcr.io/crosery/atmamis-relay:latest` |
 | 端口 | `7420`（HTTP，带 WebSocket） |
 | 持久卷 | 挂到 `/data`，1 GB 足够 |
 | 实例数 | 1，不能多开 |
@@ -49,14 +49,14 @@
 [deploy/k8s/relay.yaml](../../deploy/k8s/relay.yaml)：一个 PVC、一个副本数为 1 的 Deployment（`Recreate` 策略，避免新旧 Pod 同时挂同一个卷）和一个 Service。
 
 ```sh
-kubectl create namespace herdr-pocket
-kubectl -n herdr-pocket create secret generic herdr-pocket-relay \
+kubectl create namespace atmamis
+kubectl -n atmamis create secret generic atmamis-relay \
   --from-literal=POCKET_PUBLIC_URL=https://pocket.example.com \
   --from-literal=POCKET_ADMIN_TOKEN="$(openssl rand -hex 24)"
-kubectl -n herdr-pocket apply -f deploy/k8s/relay.yaml
-kubectl -n herdr-pocket exec deploy/herdr-pocket-relay -- herdr-pocket-relay setup
+kubectl -n atmamis apply -f deploy/k8s/relay.yaml
+kubectl -n atmamis exec deploy/atmamis-relay -- herdr-pocket-relay setup
 ```
 
-再用你自己的 Ingress 把域名指到 Service `herdr-pocket-relay`（端口 80），`/v1/ws`、`/v1/notify`、`/v1/assistant/live` 是 WebSocket，Ingress 要放行升级请求并调大空闲超时。
+再用你自己的 Ingress 把域名指到 Service `atmamis-relay`（端口 80），`/v1/ws`、`/v1/notify`、`/v1/assistant/live` 是 WebSocket，Ingress 要放行升级请求并调大空闲超时。
 
-更新：`kubectl -n herdr-pocket rollout restart deploy/herdr-pocket-relay`（`latest` 标签默认每次重新拉取）。
+更新：`kubectl -n atmamis rollout restart deploy/atmamis-relay`（`latest` 标签默认每次重新拉取）。

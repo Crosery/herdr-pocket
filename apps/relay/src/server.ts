@@ -6760,7 +6760,7 @@ function renderTeaInviteLandingHtml(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${safeName} 邀请你加入 Herdr Pocket 伙伴</title>
+  <title>${safeName} 邀请你加入 Atmamis 伙伴</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -7098,7 +7098,7 @@ function renderTeaInviteLandingHtml(
 <body>
   <div class="aura" aria-hidden="true"></div>
   <main class="card" data-testid="tea-invite-landing-card">
-    <div class="brand-pill"><span class="brand-dot" aria-hidden="true"></span>Herdr Pocket · 伙伴</div>
+    <div class="brand-pill"><span class="brand-dot" aria-hidden="true"></span>Atmamis · 伙伴</div>
     <div class="orbit-stage">
       <div class="orbit-ring r2" aria-hidden="true"></div>
       <div class="orbit-ring r1" aria-hidden="true"></div>
@@ -7119,7 +7119,7 @@ function renderTeaInviteLandingHtml(
       <span id="tea-countdown" data-expires="${preview.expiresAt}">单次有效 · 正在计算剩余时间…</span>
     </div>
     <div class="actions">
-      <a class="btn btn-primary" id="btn-open-app" href="${escapeTeaHtml(deepBase)}">打开 Herdr Pocket 添加好友</a>
+      <a class="btn btn-primary" id="btn-open-app" href="${escapeTeaHtml(deepBase)}">打开 Atmamis 添加好友</a>
       <div class="actions-secondary">
         <a class="btn btn-soft" id="btn-open-web" href="${escapeTeaHtml(webBase)}">在网页版打开</a>
         <button class="btn btn-ghost" id="btn-copy-link" type="button">复制链接</button>
@@ -7178,7 +7178,7 @@ function renderTeaInviteLandingHtml(
           var full = window.location.href;
           if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(full).then(function () {
-              if (statusEl) statusEl.textContent = "已复制完整邀请链接，粘贴到 Herdr Pocket 即可添加好友。";
+              if (statusEl) statusEl.textContent = "已复制完整邀请链接，粘贴到 Atmamis 即可添加好友。";
             }).catch(function () {
               if (statusEl) statusEl.textContent = "请从浏览器地址栏复制完整链接。";
             });
@@ -7187,7 +7187,7 @@ function renderTeaInviteLandingHtml(
           }
         });
       }
-      // Attempt automatic handoff to installed Herdr Pocket app while preserving #k= fragment strictly client-side.
+      // Attempt automatic handoff to installed Atmamis app while preserving #k= fragment strictly client-side.
       try {
         var iframe = document.createElement("iframe");
         iframe.style.display = "none";
@@ -7209,7 +7209,7 @@ function renderTeaInviteErrorHtml(serverUrl: string, message: string): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>邀请链接已失效 · Herdr Pocket 伙伴</title>
+  <title>邀请链接已失效 · Atmamis 伙伴</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -7274,7 +7274,7 @@ function renderTeaInviteErrorHtml(serverUrl: string, message: string): string {
   <main class="card">
     <h1>这条好友邀请已失效</h1>
     <p>${safeMsg}</p>
-    <a href="${homeUrl}">打开 Herdr Pocket</a>
+    <a href="${homeUrl}">打开 Atmamis</a>
   </main>
 </body>
 </html>`;

@@ -4,10 +4,10 @@
 # deploy/render/render.yaml; then set POCKET_PUBLIC_URL to the service's https address.
 services:
   - type: web
-    name: herdr-pocket-relay
+    name: atmamis-relay
     runtime: image
     image:
-      url: ghcr.io/crosery/herdr-pocket-relay:latest
+      url: ghcr.io/crosery/atmamis-relay:latest
     plan: starter
     healthCheckPath: /v1/health
     envVars:

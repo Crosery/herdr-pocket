@@ -17,36 +17,38 @@
   - 以 `atma` 调用时，帮助文本、`usage`、错误建议（`next` / `Hint` / `Example`）与 `bin` / `cli` 字段自动回显 `atma`，`aliases` 声明 `["hrp", "herdr-pocket"]`。
 
 ### 1.2 配置与状态路径优先级（老用户零迁移丢失）
-`packages/update/src/paths.ts` 与安装脚本采用完全一致的路径解析顺序：
+`packages/update/src/paths.ts`、Rust 桌面端与安装脚本采用一致的双读兼容策略：
 
-| 优先级 | 配置目录（`configDir`） | 状态目录（`stateDir`） | 说明 |
+| 类别 | 新默认路径 | 环境变量（优先 → 兼容） | 老用户升级行为 |
 | :--- | :--- | :--- | :--- |
-| 1（最高） | `HERDR_POCKET_HOME` | `HERDR_POCKET_STATE` | 显式设置时始终优先生效，覆盖一切别名与默认路径 |
-| 2（老用户保护） | `~/.config/herdr-pocket`（Win: `%APPDATA%\herdr-pocket`） | `~/.local/state/herdr-pocket`（Win: `%LOCALAPPDATA%\herdr-pocket`） | 当老配置目录已存在 `hostd.json` 或 `config.json`（或老状态目录已存在）时，即使额外设置了 `ATMA_HOME` / `ATMAMIS_HOME`，也优先沿用既有配置，防止误丢设备注册凭据与偏好设置 |
-| 3（新环境别名） | `ATMA_HOME` → `ATMAMIS_HOME` | `ATMA_STATE` → `ATMAMIS_STATE` | 仅当老变量未设置且老目录无现存配置/状态时生效 |
-| 4（默认值） | `~/.config/herdr-pocket`（Win: `%APPDATA%\herdr-pocket`） | `~/.local/state/herdr-pocket`（Win: `%LOCALAPPDATA%\herdr-pocket`） | 无任何环境变量时的稳定默认路径 |
+| **配置目录（`configDir`）** | `~/.config/atmamis`（Win: `%APPDATA%\atmamis`） | `ATMAMIS_HOME` → `HERDR_POCKET_HOME` | 首次启动若新目录不存在而旧 `~/.config/herdr-pocket`（Win: `%APPDATA%\herdr-pocket`）存在，自动**复制迁移**到新目录并保留旧目录不删除 |
+| **状态目录（`stateDir`）** | `~/.local/state/atmamis`（Win: `%LOCALAPPDATA%\atmamis`） | `ATMAMIS_STATE` → `HERDR_POCKET_STATE` | 若旧 `~/.local/state/herdr-pocket`（Win: `%LOCALAPPDATA%\herdr-pocket`）已存在则**直接沿用**，不做迁移 |
+| **其他环境变量** | `ATMAMIS_*`（如 `ATMAMIS_MIRROR`、`ATMAMIS_UPDATE_CHECK`、`ATMAMIS_REPO`、`ATMAMIS_AUTO_UPGRADE`） | `ATMAMIS_*` 优先，回退 `HERDR_POCKET_*` | 既有脚本或 shell profile 中设置的 `HERDR_POCKET_*` 继续生效 |
 
-> **安全建议**：已有设备若想主动迁移到自定义新目录，请先备份并迁移 `hostd.json` 与 `config.json`，再设置 `HERDR_POCKET_HOME` 或清空老目录后使用 `ATMA_HOME`。
-
----
-
-## 2. Phase 2（后续阶段）：展示层与品牌体验过渡
-
-- 客户端（桌面端、移动端、鸿蒙端、官网）逐步引入 **Atmamis** 展示名、品牌视觉与双语帮助文档。
-- CLI 帮助页、安装向导及 Agent Skill 索引同步展示 `atma` 示例，同时在可预见的全部小版本周期内保留 `hrp` 与 `herdr-pocket` 零警告兼容。
-- 提供显式、可逆的交互式配置迁移工具（仅在用户主动触发时执行，永不在后台静默搬移凭据或重置设备 ID）。
+> **安全建议**：已有设备若想主动切换自定义目录，请先备份 `hostd.json` 与 `config.json` 再设置 `ATMAMIS_HOME`（旧变量 `HERDR_POCKET_HOME` 同样有效）。
 
 ---
 
-## 3. Phase 3（严格隔离边界）：永不破坏线缆与发布兼容的标识
+## 2. Phase 2（当前已落地）：展示层、服务名与发布产物统一
 
-在未执行主版本（Major）跨端协调与双轨发布前，以下底层标识符**严格冻结、不得单边修改**：
+- **品牌展示与桌面产物**：多端应用、官网与控制台统一展示 **Atmamis**，GitHub Release 标题为 `Atmamis X.Y.Z`。
+- **系统后台服务名**：安装脚本切换至新服务名并在升级时自动清理旧服务名：
+  - macOS launchd：`com.atmamis.hostd`（清理旧 `com.herdr-pocket.hostd`）
+  - Linux systemd：`atmamis-hostd.service` / `atmamis-relay.service`（清理旧 `herdr-pocket-hostd.service` / `herdr-pocket-relay.service`）
+  - Windows 开机项：`Atmamis`（清理旧开机项）
+- **发布产物与容器镜像**：发布文件命名统一为 `atmamis-X.Y.Z.tar.gz`、`atmamis-X.Y.Z-android-arm64.apk`、`atmamis-X.Y.Z-macos-arm64.dmg` 等，容器镜像为 `ghcr.io/<owner>/atmamis-relay`；更新器同时兼容新旧两种命名，保证老客户端原地升级。
 
-1. **Workspace 与发布包名**：`@herdr-pocket/protocol`、`@herdr-pocket/relay`、`@herdr-pocket/hostd`、`@herdr-pocket/update`。
-2. **发布仓库与产物归档**：GitHub `RELEASE_REPO`（`Crosery/herdr-pocket`）、发布包文件名（`herdr-pocket-<version>.tar.gz`）与 `SHA256SUMS` 校验清单。
-3. **系统后台服务名**：macOS `launchd` 标签 `com.herdr-pocket.hostd`、Linux `systemd --user` 单元 `herdr-pocket-hostd.service`、Windows 后台服务与默认安装目录 `%LOCALAPPDATA%\Programs\herdr-pocket`。
-4. **移动端与桌面端应用 ID**：Android `packageId`、iOS / macOS Bundle ID 与 Tauri 应用数据目录标识。
-5. **线缆协议与本地控制面**：WebSocket / WebRTC 协议帧格式、本地控制 Socket / Named Pipe 地址规则与既有默认配置路径 `~/.config/herdr-pocket`。
+---
+
+## 3. Phase 3（严格隔离边界）：永不破坏升级与兼容的底层标识
+
+以下底层技术标识保持不变，避免破坏原地覆盖升级、数据目录与已有脚本：
+
+1. **Workspace 与 npm 包名**：`@herdr-pocket/protocol`、`@herdr-pocket/relay`、`@herdr-pocket/hostd`、`@herdr-pocket/update` 等及 `--filter @herdr-pocket/...`。
+2. **GitHub 仓库地址（`RELEASE_REPO`）**：主仓库切换为 `Crosery/atmamis`，同时在 TS / Rust / 安装脚本白名单与下载源回退中双兼容旧仓库 `Crosery/herdr-pocket`。
+3. **移动端与桌面端应用 ID**：Android `applicationId`、iOS / macOS / Tauri `identifier` 与 HarmonyOS `bundleName`（`dev.crosery.herdrpocket*`）。
+4. **底层工具与安装根**：底层终端工具 `herdr` / `hc` / `herdr-core`、CLI 兼容命令 `atma` / `hrp` / `herdr-pocket`、安装根目录 `~/.local/share/herdr-pocket`（Win `%LOCALAPPDATA%\Programs\herdr-pocket`）。
+5. **线缆协议与本地控制面**：WebSocket / WebRTC 协议帧格式、本地控制 Socket / Windows Named Pipe 地址规则与深链兼容协议 `herdrpocket://`。
 
 ---
 

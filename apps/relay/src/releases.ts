@@ -8,13 +8,15 @@ import { gunzipSync } from "node:zlib";
 import { readTar } from "@herdr-pocket/update";
 import {
   allReleaseSources,
-  compareVersions,
+  alternateReleaseUrl,
+  bundleAssetName,
+  releaseRepoCandidates, compareVersions,
   inMainlandChina,
   isPrereleaseVersion,
   isReleaseEligibleForChannel,
   LATEST_MANIFEST_URL,
   LATEST_SUMS_URL,
-  normalizeUpdateChannel,
+  legacyBundleAssetName, normalizeUpdateChannel,
   parseReleaseManifest,
   parseVersion,
   RELEASE_REPO,
@@ -238,29 +240,24 @@ export class ReleaseCache {
     if (!SEMVER_RE.test(version)) return false;
     if (this.activeUiVer && compareVersions(this.activeUiVer, version) >= 0) return false;
     const tag = source?.tag && isValidReleaseTag(source.tag) ? source.tag : `v${version}`;
-    const asset = source?.fileName && isValidReleaseAsset(source.fileName) ? source.fileName : `herdr-pocket-${version}.tar.gz`;
-    const assetKey = `${tag}/${asset}`;
+    const explicitAsset = source?.fileName && isValidReleaseAsset(source.fileName) ? source.fileName : null;
+    const candidates = explicitAsset ? [explicitAsset] : [bundleAssetName(version), legacyBundleAssetName(version)];
+    const assetKey = `${tag}/${candidates[0]!}`;
     if (this.failedUiSync404.has(assetKey)) return false;
     const existing = this.uiSyncInflight.get(version);
     if (existing) return existing;
-
     const job = (async (): Promise<boolean> => {
       const verTag = `v${version}`;
       const releaseTag = this.acquireTag(tag);
       let entries;
       try {
-        let tarPath: string;
-        try {
-          tarPath = await this.ensureCached(tag, asset, source?.sha256);
-        } catch (err) {
-          if (err instanceof ReleaseHttpError && err.status === 404) {
-            this.failedUiSync404.add(assetKey);
-          }
-          throw err;
+        let tarPath: string | undefined;
+        let lastErr: unknown;
+        for (let i = 0; i < candidates.length; i++) {
+          try { tarPath = await this.ensureCached(tag, candidates[i]!, source?.sha256); break; } catch (err) { lastErr = err; const canFallback = i + 1 < candidates.length && err instanceof ReleaseHttpError && (err.status === 404 || err.message.includes("缺少")); if (!canFallback) { if (err instanceof ReleaseHttpError && err.status === 404) this.failedUiSync404.add(assetKey); throw err; } }
         }
-        const tarBuf = gunzipSync(readFileSync(tarPath), {
-          maxOutputLength: this.maxUiBundleUncompressedBytes,
-        });
+        if (!tarPath) { if (lastErr instanceof ReleaseHttpError && lastErr.status === 404) this.failedUiSync404.add(assetKey); throw lastErr; }
+        const tarBuf = gunzipSync(readFileSync(tarPath), { maxOutputLength: this.maxUiBundleUncompressedBytes });
         entries = readTar(tarBuf);
       } finally {
         releaseTag();
@@ -418,20 +415,14 @@ export class ReleaseCache {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), LATEST_FETCH_TIMEOUT_MS);
     try {
-      const endpoint =
-        channel === "beta"
-          ? `${apiBase}/repos/${RELEASE_REPO}/releases?per_page=15`
-          : `${apiBase}/repos/${RELEASE_REPO}/releases/latest`;
-      const res = await fetch(endpoint, {
-        signal: ac.signal,
-        headers: {
-          Accept: "application/vnd.github+json",
-          "User-Agent": "herdr-pocket-relay-cache",
-          "Cache-Control": "no-cache",
-          Pragma: "no-cache",
-        },
-      });
-      if (!res.ok) return null;
+      const suffix = channel === "beta" ? "releases?per_page=15" : "releases/latest";
+      const reqHeaders = { Accept: "application/vnd.github+json", "User-Agent": "atmamis-relay-cache", "Cache-Control": "no-cache", Pragma: "no-cache" };
+      let res: Response | null = null;
+      for (const r of releaseRepoCandidates(RELEASE_REPO)) {
+        res = await fetch(`${apiBase}/repos/${r}/${suffix}`, { signal: ac.signal, headers: reqHeaders });
+        if (res.status !== 404 && res.status !== 410) break;
+      }
+      if (!res?.ok) return null;
       if (channel === "beta") {
         const list = (await res.json()) as Array<{ tag_name?: string; body?: string; draft?: boolean; prerelease?: boolean }>;
         if (!Array.isArray(list)) return null;
@@ -868,7 +859,9 @@ export class ReleaseCache {
       return this.upstreamBases.map((b) => `${b.replace(/\/+$/, "")}/${tag}/${asset}`);
     }
     const githubUrl = `https://github.com/${RELEASE_REPO}/releases/download/${tag}/${asset}`;
-    return allReleaseSources(githubUrl, inMainlandChina());
+    const china = inMainlandChina();
+    const altUrl = alternateReleaseUrl(githubUrl);
+    return Array.from(new Set([...allReleaseSources(githubUrl, china), ...(altUrl ? allReleaseSources(altUrl, china) : [])]));
   }
 
   private async fetchExpectedSha(tag: string, asset: string): Promise<string | null> {

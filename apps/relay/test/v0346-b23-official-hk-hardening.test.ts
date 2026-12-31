@@ -583,7 +583,7 @@ describe("T-048 Official HK Server Security & Deployment Template Hardening", ()
     const compose = readFileSync(join(deployDir, "docker-compose.official.yml"), "utf8");
     const caddy = readFileSync(join(deployDir, "Caddyfile.official"), "utf8");
     const nginx = readFileSync(join(deployDir, "nginx.official-coexist.conf"), "utf8");
-    const service = readFileSync(join(deployDir, "herdr-pocket-relay.official.service"), "utf8");
+    const service = readFileSync(join(deployDir, "atmamis-relay.official.service"), "utf8");
     const envExample = readFileSync(join(deployDir, "relay.official.env.example"), "utf8");
     const readme = readFileSync(join(deployDir, "README.md"), "utf8");
 
@@ -603,19 +603,19 @@ describe("T-048 Official HK Server Security & Deployment Template Hardening", ()
     // 3. Nginx coexistence config: zero-conflict prefixed zones, WS Upgrade, unbuffered portal-fs stream, 32m cap, headers, rate limits
     assert.match(nginx, /server_name\s+official\.atmamis\.example;/);
     assert.match(nginx, /proxy_set_header\s+Upgrade\s+\$http_upgrade;/);
-    assert.match(nginx, /proxy_set_header\s+Connection\s+\$herdr_pocket_connection_upgrade;/);
+    assert.match(nginx, /proxy_set_header\s+Connection\s+\$atmamis_connection_upgrade;/);
     assert.match(nginx, /location\s+\^~\s+\/v1\/portal-fs\/stream/);
     assert.match(nginx, /proxy_buffering\s+off;/);
     assert.match(nginx, /client_max_body_size\s+32m;/);
     assert.match(nginx, /Strict-Transport-Security/);
-    assert.match(nginx, /limit_req_zone\s+\$binary_remote_addr\s+zone=herdr_pocket_auth/);
-    assert.match(nginx, /limit_conn\s+herdr_pocket_conn\s+24;/);
+    assert.match(nginx, /limit_req_zone\s+\$binary_remote_addr\s+zone=atmamis_auth/);
+    assert.match(nginx, /limit_conn\s+atmamis_conn\s+24;/);
 
-    // 4. systemd unit: ProtectHome=true aligned with StateDirectory & HOME=/var/lib/herdr-pocket
+    // 4. systemd unit: ProtectHome=true aligned with StateDirectory & HOME=/var/lib/atmamis
     assert.match(service, /^ProtectHome=true$/m);
-    assert.match(service, /^StateDirectory=herdr-pocket$/m);
-    assert.match(service, /^Environment=HOME=\/var\/lib\/herdr-pocket$/m);
-    assert.match(service, /^ReadWritePaths=\/var\/lib\/herdr-pocket$/m);
+    assert.match(service, /^StateDirectory=atmamis$/m);
+    assert.match(service, /^Environment=HOME=\/var\/lib\/atmamis$/m);
+    assert.match(service, /^ReadWritePaths=\/var\/lib\/atmamis$/m);
 
     // 5. Env template: canonical herdrpocket:// scheme, STUN port, private bucket + disabled release redirect, strict device bind
     assert.match(envExample, /herdrpocket:\/\/auth\/callback/);
@@ -632,7 +632,7 @@ describe("T-048 Official HK Server Security & Deployment Template Hardening", ()
       ["docker-compose.official.yml", compose],
       ["Caddyfile.official", caddy],
       ["nginx.official-coexist.conf", nginx],
-      ["herdr-pocket-relay.official.service", service],
+      ["atmamis-relay.official.service", service],
       ["relay.official.env.example", envExample],
       ["README.md", readme],
     ] as const) {

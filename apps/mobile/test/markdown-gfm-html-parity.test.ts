@@ -113,8 +113,8 @@ test("Mobile markdownHtml cleans real repository README.md without leaking raw H
       "![Atmamis workspace across desktop split workbench and mobile client](docs/readme/preview-dark.webp)",
     ),
   );
-  assert.ok(normalized.includes("![Latest Release](https://img.shields.io/github/v/release/Crosery/herdr-pocket"));
-  assert.ok(normalized.includes("**Opt-in Browser CLI (`herdr-pocket browser`) & Xiaoyang Plugins**"));
+  assert.ok(normalized.includes("![Latest Release](https://img.shields.io/github/v/release/Crosery/atmamis"));
+  assert.ok(normalized.includes("**Opt-in Browser CLI (`atma browser`) & Xiaoyang Plugins**"));
   assert.ok(normalized.includes("```mermaid"));
   assert.ok(normalized.includes("·"));
   assert.ok(!/<p\s+align=/i.test(normalized));

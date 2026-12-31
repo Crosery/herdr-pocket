@@ -1217,7 +1217,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
               {state.peers.length === 0 ? (
                 <div className="tea-type-empty">
                   <div>还没有已添加的好友</div>
-                  <div className="faint">点一下「邀请好友」发个链接，对方打开 Herdr Pocket 就能加上你的小羊</div>
+                  <div className="faint">点一下「邀请好友」发个链接，对方打开 Atmamis 就能加上你的小羊</div>
                   <PocketButton
                     size="sm"
                     variant="primary"
@@ -1320,7 +1320,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
                 {dmRooms.length === 0 ? (
                   <div className="tea-type-empty" data-testid="tea-dm-empty">
                     <div>还没有已添加的好友</div>
-                    <div className="faint">点一下「邀请好友」发个链接，对方打开 Herdr Pocket 就能加上你的小羊</div>
+                    <div className="faint">点一下「邀请好友」发个链接，对方打开 Atmamis 就能加上你的小羊</div>
                     <PocketButton
                       size="sm"
                       variant="primary"
@@ -2143,7 +2143,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
             <Users size={24} />
             <div style={{ fontSize: 14, fontWeight: 700, color: "var(--tea-ink)" }}>欢迎来到伙伴</div>
             <div style={{ fontSize: 12.5, maxWidth: 320 }}>
-              点一下「邀请好友」发个链接，对方打开 Herdr Pocket 就能加上你的小羊。
+              点一下「邀请好友」发个链接，对方打开 Atmamis 就能加上你的小羊。
             </div>
             <div className="row" style={{ marginTop: 6 }}>
               <PocketButton

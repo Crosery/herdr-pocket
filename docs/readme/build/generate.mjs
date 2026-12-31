@@ -368,7 +368,7 @@ function architecture(lang, theme) {
   const computer = (y, title, avs) =>
     card(720, y, 260, 170) + bubble(762, y + 46, 26, "mintSoft", "laptop", "mint") +
     ink.text(title, { x: 800, y: y + 56, size: 28, fonts: f.head, fill: t.ink, max: 160 }) +
-    ink.text("herdr-pocket", { x: 746, y: y + 98, size: 21, fonts: [F.mono], fill: t.deep }) +
+    ink.text("atma", { x: 746, y: y + 98, size: 21, fonts: [F.mono], fill: t.deep }) +
     avs.map((a, i) => `<circle cx="${762 + i * 38}" cy="${y + 132}" r="18" fill="${t.surface}" stroke="${t.line}" stroke-width="2"/><image href="${a.href}" x="${747 + i * 38}" y="${y + 117}" width="30" height="30" clip-path="url(#round)"/>`).join("") +
     ink.text(c.agents, { x: 834, y: y + 139, size: 19, fonts: f.body, fill: t.ink2, max: 136 });
 
@@ -468,7 +468,7 @@ function architectureNarrow(lang, theme) {
   const computer = (x, y, title, avs) =>
     card(x, y, 264, 170) + bubble(x + 42, y + 46, 26, "mintSoft", "laptop", "mint") +
     ink.text(title, { x: x + 80, y: y + 56, size: 28, fonts: f.head, fill: t.ink, max: 170 }) +
-    ink.text("herdr-pocket", { x: x + 26, y: y + 98, size: 21, fonts: [F.mono], fill: t.deep }) +
+    ink.text("atma", { x: x + 26, y: y + 98, size: 21, fonts: [F.mono], fill: t.deep }) +
     avs.map((a, i) => `<circle cx="${x + 42 + i * 38}" cy="${y + 132}" r="18" fill="${t.surface}" stroke="${t.line}" stroke-width="2"/><image href="${a.href}" x="${x + 27 + i * 38}" y="${y + 117}" width="30" height="30" clip-path="url(#round)"/>`).join("") +
     ink.text(c.agents, { x: x + 114, y: y + 139, size: 19, fonts: f.body, fill: t.ink2, max: 136 });
   const body =

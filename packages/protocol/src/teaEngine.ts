@@ -1239,7 +1239,7 @@ export class TeaHouseEngine {
 
   async setFederationHubUrl(federationHubUrl: string): Promise<TeaFederationConfigResponse> {
     if (this.isDemo) {
-      throw new Error("当前处于本地演示模式，无法连接远程中继邀请。请先连接或部署自己的 Herdr Pocket 中继后再添加好友。");
+      throw new Error("当前处于本地演示模式，无法连接远程中继邀请。请先连接或部署自己的 Atmamis 中继后再添加好友。");
     }
     const resp = await this.transport.request<TeaFederationConfigResponse>("/v1/tea/federation/config", {
       method: "PUT",
@@ -1372,7 +1372,7 @@ export class TeaHouseEngine {
     if (crossRelay) {
       if (this.isDemo) {
         throw new Error(
-          "当前处于本地演示模式，无法连接远程中继邀请。请先连接或部署自己的 Herdr Pocket 中继后再添加好友。",
+          "当前处于本地演示模式，无法连接远程中继邀请。请先连接或部署自己的 Atmamis 中继后再添加好友。",
         );
       }
       try {
@@ -1438,7 +1438,7 @@ export class TeaHouseEngine {
     if (crossRelay) {
       if (this.isDemo) {
         throw new Error(
-          "当前处于本地演示模式，无法连接远程中继邀请。请先连接或部署自己的 Herdr Pocket 中继后再添加好友。",
+          "当前处于本地演示模式，无法连接远程中继邀请。请先连接或部署自己的 Atmamis 中继后再添加好友。",
         );
       }
       const localInfo = await this.getFederationLocalInfo();

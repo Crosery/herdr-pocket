@@ -75,7 +75,7 @@ pub(crate) fn linux_notify_send_args(title: &str, body: &str, os_sound: Option<&
     } else {
         "--hint=boolean:suppress-sound:true"
     };
-    vec!["-a".into(), "Herdr Pocket".into(), hint.into(), "--".into(), title.into(), body.into()]
+    vec!["-a".into(), "Atmamis".into(), hint.into(), "--".into(), title.into(), body.into()]
 }
 
 /// Delivery backend choice on Linux. `tauri-plugin-notification` 2.8 only forwards `Hint::SoundName`
@@ -872,7 +872,7 @@ mod mac {
         };
         let perm = query_un_status(center);
         let note = match perm {
-            "denied" => Some("macOS 系统设置中已关闭 Herdr Pocket 的通知权限，请在系统设置中开启横幅通知".into()),
+            "denied" => Some("macOS 系统设置中已关闭 Atmamis 的通知权限，请在系统设置中开启横幅通知".into()),
             "notDetermined" => Some("首次发送测试通知时，macOS 会弹出系统通知授权提示".into()),
             _ => None,
         };
@@ -1025,7 +1025,7 @@ mod mac {
                 permission: "denied",
                 backend: "macos-un",
                 sound_played: false,
-                detail: Some("macOS 系统设置中已关闭 Herdr Pocket 的通知权限，请先开启「允许通知」".into()),
+                detail: Some("macOS 系统设置中已关闭 Atmamis 的通知权限，请先开启「允许通知」".into()),
             };
         }
 

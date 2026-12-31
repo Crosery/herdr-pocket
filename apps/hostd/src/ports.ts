@@ -105,7 +105,7 @@ const IGNORED_PROCS = new Set([
   "hc",
   "ego lite",
   "ego helper",
-  "herdr pocket",
+  "atmamis", "herdr pocket",
   "herdr-pocket",
   // Agent CLI harnesses & interactive shells (their internal IPC ports must never be shown or killed)
   "agy",

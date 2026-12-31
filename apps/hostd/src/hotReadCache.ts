@@ -490,7 +490,7 @@ function buildModelCatalogEnvKey(env: NodeJS.ProcessEnv): string {
   const pairs: string[] = [];
   for (const [k, v] of Object.entries(env)) {
     if (
-      /^(?:ANTHROPIC|CLAUDE|CODEX|GOOGLE|GEMINI|OPENAI|OPENCODE|AGY|OMP|PI|XDG|HERDR_POCKET)_|^(?:PATH|HOME|USERPROFILE|SystemRoot|SYSTEMROOT|LANG|LC_ALL|HTTPS?_PROXY|NO_PROXY)$/.test(
+      /^(?:ANTHROPIC|CLAUDE|CODEX|GOOGLE|GEMINI|OPENAI|OPENCODE|AGY|OMP|PI|XDG|ATMAMIS|ATMA|HERDR_POCKET)_|^(?:PATH|HOME|USERPROFILE|SystemRoot|SYSTEMROOT|LANG|LC_ALL|HTTPS?_PROXY|NO_PROXY)$/.test(
         k,
       )
     ) {

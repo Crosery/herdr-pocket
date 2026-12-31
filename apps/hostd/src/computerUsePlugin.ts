@@ -120,6 +120,7 @@ export function resolveCanonicalEnvAgentKey(env: NodeJS.ProcessEnv = process.env
     env.HERDR_AGENT_KEY?.trim() ||
     env.HERDR_TERMINAL?.trim() ||
     env.HC_TERMINAL?.trim() ||
+    env.ATMAMIS_TERMINAL?.trim() ||
     env.HERDR_POCKET_TERMINAL?.trim() ||
     env.HC_TERMINAL_ID?.trim() ||
     undefined;

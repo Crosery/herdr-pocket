@@ -1,5 +1,5 @@
 /**
- * Real-time, zero-flicker Mermaid rendering engine for Herdr Pocket Desktop & HarmonyOS Web.
+ * Real-time, zero-flicker Mermaid rendering engine for Atmamis Desktop & HarmonyOS Web.
  *
  * Design invariants:
  * - Strict lazy dynamic `import("mermaid")` so startup & non-Mermaid screens pay zero bundle cost.
@@ -205,7 +205,7 @@ export function clearMermaidSvgCacheForTest(): void {
 }
 
 // ---------------------------------------------------------------------------
-// Theme mapping aligned with Herdr Pocket monochrome + crisp accent tokens
+// Theme mapping aligned with Atmamis monochrome + crisp accent tokens
 // ---------------------------------------------------------------------------
 
 const MERMAID_FONT_STACK =

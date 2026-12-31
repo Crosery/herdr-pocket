@@ -45,7 +45,7 @@ export async function describeSetup(info: SetupInfo, prefix = "[relay] "): Promi
   ];
   if (info.link) {
     const qr = await QRCode.toString(info.link, { type: "terminal", small: true, errorCorrectionLevel: "L" });
-    lines.push(`${prefix}Phone: scan this with the camera or the Herdr Pocket app:`, "", qr.trimEnd(), "", `${prefix}  ${info.link}`);
+    lines.push(`${prefix}Phone: scan this with the camera or the Atmamis app:`, "", qr.trimEnd(), "", `${prefix}  ${info.link}`);
   } else {
     lines.push(`${prefix}Phone: in the app, enter this relay's address and the code. Set POCKET_PUBLIC_URL to get a QR code here.`);
   }

@@ -519,7 +519,7 @@ class WebVoiceSession {
         const msg =
           platform === "windows"
             ? "请在 设置 → 隐私和安全性 → 麦克风 里允许桌面应用使用麦克风"
-            : "请在 系统设置 → 隐私与安全性 → 麦克风 里允许 Herdr Pocket";
+            : "请在 系统设置 → 隐私与安全性 → 麦克风 里允许 Atmamis";
         this.cleanup(msg, true);
         return msg;
       }

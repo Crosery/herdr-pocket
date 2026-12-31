@@ -7,11 +7,11 @@ The relay has two model-backed parts:
 
 Keys stay on the relay. They are never sent to the phone, never shown by `/v1/health` or the admin page, and removed from upstream error messages before those are logged.
 
-Also on this page: [dictation](#dictation-speech-to-text) (speech to text for voice input on computers), and the [settings file of computers and the desktop app](#computers-and-the-desktop-app-configjson) (`config.json`, read by the `herdr-pocket` CLI and the desktop app; nothing in it reaches the relay).
+Also on this page: [dictation](#dictation-speech-to-text) (speech to text for voice input on computers), and the [settings file of computers and the desktop app](#computers-and-the-desktop-app-configjson) (`config.json`, read by the `atma` CLI — legacy `hrp` / `herdr-pocket` aliases also work — and the desktop app; nothing in it reaches the relay).
 
 ## Where settings come from
 
-1. **Environment variables**, usually from `/etc/herdr-pocket/relay.env` (systemd) or `relay.env` next to the Docker Compose file. Template: [`deploy/relay.env.example`](../deploy/relay.env.example).
+1. **Environment variables**, usually from `/etc/atmamis/relay.env` (systemd) or `relay.env` next to the Docker Compose file. Template: [`deploy/relay.env.example`](../deploy/relay.env.example).
 2. **An optional JSON file** named by `POCKET_CONFIG`, for the text-model, voice and time-zone settings only (format below). Other relay settings (port, database, admin token, public URL) are environment-only.
 3. **The app** (Settings → 模型 / 语音 / 提示词), see [Changing it from the phone](#changing-it-from-the-phone). What a phone sets overrides 1 and 2 until a phone resets it.
 
@@ -188,7 +188,7 @@ Which services speak it, checked against their docs in 2026-11:
 
 ## Config file
 
-`POCKET_CONFIG=/etc/herdr-pocket/relay.json` (keep it `chmod 600` like the env file: it can hold keys). Every key is optional; environment variables win per setting.
+`POCKET_CONFIG=/etc/atmamis/relay.json` (keep it `chmod 600` like the env file: it can hold keys). Every key is optional; environment variables win per setting.
 
 ```json
 {
@@ -233,7 +233,7 @@ Any paired phone can change the assistant's name, its providers (protocol, addre
 
 - **What the server sets is the starting point.** Providers from the environment or the config file show as 服务器上的; a phone can change them but not delete them. Settings → 模型 → 恢复成服务器上的设置 drops every phone change, keys included. Once a phone has changed the model list, `POCKET_ASSISTANT_MODELS` no longer decides it until that reset.
 - **Keys go in, never out.** A phone can set or clear a key; it is only ever shown whether one is set and its last four characters. A key is used only at the address (scheme, host and port) it was given for: moving a provider or the voice to another host does not take the key along, it has to be entered again. This also keeps a leaked phone token from redirecting a key to another server.
-- **Keys and prompt edits are sealed** with AES-256-GCM. The seal key is a file next to the database, `<database>.key` (`/var/lib/herdr-pocket/relay.db.key`, `/data/relay.db.key` in Docker), created on first start, readable by the relay's user only. Back it up with the database: without it, keys set from a phone cannot be read (the relay says so and falls back to the server's keys) and prompt edits are lost. A copy of the database alone holds neither.
+- **Keys and prompt edits are sealed** with AES-256-GCM. The seal key is a file next to the database, `<database>.key` (`/var/lib/atmamis/relay.db.key`, `/data/relay.db.key` in Docker), created on first start, readable by the relay's user only. Back it up with the database: without it, keys set from a phone cannot be read (the relay says so and falls back to the server's keys) and prompt edits are lost. A copy of the database alone holds neither.
 - **测速** on Settings → 模型 sends one short request to a model and shows the time to its first word and to the whole answer, so the fastest can go first.
 
 ### Prompts
@@ -262,7 +262,7 @@ MOSS-Live alone does not give dictation: it has no separate speech-to-text endpo
 
 Requests: device token of a phone or the desktop app (computers and the admin token are refused); the body is the recording itself with its `Content-Type` (`audio/webm`, `audio/ogg`, `audio/wav`, `audio/mpeg`, `audio/mp4`, `audio/m4a`, `audio/flac`); `?language=zh|en|auto` and `&durationMs=`. Limits: 10 MB and 300 s per recording (a WAV's length is read from its header), 20 requests a minute and 2 at a time per device, 90 s for the service to answer. `GET /v1/transcribe` says whether dictation is available and with which service, or why not.
 
-The relay keeps neither the audio nor the text. Each request is one `transcribe` line in the log (`herdr-pocket logs --kind transcribe`): device, service and model, size, length, time taken and the number of characters, never the words.
+The relay keeps neither the audio nor the text. Each request is one `transcribe` line in the log (`atma logs --kind transcribe`): device, service and model, size, length, time taken and the number of characters, never the words.
 
 ## Health
 
@@ -276,43 +276,43 @@ The relay keeps neither the audio nor the text. Each request is one `transcribe`
 
 ## Computers and the desktop app: config.json
 
-One settings file per user, shared by the `herdr-pocket` CLI, its daemon and the desktop app (macOS, Windows, Linux). It sits next to the computer's login file:
+One settings file per user, shared by the `atma` CLI (`hrp` / `herdr-pocket` remain supported aliases), its daemon and the desktop app (macOS, Windows, Linux). It sits next to the computer's login file:
 
 | OS | Path |
 |---|---|
-| macOS, Linux | `~/.config/herdr-pocket/config.json` |
-| Windows | `%APPDATA%\herdr-pocket\config.json` |
-| any, with `HERDR_POCKET_HOME` set | `$HERDR_POCKET_HOME/config.json` |
+| macOS, Linux | `~/.config/atmamis/config.json` (on first start, existing `~/.config/herdr-pocket` is copied automatically while keeping the legacy folder) |
+| Windows | `%APPDATA%\atmamis\config.json` (existing `%APPDATA%\herdr-pocket` is copied automatically on first start) |
+| any, with `ATMAMIS_HOME` set (legacy `HERDR_POCKET_HOME` also works) | `$ATMAMIS_HOME/config.json` |
 
-`herdr-pocket config path` prints it. The file holds no secrets: the relay address and device token stay in `hostd.json` (written by `herdr-pocket login`, owner-only), the desktop app's own login in its session file. A key name that looks like a secret (`token`, `apiKey`, `password`, …) is reported as an error.
+`atma config path` prints it. The file holds no secrets: the relay address and device token stay in `hostd.json` (written by `atma login`, owner-only), the desktop app's own login in its session file. A key name that looks like a secret (`token`, `apiKey`, `password`, …) is reported as an error.
 
 Rules for the file:
 
 - Plain JSON, UTF-8, no comments: `{ "version": 1, "<section>": { "<key>": value } }`.
-- Every key is optional. A missing key, or a value that is wrong, means the default; `herdr-pocket config show` lists what is wrong. The file never stops a program from starting.
+- Every key is optional. A missing key, or a value that is wrong, means the default; `atma config show` lists what is wrong. The file never stops a program from starting.
 - Programs write only the key that changed, keep keys they do not know (written by a newer version) and never lower `version`. Writes replace the file in one rename, so a reader never sees half of it, and leave it readable by its owner only (`600` on macOS and Linux). A file that is not valid JSON is never overwritten: fix it or delete it.
-- Which program writes what: keys read only by the app (see the table) are the desktop app's; `update.*` and `logging.level` / `logging.upload` are shared, and `herdr-pocket config` can set any key.
-- Environment variables win over the file where noted.
-- The daemon reads it again before each update check and every minute, and logs what changed (`config` lines in `herdr-pocket logs`).
+- Which program writes what: keys read only by the app (see the table) are the desktop app's; `update.*` and `logging.level` / `logging.upload` are shared, and `atma config` can set any key.
+- Environment variables win over the file where noted (`ATMAMIS_*` takes precedence; legacy `HERDR_POCKET_*` names remain compatible).
+- The daemon reads it again before each update check and every minute, and logs what changed (`config` lines in `atma logs`).
 
 ### Commands
 
 ```sh
-herdr-pocket config path                   # where it is
-herdr-pocket config show [--all] [--json]  # what differs from the defaults, and problems
-herdr-pocket config get update.region
-herdr-pocket config set update.region cn
-herdr-pocket config set update.mirrors https://mirror.example.com/,https://other.example.com/
-herdr-pocket config unset update.region    # back to the default
-herdr-pocket config edit                   # $VISUAL / $EDITOR, else Notepad (Windows) or vi in a terminal
-herdr-pocket config keys                   # every key with its default
+atma config path                   # where it is
+atma config show [--all] [--json]  # what differs from the defaults, and problems
+atma config get update.region
+atma config set update.region cn
+atma config set update.mirrors https://mirror.example.com/,https://other.example.com/
+atma config unset update.region    # back to the default
+atma config edit                   # $VISUAL / $EDITOR, else Notepad (Windows) or vi in a terminal
+atma config keys                   # every key with its default
 ```
 
 `set`, `unset` and `edit` also send one line to the relay's log when this computer is logged in (`kind config`, which key, old and new value); a file with mistakes is reported there too. Plain reads are not logged.
 
 ### Keys
 
-Who reads it: CLI = `herdr-pocket` commands, daemon = `herdr-pocket run`, app = the desktop app.
+Who reads it: CLI = `atma` commands, daemon = `atma run`, app = the desktop app.
 
 | Key | Default | Values | Read by | Meaning |
 |---|---|---|---|---|
@@ -323,20 +323,20 @@ Who reads it: CLI = `herdr-pocket` commands, daemon = `herdr-pocket run`, app = 
 | `general.chatDisplayMode` | `"standard"` | `compact`, `standard`, `expanded` | app | conversation detail density (`compact`: merged activity groups; `standard`: separate thinking blocks + grouped tool tab; `expanded`: thinking & tool steps expanded) |
 | `general.portalDisplayMode` | `"collapsed"` | `collapsed`, `fan`, `tile`, `cascade` | app | floating portal mini-window mode (`collapsed`: compact capsule; `fan`: staggered 1-2-3-4 card deck; `tile`: side-by-side 2-column grid; `cascade`: vertical column) |
 | `general.showShells` | `false` | boolean | app | list plain shells beside the agents |
-| `general.useLocalLogin` | `true` | boolean | app | when this computer's `herdr-pocket` is logged in, the app joins the same relay with it (it asks that login for a one-time pairing code and pairs as its own device) |
+| `general.useLocalLogin` | `true` | boolean | app | when this computer's `atma` (`hostd`) is logged in, the app joins the same relay with it (it asks that login for a one-time pairing code and pairs as its own device) |
 | `general.launchAtLogin` | `false` | boolean | app | start the app when you log in |
 | `general.closeToTray` | `false` | boolean | app | closing the window keeps the app in the menu bar or tray; off, closing the window quits the app |
 | `general.notifications` | `true` | boolean | app | system notifications when an agent finishes or waits |
 | `general.dynamicIsland` | `false` | boolean | nothing (retired) | retired macOS Dynamic Island setting; kept for config compatibility |
-| `update.region` | `"auto"` | `auto`, `cn`, `global` | CLI, daemon, app | where downloads come from first, see [Regions and download sources](#regions-and-download-sources). `HERDR_POCKET_MIRROR=1` / `0` wins |
+| `update.region` | `"auto"` | `auto`, `cn`, `global` | CLI, daemon, app | where downloads come from first, see [Regions and download sources](#regions-and-download-sources). `ATMAMIS_MIRROR=1` / `0` wins |
 | `update.preferredSource` | `"auto"` | `"auto"`, `"direct"`, or a mirror prefix | CLI, daemon, app | `"auto"`: recommend by time zone and pick the lowest-latency reachable source. `"direct"`: try GitHub directly first. Or pin a specific mirror prefix (falls back to others if unreachable) |
-| `update.autoCheck` | `true` | boolean | CLI, daemon, app | look for a new release now and then. `HERDR_POCKET_UPDATE_CHECK=0` wins |
+| `update.autoCheck` | `true` | boolean | CLI, daemon, app | look for a new release now and then. `ATMAMIS_UPDATE_CHECK=0` wins |
 | `update.autoInstall` | `false` | boolean | daemon, app | opt this computer into guarded installation. Requires `update.autoCheck`. See [Guarded component updates](#guarded-component-updates) |
 | `update.checkIntervalHours` | `0.5` | 0.25–168 | daemon, app | hours between automatic checks (supports decimals such as `0.25` for 15 minutes and `0.5` for 30 minutes), ±10% at random |
 | `update.mirrors` | `[]` | up to 20 prefixes | CLI, daemon, app | your own GitHub mirrors, e.g. `https://mirror.example.com/`: https, ending in `/`, put in front of a `https://github.com/…` address (plain `http://` only for `localhost` / `127.0.0.1`). Raced first, before the built-in ones |
 | `update.checkTools` | `true` | boolean | daemon | once a day, look for newer hc, Herdr app and uniflo releases. See [Updates of hc, the Herdr app and uniflo](#updates-of-hc-the-herdr-app-and-uniflo). Off as well when `update.autoCheck` is off |
 | `logging.level` | `"info"` | `debug`, `info`, `warn`, `error` | daemon, app | lowest level kept and uploaded. `debug` adds every file-view request |
-| `logging.upload` | `true` | boolean | daemon, app | send this device's log lines to the relay, where `herdr-pocket logs` reads them |
+| `logging.upload` | `true` | boolean | daemon, app | send this device's log lines to the relay, where `atma logs` reads them |
 | `logging.keepDays` | `7` | 1–90 | app | days of local log files the desktop app keeps |
 | `voiceInput.enabled` | `true` | boolean | app | dictation with a global shortcut (needs [dictation](#dictation-speech-to-text) on the relay) |
 | `voiceInput.hotkey` | `"CommandOrControl+Shift+Space"` | a shortcut, or one modifier key | app | Either a shortcut with at least one modifier, or one modifier key alone (`RightOption`, `RightControl`, `RightCommand`, `RightShift`, `Fn`) held to talk. Shortcuts use the Tauri accelerator form (`CommandOrControl`, `Alt`/`Option`, `Shift`, `Super`, then a key such as `Space`, `D`, `F5`). `RightAlt` and `RightCtrl` are taken too and stored as `RightOption` and `RightControl`. See the notes below the table |
@@ -387,15 +387,15 @@ The schema (types, defaults, checks and the Chinese labels the app shows) is `CL
 
 Release files (update checks, the CLI bundle, installers, the Android APK) come from GitHub or from public mirrors put in front of its addresses. Which goes first depends on the region:
 
-1. `HERDR_POCKET_MIRROR`: `1` (or `cn`) mirrors first, `0` (or `global`) GitHub first;
+1. `ATMAMIS_MIRROR` (legacy `HERDR_POCKET_MIRROR` also works): `1` (or `cn`) mirrors first, `0` (or `global`) GitHub first;
 2. else `update.region` in `config.json`, unless it is `auto`;
 3. else the time zone: mainland China (`Asia/Shanghai`, `Asia/Urumqi`, … ; on runtimes that only report `UTC+8`, together with a `zh-CN` locale) means mirrors first, everywhere else GitHub first.
 
 The order is: your own `update.mirrors`, then for mainland China the built-in mirrors (`ghfast.top`, `gh-proxy.com`, `cdn.gh-proxy.com`, `edgeone.gh-proxy.com`) and GitHub last; elsewhere GitHub and then the mirrors.
 
-Sources are not simply tried in turn. An update check asks all of them at once for the small `SHA256SUMS` file of the latest release, 4 s each. Once one answers, the others get 150 ms more; the fastest wins, except that an earlier one in the order wins when it was at most 150 ms slower. The winner is remembered for a day in the state folder (`~/.local/state/herdr-pocket/sources.json`, `%LOCALAPPDATA%\herdr-pocket\sources.json`, or `$HERDR_POCKET_STATE`) and asked first for the next check and for downloads. When no source answers in time, each is tried in turn with a long timeout, and the GitHub API too (first outside mainland China, last inside). Whatever comes through a mirror is checked against `SHA256SUMS`.
+Sources are not simply tried in turn. An update check asks all of them at once for the small `SHA256SUMS` file of the latest release, 4 s each. Once one answers, the others get 150 ms more; the fastest wins, except that an earlier one in the order wins when it was at most 150 ms slower. The winner is remembered for a day in the state folder (`~/.local/state/atmamis/sources.json`, `%LOCALAPPDATA%\atmamis\sources.json`, or `$ATMAMIS_STATE`; if the legacy `~/.local/state/herdr-pocket` / `%LOCALAPPDATA%\herdr-pocket` directory already exists, it continues to be used without migration) and asked first for the next check and for downloads. When no source answers in time, each is tried in turn with a long timeout, and the GitHub API too (first outside mainland China, last inside). Whatever comes through a mirror is checked against `SHA256SUMS`.
 
-Automatic checks run a few minutes after the daemon starts, then every `update.checkIntervalHours`. Each is one `update` line in the log: the latest version, the source that answered, how long it took, how the source was chosen (remembered, race, one after another) and every source's time. `herdr-pocket update --check` asks now and prints the same. `herdr-pocket update --probe` races every source now, prints each one's time, and remembers the winner.
+Automatic checks run a few minutes after the daemon starts, then every `update.checkIntervalHours`. Each is one `update` line in the log: the latest version, the source that answered, how long it took, how the source was chosen (remembered, race, one after another) and every source's time. `atma update --check` asks now and prints the same. `atma update --probe` races every source now, prints each one's time, and remembers the winner.
 
 ### Updates of hc, the Herdr app and uniflo
 
@@ -405,11 +405,11 @@ The daemon also looks for newer releases of the programs it works with, a few mi
 - the Herdr app, only where it is installed (`/Applications/Herdr.app` or `~/Applications/Herdr.app` on macOS, `~/.local/share/herdr-app` on Linux, `%LOCALAPPDATA%\Programs\herdr-app` on Windows): `app/latest.json`;
 - uniflo: `uniflo update --check --json`, which asks crates.io itself (10 s).
 
-The release server is `HERDR_RELEASES_URL` if set (as for Herdr), else `https://releases.herdr.dev`; each request gets 4 s. Offline, the last answers stay. Each check is one `update` line in the log (`herdr-pocket logs --kind update`), and the answers are kept in the state folder (`upstream.json`). `herdr-pocket status` shows them, e.g. `upstream hc 0.1.21 → 0.1.22 可更新 · uniflo 0.2.8 (最新)`, or `未检查` before the first answer; phones and the desktop app get them in `host.info` (`tools.latest`). `update.checkTools: false`, `update.autoCheck: false` or `HERDR_POCKET_UPDATE_CHECK=0` turns it off.
+The release server is `HERDR_RELEASES_URL` if set (as for Herdr), else `https://releases.herdr.dev`; each request gets 4 s. Offline, the last answers stay. Each check is one `update` line in the log (`atma logs --kind update`), and the answers are kept in the state folder (`upstream.json`). `atma status` shows them, e.g. `upstream hc 0.1.21 → 0.1.22 可更新 · uniflo 0.2.8 (最新)`, or `未检查` before the first answer; phones and the desktop app get them in `host.info` (`tools.latest`). `update.checkTools: false`, `update.autoCheck: false` or `ATMAMIS_UPDATE_CHECK=0` turns it off.
 
 ### Guarded component updates
 
-Each computer decides whether to install automatically. The default is off. Set `update.autoInstall` to `true` on a computer that should follow its selected release channel. The daemon requires `update.autoCheck` for automatic updates and also requires `update.checkTools` for hc, uniflo, Herdr Terminal and Herdr Desktop. `HERDR_POCKET_AUTO_UPGRADE=1` can opt in the daemon. Either `HERDR_POCKET_AUTO_UPGRADE=0` or `HERDR_POCKET_UPDATE_CHECK=0` disables automatic installs. Read-only hosts and invalid configurations cannot opt in.
+Each computer decides whether to install automatically. The default is off. Set `update.autoInstall` to `true` on a computer that should follow its selected release channel. The daemon requires `update.autoCheck` for automatic updates and also requires `update.checkTools` for hc, uniflo, Herdr Terminal and Herdr Desktop. `ATMAMIS_AUTO_UPGRADE=1` can opt in the daemon. Either `ATMAMIS_AUTO_UPGRADE=0` or `ATMAMIS_UPDATE_CHECK=0` disables automatic installs (legacy `HERDR_POCKET_*` env vars remain compatible). Read-only hosts and invalid configurations cannot opt in.
 
 - A release notice or a scheduled Pocket release check can trigger an eligible managed hostd upgrade. The daily tool check can install eligible tool updates. Computers handle these triggers independently. The desktop viewer can also request an automatic update of its own hostd only after loading a valid local configuration with both `autoCheck` and `autoInstall` enabled and checking that the daemon reports `tools.guard.autoInstall: true`.
 - Explicit batch updates work even with automatic installation off. The desktop dispatcher waits for the first computer to finish successfully and then proceeds in groups of at most three. A failed group pauses subsequent computers. The phone's batch action applies to the selected computer. Both viewers skip batch writes to older hosts without `tools.guard`. Explicit single-component actions retain the manual update path.

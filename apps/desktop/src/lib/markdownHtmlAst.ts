@@ -22,7 +22,7 @@ export interface HtmlElementNode {
 export type HtmlAstNode = HtmlTextNode | HtmlElementNode;
 
 export interface ParseSafeHtmlOptions {
-  /** Per-render internal nonce that authorizes trusted Herdr Pocket synthetic placeholders. */
+  /** Per-render internal nonce that authorizes trusted Atmamis synthetic placeholders. */
   internalNonce?: string;
   /** One document budget across independently sanitized streaming blocks. */
   nodeCounter?: { count: number };
@@ -505,7 +505,7 @@ function sanitizeElementAttrs(
 ): Record<string, string> {
   const out: Record<string, string> = {};
 
-  // Trusted internal Herdr Pocket markers (strictly gated on per-render nonce)
+  // Trusted internal Atmamis markers (strictly gated on per-render nonce)
   if (internalNonce && rawAttrs["data-hp-nonce"] === internalNonce) {
     for (const k of ["data-hp-fence", "data-hp-trunc", "data-hp-trunc-row", "data-hp-fn-section", "data-hp-fn-ref"]) {
       if (rawAttrs[k] !== undefined) out[k] = rawAttrs[k]!;

@@ -87,7 +87,7 @@ export function encodeFeishuAddons(addons: unknown = FEISHU_QR_ADDONS): string {
 }
 
 /** Sanitizes prefilled Feishu QR bot name to the product limit (<= 32 chars). */
-export function sanitizeFeishuProvisionName(raw: string | undefined, fallback = "Herdr Pocket 助理"): string {
+export function sanitizeFeishuProvisionName(raw: string | undefined, fallback = "Atmamis 助理"): string {
   const clean = typeof raw === "string" ? raw.replace(/[\r\n\t]+/g, " ").trim() : "";
   const chosen = clean || fallback;
   return Array.from(chosen).slice(0, FEISHU_BOT_NAME_MAX_CHARS).join("").trim() || fallback;

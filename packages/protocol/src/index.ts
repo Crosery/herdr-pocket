@@ -6422,14 +6422,14 @@ export function parsePairInput(input: string): { server?: string; code: string }
 // Releases. The Android app is published as GitHub release assets; the in-app updater
 // and the relay's landing pages read them from this one repository.
 
-export const RELEASE_REPO = "Crosery/herdr-pocket";
+export const RELEASE_REPO = "Crosery/atmamis";
 
 /** Where people download the app by hand. */
 export const RELEASES_PAGE = `https://github.com/${RELEASE_REPO}/releases/latest`;
 
-/** Release asset contract: `herdr-pocket-<version>-android-arm64.apk`, version without a leading "v". */
+/** Release asset contract: `atmamis-<version>-android-arm64.apk`, version without a leading "v". */
 export function apkAssetName(version: string): string {
-  return `herdr-pocket-${version.trim().replace(/^v/i, "")}-android-arm64.apk`;
+  return `atmamis-${version.trim().replace(/^v/i, "")}-android-arm64.apk`;
 }
 
 /** A release asset's address on GitHub (what a mirror is put in front of). */
@@ -6462,6 +6462,9 @@ export interface ReleaseChannelEntry {
   version: string;
   tag: string;
   fileName: string;
+  /** Transition manifest field: canonical `atmamis-*` filename paired with a legacy `herdr-pocket-*` `fileName` for older clients. */
+  atmamisFileName?: string;
+  legacyFileName?: string;
   sha256: string;
   size?: number;
   updatedAt?: string;
@@ -6475,16 +6478,16 @@ export interface ReleaseManifest {
 }
 
 const RELEASE_CHANNEL_SUFFIX_RULES: Array<[RegExp, ReleaseChannelId]> = [
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-android-arm64\.apk$/, "android-arm64"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-ios-arm64\.ipa$/, "ios-arm64"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-harmonyos-arm64\.hap$/, "harmonyos-arm64"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-arm64\.dmg$/, "macos-arm64"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-x64\.dmg$/, "macos-x64"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-windows-x64-setup\.exe$/, "windows-x64-setup"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-windows-x64\.msi$/, "windows-x64-msi"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.AppImage$/, "linux-x64-appimage"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.deb$/, "linux-x64-deb"],
-  [/^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.tar\.gz$/, "bundle"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-android-arm64\.apk$/, "android-arm64"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-ios-arm64\.ipa$/, "ios-arm64"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-harmonyos-arm64\.hap$/, "harmonyos-arm64"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-arm64\.dmg$/, "macos-arm64"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-x64\.dmg$/, "macos-x64"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-windows-x64-setup\.exe$/, "windows-x64-setup"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-windows-x64\.msi$/, "windows-x64-msi"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.AppImage$/, "linux-x64-appimage"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.deb$/, "linux-x64-deb"],
+  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.tar\.gz$/, "bundle"],
 ];
 
 const VALID_CHANNEL_IDS = new Set<ReleaseChannelId>(RELEASE_CHANNEL_SUFFIX_RULES.map(([, id]) => id));
@@ -6529,16 +6532,16 @@ export function parseReleaseManifest(raw: string): ReleaseManifest | null {
     const fileName = typeof item.fileName === "string" ? item.fileName.trim() : "";
     const sha256 = typeof item.sha256 === "string" ? item.sha256.trim().toLowerCase() : "";
     const tag = typeof item.tag === "string" && item.tag.trim() ? item.tag.trim() : `v${version}`;
-    if (!SEMVER_STR_RE.test(version) || !HEX64_RE.test(sha256) || !fileName.startsWith("herdr-pocket-") || /[\\/]/.test(fileName)) {
+    if (!SEMVER_STR_RE.test(version) || !HEX64_RE.test(sha256) || !(fileName.startsWith("atmamis-") || fileName.startsWith("herdr-pocket-")) || /[\\/]/.test(fileName)) {
       continue;
     }
+    const rawAtmamis = typeof item.atmamisFileName === "string" ? item.atmamisFileName.trim() : "";
+    const promoted = rawAtmamis && rawAtmamis.startsWith("atmamis-") && !/[\\/]/.test(rawAtmamis) ? rawAtmamis : undefined;
     const size = typeof item.size === "number" && Number.isFinite(item.size) && item.size > 0 ? item.size : undefined;
     const itemUpdated = typeof item.updatedAt === "string" && item.updatedAt ? item.updatedAt : undefined;
     channels[key as ReleaseChannelId] = {
-      version,
-      tag,
-      fileName,
-      sha256,
+      version, tag, fileName: promoted ?? fileName, sha256,
+      ...(promoted ? { atmamisFileName: promoted, ...(fileName.startsWith("herdr-pocket-") ? { legacyFileName: fileName } : {}) } : {}),
       ...(size !== undefined ? { size } : {}),
       ...(itemUpdated ? { updatedAt: itemUpdated } : {}),
     };
@@ -6576,6 +6579,8 @@ export function buildReleaseManifest(params: {
     const info = channelFromAssetName(fileName);
     const sha256 = rawHash.trim().toLowerCase();
     if (!info || !HEX64_RE.test(sha256)) continue;
+    const prev = channels[info.channel];
+    if (prev && prev.version === info.version && prev.fileName.startsWith("atmamis-") && !fileName.startsWith("atmamis-")) continue;
     const size = params.sizes && Object.hasOwn(params.sizes, fileName) ? params.sizes[fileName] : undefined;
     channels[info.channel] = {
       version: info.version,
@@ -6671,7 +6676,7 @@ export function releaseFromSums(listing: string): { version: string; sums: Recor
     const m = /^([0-9a-f]{64})\s+\*?(\S+)\s*$/i.exec(line.trim());
     if (!m) continue;
     sums[m[2]!] = m[1]!.toLowerCase();
-    const v = /^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:-(?:android-arm64\.apk|ios-arm64\.ipa|harmonyos-arm64\.hap|macos-(?:arm64|x64)\.dmg|windows-x64(?:-setup\.exe|\.msi)|linux-x64(?:\.deb|\.AppImage))|\.tar\.gz)$/.exec(m[2]!);
+    const v = /^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:-(?:android-arm64\.apk|ios-arm64\.ipa|harmonyos-arm64\.hap|macos-(?:arm64|x64)\.dmg|windows-x64(?:-setup\.exe|\.msi)|linux-x64(?:\.deb|\.AppImage))|\.tar\.gz)$/.exec(m[2]!);
     if (v && (!version || compareVersions(v[1]!, version) > 0)) version = v[1]!;
   }
   return version ? { version, sums } : null;
@@ -7144,8 +7149,9 @@ export interface ConfigKeySpec {
   label: string;
   /** One line in English; docs/config.md has the details. */
   doc: string;
-  /** Environment variable that wins over the file, if any. */
+  /** Environment variable that wins over the file, if any (and optional legacy alias). */
   env?: string;
+  legacyEnv?: string;
 }
 
 const D: readonly ConfigReader[] = ["desktop"];
@@ -7181,14 +7187,14 @@ export const CLIENT_CONFIG_KEYS: readonly ConfigKeySpec[] = [
   { key: "general.closeToTray", type: "boolean", default: false, usedBy: D, label: "关闭窗口后留在托盘", doc: "Closing the window keeps the app in the menu bar / tray. Off by default: closing the window quits the app." },
   { key: "general.notifications", type: "boolean", default: true, usedBy: D, label: "系统通知", doc: "System notifications when an agent finishes or waits." },
   { key: "general.dynamicIsland", type: "boolean", default: false, usedBy: [], label: "灵动岛（已停用）", doc: "Retired macOS Dynamic Island setting; kept for config compatibility." },
-  { key: "update.channel", type: "enum", values: ["stable", "beta"], default: "stable", usedBy: ALL, label: "更新通道", doc: "stable: only official releases prompt automatically. beta: opt in to pre-release beta updates and official releases.", env: "HERDR_POCKET_UPDATE_CHANNEL" },
-  { key: "update.region", type: "enum", values: ["auto", "cn", "global"], default: "auto", usedBy: ALL, label: "下载线路", doc: "auto: by time zone. cn: mirrors first. global: GitHub first.", env: "HERDR_POCKET_MIRROR" },
+  { key: "update.channel", type: "enum", values: ["stable", "beta"], default: "stable", usedBy: ALL, label: "更新通道", doc: "stable: only official releases prompt automatically. beta: opt in to pre-release beta updates and official releases.", env: "ATMAMIS_UPDATE_CHANNEL", legacyEnv: "HERDR_POCKET_UPDATE_CHANNEL" },
+  { key: "update.region", type: "enum", values: ["auto", "cn", "global"], default: "auto", usedBy: ALL, label: "下载线路", doc: "auto: by time zone. cn: mirrors first. global: GitHub first.", env: "ATMAMIS_MIRROR", legacyEnv: "HERDR_POCKET_MIRROR" },
   { key: "update.preferredSource", type: "string", format: "sourceChoice", default: "auto", usedBy: ALL, label: "首选镜像源", doc: "auto: recommend by time zone and pick lowest-latency reachable source. direct: GitHub directly. Or a mirror prefix URL." },
-  { key: "update.autoCheck", type: "boolean", default: true, usedBy: ALL, label: "自动检查更新", doc: "Look for a new release now and then.", env: "HERDR_POCKET_UPDATE_CHECK" },
+  { key: "update.autoCheck", type: "boolean", default: true, usedBy: ALL, label: "自动检查更新", doc: "Look for a new release now and then.", env: "ATMAMIS_UPDATE_CHECK", legacyEnv: "HERDR_POCKET_UPDATE_CHECK" },
   { key: "update.checkIntervalHours", type: "number", min: 0.25, max: 168, default: 0.5, usedBy: ALL, label: "自动检查频率", doc: "Hours between automatic checks (jittered by ±10%)." },
   { key: "update.mirrors", type: "list", format: "mirror", default: [], usedBy: ALL, label: "自定义镜像", doc: "Your own GitHub mirror prefixes (https://…/), raced before the built-in ones." },
   { key: "update.checkTools", type: "boolean", default: true, usedBy: ["hostd"], label: "检查 hc、Herdr、uniflo 新版本", doc: "Once a day, look for newer hc, Herdr app and uniflo releases (needs update.autoCheck)." },
-  { key: "update.autoInstall", type: "boolean", default: false, usedBy: ALL, label: "空闲时自动更新本机组件", doc: "Opt into guarded installation on this computer. Requires update.autoCheck. Running sessions are left alone.", env: "HERDR_POCKET_AUTO_UPGRADE" },
+  { key: "update.autoInstall", type: "boolean", default: false, usedBy: ALL, label: "空闲时自动更新本机组件", doc: "Opt into guarded installation on this computer. Requires update.autoCheck. Running sessions are left alone.", env: "ATMAMIS_AUTO_UPGRADE", legacyEnv: "HERDR_POCKET_AUTO_UPGRADE" },
   { key: "logging.level", type: "enum", values: ["debug", "info", "warn", "error"], default: "info", usedBy: ALL, label: "日志级别", doc: "Lowest level written and uploaded." },
   { key: "logging.upload", type: "boolean", default: true, usedBy: ["hostd", "desktop"], label: "上传日志到中转服务", doc: "Send this device's log lines to the relay (`herdr-pocket logs` reads them)." },
   { key: "logging.keepDays", type: "integer", min: 1, max: 90, default: 7, usedBy: D, label: "本地日志保留天数", doc: "Days of local log files the desktop app keeps." },

@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Herdr Pocket",
+  "productName": "Atmamis",
   "version": "0.3.46-beta.31",
   "identifier": "dev.crosery.herdrpocket.desktop",
   "build": {
@@ -52,7 +52,7 @@
     "active": true,
     "targets": "all",
     "publisher": "Crosery",
-    "homepage": "https://github.com/Crosery/herdr-pocket",
+    "homepage": "https://github.com/Crosery/atmamis",
     "category": "DeveloperTool",
     "copyright": "Copyright (c) 2026 Crosery. Licensed under AGPL-3.0-only.",
     "shortDescription": "Atmamis - multi-computer coding agent viewer and voice controller",

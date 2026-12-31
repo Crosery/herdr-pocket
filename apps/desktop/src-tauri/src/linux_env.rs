@@ -7,7 +7,9 @@ use serde::Serialize;
 
 /// glibc dynamic mmap threshold env var (overrides automatic threshold growth).
 pub const ENV_MALLOC_MMAP_THRESHOLD: &str = "MALLOC_MMAP_THRESHOLD_";
-/// Opt-out escape hatch preventing Herdr Pocket from setting a default `MALLOC_MMAP_THRESHOLD_`.
+/// Primary opt-out escape hatch preventing Atmamis from setting a default `MALLOC_MMAP_THRESHOLD_`.
+pub const ENV_ATMAMIS_DISABLE_LINUX_MALLOC_TUNE: &str = "ATMAMIS_DISABLE_LINUX_MALLOC_TUNE";
+/// Legacy opt-out escape hatch preventing Atmamis from setting a default `MALLOC_MMAP_THRESHOLD_`.
 pub const ENV_DISABLE_LINUX_MALLOC_TUNE: &str = "HERDR_POCKET_DISABLE_LINUX_MALLOC_TUNE";
 /// Legacy WebKitGTK env var that forces software compositing (full CPU rasterization).
 pub const ENV_WEBKIT_DISABLE_COMPOSITING_MODE: &str = "WEBKIT_DISABLE_COMPOSITING_MODE";
@@ -123,11 +125,12 @@ fn find_ld_preload_autotrim_basename(raw: Option<&str>) -> Option<String> {
     None
 }
 
-/// Computes the `MALLOC_MMAP_THRESHOLD_` byte value Herdr Pocket should apply before GTK/WebKit
+/// Computes the `MALLOC_MMAP_THRESHOLD_` byte value Atmamis should apply before GTK/WebKit
 /// initializes on Linux.
 ///
-/// - Returns `None` when the user opted out via `HERDR_POCKET_DISABLE_LINUX_MALLOC_TUNE`
-///   (truthy flag) or provided an explicit non-empty `MALLOC_MMAP_THRESHOLD_` override.
+/// - Returns `None` when the user opted out via `ATMAMIS_DISABLE_LINUX_MALLOC_TUNE` or legacy
+///   `HERDR_POCKET_DISABLE_LINUX_MALLOC_TUNE` (truthy flag) or provided an explicit non-empty
+///   `MALLOC_MMAP_THRESHOLD_` override.
 /// - Otherwise returns `Some(LINUX_DEFAULT_MALLOC_MMAP_THRESHOLD_BYTES)` (`1_048_576`, 1 MiB).
 pub fn resolve_linux_malloc_mmap_threshold(
     existing_mmap_threshold: Option<&str>,
@@ -190,7 +193,7 @@ pub fn detect_legacy_linux_webkit_env_warnings(
                     LINUX_LEGACY_MALLOC_TRIM_THRESHOLD_MAX_BYTES
                 ),
                 recommendation: format!(
-                    "移除启动包装脚本中遗留的 MALLOC_TRIM_THRESHOLD_ 覆写，改用 Herdr Pocket 默认的 1 MiB（{}）MALLOC_MMAP_THRESHOLD_ 策略。",
+                    "移除启动包装脚本中遗留的 MALLOC_TRIM_THRESHOLD_ 覆写，改用 Atmamis 默认的 1 MiB（{}）MALLOC_MMAP_THRESHOLD_ 策略。",
                     LINUX_DEFAULT_MALLOC_MMAP_THRESHOLD_BYTES
                 ),
             });
@@ -287,7 +290,7 @@ pub fn collect_current_linux_webkit_env_snapshot() -> LinuxWebKitEnvSnapshot {
     let preload = std::env::var(ENV_LD_PRELOAD).ok();
     let mmap = std::env::var(ENV_MALLOC_MMAP_THRESHOLD).ok();
     let dmabuf = std::env::var(ENV_WEBKIT_DISABLE_DMABUF_RENDERER).ok();
-    let disable_tune = std::env::var(ENV_DISABLE_LINUX_MALLOC_TUNE).ok();
+    let disable_tune = crate::brand::brand_env("DISABLE_LINUX_MALLOC_TUNE");
     build_linux_webkit_env_snapshot(
         compositing.as_deref(),
         trim.as_deref(),

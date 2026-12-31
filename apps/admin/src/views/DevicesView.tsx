@@ -207,7 +207,7 @@ export function DevicesView({
           <EmptyState
             mood="hello"
             title="还没有已配对的设备"
-            hint="点右上角生成一次一码二维码，用手机扫一扫或者在电脑运行 herdr-pocket pair 就能接入。"
+            hint="点右上角生成一次一码二维码，用手机扫一扫或者在电脑运行 atma pair 就能接入。"
           />
         )}
       </PocketCard>

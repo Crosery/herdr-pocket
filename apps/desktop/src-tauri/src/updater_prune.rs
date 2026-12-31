@@ -1,6 +1,6 @@
 //! Automatic pruning of stale installers, orphaned `.part` files, abandoned
 //! staging directories (`staged`, `stage-*`), and macOS dead-PID `mnt-<pid>` mountpoints
-//! inside `~/.local/state/herdr-pocket/updates/`.
+//! inside `~/.local/state/atmamis/updates/` (or legacy `~/.local/state/herdr-pocket/updates/`).
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;

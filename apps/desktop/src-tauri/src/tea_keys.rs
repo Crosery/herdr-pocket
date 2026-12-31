@@ -1,5 +1,5 @@
 //! Persistent native storage for Desktop Tea House identity keys & vault sync keys.
-//! Atomic `0600` writes to `~/.config/herdr-pocket/tea-keys.json` with symlink defense on POSIX
+//! Atomic `0600` writes to `~/.config/atmamis/tea-keys.json` (with legacy fallback) with symlink defense on POSIX
 //! (`O_NOFOLLOW` + `symlink_metadata`) and Windows (`symlink_metadata().file_type().is_symlink()`).
 
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ fn write_lock() -> &'static Mutex<()> {
 }
 
 fn default_path() -> Result<PathBuf, String> {
-    crate::hostd_config_dir().map(|d| d.join(FILE_NAME)).ok_or_else(|| "cannot resolve herdr-pocket config directory".to_string())
+    crate::hostd_config_dir().map(|d| d.join(FILE_NAME)).ok_or_else(|| "cannot resolve Atmamis config directory".to_string())
 }
 
 fn reject_symlink(p: &Path) -> Result<(), String> {

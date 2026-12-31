@@ -2,16 +2,91 @@
 //! mirror ordering and checksum checks. Do not rewrite a configured relay or mirror.
 use crate::updater_prune::is_valid_semver_tag;
 
-const ORIGINAL: &str = "Crosery/herdr-pocket";
-const RENAMED: &str = "Crosery/Atmamis";
+pub(crate) const CANONICAL_REPO: &str = "Crosery/atmamis";
+pub(crate) const LEGACY_REPO: &str = "Crosery/herdr-pocket";
 const GITHUB: &str = "https://github.com/";
+const GITHUB_API: &str = "https://api.github.com/repos/";
 
 pub(crate) fn valid_path_version(version: &str) -> bool {
     !version.contains('+') && is_valid_semver_tag(version)
 }
 
 pub(crate) fn official_urls(tag: &str, filename: &str) -> [String; 2] {
-    [ORIGINAL, RENAMED].map(|repo| format!("{GITHUB}{repo}/releases/download/{tag}/{filename}"))
+    [CANONICAL_REPO, LEGACY_REPO]
+        .map(|repo| format!("{GITHUB}{repo}/releases/download/{tag}/{filename}"))
+}
+
+pub(crate) fn github_api_urls(is_beta: bool) -> [String; 2] {
+    let suffix = if is_beta {
+        "releases?per_page=15"
+    } else {
+        "releases/latest"
+    };
+    [CANONICAL_REPO, LEGACY_REPO].map(|repo| format!("{GITHUB_API}{repo}/{suffix}"))
+}
+
+fn strip_allowed_repo_prefix(github_path: &str) -> Option<&str> {
+    let (owner, rest) = github_path.split_once('/')?;
+    let (repo, tail) = rest.split_once('/')?;
+    if owner.eq_ignore_ascii_case("crosery")
+        && (repo.eq_ignore_ascii_case("atmamis") || repo.eq_ignore_ascii_case("herdr-pocket"))
+    {
+        Some(tail)
+    } else {
+        None
+    }
+}
+
+const ASSET_PREFIX_NEW: &str = "atmamis-";
+const ASSET_PREFIX_LEGACY: &str = "herdr-pocket-";
+
+const INSTALLER_PLATFORM_SUFFIXES: &[&str] = &[
+    "-macos-arm64.dmg",
+    "-macos-x64.dmg",
+    "-macos-universal.dmg",
+    "-windows-x64-setup.exe",
+    "-windows-arm64-setup.exe",
+    "-windows-x64.msi",
+    "-windows-arm64.msi",
+    "-linux-x64.AppImage",
+    "-linux-arm64.AppImage",
+    "-linux-x64.deb",
+    "-linux-amd64.deb",
+    "-linux-arm64.deb",
+];
+
+fn strip_brand_asset_prefix(name: &str) -> Option<&str> {
+    name.strip_prefix(ASSET_PREFIX_NEW)
+        .or_else(|| name.strip_prefix(ASSET_PREFIX_LEGACY))
+}
+
+/// Lower number = higher priority when a single release contains both new and legacy assets.
+pub fn asset_brand_priority(asset_name: &str) -> u8 {
+    if asset_name.starts_with(ASSET_PREFIX_NEW) {
+        0
+    } else if asset_name.starts_with(ASSET_PREFIX_LEGACY) {
+        1
+    } else {
+        2
+    }
+}
+
+/// Picks the preferred desktop release asset for `(version, platform_suffix)` from a release's
+/// asset list: `atmamis-{version}-{platform_suffix}` wins over
+/// `herdr-pocket-{version}-{platform_suffix}` when both are present.
+pub fn select_preferred_release_asset<'a>(
+    assets: &'a [super::GithubReleaseAsset],
+    version: &str,
+    platform_suffix: &str,
+) -> Option<&'a super::GithubReleaseAsset> {
+    let clean_ver = version.trim().trim_start_matches(['v', 'V']);
+    let clean_suffix = platform_suffix.trim_start_matches('-');
+    let preferred = format!("{ASSET_PREFIX_NEW}{clean_ver}-{clean_suffix}");
+    let legacy = format!("{ASSET_PREFIX_LEGACY}{clean_ver}-{clean_suffix}");
+    assets
+        .iter()
+        .find(|a| a.name == preferred)
+        .or_else(|| assets.iter().find(|a| a.name == legacy))
 }
 
 pub fn is_valid_asset_name(asset_name: &str) -> bool {
@@ -22,11 +97,15 @@ pub fn is_valid_asset_name(asset_name: &str) -> bool {
     {
         return false;
     }
-    let Some(rest) = asset_name.strip_prefix("herdr-pocket-") else {
+    let Some(rest) = strip_brand_asset_prefix(asset_name) else {
         return false;
     };
-    let valid_ext =
-        rest.ends_with(".dmg") || rest.ends_with("-setup.exe") || rest.ends_with(".AppImage");
+    let valid_ext = rest.ends_with(".dmg")
+        || rest.ends_with("-setup.exe")
+        || rest.ends_with(".exe")
+        || rest.ends_with(".msi")
+        || rest.ends_with(".AppImage")
+        || rest.ends_with(".deb");
     valid_ext
         && rest
             .bytes()
@@ -35,15 +114,10 @@ pub fn is_valid_asset_name(asset_name: &str) -> bool {
 
 // Exact suffixes of platformDownloadAsset, including prerelease versions containing '-'.
 fn installer_version(name: &str) -> Option<&str> {
-    let stem = name.strip_prefix("herdr-pocket-")?;
-    [
-        "-macos-arm64.dmg",
-        "-macos-x64.dmg",
-        "-windows-x64-setup.exe",
-        "-linux-x64.AppImage",
-    ]
-    .into_iter()
-    .find_map(|suffix| stem.strip_suffix(suffix))
+    let stem = strip_brand_asset_prefix(name)?;
+    INSTALLER_PLATFORM_SUFFIXES
+        .iter()
+        .find_map(|suffix| stem.strip_suffix(suffix))
 }
 
 fn checked_download_version<'a>(raw: &'a str, asset_name: &str) -> Option<&'a str> {
@@ -86,10 +160,8 @@ fn checked_download_version<'a>(raw: &'a str, asset_name: &str) -> Option<&'a st
         {
             return None;
         }
-        let path = [ORIGINAL, RENAMED]
-            .into_iter()
-            .find_map(|repo| github_path.strip_prefix(repo))?
-            .strip_prefix("/releases/download/v")?;
+        let path = strip_allowed_repo_prefix(github_path)?
+            .strip_prefix("releases/download/v")?;
         let (version, file) = path.split_once('/')?;
         if file != asset_name || installer_version(asset_name)? != version {
             return None;
@@ -124,10 +196,12 @@ pub(super) fn for_version(url: &str, asset_name: &str, selected: &str) -> bool {
 /// Only add a final direct fallback when the caller already supplied direct GitHub.
 /// Mirror-only and relay-only settings never opt the user into a different route.
 pub(super) fn direct_fallback(urls: &[String], version: &str, asset_name: &str) -> Option<String> {
-    let [old, new] = official_urls(&format!("v{version}"), asset_name);
-    let fallback = match (urls.contains(&old), urls.contains(&new)) {
-        (true, false) => new,
-        (false, true) => old,
+    let [canonical, legacy] = official_urls(&format!("v{version}"), asset_name);
+    let has_canonical = urls.iter().any(|u| u.eq_ignore_ascii_case(&canonical));
+    let has_legacy = urls.iter().any(|u| u.eq_ignore_ascii_case(&legacy));
+    let fallback = match (has_canonical, has_legacy) {
+        (true, false) => legacy,
+        (false, true) => canonical,
         _ => return None,
     };
     for_version(&fallback, asset_name, version).then_some(fallback)
@@ -138,13 +212,17 @@ pub(super) fn direct_fallback(urls: &[String], version: &str, asset_name: &str) 
 pub(crate) fn voice_sources(mut urls: Vec<String>, filename: &str) -> Vec<String> {
     if matches!(filename, "dpdfnet_baseline.onnx" | "silero_vad.onnx") {
         let path = format!("apps/mobile/modules/pocket-native/ios/Resources/voice/{filename}");
-        for original in [
-            format!("{GITHUB}{ORIGINAL}/raw/main/{path}"),
-            format!("https://cdn.jsdelivr.net/gh/{ORIGINAL}@main/{path}"),
-        ] {
-            let renamed = original.replacen(ORIGINAL, RENAMED, 1);
-            if urls.contains(&original) && !urls.contains(&renamed) {
-                urls.push(renamed);
+        for (from, to) in [(CANONICAL_REPO, LEGACY_REPO), (LEGACY_REPO, CANONICAL_REPO)] {
+            for candidate in [
+                format!("{GITHUB}{from}/raw/main/{path}"),
+                format!("https://cdn.jsdelivr.net/gh/{from}@main/{path}"),
+            ] {
+                let alt = candidate.replacen(from, to, 1);
+                if urls.iter().any(|u| u == &candidate)
+                    && !urls.iter().any(|u| u.eq_ignore_ascii_case(&alt))
+                {
+                    urls.push(alt);
+                }
             }
         }
     }

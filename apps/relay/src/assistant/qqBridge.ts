@@ -1,5 +1,5 @@
 /**
- * Pure-Node bidirectional QQ Open Platform Bot v2 WebSocket bridge for Herdr Pocket Relay.
+ * Pure-Node bidirectional QQ Open Platform Bot v2 WebSocket bridge for Atmamis Relay.
  *
  * Architecture:
  * - Zero external SDK dependencies: uses `ws` + native `fetch` against QQ official endpoints:
@@ -948,7 +948,7 @@ export class QqBridgeManager {
           rt,
           "c2c",
           senderOpenId,
-          "配对成功！我是你的 Herdr Pocket 私人助理，以后直接在 QQ 给我发消息就能聊。",
+          "配对成功！我是你的 Atmamis 私人助理，以后直接在 QQ 给我发消息就能聊。",
           messageId,
           1,
         );
@@ -961,7 +961,7 @@ export class QqBridgeManager {
           senderOpenId,
           messageId,
           `pair:${rt.connectorId}:${senderOpenId}`,
-          "还没有完成主人配对，请在 Herdr Pocket「连接 → QQ」里复制配对码发给我即可绑定。",
+          "还没有完成主人配对，请在 Atmamis「连接 → QQ」里复制配对码发给我即可绑定。",
         );
       }
       return;
