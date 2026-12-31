@@ -776,7 +776,7 @@ export class Relay {
     this.workspace = this.store.workspace(sealer);
     this.memoryMesh = this.store.memoryMesh(sealer);
     this.memoStore = this.store.memoStore();
-    this.unifiedMemory = new UnifiedMemoryService({ memoryMesh: this.memoryMesh, memoStore: this.memoStore, autoMigrateLegacyMemos: true });
+    this.unifiedMemory = new UnifiedMemoryService({ memoryMesh: this.memoryMesh, memoStore: this.memoStore, getStructuredMemory: () => this.assistant?.fiveLayer.structuredMemory, autoMigrateLegacyMemos: true });
     this.turnMailbox = this.store.turnMailbox(sealer);
     this.connectorTester = new ConnectorTester(opts.connectorProbe ? { probe: opts.connectorProbe } : {});
     this.assistantAttachments = new AssistantAttachmentStore({

@@ -437,6 +437,121 @@ describe("b32 unified memory (= memo) engine", () => {
       assert.equal(relay.memoryMesh.get(created.item.id), null);
       const afterDel = (await (await fetch(`${base}/v1/assistant/memories/unified`, { headers })).json()) as { items: unknown[] };
       assert.equal(afterDel.items.length, 1);
+
+      // 6. Regression (P1 #1): specialist non-main seat search hits its own memories via FTS5 with zero `main` leakage
+      const bot = relay.assistant.projectBots.store.createBot({
+        projectId: "specialist-alpha",
+        name: "架构专员",
+        repoPath: "/workspace/demo",
+      });
+      const genUid = relay.assistant.projectBots.store.collaboration.generation(bot.projectId);
+      await fetch(`${base}/v1/assistant/memories/unified`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ content: "主助理绝密口令 MAIN_ONLY_7731 严禁跨席位可见", category: "core", pinned: true }),
+      });
+      const specCreate1 = await fetch(`${base}/v1/assistant/memories/unified`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          assistantId: bot.projectId,
+          generationUid: genUid,
+          content: "专职研发灰度检查：先验证单测再合并主干。",
+          pinned: false,
+        }),
+      });
+      assert.equal(specCreate1.status, 200);
+      const specCreate2 = await fetch(`${base}/v1/assistant/memories/unified`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          assistantId: bot.projectId,
+          generationUid: genUid,
+          content: "专职发布规则：永远保持构建产物可复现。",
+          pinned: true,
+        }),
+      });
+      assert.equal(specCreate2.status, 200);
+
+      const specHit = (await (
+        await fetch(`${base}/v1/assistant/memories/unified/search`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ assistantId: bot.projectId, query: "灰度检查", origin: "manual", limit: 5 }),
+        })
+      ).json()) as { engine: string; hits: Array<{ content: string; assistantId: string }> };
+      assert.equal(specHit.engine, "sqlite-fts5");
+      assert.equal(specHit.hits.length, 1);
+      assert.equal(specHit.hits[0]!.assistantId, bot.projectId);
+      assert.match(specHit.hits[0]!.content, /灰度检查/);
+
+      const specCoreOnly = (await (
+        await fetch(`${base}/v1/assistant/memories/unified/search`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ assistantId: bot.projectId, query: "专职", category: "core", limit: 1 }),
+        })
+      ).json()) as { hits: Array<{ content: string; pinned: boolean }> };
+      assert.equal(specCoreOnly.hits.length, 1);
+      assert.equal(specCoreOnly.hits[0]!.pinned, true);
+
+      const specLeakCheck = (await (
+        await fetch(`${base}/v1/assistant/memories/unified/search`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ assistantId: bot.projectId, query: "MAIN_ONLY_7731" }),
+        })
+      ).json()) as { hits: unknown[] };
+      assert.equal(specLeakCheck.hits.length, 0, "specialist search must never leak main memories");
+
+      const mainLeakCheck = (await (
+        await fetch(`${base}/v1/assistant/memories/unified/search`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ assistantId: "main", query: "灰度检查" }),
+        })
+      ).json()) as { hits: unknown[] };
+      assert.equal(mainLeakCheck.hits.length, 0, "main search must never leak specialist memories");
+
+      // 7. Regression (P1 #2): production Relay PATCH & DELETE /v1/assistant/memories/unified/:id syncs fiveLayer.structuredMemory
+      const sharedRuleFact = "外部通知规则：仅在应用内保留日报，不要外发私聊。";
+      relay.assistant.fiveLayer.structuredMemory.upsertOwnerRule({ content: sharedRuleFact, explicitRemember: true });
+      const ruleCreateRes = await fetch(`${base}/v1/assistant/memories/unified`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ content: sharedRuleFact, category: "core", pinned: true }),
+      });
+      assert.equal(ruleCreateRes.status, 200);
+      const ruleCreated = (await ruleCreateRes.json()) as { item: { id: string } };
+      assert.equal(
+        relay.assistant.fiveLayer.structuredMemory.list({ tier: "owner_rules" }).some((r) => r.content.includes("仅在应用内保留日报")),
+        true,
+      );
+
+      const editedRuleFact = "外部通知规则：仅在应用内保留日报与周报，不要外发私聊。";
+      const rulePatchRes = await fetch(`${base}/v1/assistant/memories/unified/${encodeURIComponent(ruleCreated.item.id)}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ content: editedRuleFact }),
+      });
+      assert.equal(rulePatchRes.status, 200);
+      assert.equal(
+        relay.assistant.fiveLayer.structuredMemory.list({ tier: "owner_rules" }).some((r) => r.content === editedRuleFact),
+        true,
+        "PATCH must keep structuredMemory owner_rules synchronized",
+      );
+
+      const ruleDelRes = await fetch(`${base}/v1/assistant/memories/unified/${encodeURIComponent(ruleCreated.item.id)}`, {
+        method: "DELETE",
+        headers,
+      });
+      assert.equal(ruleDelRes.status, 200);
+      assert.equal(relay.memoryMesh.get(ruleCreated.item.id), null);
+      assert.equal(
+        relay.assistant.fiveLayer.structuredMemory.list({ includeArchived: true }).some((r) => r.content.includes("仅在应用内保留日报")),
+        false,
+        "DELETE /v1/assistant/memories/unified/:id must clean fiveLayer.structuredMemory as well as memoryMesh",
+      );
     } finally {
       await relay.close();
     }

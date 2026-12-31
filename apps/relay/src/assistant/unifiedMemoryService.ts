@@ -38,7 +38,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { ConfigError } from "./configstore.ts";
 import { memoryScope } from "./memoryMetadata.ts";
-import { forgetAcrossStores } from "./memoryPromptPolicy.ts";
+import { forgetAcrossStores, syncStructuredRulesOnFactChange } from "./memoryPromptPolicy.ts";
 import type { MemoryMeshStore } from "./memoryStore.ts";
 import type { AssistantMemoStore } from "./memoStore.ts";
 import type { StructuredMemoryStore } from "./structuredMemory.ts";
@@ -57,6 +57,8 @@ export interface UnifiedMemoryServiceOptions {
   memoryMesh: MemoryMeshStore;
   memoStore: AssistantMemoStore;
   structuredMemory?: StructuredMemoryStore;
+  /** Lazy resolver used when `UnifiedMemoryService` is constructed before `Assistant` creates `fiveLayer.structuredMemory`. */
+  getStructuredMemory?: () => StructuredMemoryStore | undefined;
   now?: () => number;
   coreTokenBudget?: number;
   /** When true (default), migrates unlinked legacy memos on first access with zero data loss. */
@@ -78,6 +80,7 @@ export class UnifiedMemoryService {
   private readonly memoryMesh: MemoryMeshStore;
   private readonly memoStore: AssistantMemoStore;
   private readonly structuredMemory?: StructuredMemoryStore;
+  private readonly getStructuredMemory?: () => StructuredMemoryStore | undefined;
   private readonly nowFn: () => number;
   private readonly coreTokenBudget: number;
   private readonly autoMigrateLegacyMemos: boolean;
@@ -90,9 +93,14 @@ export class UnifiedMemoryService {
     this.memoryMesh = opts.memoryMesh;
     this.memoStore = opts.memoStore;
     this.structuredMemory = opts.structuredMemory;
+    this.getStructuredMemory = opts.getStructuredMemory;
     this.nowFn = opts.now ?? (() => Date.now());
     this.coreTokenBudget = Math.max(32, Math.floor(opts.coreTokenBudget ?? UNIFIED_MEMORY_CORE_TOKEN_BUDGET));
     this.autoMigrateLegacyMemos = opts.autoMigrateLegacyMemos !== false;
+  }
+
+  private resolveStructuredMemory(): StructuredMemoryStore | undefined {
+    return this.getStructuredMemory?.() ?? this.structuredMemory;
   }
 
   private now(override?: number): number {
@@ -179,16 +187,8 @@ export class UnifiedMemoryService {
     return { items, nodesById, linkedMemosByNodeId, stats: listed.stats };
   }
 
-  /** Synchronizes the in-memory SQLite FTS5 index whenever either backing store changed. */
-  ensureSynced(nowMs?: number): void {
-    const now = this.now(nowMs);
-    const meshRev = this.memoryMesh.stats(now).revision;
-    const memoRev = this.memoStore.getRevision();
-    if (meshRev === this.lastMeshRevision && memoRev === this.lastMemoRevision && this.fts.size >= 0) {
-      return;
-    }
-    const { items } = this.buildUnifiedSnapshot({ assistantId: "main", nowMs: now });
-    const docs: FtsIndexDocument[] = items.map((item) => ({
+  private toFtsDoc(item: UnifiedMemoryItem): FtsIndexDocument {
+    return {
       id: item.id,
       scope: item.node ? memoryScope(item.node) : "global",
       category: item.category,
@@ -200,10 +200,37 @@ export class UnifiedMemoryService {
       recallCount: item.recallCount,
       usefulCount: item.usefulCount,
       updatedAt: item.updatedAt,
-    }));
-    this.fts.rebuild(docs);
+    };
+  }
+
+  /** Synchronizes the in-memory SQLite FTS5 index whenever either backing store changed. */
+  ensureSynced(nowMs?: number): void {
+    const now = this.now(nowMs);
+    const meshRev = this.memoryMesh.stats(now).revision;
+    const memoRev = this.memoStore.getRevision();
+    if (meshRev === this.lastMeshRevision && memoRev === this.lastMemoRevision && this.fts.size >= 0) {
+      return;
+    }
+    const { items } = this.buildUnifiedSnapshot({ assistantId: "main", nowMs: now });
+    this.fts.rebuild(items.map((item) => this.toFtsDoc(item)));
     this.lastMeshRevision = this.memoryMesh.stats(now).revision;
     this.lastMemoRevision = this.memoStore.getRevision();
+  }
+
+  private runScopedFtsSearch(
+    assistantId: string,
+    scopedItems: readonly UnifiedMemoryItem[],
+    cleanQuery: string,
+    opts: { scopes?: readonly string[]; category?: UnifiedMemoryCategory; origin?: UnifiedMemoryOrigin; limit: number; nowMs: number },
+  ) {
+    if (assistantId === "main") return this.fts.search(cleanQuery, opts);
+    const ephemeral = new UnifiedMemoryFtsIndex();
+    try {
+      ephemeral.rebuild(scopedItems.map((item) => this.toFtsDoc(item)));
+      return ephemeral.search(cleanQuery, { category: opts.category, origin: opts.origin, limit: opts.limit, nowMs: opts.nowMs });
+    } finally {
+      ephemeral.close();
+    }
   }
 
   /** Lists all active unified memories partitioned into Tier-1 Core (budgeted) and Tier-2 Recall. */
@@ -225,25 +252,18 @@ export class UnifiedMemoryService {
     let workingItems: UnifiedMemoryItem[] = budgeted.allItems;
 
     if (cleanQuery) {
-      if (assistantId === "main") {
-        const searched = this.fts.search(cleanQuery, {
-          scopes: opts.scopes,
-          origin: opts.origin,
-          limit: opts.limit ?? 60,
-          nowMs: now,
-        });
-        queryMs = searched.queryMs;
-        workingItems = [];
-        for (const hit of searched.hits) {
-          const item = byId.get(hit.id);
-          if (!item) continue;
-          workingItems.push({ ...item, matchScore: hit.score, matchedTerms: hit.matchedTerms });
-        }
-      } else {
-        const lower = cleanQuery.toLowerCase();
-        workingItems = budgeted.allItems.filter((it) =>
-          `${it.title} ${it.content} ${it.tags.join(" ")}`.toLowerCase().includes(lower),
-        );
+      const searched = this.runScopedFtsSearch(assistantId, budgeted.allItems, cleanQuery, {
+        scopes: opts.scopes,
+        origin: opts.origin,
+        limit: opts.limit ?? 60,
+        nowMs: now,
+      });
+      queryMs = searched.queryMs;
+      workingItems = [];
+      for (const hit of searched.hits) {
+        const item = byId.get(hit.id);
+        if (!item) continue;
+        workingItems.push({ ...item, matchScore: hit.score, matchedTerms: hit.matchedTerms });
       }
     }
 
@@ -307,7 +327,7 @@ export class UnifiedMemoryService {
 
     const categoryFilter =
       req.category && req.category !== "all" ? (req.category as UnifiedMemoryCategory) : undefined;
-    const searched = this.fts.search(cleanQuery, {
+    const searched = this.runScopedFtsSearch(assistantId, budgeted.allItems, cleanQuery, {
       scopes: opts?.scopes,
       category: categoryFilter,
       origin: req.origin,
@@ -657,6 +677,15 @@ export class UnifiedMemoryService {
       },
       { nowMs: now, explicitRemember: rawContent !== undefined },
     );
+    const structured = this.resolveStructuredMemory();
+    if (structured && nextFact !== undefined && nextFact !== existing.fact) {
+      syncStructuredRulesOnFactChange(structured, {
+        previousFact: existing.fact,
+        nextFact: updated.node.fact,
+        topicKey: updated.node.topicKey,
+        scope: updated.node.scope,
+      });
+    }
 
     const linkedMemo = this.memoStore.findByLinkedMemoryNodeId(existing.id);
     if (linkedMemo) {
@@ -712,9 +741,10 @@ export class UnifiedMemoryService {
       if (!memo || memo.deletedAt != null) throw new ConfigError(404, "not_found", "没有找到这条记忆");
       const linkedNodeId = memo.linkedMemoryNodeId;
       this.memoStore.softDelete(memo.id, memo.version, opts?.generationUid ?? undefined);
+      const structured = this.resolveStructuredMemory();
       if (linkedNodeId && this.memoryMesh.get(linkedNodeId, now)) {
-        if (this.structuredMemory) {
-          forgetAcrossStores(this.memoryMesh, this.structuredMemory, linkedNodeId, now);
+        if (structured) {
+          forgetAcrossStores(this.memoryMesh, structured, linkedNodeId, now);
         } else {
           this.memoryMesh.forgetByQuery(linkedNodeId, { nowMs: now });
         }
@@ -732,8 +762,9 @@ export class UnifiedMemoryService {
     if (linkedMemo) {
       this.memoStore.softDelete(linkedMemo.id, linkedMemo.version);
     }
-    if (this.structuredMemory) {
-      forgetAcrossStores(this.memoryMesh, this.structuredMemory, existing.id, now);
+    const structured = this.resolveStructuredMemory();
+    if (structured) {
+      forgetAcrossStores(this.memoryMesh, structured, existing.id, now);
     } else {
       this.memoryMesh.forgetByQuery(existing.id, { nowMs: now });
     }
