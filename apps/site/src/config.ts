@@ -6,7 +6,7 @@ const raw = `https://raw.githubusercontent.com/${repo}/main`;
 export const SITE = {
   name: "Atmamis",
   repo,
-  latestVersion: "0.3.46-beta.30",
+  latestVersion: "0.3.46-beta.31",
   stableVersion: "0.3.45",
   githubUrl: `https://github.com/${repo}`,
   releasesUrl: `https://github.com/${repo}/releases`,
