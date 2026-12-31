@@ -46,6 +46,8 @@ import { useImeKeyGuard } from "../lib/composerKeys";
 import { extractPromptCommandFromXterm, feedLocalCommandLineBuffer } from "../lib/terminalCommandExtract";
 import { canAutoFocusDomTarget } from "../lib/focusGuard";
 import { overlayStore } from "../lib/overlayStore";
+import { markLocalTerminalAttached, markLocalTerminalClosed, markLocalTerminalDetached } from "../lib/optimisticAgents";
+import { isPendingAgentKeyFormat } from "../lib/spawnLifecycle";
 
 /** Debounce interval for recomputing terminal search matches while live PTY output streams. */
 const TERM_SEARCH_LIVE_RECOMPUTE_DEBOUNCE_MS = 150;
@@ -1111,7 +1113,7 @@ export function TerminalSurface({
 
   const sendInput = useCallback(
     async (data: string, opts?: { preserveViewport?: boolean }) => {
-      if (!data) return;
+      if (!data || isPendingAgentKeyFormat(agent.key)) return;
       const preserveViewport = Boolean(opts?.preserveViewport);
       const term = termRef.current;
       if (!preserveViewport) {
@@ -1177,7 +1179,7 @@ export function TerminalSurface({
 
   const sendAutoInput = useCallback(
     async (data: string) => {
-      if (!data) return;
+      if (!data || isPendingAgentKeyFormat(agent.key)) return;
       const localConnId = localConnRef.current;
       if (localConnId && native.available()) {
         try {
@@ -4354,7 +4356,8 @@ export function TerminalSurface({
     };
 
     let triggerLocalReattach: (() => void) | null = null;
-    if (native.available() && (agent.source === "hc" || agent.source === "herdr") && agent.localId) {
+    let localPinAcquired = false;
+    if (native.available() && (agent.source === "hc" || agent.source === "herdr") && agent.localId && !isPendingAgentKeyFormat(agent.key)) {
       const localTermId = agent.localId;
       localAttachPendingRef.current = true;
       const connectLocal = async (attempt: number): Promise<void> => {
@@ -4399,6 +4402,7 @@ export function TerminalSurface({
             void native.localTermDetach(connId);
             return;
           }
+          if (!localPinAcquired) { localPinAcquired = true; markLocalTerminalAttached(agent.key); }
           const dims = safeProposeDimensions(fitAddon, term);
           const wantCols = dims && dims.cols >= 20 ? dims.cols : reqCols;
           const wantRows = dims && dims.rows >= 5 ? dims.rows : reqRows;
@@ -4486,6 +4490,7 @@ export function TerminalSurface({
         gridLease.cancel();
         const oldId = activeLocalConnId;
         activeLocalConnId = null;
+        if (localPinAcquired) { localPinAcquired = false; markLocalTerminalDetached(agent.key); }
         if (localConnRef.current === oldId) localConnRef.current = null;
         externalSizeOverrideRef.current = false;
         reclaimAfterInitialRaw = false;
@@ -4538,6 +4543,7 @@ export function TerminalSurface({
             if (!alive || !activeLocalConnId || payload.id !== activeLocalConnId) return;
             gridLease.cancel();
             const closedId = activeLocalConnId;
+            if (localPinAcquired) { localPinAcquired = false; markLocalTerminalClosed(agent.key); }
             flushPendingBytes();
             if (localConnRef.current === closedId) localConnRef.current = null;
             activeLocalConnId = null;
@@ -4874,6 +4880,7 @@ export function TerminalSurface({
       if (triggerLocalReattach && reattachLocalRef.current === triggerLocalReattach) {
         reattachLocalRef.current = null;
       }
+      if (localPinAcquired) { localPinAcquired = false; markLocalTerminalDetached(agent.key); }
       if (activeLocalConnId) {
         if (localConnRef.current === activeLocalConnId) localConnRef.current = null;
         void native.localTermDetach(activeLocalConnId);

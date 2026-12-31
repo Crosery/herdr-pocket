@@ -1342,6 +1342,7 @@ export function openAgentTab(
     lookupAgent?: (key: string) => AgentSpaceRef | undefined;
     spacesMap?: Record<string, readonly Pick<SpaceInfo, "id" | "name">[]>;
     followSpace?: boolean;
+    activate?: boolean;
     trigger?: "user" | "auto" | "shortcut" | "attention";
     docMeta?: {
       docHostId: string;
@@ -1446,12 +1447,8 @@ export function openAgentTab(
     ...(resolvedInitialMode ? { mode: resolvedInitialMode } : {}),
     ...docFields,
   };
-  logAction("ui", "ui.tab.open", {
-    kind: "agent",
-    mode: resolvedInitialMode ?? "default",
-    tabsAfter: s.tabs.length + 1,
-    trigger: opts?.trigger ?? "user",
-  });
+  logAction("ui", "ui.tab.open", { kind: "agent", mode: resolvedInitialMode ?? "default", tabsAfter: s.tabs.length + 1, trigger: opts?.trigger ?? "user" });
+  if (opts?.activate === false && s.active) { set({ tabs: [...s.tabs, tab] }); return; }
   set({
     tabs: [...s.tabs, tab],
     selectedSpace: nextSpace,
@@ -1515,12 +1512,9 @@ export function replaceAgentTabInPlace(
     }
     return withMeta;
   });
-  const nextActiveId = tabs[s.tabs.indexOf(hit.tab)]!.id;
-  set({
-    ...remapShellIds(s, tabs, new Map([[hit.tab.id, nextActiveId]])),
-    active: nextActiveId,
-    peek: s.peek === oldAgentKey ? newAgentKey : s.peek,
-  });
+  const nextTabId = tabs[s.tabs.indexOf(hit.tab)]!.id;
+  const remapped = remapShellIds(s, tabs, new Map([[hit.tab.id, nextTabId]]));
+  set({ ...remapped, active: s.active === hit.tab.id || !remapped.active ? nextTabId : remapped.active, peek: s.peek === oldAgentKey ? newAgentKey : s.peek });
 }
 
 export function setAgentTabMode(tabId: string, mode: AgentPaneMode): void {
@@ -3564,6 +3558,7 @@ export function reconcileHostHerdrDoc(
   doc: HerdrDoc,
   lookupAgent: (agentKey: string) => AgentSpaceRef | undefined = makeLiveAgentLookup(),
   hostSpaces?: readonly Pick<SpaceInfo, "id" | "name" | "folder">[],
+  protectedAgentKeys?: ReadonlySet<string>,
 ): void {
   if (!doc || !Array.isArray(doc.spaces)) return;
   set((s) => {
@@ -3677,7 +3672,12 @@ export function reconcileHostHerdrDoc(
       }
     }
 
-    // Splice host's reconciled tabs at the first position where a host synced/absorbed tab lived, preserving other tabs' relative order.
+    const reconciledAgentKeys = new Set<string>();
+    for (const rt of reconciledHostTabs) {
+      for (const leaf of tabLeaves(rt)) {
+        if (leaf.content.kind === "agent") reconciledAgentKeys.add(leaf.content.agentKey);
+      }
+    }
     let insertAt = -1;
     const otherTabs: ShellTab[] = [];
     for (let i = 0; i < s.tabs.length; i++) {
@@ -3686,6 +3686,10 @@ export function reconcileHostHerdrDoc(
       if (belongsHere) {
         if (insertAt < 0) insertAt = otherTabs.length;
         if (t.docHostId === hostId && !retainedMixed.has(t.id) && !isSpaceDeleted(hostId, t.docSpaceId, t.docSpaceName)) {
+          const keepPending = tabLeaves(t).some(
+            (l) => l.content.kind === "agent" && !reconciledAgentKeys.has(l.content.agentKey) && (l.content.agentKey.includes("/pending:") || Boolean(protectedAgentKeys?.has(l.content.agentKey))),
+          );
+          if (keepPending) { reconciledHostTabs.push(t); continue; }
           const local = retainLocalPanes(t, hostId, { root: tabRootNode, apply: applyRootToTab });
           if (local) otherTabs.push(local);
         }

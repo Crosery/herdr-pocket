@@ -2,7 +2,7 @@ import { Suspense, lazy, memo, useCallback, useContext, useEffect, useLayoutEffe
 import { createPortal } from "react-dom";
 import { AlertTriangle, ArrowLeft, Bell, Calendar, Check, ChevronDown, ChevronRight, Columns2, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, Gauge, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, Layers, LayoutGrid, Lock, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelRight, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, Save, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
 import type { Agent, ConvEvent, FocusedQuotaAgentContext, SpaceInfo, SubSession } from "@herdr-pocket/protocol";
-import { ModalOverlayDepthContext, PocketButton, PocketHintButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
+import { ModalOverlayDepthContext, PocketButton, PocketHintButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSelect, dismissScopedToasts, overlayStore, useToast } from "../components/PocketUI";
 import { InstanceRuntimePopover } from "../components/InstanceRuntimePopover";
 import { ProcessDetailModalHost } from "../components/ProcessDetailModal";
 import { ChatTimelineRows } from "../components/ChatTimeline";
@@ -99,12 +99,8 @@ import { resizeSplitPair, type CssRect, type SplitNode, type UnitRect } from "./
 import { native } from "../lib/native";
 import { openAgentFileTarget } from "../lib/openFileTarget";
 import { dispatchPaneFind } from "../lib/paneFind";
-import {
-  clearOptimisticAgent,
-  getOptimisticAgentsVersion,
-  isOptimisticAgentKey,
-  subscribeOptimisticAgents,
-} from "../lib/optimisticAgents";
+import { clearOptimisticAgent, getOptimisticAgentsVersion, isOptimisticAgentKey, subscribeOptimisticAgents } from "../lib/optimisticAgents";
+import { resolveMissingAgentPresentation } from "../lib/spawnLifecycle";
 import { portalStore, selectPortalItem } from "../lib/portalClient";
 import { pingRelay, refreshHostSpaces, rpcCall } from "../lib/relay";
 import { agentSpace, agentTitle, allAgents, createStore, findAgent, getAgentByKeyIndex, liveStore, lookupAgentByKey, settingsStore, spacedTitle, updateSettings } from "../lib/store";
@@ -719,7 +715,7 @@ export function TabCloseConfirmModal() {
 // Tabs bar ---------------------------------------------------------------------
 
 function contentTitle(content: PaneContent, agent: Agent | undefined, connecting = false): string {
-  if (content.kind === "agent") return agent ? agentTitle(agent) : connecting ? "正在连接…" : "已结束的 Agent";
+  if (content.kind === "agent") return agent ? agentTitle(agent) : resolveMissingAgentPresentation({ agentKey: content.agentKey, waitingInitialSync: connecting }).shortLabel;
   if (content.kind === "web") return content.title === "about:blank" ? "新网页" : content.title;
   return content.title;
 }
@@ -803,6 +799,7 @@ const TabChip = memo(function TabChip({
     [registerTabRef, tab.id],
   );
   const waitingInitialSync = liveStore.use((s) => !s.hasSnapshot && (s.link === "connecting" || s.link === "idle"));
+  useSyncExternalStore(subscribeOptimisticAgents, getOptimisticAgentsVersion, getOptimisticAgentsVersion);
   const aiPortalId =
     primaryContent.kind === "ai-browser"
       ? (primaryContent.portalId || `ptl-aib-${primaryContent.spaceId}`)
@@ -817,10 +814,9 @@ const TabChip = memo(function TabChip({
   const isGlobalAiBrowser =
     (primaryContent.kind === "ai-browser" || primaryContent.kind === "web") && Boolean(primaryContent.globalPinned);
   const hasDirtyFile = dirtyFilePanesStore.use((m) => leaves.some((l) => Boolean(m[l.id])));
+  const leadMissing = leadContent.kind === "agent" && !agent ? resolveMissingAgentPresentation({ agentKey: leadContent.agentKey, waitingInitialSync }) : null;
   const title = contentTitle(primaryContent, agent, waitingInitialSync);
-  const primaryProgram = leadContent.kind === "agent"
-    ? (agent ? (agent.isShell ? "Terminal" : resolveVendor(agent.harness, false).label) : waitingInitialSync ? "正在连接…" : "已结束的 Agent")
-    : undefined;
+  const primaryProgram = leadContent.kind === "agent" ? (agent ? (agent.isShell ? "Terminal" : resolveVendor(agent.harness, false).label) : leadMissing!.shortLabel) : undefined;
   const primaryLiveTitle = leadContent.kind === "agent" && agent ? (agent.name || agent.title) : undefined;
   const isHerdrTab = Boolean(tab.docTabId || leadContent.kind === "agent" || hasSpaceFilter);
   const rawShownLabel = isHerdrTab && (tab.docTabId || leadContent.kind === "agent")
@@ -843,7 +839,7 @@ const TabChip = memo(function TabChip({
       tabIndex={active ? 0 : -1}
       draggable={!isRenaming}
       data-tauri-drag-region="false"
-      className={`v3-tab${active ? " active" : ""}${primaryContent.kind === "agent" && !agent ? " gone" : ""}${isDragging ? " dragging" : ""}${dropSide ? ` drop-${dropSide}` : ""}`}
+      className={`v3-tab${active ? " active" : ""}${primaryContent.kind === "agent" && !agent && leadMissing?.kind !== "spawning" ? " gone" : ""}${isDragging ? " dragging" : ""}${dropSide ? ` drop-${dropSide}` : ""}`}
       title={
         leaves.length > 1
           ? `${title}（共 ${leaves.length} 个分屏）`
@@ -2501,6 +2497,7 @@ const PaneHead = memo(function PaneHead({
   const revealLabel = revealInFolderLabel(platform);
   const revealShortLabel = revealInFolderShortLabel(platform);
   const waitingInitialSync = liveStore.use((s) => !s.hasSnapshot && (s.link === "connecting" || s.link === "idle"));
+  useSyncExternalStore(subscribeOptimisticAgents, getOptimisticAgentsVersion, getOptimisticAgentsVersion);
   const inferredFileDeviceId =
     content.kind === "file"
       ? agent?.deviceId ??
@@ -2560,7 +2557,7 @@ const PaneHead = memo(function PaneHead({
   let subTitle = "";
   if (content.kind === "agent") {
     icon = agent ? <VendorIcon harness={agent.harness} isShell={agent.isShell} size={14} /> : <File size={14} />;
-    name = agent ? spacedTitle(agent) : waitingInitialSync ? "正在连接服务器…" : "这个 Agent 已经结束了";
+    name = agent ? spacedTitle(agent) : resolveMissingAgentPresentation({ agentKey: content.agentKey, waitingInitialSync }).headerLabel;
     sub = agent ? homeFolder(agent.cwd) || agent.where || "" : "";
     subTitle = sub;
   } else if (content.kind === "file") {
@@ -3351,6 +3348,8 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
   const hostDeviceId = agentKey ? (agentKey.split("/")[0] ?? "") : "";
   const hostOffline = liveStore.use((s) => (hostDeviceId ? s.devices[hostDeviceId]?.online === false : false));
   const waitingInitialSync = liveStore.use((s) => !s.hasSnapshot && (s.link === "connecting" || s.link === "idle"));
+  useSyncExternalStore(subscribeOptimisticAgents, getOptimisticAgentsVersion, getOptimisticAgentsVersion);
+  const missingAgentPres = content.kind === "agent" && !agent ? resolveMissingAgentPresentation({ agentKey, waitingInitialSync, hostOffline }) : null;
   const [subHead, setSubHead] = useState<SubagentHeadInfo | null>(null);
   const inInlineSubView = Boolean(tabActive && isFocused && subHead && subHead.trail.length > 0);
   useEffect(() => {
@@ -3399,18 +3398,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
     };
   }, [dropZone]);
 
-  const label =
-    content.kind === "agent"
-      ? agent
-        ? spacedTitle(agent)
-        : waitingInitialSync
-          ? "正在连接…"
-          : "已结束的 Agent"
-      : content.kind === "web"
-        ? content.title === "about:blank"
-          ? "新网页"
-          : content.title
-        : content.title;
+  const label = content.kind === "agent" ? (agent ? spacedTitle(agent) : missingAgentPres!.shortLabel) : content.kind === "web" ? (content.title === "about:blank" ? "新网页" : content.title) : content.title;
 
   syncedUiStateStore.use((s) => s.state.defaultAgentViewMode);
   syncedUiStateStore.use((s) => (agentKey ? s.state.agentViewModes?.[agentKey] : undefined));
@@ -3425,8 +3413,14 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
     return attachAutoChatBlurDisarmListeners(agentKey);
   }, [agentKey, isAgentPane]);
 
+  const autoChatToastScope = `auto-chat:${tabId}:${leaf.id}`;
+  useEffect(() => { if (!tabActive || !visible || mode !== "chat") dismissScopedToasts(autoChatToastScope); }, [autoChatToastScope, mode, tabActive, visible]);
+  useEffect(() => () => dismissScopedToasts(autoChatToastScope), [autoChatToastScope]);
+
   useEffect(() => {
-    if (!isAgentPane || !agentKey || !agent || !mode) return;
+    if (!isAgentPane || !agentKey) return;
+    if (!agent) { autoChatSwitchController.disarm(agentKey, "agent_absent"); return; }
+    if (!mode) return;
     if (isBareShellAgent(agent)) {
       clearLocalEphemeralAgentViewMode(agentKey);
     }
@@ -3462,20 +3456,8 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
         setPaneAgentMode(tabId, leaf.id, "chat");
       });
       toast("已自动切入对话视图", {
-        tone: "info",
-        duration: AUTO_CHAT_UNDO_TOAST_DURATION_MS,
-        action: {
-          label: "切回终端",
-          onClick: () => {
-            undoAutoChatSwitchInPane(
-              tabId,
-              leaf.id,
-              decision.agentKey,
-              decision.programPid,
-              decision.sessionKey,
-            );
-          },
-        },
+        tone: "info", duration: AUTO_CHAT_UNDO_TOAST_DURATION_MS, scopeKey: autoChatToastScope,
+        action: { label: "切回终端", onClick: () => undoAutoChatSwitchInPane(tabId, leaf.id, decision.agentKey, decision.programPid, decision.sessionKey) },
       });
     }
   }, [agent, agentKey, autoSwitchToChat, isAgentPane, isFocused, leaf.id, mode, tabActive, tabId, toast, visible]);
@@ -3865,16 +3847,16 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
                   onBack={handleAgentBack}
                   onOpenWorkbench={handleOpenWorkbench}
                 />
+              ) : missingAgentPres?.kind === "spawning" ? (
+                <div className="v3-pane-empty" data-testid="pane-spawning-state"><p>{missingAgentPres.emptyBody}</p></div>
               ) : waitingInitialSync ? (
                 <div className="v3-pane-empty">
-                  <p>正在连接服务器并同步 Agent 列表…</p>
-                  <PocketButton size="sm" variant="soft" onClick={() => pingRelay()}>
-                    立即重连
-                  </PocketButton>
+                  <p>{missingAgentPres?.emptyBody ?? "正在连接服务器并同步 Agent 列表…"}</p>
+                  <PocketButton size="sm" variant="soft" onClick={() => pingRelay()}>立即重连</PocketButton>
                 </div>
               ) : (
-                <div className="v3-pane-empty">
-                  <p>{hostOffline ? "这台电脑暂时离线了。" : "这个 Agent 已经结束，或者它的电脑离线了。"}</p>
+                <div className="v3-pane-empty" data-testid="pane-exited-state">
+                  <p>{missingAgentPres?.emptyBody ?? (hostOffline ? "这台电脑暂时离线了。" : "这个 Agent 已经结束，或者它的电脑离线了。")}</p>
                   <PocketButton size="sm" variant="soft" onClick={() => requestClosePane(tabId, leaf.id)}>
                     {isSplit ? "关闭此分屏" : "关闭标签"}
                   </PocketButton>
@@ -6057,7 +6039,8 @@ export const PeekOverlay = memo(function PeekOverlay() {
     };
   }, [key]);
   const mode = resolveAgentMode(peekMode, agent);
-  const title = agent ? spacedTitle(agent) : "这个 Agent 已经结束了";
+  useSyncExternalStore(subscribeOptimisticAgents, getOptimisticAgentsVersion, getOptimisticAgentsVersion);
+  const title = agent ? spacedTitle(agent) : resolveMissingAgentPresentation({ agentKey: key }).headerLabel;
   const inSubView = Boolean(agent && subHead && subHead.trail.length > 0);
   useEffect(() => {
     if (!key) return;

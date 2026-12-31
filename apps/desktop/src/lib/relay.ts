@@ -77,12 +77,8 @@ import {
 } from "./localDirectSync";
 import { localHostIdStore, refreshLocalHostIdFast } from "./fonts";
 import { mergeOptimisticAgents } from "./optimisticAgents";
-import {
-  applyRemoteUiState,
-  hydrateServerUiStateFallback,
-  resetUiStateSyncSession,
-  setUiStateSyncTransport,
-} from "./uiStateSync";
+import { computeTerminalSpawnStreamRetryDelayMs, shouldScheduleTerminalSpawnStreamRetry } from "./spawnLifecycle";
+import { applyRemoteUiState, hydrateServerUiStateFallback, resetUiStateSyncSession, setUiStateSyncTransport } from "./uiStateSync";
 import { liveStore, mergeTutorialStatus, normalizeTutorialStatus, settingsStore, updateSettings } from "./store";
 import {
   appVersion,
@@ -1494,15 +1490,16 @@ class SocketClient {
         if (!s) break;
         s.openRequestedWsGen = undefined;
         if (f.error) {
-          if (f.error.code === "not_found" && s.stream === "session") {
-            const req = extractSessionResyncParams(s.params);
-            const ag = req ? (liveStore.get().agents[s.to] ?? []).find((x) => x.key === req.agent) : undefined;
+          if (f.error.code === "not_found" && (s.stream === "session" || s.stream === "terminal")) {
             const attempt = s.bindRetryAttempt ?? 0;
-            if (shouldScheduleDesktopFastBindRetry(ag, attempt)) {
+            const retryDelayMs = s.stream === "session"
+              ? (() => { const req = extractSessionResyncParams(s.params); const ag = req ? (liveStore.get().agents[s.to] ?? []).find((x) => x.key === req.agent) : undefined; return shouldScheduleDesktopFastBindRetry(ag, attempt) ? computeFastSessionBindRetryDelayMs(attempt) : null; })()
+              : (() => { const agentKey = typeof (s.params as { agent?: unknown } | undefined)?.agent === "string" ? (s.params as { agent: string }).agent : ""; return shouldScheduleTerminalSpawnStreamRetry(agentKey, attempt) ? computeTerminalSpawnStreamRetryDelayMs(attempt) : null; })();
+            if (retryDelayMs !== null) {
               s.bindRetryAttempt = attempt + 1;
               if (s.bindRetryTimer) clearTimeout(s.bindRetryTimer);
               const expectedId = s.id;
-              s.bindRetryTimer = setTimeout(() => { s.bindRetryTimer = undefined; if (!this.closed && s.id === expectedId && this.subs.get(expectedId) === s) this.openStream(s); }, computeFastSessionBindRetryDelayMs(attempt));
+              s.bindRetryTimer = setTimeout(() => { s.bindRetryTimer = undefined; if (!this.closed && s.id === expectedId && this.subs.get(expectedId) === s) this.openStream(s); }, retryDelayMs);
               s.onState?.({ kind: "error", code: f.error.code, error: f.error.message }); break;
             }
           }

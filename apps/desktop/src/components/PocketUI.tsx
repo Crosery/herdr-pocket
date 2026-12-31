@@ -36,17 +36,19 @@ import * as storeMod from "../lib/store";
 import { makeFallbackStore } from "../shell/dirtyFilePanes";
 const createStore = typeof storeMod.createStore === "function" ? storeMod.createStore : makeFallbackStore;
 import {
+  dismissScopedToasts,
   dismissTransientToasts,
   modalStackStore,
   overlayStore,
   registerOpenModal,
+  subscribeScopedToastDismiss,
   subscribeTransientToastDismiss,
   unregisterOpenModal,
   type ModalStackState,
 } from "../lib/overlayStore";
 
 /** How many dialogs are open: native layers drawn over the page (the embedded browser) hide meanwhile. */
-export { dismissTransientToasts, modalStackStore, overlayStore, registerOpenModal, unregisterOpenModal, type ModalStackState };
+export { dismissScopedToasts, dismissTransientToasts, modalStackStore, overlayStore, registerOpenModal, unregisterOpenModal, type ModalStackState };
 
 /**
  * Overlay depth inherited by children inside an active `<PocketModal>` (0 outside any modal,
@@ -93,12 +95,14 @@ export interface ToastOptions {
   tone?: "info" | "error" | "hangup" | "warning";
   duration?: number;
   action?: ToastAction;
+  scopeKey?: string;
 }
 
 interface ToastEntry {
   id: number;
   message: string;
   tone: "info" | "error" | "hangup" | "warning";
+  scopeKey?: string;
 }
 
 const ToastCtx = createContext<(msg: string, opts?: ToastOptions | boolean) => void>(() => {});
@@ -123,8 +127,18 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         return kept;
       });
     });
+    const unsubScoped = subscribeScopedToastDismiss((scopeKey) => {
+      setList((prev) => {
+        const kept = prev.filter((t) => t.scopeKey !== scopeKey);
+        if (kept.length === prev.length) return prev;
+        setActiveAction((cur) => (cur && !kept.some((t) => t.id === cur.toastId) ? null : cur));
+        if (kept.length === 0 && timerRef.current !== null) { clearTimeout(timerRef.current); timerRef.current = null; }
+        return kept;
+      });
+    });
     return () => {
       unsub();
+      unsubScoped();
       if (timerRef.current !== null) { clearTimeout(timerRef.current); timerRef.current = null; }
     };
   }, []);
@@ -134,13 +148,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       const tone: ToastEntry["tone"] =
         typeof opts === "boolean" ? (opts ? "error" : "info") : (opts?.tone ?? "info");
       const action = typeof opts === "object" ? opts?.action : undefined;
+      const scopeKey = typeof opts === "object" ? opts?.scopeKey : undefined;
       const ms = typeof opts === "object" && opts?.duration ? opts.duration : tone === "hangup" ? 1100 : tone === "error" ? 2800 : 2100;
       const id = Date.now() + Math.random();
       if (timerRef.current !== null) {
         clearTimeout(timerRef.current);
       }
       // Strictly cap generic toasts to 1 at a time (never stack multiple cards).
-      setList([{ id, message, tone }]);
+      setList([{ id, message, tone, ...(scopeKey ? { scopeKey } : {}) }]);
       setActiveAction(action ? { toastId: id, action } : null);
       timerRef.current = setTimeout(() => {
         timerRef.current = null;

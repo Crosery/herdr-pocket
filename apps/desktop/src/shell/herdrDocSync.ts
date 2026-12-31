@@ -83,15 +83,65 @@ interface StoredPendingTab extends Omit<PendingTabPlacement, "createdAt"> {
   createdAt: number;
 }
 
-const PENDING_SPLIT_TTL_MS = 6_000;
-const pendingSplits = new Map<string, StoredPendingSplit>();
-const pendingTabs = new Map<string, StoredPendingTab>();
+/** Safety ceiling (ms) for unreconciled pending placements if a doc never syncs back. */
+const PENDING_PLACEMENT_BACKSTOP_MS = 30_000;
+const MAX_PENDING_PLACEMENTS_PER_HOST = 32;
+const pendingSplits = new Map<string, Map<string, StoredPendingSplit>>();
+const pendingTabs = new Map<string, Map<string, StoredPendingTab>>();
+
+function docNodeContainsTerminal(node: HerdrDocNode | undefined | null, terminalId: string): boolean {
+  if (!node || typeof node !== "object") return false;
+  if (typeof node.content?.terminal === "string" && node.content.terminal.trim() === terminalId) return true;
+  if (!Array.isArray(node.children)) return false;
+  for (let i = 0; i < node.children.length; i += 1) {
+    if (docNodeContainsTerminal(node.children[i], terminalId)) return true;
+  }
+  return false;
+}
+
+function docContainsTerminal(doc: HerdrDoc, terminalId: string): boolean {
+  const clean = terminalId.trim();
+  if (!clean) return false;
+  for (const space of doc.spaces ?? []) {
+    for (const tab of space.tabs ?? []) {
+      if (docNodeContainsTerminal(tab.root, clean)) return true;
+    }
+  }
+  return false;
+}
+
+function putPendingEntry<T extends { agentKey: string; createdAt: number }>(
+  outer: Map<string, Map<string, T>>,
+  hostId: string,
+  entry: T,
+): void {
+  let byAgent = outer.get(hostId);
+  if (!byAgent) {
+    byAgent = new Map();
+    outer.set(hostId, byAgent);
+  }
+  byAgent.delete(entry.agentKey);
+  byAgent.set(entry.agentKey, entry);
+  while (byAgent.size > MAX_PENDING_PLACEMENTS_PER_HOST) {
+    const oldest = byAgent.keys().next().value;
+    if (oldest === undefined) break;
+    byAgent.delete(oldest);
+  }
+}
 
 // Pending placements represent earlier open intents, not permission to undo a later user close.
 onLastAgentPaneClosed((key) => {
   const host = key.split("/")[0]!;
-  if (pendingTabs.get(host)?.agentKey === key) pendingTabs.delete(host);
-  if (pendingSplits.get(host)?.agentKey === key) pendingSplits.delete(host);
+  const hostTabs = pendingTabs.get(host);
+  if (hostTabs) {
+    hostTabs.delete(key);
+    if (hostTabs.size === 0) pendingTabs.delete(host);
+  }
+  const hostSplits = pendingSplits.get(host);
+  if (hostSplits) {
+    hostSplits.delete(key);
+    if (hostSplits.size === 0) pendingSplits.delete(host);
+  }
 });
 
 /** Rebase a close onto an incoming revision without dropping concurrent sibling additions. */
@@ -123,7 +173,7 @@ function excludeClosed(doc: HerdrDoc, closed: ReadonlySet<string>): HerdrDoc {
 
 /** Records a fallback split about to be created so an immediate CAS conflict/doc pull cannot revert it to a standalone tab. */
 export function registerPendingSplitPlacement(hostId: string, placement: PendingSplitPlacement): void {
-  pendingSplits.set(hostId, {
+  putPendingEntry(pendingSplits, hostId, {
     ...placement,
     createdAt: placement.createdAt ?? Date.now(),
   });
@@ -135,7 +185,7 @@ export function clearPendingSplitPlacements(): void {
 
 /** Records a newly created standalone terminal/agent tab so an immediate in-flight doc pull or CAS conflict cannot yank it away. */
 export function registerPendingTabPlacement(hostId: string, placement: PendingTabPlacement): void {
-  pendingTabs.set(hostId, {
+  putPendingEntry(pendingTabs, hostId, {
     ...placement,
     createdAt: placement.createdAt ?? Date.now(),
   });
@@ -143,6 +193,22 @@ export function registerPendingTabPlacement(hostId: string, placement: PendingTa
 
 export function clearPendingTabPlacements(): void {
   pendingTabs.clear();
+}
+
+/** Returns the set of pending newly created agent keys for `hostId` that doc reconciliation must preserve atomically. */
+export function getPendingTabAgentKeys(hostId: string, now = Date.now()): ReadonlySet<string> {
+  const hostTabs = pendingTabs.get(hostId);
+  if (!hostTabs || hostTabs.size === 0) return new Set();
+  const active = new Set<string>();
+  for (const [key, entry] of hostTabs) {
+    if (now - entry.createdAt > PENDING_PLACEMENT_BACKSTOP_MS) {
+      hostTabs.delete(key);
+    } else {
+      active.add(key);
+    }
+  }
+  if (hostTabs.size === 0) pendingTabs.delete(hostId);
+  return active;
 }
 
 export interface HerdrDocSyncController {
@@ -267,21 +333,44 @@ export function createHerdrDocSyncController(
     slot.readSucceeded = true;
     const lookup = makeAgentLookup();
     const hostSpaces = transport.getSpaces()[hostId] ?? [];
+    const now = Date.now();
+    const protectedTabKeys = new Set<string>();
+    const hostPendingTabs = pendingTabs.get(hostId);
+    if (hostPendingTabs) {
+      for (const [agentKey, pendingTab] of hostPendingTabs) {
+        if (
+          now - pendingTab.createdAt > PENDING_PLACEMENT_BACKSTOP_MS ||
+          slot.closed.has(pendingTab.terminalId) ||
+          docContainsTerminal(doc, pendingTab.terminalId)
+        ) {
+          hostPendingTabs.delete(agentKey);
+        } else {
+          protectedTabKeys.add(agentKey);
+        }
+      }
+      if (hostPendingTabs.size === 0) pendingTabs.delete(hostId);
+    }
     if (json !== slot.lastSyncedJson || doc.spaces.length > 0) {
       reconciling = true;
       try {
-        reconcileHostHerdrDoc(hostId, doc, lookup, hostSpaces);
+        reconcileHostHerdrDoc(hostId, doc, lookup, hostSpaces, protectedTabKeys.size > 0 ? protectedTabKeys : undefined);
       } finally {
         reconciling = false;
       }
     }
 
     let preservedPendingSplit = false;
-    const pending = pendingSplits.get(hostId);
-    if (pending) {
-      if (Date.now() - pending.createdAt > PENDING_SPLIT_TTL_MS) {
-        pendingSplits.delete(hostId);
-      } else {
+    const hostPendingSplits = pendingSplits.get(hostId);
+    if (hostPendingSplits) {
+      for (const [agentKey, pending] of [...hostPendingSplits.entries()]) {
+        if (
+          now - pending.createdAt > PENDING_PLACEMENT_BACKSTOP_MS ||
+          slot.closed.has(pending.terminalId) ||
+          docContainsTerminal(doc, pending.terminalId)
+        ) {
+          hostPendingSplits.delete(agentKey);
+          continue;
+        }
         const curTabs = shellStore.get().tabs;
         const targetTab =
           curTabs.find((t) => t.id === pending.targetTabId) ??
@@ -294,8 +383,9 @@ export function createHerdrDocSyncController(
         const alreadyInTarget = Boolean(
           targetTab && tabLeaves(targetTab).some((l) => l.content.kind === "agent" && l.content.agentKey === pending.agentKey),
         );
-        pendingSplits.delete(hostId);
-        if (!alreadyInTarget && targetTab) {
+        if (alreadyInTarget) {
+          preservedPendingSplit = true;
+        } else if (targetTab) {
           const anchor =
             pending.anchorPaneId && tabLeaves(targetTab).some((l) => l.id === pending.anchorPaneId)
               ? pending.anchorPaneId
@@ -309,27 +399,26 @@ export function createHerdrDocSyncController(
               { kind: "agent", agentKey: pending.agentKey, mode: "term" },
               { dedupeOtherTabs: true },
             );
-            preservedPendingSplit = Boolean(paneId);
+            if (paneId) preservedPendingSplit = true;
           } finally {
             reconciling = false;
           }
         }
       }
+      if (hostPendingSplits.size === 0) pendingSplits.delete(hostId);
     }
 
     let preservedPendingTab = false;
-    const pendingTab = pendingTabs.get(hostId);
-    if (pendingTab) {
-      if (Date.now() - pendingTab.createdAt > PENDING_SPLIT_TTL_MS) {
-        pendingTabs.delete(hostId);
-      } else {
+    const remainingPendingTabs = pendingTabs.get(hostId);
+    if (remainingPendingTabs) {
+      for (const [, pendingTab] of [...remainingPendingTabs.entries()]) {
         const curTabs = shellStore.get().tabs;
         const alreadyPresent = curTabs.some((t) =>
           (pendingTab.docTabId && t.docHostId === hostId && t.docTabId === pendingTab.docTabId) ||
           tabLeaves(t).some((l) => l.content.kind === "agent" && l.content.agentKey === pendingTab.agentKey),
         );
         if (alreadyPresent) {
-          pendingTabs.delete(hostId);
+          preservedPendingTab = true;
         } else {
           reconciling = true;
           try {

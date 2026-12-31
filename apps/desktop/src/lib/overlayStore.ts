@@ -14,6 +14,7 @@ export interface ModalStackState {
 export const modalStackStore = createStore<ModalStackState>({ stack: [] });
 
 const transientToastDismissListeners = new Set<() => void>();
+const scopedToastDismissListeners = new Set<(scopeKey: string) => void>();
 
 /**
  * Clears transient informational toasts (`info` / `hangup` without interactive actions)
@@ -25,10 +26,23 @@ export function dismissTransientToasts(): void {
   for (const listener of transientToastDismissListeners) listener();
 }
 
+/** Dismisses any active toast tagged with `scopeKey` (including actionable toasts bound to a specific pane/tab). */
+export function dismissScopedToasts(scopeKey: string): void {
+  if (!scopeKey) return;
+  for (const listener of scopedToastDismissListeners) listener(scopeKey);
+}
+
 export function subscribeTransientToastDismiss(listener: () => void): () => void {
   transientToastDismissListeners.add(listener);
   return () => {
     transientToastDismissListeners.delete(listener);
+  };
+}
+
+export function subscribeScopedToastDismiss(listener: (scopeKey: string) => void): () => void {
+  scopedToastDismissListeners.add(listener);
+  return () => {
+    scopedToastDismissListeners.delete(listener);
   };
 }
 

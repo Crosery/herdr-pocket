@@ -212,6 +212,7 @@ import { verifyPtyModelSwitch } from "./modelCommandTransaction.ts";
 import { applyModelSwitch, fromTypedSlash } from "./modelSwitchOrchestrator.ts";
 import { idleComposerText } from "./agyIdleComposer.ts";
 import { ModelHandoffs } from "./modelHandoffs.ts";
+import { buildCreatedHcTerminal, createTrailingRefresher, isDetachedGhostHcTerminal, registerCreatedHcTerminal, shouldRefreshHcOnResolveMiss } from "./hcSpawnRegistration.ts";
 import {
   getAgentModels,
   getHarnessModels,
@@ -820,7 +821,7 @@ export class Host {
   /** Short-lived cache when desktop Herdr window is closed so repeated creates skip redundant IPC failures. */
   private herdrWindowClosedUntil = 0;
   private lastHerdrWorkspacesAt = 0;
-  private postCreateRefreshInFlight: Promise<void> | null = null;
+  private postCreateRefresher = createTrailingRefresher(() => Promise.all([this.hc.list(), this.refreshNames()]).then(() => { this.publishNow(); }));
   private stopped = false;
   private reconnectAttempt = 0;
   /** How often the relay link is pinged; 2 consecutive unanswered pings drop the link cleanly. */
@@ -1898,19 +1899,10 @@ export class Host {
     const appSpaceNames = hasAppInventory ? new Set(this.names!.spaces.values()) : null;
     const now = Date.now();
     for (const t of this.hc.terminals.values()) {
-      if (hasAppInventory && appTerms) {
-        const inApp = appTerms.has(t.address);
-        const isChildOfOpen = Boolean(t.parent && appTerms.has(t.parent));
-        const isRecent = typeof t.created_ms === "number" && now - t.created_ms < 15_000;
-        const hasSpaceOrTabLabel = Boolean(t.labels?.["herdr.space"] || t.labels?.["herdr.tab"]);
-        const whereSpace = t.labels?.where?.split(" / ")[0]?.trim();
-        const claimsAppSpace = Boolean(whereSpace && appSpaceNames?.has(whereSpace));
-        // When Herdr.app closes a tab with `keep: true`, it clears `herdr.space`/`herdr.tab`
-        // while leaving `herdr.seen` or stale `where`; hide those detached ghosts.
-        if (!inApp && !isChildOfOpen && !isRecent && !hasSpaceOrTabLabel && (t.labels?.["herdr.seen"] !== undefined || claimsAppSpace)) {
-          continue;
-        }
-      }
+      if (hasAppInventory && appTerms && isDetachedGhostHcTerminal(t, {
+        inApp: appTerms.has(t.address), isChildOfOpen: Boolean(t.parent && appTerms.has(t.parent)),
+        appSpaceNames, observedLiveAt: this.hc.observedLiveAt?.get(t.address), now,
+      })) continue;
       const a = HcAdapter.toAgent(t, id, this.names);
       if (a.preview) hcPreviewByKey.set(a.key, a.preview);
       // A retained shell owner is not the program that wrote the conversation.
@@ -3878,7 +3870,7 @@ export class Host {
         });
         return;
       }
-      const a = this.resolve(agentName);
+      const a = await this.resolveOrRefreshHc(agentName);
       const prev = this.streamMeta.get(f.id);
       if (prev && prev.from !== f.from) throw new RpcFailure("bad_request", "重复的流 id");
       // The same viewer again (it reconnected through a relay that did not end the old one): the new one replaces it.
@@ -5315,14 +5307,14 @@ export class Host {
    * after a split pane creates a new local `hc` terminal resolves it cleanly instead of flashing `not_found`.
    */
   private refreshHcAgentsOnce(): Promise<void> {
-    if (this.stopped || !this.sources.includes("hc")) return Promise.resolve();
+    if (this.stopped || !this.sources.includes("hc") || typeof this.hc.list !== "function") return Promise.resolve();
     if (this.filesListHcRefreshInFlight) return this.filesListHcRefreshInFlight;
     let pass: Promise<void> | null = null;
     pass = (async () => {
       try {
         await this.hc.list();
         this.agents = this.collect();
-        this.publish();
+        this.publishNow();
       } catch {
         // Ignore transient hc.list errors; the caller's retry resolve() surfaces not_found cleanly.
       } finally {
@@ -5335,8 +5327,28 @@ export class Host {
     return pass;
   }
 
+  /** Fast sync `resolve()` with one single-flight `hc.list()` refresh (+ trailing retry) on local `hc` miss. */
+  private async resolveOrRefreshHc(agent: unknown): Promise<Agent> {
+    try {
+      return this.resolve(agent);
+    } catch (e) {
+      if (!(e instanceof RpcFailure) || e.code !== "not_found" || !shouldRefreshHcOnResolveMiss(agent, this.deviceId, this.sources)) throw e;
+      const joinedExisting = this.filesListHcRefreshInFlight !== null;
+      await this.refreshHcAgentsOnce();
+      try {
+        return this.resolve(agent);
+      } catch (retryErr) {
+        if (joinedExisting && retryErr instanceof RpcFailure && retryErr.code === "not_found") {
+          await this.refreshHcAgentsOnce();
+          return this.resolve(agent);
+        }
+        throw retryErr;
+      }
+    }
+  }
+
   private async sessionTarget(agent: string, sub?: unknown): Promise<SessionTarget | null> {
-    const prior = this.resolve(agent);
+    const prior = await this.resolveOrRefreshHc(agent);
     let stamp = prior.sessionKey ? sessionOwner(prior) : undefined;
     let lineage: SessionTarget["lineage"];
     const key = await this.sessionOf(agent, sub, (a, proof) => { stamp = sessionOwner(a); lineage = proof; });
@@ -5993,7 +6005,7 @@ export class Host {
       return { agents: p.includeShells === false ? published.filter(a => !a.isShell) : published };
     },
     "terminal.read": async (p) => {
-      const a = this.resolve(p.agent);
+      const a = await this.resolveOrRefreshHc(p.agent);
       const lines = Math.min(Math.max(Number(p.lines ?? 200) || 200, 0), 2000);
       return a.source === "hc" ? this.hc.read(a.localId, lines) : this.herdr.read(a.localId, lines);
     },
@@ -6015,7 +6027,7 @@ export class Host {
     },
     "terminal.send": async (p, from) => {
       this.writable();
-      const initial = this.resolve(p.agent);
+      const initial = await this.resolveOrRefreshHc(p.agent);
       if (typeof p.text !== "string") throw new RpcFailure("bad_request", "text is required");
       if (p.text.length > MAX_TERMINAL_SEND_CHARS) {
         throw new RpcFailure("bad_request", `消息过长（最多 ${MAX_TERMINAL_SEND_CHARS} 字符）`);
@@ -6220,7 +6232,7 @@ export class Host {
     },
     "terminal.keys": async (p) => {
       this.writable();
-      const a = this.resolve(p.agent);
+      const a = await this.resolveOrRefreshHc(p.agent);
       if (!Array.isArray(p.keys) || !p.keys.length || p.keys.length > 32 || !p.keys.every((k) => typeof k === "string"))
         throw new RpcFailure("bad_request", "keys must be a non-empty list");
       if (a.source === "hc") {
@@ -6246,7 +6258,7 @@ export class Host {
     "terminal.input": async (p) => {
       const t0 = Date.now();
       this.writable();
-      const a = this.resolve(p.agent);
+      const a = await this.resolveOrRefreshHc(p.agent);
       if (typeof p.data !== "string" || !p.data || p.data.length > MAX_TERMINAL_INPUT_BYTES) {
         throw new RpcFailure("bad_request", "data is required");
       }
@@ -6327,7 +6339,7 @@ export class Host {
     },
     "terminal.resize": async (p, from) => {
       this.writable();
-      const a = this.resolve(p.agent);
+      const a = await this.resolveOrRefreshHc(p.agent);
       const cols = Number(p.cols);
       const rows = Number(p.rows);
       if (!Number.isFinite(cols) || !Number.isFinite(rows) || cols < 10 || cols > 500 || rows < 2 || rows > 200) {
@@ -6910,19 +6922,16 @@ export class Host {
         ...(folder ? { folder: shortHome(folder) ?? folder } : {}),
         ...(p.includeTiming === true ? { hostSpawnMs } : {}),
       };
-      const refreshPostCreate = () => {
-        if (this.postCreateRefreshInFlight) return this.postCreateRefreshInFlight;
-        const p = Promise.all([this.hc.list(), this.refreshNames()])
-          .then(() => {
-            this.publishNow();
-          })
-          .catch(() => {})
-          .finally(() => {
-            if (this.postCreateRefreshInFlight === p) this.postCreateRefreshInFlight = null;
-          });
-        this.postCreateRefreshInFlight = p;
-        return p;
-      };
+      // Register & publish synchronously BEFORE `agent.create` returns so immediate client follow-ups never hit `not_found`.
+      const createdTerm = buildCreatedHcTerminal({
+        address: r.terminal, receiptTerminal: receipt.terminal, argv: launchArgv, cwd: folder,
+        space: r.space, spaceName: str(p.spaceName, 60) || (r.space ? this.names?.spaces.get(r.space) : undefined),
+        tab: r.tab, tabName: str(p.tabName, 60), launcherId: launcher.id, createdMs: spawnStartedAt,
+      });
+      if (typeof this.hc.registerCreatedTerminal === "function") this.hc.registerCreatedTerminal(createdTerm);
+      else registerCreatedHcTerminal(this.hc.terminals, new Map(), createdTerm);
+      this.publishNow();
+      const refreshPostCreate = () => this.postCreateRefresher.trigger();
       if (modelPlan.needsPostStartSwitch) {
         const initial = receipt.terminal ?? this.hc.terminals.get(r.terminal);
         await refreshPostCreate();
@@ -7090,31 +7099,7 @@ export class Host {
         this.note("debug", "files", `files.list host "${r.path || "."}" ${r.entries.length}${r.truncated ? "+" : ""} entries ${Date.now() - t0}ms`);
         return r;
       }
-      let a: Agent;
-      try {
-        a = this.resolve(p.agent);
-      } catch (e) {
-        const parsed = typeof p.agent === "string" ? parseAgentKey(p.agent) : null;
-        const isLocalHc = Boolean(parsed && parsed.deviceId === this.deviceId && parsed.source === "hc");
-        if (e instanceof RpcFailure && e.code === "not_found" && isLocalHc && this.sources.includes("hc")) {
-          const joinedExisting = this.filesListHcRefreshInFlight !== null;
-          await this.refreshHcAgentsOnce();
-          try {
-            a = this.resolve(p.agent);
-          } catch (retryErr) {
-            // If we coalesced onto an already-in-flight snapshot that predated a back-to-back split,
-            // run one fresh trailing refresh pass before surfacing `not_found`.
-            if (joinedExisting && retryErr instanceof RpcFailure && retryErr.code === "not_found") {
-              await this.refreshHcAgentsOnce();
-              a = this.resolve(p.agent);
-            } else {
-              throw retryErr;
-            }
-          }
-        } else {
-          throw e;
-        }
-      }
+      const a = await this.resolveOrRefreshHc(p.agent);
       const r = await this.listFilesSingleFlight("agent", a.cwd, p, { privateDirs: this.privateDirs });
       this.note("debug", "files", `files.list ${a.localId} "${r.path || "."}" ${r.entries.length}${r.truncated ? "+" : ""} entries ${Date.now() - t0}ms`, { agent: a.key });
       return r;
@@ -7228,7 +7213,7 @@ export class Host {
       return this.files(() => listFolders(p?.path, hidden, { privateDirs: this.privateDirs }));
     },
     "agent.commands": async (p) => {
-      const a = this.resolve(p.agent);
+      const a = await this.resolveOrRefreshHc(p.agent);
       if (a.isShell) return { harness: a.harness, commands: [] };
       const cacheKey = `${a.harness}\0${a.cwd ?? ""}`;
       const [commands, agyVersion] = await Promise.all([
@@ -7237,7 +7222,7 @@ export class Host {
       return { harness: a.harness, commands, ...(agyVersion ? { agyVersion } : {}) };
     },
     "agent.usage": async (p) => {
-      const a = this.resolve(p.agent), isLite = p.lite === true, unifloReady = this.sources.includes("uniflo");
+      const a = await this.resolveOrRefreshHc(p.agent), isLite = p.lite === true, unifloReady = this.sources.includes("uniflo");
       const key = shouldSkipSessionOfInAgentUsage(a, isLite) ? a.sessionKey : ((await this.sessionOf(p.agent, undefined).catch(() => null)) ?? a.sessionKey);
       const quotaRev = getUsageQuotaRevision(), sessionRev = key ? this.uniflo.sessionRevision(key) : 0;
       const revision = `${quotaRev}:${unifloReady ? 1 : 0}:${sessionRev}:${a.model ?? ""}:${a.turn ?? 0}:${a.contextTokens ?? ""}:${a.costUsd ?? ""}:${isLite ? getUsageWindowCacheStamp() : ""}`;
@@ -7560,7 +7545,7 @@ export class Host {
       return { ok: true, delivery: "submitted", steered, steerMode };
     },
     "agent.runtime": async (p) => {
-      const a = this.resolve(p.agent), identity = binding(a);
+      const a = await this.resolveOrRefreshHc(p.agent), identity = binding(a);
       return this.runtimeViewReads.get(identity, async () => {
         const beforeSig = JSON.stringify(this.runtimeView(a));
         this.runtimeDemand.add(identity);
@@ -7610,7 +7595,7 @@ export class Host {
     },
     "agent.models": async (p) => {
       const readModelsOnce = async (allowRetry: boolean): Promise<AgentModelsResult> => {
-        const a = this.resolve(p.agent), key = this.modelReadKey(a);
+        const a = await this.resolveOrRefreshHc(p.agent), key = this.modelReadKey(a);
         try {
           return await this.modelReads.get(key, () => this.withBgRpc(async () => {
             const version = this.observedModels.version(a), selection = this.observedModels.selection(a);

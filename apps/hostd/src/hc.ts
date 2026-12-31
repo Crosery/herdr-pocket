@@ -26,6 +26,7 @@ import { findAntigravityReviewComposerRange, hasAntigravityNonWorkingFooter } fr
 import { guardAgentPaste, type AgentPasteOptions } from "./hcWriteGuard.ts";
 import { clipBlockedNote, extractHcCompletionMeta } from "./hcCompletionMeta.ts";
 import { extractHcSpaceIdentity } from "./hcSpaceIdentity.ts";
+import { recordObservedLiveTerminals, registerCreatedHcTerminal } from "./hcSpawnRegistration.ts";
 import { runVerifiedHcPaste } from "./pasteEnterGuard.ts";
 import { isPeriodicTimerOverrun } from "./relayHeartbeatGuard.ts";
 import {
@@ -1413,11 +1414,11 @@ export class HcAdapter extends EventEmitter {
   private listInFlight: Promise<void> | null = null;
   private listQueued = false;
   private listTrailing: Promise<void> | null = null;
-  /**
-   * Tracks stale `herdr.seen` watermarks left on a terminal by a previous agent after a new agent
-   * launches inside the same terminal, so the new agent's turn-1 `done` is not swallowed as `idle`.
-   */
+  /** Tracks stale `herdr.seen` watermarks from prior agents so a new agent's turn-1 `done` is not swallowed. */
   private ignoredStaleSeen = new Map<string, number>();
+  /** Wall-clock time each terminal first became visible as live (distinguishes newly claimed warm shells from old ghosts). */
+  readonly observedLiveAt = new Map<string, number>();
+  registerCreatedTerminal(term: HcTerminal, now = Date.now()): boolean { return registerCreatedHcTerminal(this.terminals, this.observedLiveAt, term, now); }
 
   private hcBin: string;
   private screens: HcScreens;
@@ -1594,12 +1595,13 @@ export class HcAdapter extends EventEmitter {
       if (p.type === "finished") {
         const addr = typeof p.terminal === "string" ? p.terminal : "";
         if (addr) {
-          this.ignoredStaleSeen.delete(addr);
+          this.ignoredStaleSeen.delete(addr); this.observedLiveAt.delete(addr);
           if (this.terminals.delete(addr)) this.emit("change");
         }
         this.scheduleImmediateResync();
         return;
       }
+      if (p.type === "created" || p.type === "label") { this.scheduleImmediateResync(); return; }
       const t = typeof p.terminal === "string" ? this.terminals.get(p.terminal) : undefined;
       if (p.type === "size") {
         const addr = typeof p.terminal === "string" ? p.terminal : "";
@@ -1967,19 +1969,13 @@ export class HcAdapter extends EventEmitter {
         }
         if (prevSeenVal !== null) {
           const curSeen = parseFiniteSeen(mergedLabels);
-          if (curSeen === null || curSeen < prevSeenVal) {
-            mergedLabels = { ...mergedLabels, "herdr.seen": String(prevSeenVal) };
-          }
+          if (curSeen === null || curSeen < prevSeenVal) mergedLabels = { ...mergedLabels, "herdr.seen": String(prevSeenVal) };
         }
       }
-      const merged: HcTerminal = {
-        ...t,
-        ...(mergedTurn !== undefined ? { turn: mergedTurn } : {}),
-        ...(mergedLabels !== undefined ? { labels: mergedLabels } : {}),
-      };
-      next.set(t.address, merged);
+      next.set(t.address, { ...t, ...(mergedTurn !== undefined ? { turn: mergedTurn } : {}), ...(mergedLabels !== undefined ? { labels: mergedLabels } : {}) });
     }
     for (const addr of this.ignoredStaleSeen.keys()) if (!next.has(addr)) this.ignoredStaleSeen.delete(addr);
+    recordObservedLiveTerminals(this.terminals, next, this.observedLiveAt);
     this.terminals = next;
     for (const [addr, term] of next) {
       if (typeof term.cols === "number" && term.cols > 0 && typeof term.rows === "number" && term.rows > 0) this.screens.notifySize?.(addr, term.cols, term.rows);

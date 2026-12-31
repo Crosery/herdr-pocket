@@ -94,7 +94,8 @@ import {
   markCmdTRpcDone,
   startCmdTTrace,
 } from "../lib/perfTelemetry";
-import { registerOptimisticAgent } from "../lib/optimisticAgents";
+import { beginPendingSpawn, completePendingSpawn, failPendingSpawn, registerOptimisticAgent } from "../lib/optimisticAgents";
+import { MAX_RAPID_INFLIGHT_SPAWNS, resolveMissingAgentPresentation } from "../lib/spawnLifecycle";
 import { checkForUpdate } from "../lib/updates";
 import { agentSpace, allAgents, getAgentByKeyIndex, liveStore, settingsStore, spacedTitle, updateSettings, agentTitle } from "../lib/store";
 import { terminalOwnsCtrlK } from "../lib/termKeys";
@@ -187,8 +188,8 @@ import "../styles/shell.css";
 const PALETTE_DEEP_SEARCH_TIMEOUT_MS = 2_500;
 const PALETTE_DEEP_SEARCH_PER_HOST_LIMIT = 12;
 const PALETTE_DEEP_SEARCH_MAX_RESULTS = 24;
-/** Caps concurrent PTY/terminal spawns so rapid Cmd+T/Cmd+D bursts cannot trigger a fork-bomb. */
-const MAX_INFLIGHT_SPAWNS = 2;
+/** Caps concurrent PTY/terminal spawns so rapid Cmd+T/Cmd+D bursts stay smooth without fork-bombing. */
+const MAX_INFLIGHT_SPAWNS = MAX_RAPID_INFLIGHT_SPAWNS;
 
 function isInsideXtermTextarea(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null;
@@ -739,9 +740,7 @@ const DesktopPaletteHost = memo(function DesktopPaletteHost({
         focusedContent.kind === "agent"
           ? a
             ? agentTitle(a)
-            : waitingInitialSync
-              ? "正在连接…"
-              : "已结束的 Agent"
+            : resolveMissingAgentPresentation({ agentKey: focusedContent.agentKey, waitingInitialSync }).shortLabel
           : focusedContent.title === "about:blank"
             ? "新网页"
             : focusedContent.title;
@@ -1213,6 +1212,8 @@ export const DesktopShell = memo(function DesktopShell({
   const [addComputer, setAddComputer] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const inflightSpawnsRef = useRef(0);
+  const spawnSeqRef = useRef(0);
+  const latestActivatedSpawnSeqRef = useRef(0);
   const paletteFocusRestoreRef = useRef<(() => void) | null>(null);
   const settingsFocusRestoreRef = useRef<(() => void) | null>(null);
   const prevPaletteOpenRef = useRef(Boolean(palette));
@@ -1468,6 +1469,7 @@ export const DesktopShell = memo(function DesktopShell({
       if (inflightSpawnsRef.current >= MAX_INFLIGHT_SPAWNS) {
         return;
       }
+      const mySpawnSeq = ++spawnSeqRef.current;
       inflightSpawnsRef.current += 1;
       try {
       const { devices: devs, agents: agMap, spaces: spMap } = liveStore.get();
@@ -1563,7 +1565,9 @@ export const DesktopShell = memo(function DesktopShell({
             void flushHostNow(hostId);
           }
         } else {
-          if (resolvedSpaceName) {
+          const shouldActivate = mySpawnSeq >= latestActivatedSpawnSeqRef.current;
+          if (shouldActivate) latestActivatedSpawnSeqRef.current = mySpawnSeq;
+          if (shouldActivate && resolvedSpaceName) {
             const targetSpaceKey = `${hostId}\u0000${resolvedSpaceName}`;
             if (shellStore.get().selectedSpace !== targetSpaceKey) {
               setSelectedSpace(targetSpaceKey, lookup, liveStore.get().spaces);
@@ -1581,7 +1585,8 @@ export const DesktopShell = memo(function DesktopShell({
             });
           }
           openAgentTab(key, "term", {
-            followSpace: true,
+            followSpace: shouldActivate,
+            activate: shouldActivate,
             ...(docMeta?.spaceId
               ? {
                   docMeta: {
@@ -1601,6 +1606,7 @@ export const DesktopShell = memo(function DesktopShell({
         terminalId: string,
         resolvedWhere: string | undefined,
         resolvedCwd: string | undefined,
+        opts?: { pending?: boolean; replacingPendingKey?: string | null },
       ) => {
         const shellAgent: Agent = {
           key,
@@ -1616,7 +1622,9 @@ export const DesktopShell = memo(function DesktopShell({
           isShell: true,
           updatedAt: Date.now(),
         };
-        registerOptimisticAgent(shellAgent);
+        if (opts?.pending) beginPendingSpawn(shellAgent);
+        else if (opts?.replacingPendingKey) completePendingSpawn(opts.replacingPendingKey, shellAgent);
+        else registerOptimisticAgent(shellAgent);
         liveStore.set((prev) => {
           const list = prev.agents[hostId] ?? [];
           if (list.some((a) => a.key === key)) return prev;
@@ -1745,6 +1753,7 @@ export const DesktopShell = memo(function DesktopShell({
       const pendingKey = !splitTarget ? `${hostId}/pending:${cmdTTraceId}` : null;
       const removePendingShell = () => {
         if (!pendingKey) return;
+        failPendingSpawn(pendingKey);
         liveStore.set((prev) => {
           const list = prev.agents[hostId];
           if (!list || !list.some((a) => a.key === pendingKey)) return prev;
@@ -1756,15 +1765,18 @@ export const DesktopShell = memo(function DesktopShell({
         });
       };
       if (pendingKey) {
-        if (spaceName) {
+        const shouldActivatePending = mySpawnSeq >= latestActivatedSpawnSeqRef.current;
+        if (shouldActivatePending) latestActivatedSpawnSeqRef.current = mySpawnSeq;
+        if (shouldActivatePending && spaceName) {
           const targetSpaceKey = `${hostId}\u0000${spaceName}`;
           if (shellStore.get().selectedSpace !== targetSpaceKey) {
             setSelectedSpace(targetSpaceKey, lookup, liveStore.get().spaces);
           }
         }
-        addOptimisticShell(pendingKey, `pending-${cmdTTraceId}`, spaceName || undefined, folder || undefined);
+        addOptimisticShell(pendingKey, `pending-${cmdTTraceId}`, spaceName || undefined, folder || undefined, { pending: true });
         openAgentTab(pendingKey, "term", {
-          followSpace: true,
+          followSpace: shouldActivatePending,
+          activate: shouldActivatePending,
           ...(matchedKnownSpace?.id
             ? {
                 docMeta: {
@@ -1814,7 +1826,7 @@ export const DesktopShell = memo(function DesktopShell({
           throw new Error("agent_create_missing_agent");
         }
         const resolvedWhere = matchedSpace?.name || spaceName || undefined;
-        addOptimisticShell(created.agent, created.terminal, resolvedWhere, resolvedFolder || undefined);
+        addOptimisticShell(created.agent, created.terminal, resolvedWhere, resolvedFolder || undefined, { replacingPendingKey: pendingKey });
         const resolvedSpaceId = created.space || spaceId;
         if (pendingKey) {
           if (created.terminal) {
