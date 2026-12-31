@@ -198,6 +198,7 @@ function runSingleFlight<T>(inFlight: Map<string, Promise<T>> | undefined, key: 
 
 /** Resolves `/v1/assistant/acp/harnesses` with explicit-offline safety, bounded multi-host fallback, single-flight & LRU cache. */
 export function resolveRelayAcpHarnesses<T extends AcpHostDeviceLike>(opts: {
+  scopeKey?: string;
   requestedDeviceId?: string;
   configuredDeviceId?: string;
   preferredHarness?: string;
@@ -208,10 +209,11 @@ export function resolveRelayAcpHarnesses<T extends AcpHostDeviceLike>(opts: {
   inFlight?: Map<string, Promise<RelayAcpHarnessesResponse>>;
   fetchFromHost: (deviceId: string) => Promise<{ harnesses: AcpHarnessInfoView[] }>;
 }): Promise<RelayAcpHarnessesResponse> {
+  const scope = opts.scopeKey?.trim() || "";
   const reqId = opts.requestedDeviceId?.trim() || "";
   const cfgId = opts.configuredDeviceId?.trim() || "";
   const pref = opts.preferredHarness?.trim() || "";
-  const flightKey = JSON.stringify([reqId, cfgId, pref, opts.refresh]);
+  const flightKey = JSON.stringify([scope, reqId, cfgId, pref, opts.refresh]);
   return runSingleFlight(opts.inFlight, flightKey, async () => {
     const { refresh, cache, onlineHosts, fetchFromHost } = opts;
     if (reqId && !onlineHosts.some((d) => d.id === reqId)) {
@@ -273,6 +275,7 @@ export function resolveRelayAcpHarnesses<T extends AcpHostDeviceLike>(opts: {
 
 /** Resolves `/v1/assistant/acp/models` with explicit-offline safety, smart multi-host fallback, single-flight & LRU cache. */
 export function resolveRelayAcpModels<T extends AcpHostDeviceLike>(opts: {
+  scopeKey?: string;
   requestedDeviceId?: string;
   configuredDeviceId?: string;
   harness: string;
@@ -282,10 +285,11 @@ export function resolveRelayAcpModels<T extends AcpHostDeviceLike>(opts: {
   inFlight?: Map<string, Promise<RelayAcpModelsResponse>>;
   fetchFromHost: (deviceId: string) => Promise<{ harness: string; models: AcpModelOptionView[]; error?: string; health?: AcpHarnessHealth }>;
 }): Promise<RelayAcpModelsResponse> {
+  const scope = opts.scopeKey?.trim() || "";
   const reqId = opts.requestedDeviceId?.trim() || "";
   const cfgId = opts.configuredDeviceId?.trim() || "";
   const { harness, refresh, cache, onlineHosts, fetchFromHost } = opts;
-  const flightKey = JSON.stringify([reqId, cfgId, harness, refresh]);
+  const flightKey = JSON.stringify([scope, reqId, cfgId, harness, refresh]);
   return runSingleFlight(opts.inFlight, flightKey, async () => {
     if (reqId && !onlineHosts.some((d) => d.id === reqId)) {
       const cachedModels = cache.get(reqId)?.harnesses.find((h) => h.id === harness)?.models;

@@ -47,12 +47,17 @@ export interface SocialHandleDiscoveryOptions {
   readonly lookupLimitPerWindow?: number;
   /** Rate-limit sliding window duration in ms (default 60_000ms). */
   readonly lookupWindowMs?: number;
+  /** Max handle claim/update/delete writes per window per tenant or IP (default 10/min). */
+  readonly writeLimitPerWindow?: number;
+  /** Write rate-limit sliding window duration in ms (default 60_000ms). */
+  readonly writeWindowMs?: number;
   readonly now?: () => number;
 }
 
 export const SOCIAL_HANDLE_MIN_LEN = 3;
 export const SOCIAL_HANDLE_MAX_LEN = 32;
 export const SOCIAL_HANDLE_DEFAULT_LOOKUP_LIMIT = 20;
+export const SOCIAL_HANDLE_DEFAULT_WRITE_LIMIT = 10;
 export const SOCIAL_HANDLE_DEFAULT_WINDOW_MS = 60_000;
 export const SOCIAL_DIRECTORY_MAX_LIMIT = 50;
 
@@ -200,14 +205,20 @@ export class SocialHandleDiscoveryService {
   private readonly now: () => number;
   private readonly tenantLimiter: SlidingWindowIpRateLimiter;
   private readonly ipLimiter: SlidingWindowIpRateLimiter;
+  private readonly writeTenantLimiter: SlidingWindowIpRateLimiter;
+  private readonly writeIpLimiter: SlidingWindowIpRateLimiter;
 
   constructor(db: DatabaseSync, opts: SocialHandleDiscoveryOptions = {}) {
     this.db = db;
     this.now = opts.now ?? (() => Date.now());
     const limit = opts.lookupLimitPerWindow ?? SOCIAL_HANDLE_DEFAULT_LOOKUP_LIMIT;
     const windowMs = opts.lookupWindowMs ?? SOCIAL_HANDLE_DEFAULT_WINDOW_MS;
+    const writeLimit = opts.writeLimitPerWindow ?? SOCIAL_HANDLE_DEFAULT_WRITE_LIMIT;
+    const writeWindowMs = opts.writeWindowMs ?? SOCIAL_HANDLE_DEFAULT_WINDOW_MS;
     this.tenantLimiter = new SlidingWindowIpRateLimiter({ limit, windowMs });
     this.ipLimiter = new SlidingWindowIpRateLimiter({ limit, windowMs });
+    this.writeTenantLimiter = new SlidingWindowIpRateLimiter({ limit: writeLimit, windowMs: writeWindowMs });
+    this.writeIpLimiter = new SlidingWindowIpRateLimiter({ limit: writeLimit, windowMs: writeWindowMs });
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS social_handle_directory (
         tenant_id TEXT PRIMARY KEY,
@@ -250,6 +261,29 @@ export class SocialHandleDiscoveryService {
     }
   }
 
+  /** Anti-enumeration write rate limiter applied before handle conflict checks (`409`) or mutations. */
+  private enforceWriteQuota(ctx: TenantContext, clientIp: string): void {
+    const nowMs = this.now();
+    const tenantGate = this.writeTenantLimiter.consume(`t:${ctx.tenantId}`, nowMs);
+    if (!tenantGate.allowed) {
+      throw new SocialHandleError(
+        429,
+        "rate_limited",
+        "修改或注册句柄过于频繁，请稍后再试",
+        tenantGate.retryAfterSec,
+      );
+    }
+    const ipGate = this.writeIpLimiter.consume(`ip:${clientIp || "unknown"}`, nowMs);
+    if (!ipGate.allowed) {
+      throw new SocialHandleError(
+        429,
+        "rate_limited",
+        "修改或注册句柄过于频繁，请稍后再试",
+        ipGate.retryAfterSec,
+      );
+    }
+  }
+
   /** Returns the caller's own handle profile (regardless of visibility). */
   getOwnProfile(ctx: TenantContext): SocialHandlePublicCard | null {
     const row = this.db
@@ -259,7 +293,8 @@ export class SocialHandleDiscoveryService {
   }
 
   /** Claims or updates the caller's privacy handle & visibility settings. */
-  upsertProfile(ctx: TenantContext, input: UpsertSocialHandleInput): SocialHandlePublicCard {
+  upsertProfile(ctx: TenantContext, input: UpsertSocialHandleInput, clientIp = "unknown"): SocialHandlePublicCard {
+    this.enforceWriteQuota(ctx, clientIp);
     const existingOwn = this.db
       .prepare("SELECT * FROM social_handle_directory WHERE tenant_id = ?")
       .get(ctx.tenantId) as HandleRow | undefined;
@@ -338,7 +373,8 @@ export class SocialHandleDiscoveryService {
   }
 
   /** Removes the caller's handle profile from discovery. */
-  deleteProfile(ctx: TenantContext): boolean {
+  deleteProfile(ctx: TenantContext, clientIp = "unknown"): boolean {
+    this.enforceWriteQuota(ctx, clientIp);
     const res = this.db
       .prepare("DELETE FROM social_handle_directory WHERE tenant_id = ?")
       .run(ctx.tenantId);
@@ -412,22 +448,26 @@ export class SocialHandleDiscoveryService {
           sendJson(res, 400, { error: { code: "bad_request", message: "JSON body required" } });
           return true;
         }
-        const profile = this.upsertProfile(ctx, {
-          handle: typeof body.handle === "string" ? body.handle : "",
-          visibility: body.visibility as SocialHandleVisibility | undefined,
-          identityId: typeof body.identityId === "string" ? body.identityId : undefined,
-          displayName: typeof body.displayName === "string" ? body.displayName : undefined,
-          bio: typeof body.bio === "string" ? body.bio : undefined,
-          specialties: Array.isArray(body.specialties) ? body.specialties : undefined,
-          signPublicKey: typeof body.signPublicKey === "string" ? body.signPublicKey : undefined,
-          dhPublicKey: typeof body.dhPublicKey === "string" ? body.dhPublicKey : undefined,
-          fingerprint: typeof body.fingerprint === "string" ? body.fingerprint : undefined,
-        });
+        const profile = this.upsertProfile(
+          ctx,
+          {
+            handle: typeof body.handle === "string" ? body.handle : "",
+            visibility: body.visibility as SocialHandleVisibility | undefined,
+            identityId: typeof body.identityId === "string" ? body.identityId : undefined,
+            displayName: typeof body.displayName === "string" ? body.displayName : undefined,
+            bio: typeof body.bio === "string" ? body.bio : undefined,
+            specialties: Array.isArray(body.specialties) ? body.specialties : undefined,
+            signPublicKey: typeof body.signPublicKey === "string" ? body.signPublicKey : undefined,
+            dhPublicKey: typeof body.dhPublicKey === "string" ? body.dhPublicKey : undefined,
+            fingerprint: typeof body.fingerprint === "string" ? body.fingerprint : undefined,
+          },
+          clientIp,
+        );
         sendJson(res, 200, { profile });
         return true;
       }
       if (req.method === "DELETE" && path === "/v1/social/handle/profile") {
-        sendJson(res, 200, { ok: true, deleted: this.deleteProfile(ctx) });
+        sendJson(res, 200, { ok: true, deleted: this.deleteProfile(ctx, clientIp) });
         return true;
       }
       if (req.method === "GET" && path === "/v1/social/handle/lookup") {

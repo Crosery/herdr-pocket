@@ -3279,7 +3279,7 @@ export class Relay {
       const reqDevId = parsedUrl.searchParams.get("deviceId")?.trim();
       if (reqDevId && !this.tenantGuard.canAccessDevice(auth, reqDevId)) { sendError(res, 403, "forbidden", OPAQUE_TENANT_DENIAL_MESSAGE); return; }
       const payload = await resolveRelayAcpHarnesses({
-        requestedDeviceId: reqDevId, configuredDeviceId: this.eff.acp.deviceId, preferredHarness: this.eff.acp.harness, refresh,
+        scopeKey: this.tenantGuard.callerScopeKey(auth), requestedDeviceId: reqDevId, configuredDeviceId: this.eff.acp.deviceId && this.tenantGuard.canAccessDevice(auth, this.eff.acp.deviceId) ? this.eff.acp.deviceId : undefined, preferredHarness: this.eff.acp.harness, refresh,
         onlineHosts: this.devices(auth === "admin" ? undefined : auth).filter((d) => d.kind === "host" && d.online),
         cache: this.lastAcpHarnessesByDevice, emptyProbeAt: this.acpHarnessEmptyProbeAt, inFlight: this.acpHarnessesRouteInFlight,
         fetchFromHost: (id) => this.tenantGuard.canAccessDevice(auth, id) ? this.callHost(id, "acp.harnesses", { refresh }, ACP_DISCOVERY_HTTP_TIMEOUT_MS) : Promise.reject(new Error(OPAQUE_TENANT_DENIAL_MESSAGE)),
@@ -3293,7 +3293,7 @@ export class Relay {
       const reqDevId = parsedUrl.searchParams.get("deviceId")?.trim();
       if (reqDevId && !this.tenantGuard.canAccessDevice(auth, reqDevId)) { sendError(res, 403, "forbidden", OPAQUE_TENANT_DENIAL_MESSAGE); return; }
       const payload = await resolveRelayAcpModels({
-        requestedDeviceId: reqDevId, configuredDeviceId: this.eff.acp.deviceId, harness, refresh,
+        scopeKey: this.tenantGuard.callerScopeKey(auth), requestedDeviceId: reqDevId, configuredDeviceId: this.eff.acp.deviceId && this.tenantGuard.canAccessDevice(auth, this.eff.acp.deviceId) ? this.eff.acp.deviceId : undefined, harness, refresh,
         onlineHosts: this.devices(auth === "admin" ? undefined : auth).filter((d) => d.kind === "host" && d.online),
         cache: this.lastAcpHarnessesByDevice, inFlight: this.acpModelsRouteInFlight,
         fetchFromHost: (id) => this.tenantGuard.canAccessDevice(auth, id) ? this.callHost(id, "acp.models", { harness, refresh }, ACP_DISCOVERY_HTTP_TIMEOUT_MS) : Promise.reject(new Error(OPAQUE_TENANT_DENIAL_MESSAGE)),

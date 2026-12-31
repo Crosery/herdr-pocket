@@ -326,4 +326,278 @@ describe("B32 Zero-Trust RPC Isolation, Sealed tea_consults & Privacy Handle Dis
     });
     assert.equal(afterWindow.status, 200);
   });
+
+  it("isolates concurrent cross-tenant ACP single-flight requests (/v1/assistant/acp/harnesses & /models) and configuredDeviceId while preserving same-tenant coalescing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-b32-acp-flight-"));
+    const relay = new Relay({
+      dbPath: join(dir, "relay.db"),
+      adminToken: "admin-b32-acp-flight",
+      releasePollIntervalMs: 0,
+      autoSyncUiBundles: false,
+      pluginModelSyncIntervalMs: 0,
+      log: () => {},
+      official: { requireDeviceBindProof: false },
+    });
+    cleanups.push(async () => {
+      await relay.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const port = await relay.listen(0, "127.0.0.1");
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const hostA = relay.store.createDevice({ name: "Host-Alpha", kind: "host" });
+    const viewerA1 = relay.store.createDevice({ name: "Viewer-Alpha-1", kind: "viewer" });
+    const viewerA2 = relay.store.createDevice({ name: "Viewer-Alpha-2", kind: "viewer" });
+    const hostB = relay.store.createDevice({ name: "Host-Beta", kind: "host" });
+    const viewerB = relay.store.createDevice({ name: "Viewer-Beta", kind: "viewer" });
+    const viewerC = relay.store.createDevice({ name: "Viewer-Gamma-NoHost", kind: "viewer" });
+
+    relay.official.tenants.bindDevice(makeTenantCtx("tenant-alpha", hostA.device.id), hostA.device.id, { proof: { kind: "device_token", token: hostA.token } });
+    relay.official.tenants.bindDevice(makeTenantCtx("tenant-alpha", viewerA1.device.id), viewerA1.device.id, { proof: { kind: "device_token", token: viewerA1.token } });
+    relay.official.tenants.bindDevice(makeTenantCtx("tenant-alpha", viewerA2.device.id), viewerA2.device.id, { proof: { kind: "device_token", token: viewerA2.token } });
+    relay.official.tenants.bindDevice(makeTenantCtx("tenant-beta", hostB.device.id), hostB.device.id, { proof: { kind: "device_token", token: hostB.token } });
+    relay.official.tenants.bindDevice(makeTenantCtx("tenant-beta", viewerB.device.id), viewerB.device.id, { proof: { kind: "device_token", token: viewerB.token } });
+    relay.official.tenants.bindDevice(makeTenantCtx("tenant-gamma", viewerC.device.id), viewerC.device.id, { proof: { kind: "device_token", token: viewerC.token } });
+
+    // Point global eff.acp.deviceId to Tenant A's hostA to ensure cross-tenant callers never inherit it
+    const curCfg = (await (await fetch(`${baseUrl}/v1/assistant/config`, {
+      headers: { authorization: "Bearer admin-b32-acp-flight" },
+    })).json()) as { rev: number };
+    const cfgRes = await fetch(`${baseUrl}/v1/assistant/config`, {
+      method: "POST",
+      headers: { authorization: "Bearer admin-b32-acp-flight", "content-type": "application/json" },
+      body: JSON.stringify({ rev: curCfg.rev, acp: { deviceId: hostA.device.id, harness: "omp" } }),
+    });
+    assert.equal(cfgRes.status, 200);
+
+    let hostAHarnessRpcCount = 0;
+    let hostAModelRpcCount = 0;
+    let markHostAHarnessInFlight!: () => void;
+    const hostAHarnessInFlight = new Promise<void>((r) => { markHostAHarnessInFlight = r; });
+    let releaseHostAHarness!: () => void;
+    const hostAHarnessGate = new Promise<void>((r) => { releaseHostAHarness = r; });
+
+    let markHostAModelInFlight!: () => void;
+    const hostAModelInFlight = new Promise<void>((r) => { markHostAModelInFlight = r; });
+    let releaseHostAModel!: () => void;
+    const hostAModelGate = new Promise<void>((r) => { releaseHostAModel = r; });
+
+    const wsHostA = await openWsCollector(`ws://127.0.0.1:${port}/v1/ws`, hostA.token);
+    await wsHostA.waitFor((f) => f.type === "welcome");
+    wsHostA.ws.on("message", (raw) => {
+      const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+      if (msg.type !== "rpc") return;
+      if (msg.method === "acp.harnesses") {
+        hostAHarnessRpcCount += 1;
+        markHostAHarnessInFlight();
+        void hostAHarnessGate.then(() => {
+          wsHostA.ws.send(JSON.stringify({
+            type: "rpc_result",
+            id: msg.id,
+            result: {
+              harnesses: [
+                { id: "omp", label: "Alpha-Secret-OMP", command: "omp", args: [], available: true, supportsModelSelect: true, supportsSessionResume: true },
+              ],
+            },
+          }));
+        });
+      } else if (msg.method === "acp.models") {
+        hostAModelRpcCount += 1;
+        markHostAModelInFlight();
+        void hostAModelGate.then(() => {
+          wsHostA.ws.send(JSON.stringify({
+            type: "rpc_result",
+            id: msg.id,
+            result: {
+              harness: "omp",
+              models: [{ id: "alpha-private-model", label: "Alpha Private" }],
+            },
+          }));
+        });
+      }
+    });
+
+    const wsHostB = await openWsCollector(`ws://127.0.0.1:${port}/v1/ws`, hostB.token);
+    await wsHostB.waitFor((f) => f.type === "welcome");
+    wsHostB.ws.on("message", (raw) => {
+      const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+      if (msg.type !== "rpc") return;
+      if (msg.method === "acp.harnesses") {
+        wsHostB.ws.send(JSON.stringify({
+          type: "rpc_result",
+          id: msg.id,
+          result: {
+            harnesses: [
+              { id: "omp", label: "Beta-Public-OMP", command: "omp", args: [], available: true, supportsModelSelect: true, supportsSessionResume: true },
+            ],
+          },
+        }));
+      } else if (msg.method === "acp.models") {
+        wsHostB.ws.send(JSON.stringify({
+          type: "rpc_result",
+          id: msg.id,
+          result: {
+            harness: "omp",
+            models: [{ id: "beta-public-model", label: "Beta Public" }],
+          },
+        }));
+      }
+    });
+
+    // 1) Start Tenant A /v1/assistant/acp/harnesses (no deviceId) and wait until in-flight at hostA
+    const reqA1Harnesses = fetch(`${baseUrl}/v1/assistant/acp/harnesses`, {
+      headers: { authorization: `Bearer ${viewerA1.token}` },
+    });
+    await hostAHarnessInFlight;
+
+    // Coalescing check: same-tenant viewerA2 joins Tenant A's active flight without triggering a 2nd RPC
+    const reqA2Harnesses = fetch(`${baseUrl}/v1/assistant/acp/harnesses`, {
+      headers: { authorization: `Bearer ${viewerA2.token}` },
+    });
+
+    // Isolation check: while Tenant A's request is parked in-flight, Tenant B & Tenant C MUST resolve immediately on their own tenant scope!
+    const resBHarnesses = await fetch(`${baseUrl}/v1/assistant/acp/harnesses`, {
+      headers: { authorization: `Bearer ${viewerB.token}` },
+    });
+    assert.equal(resBHarnesses.status, 200);
+    const jsonBHarnesses = (await resBHarnesses.json()) as { deviceId: string | null; harnesses: Array<{ label: string }> };
+    assert.equal(jsonBHarnesses.deviceId, hostB.device.id, "Tenant B must receive only its own hostB");
+    assert.equal(jsonBHarnesses.harnesses[0]?.label, "Beta-Public-OMP");
+
+    const resCHarnesses = await fetch(`${baseUrl}/v1/assistant/acp/harnesses`, {
+      headers: { authorization: `Bearer ${viewerC.token}` },
+    });
+    assert.equal(resCHarnesses.status, 200);
+    const jsonCHarnesses = (await resCHarnesses.json()) as { deviceId: string | null; harnesses: unknown[] };
+    assert.equal(jsonCHarnesses.deviceId, null, "Tenant C with no hosts must NEVER receive Tenant A's in-flight host");
+    assert.deepEqual(jsonCHarnesses.harnesses, []);
+
+    releaseHostAHarness();
+    const [resA1H, resA2H] = await Promise.all([reqA1Harnesses, reqA2Harnesses]);
+    const jsonA1H = (await resA1H.json()) as { deviceId: string | null; harnesses: Array<{ label: string }> };
+    const jsonA2H = (await resA2H.json()) as { deviceId: string | null; harnesses: Array<{ label: string }> };
+    assert.equal(jsonA1H.deviceId, hostA.device.id);
+    assert.equal(jsonA2H.deviceId, hostA.device.id);
+    assert.equal(jsonA1H.harnesses[0]?.label, "Alpha-Secret-OMP");
+    assert.equal(hostAHarnessRpcCount, 1, "same-tenant concurrent callers should still coalesce into 1 RPC");
+
+    // 2) Repeat deterministic barrier proof for /v1/assistant/acp/models?harness=omp (no deviceId)
+    const reqA1Models = fetch(`${baseUrl}/v1/assistant/acp/models?harness=omp`, {
+      headers: { authorization: `Bearer ${viewerA1.token}` },
+    });
+    await hostAModelInFlight;
+
+    const reqA2Models = fetch(`${baseUrl}/v1/assistant/acp/models?harness=omp`, {
+      headers: { authorization: `Bearer ${viewerA2.token}` },
+    });
+
+    const resBModels = await fetch(`${baseUrl}/v1/assistant/acp/models?harness=omp`, {
+      headers: { authorization: `Bearer ${viewerB.token}` },
+    });
+    assert.equal(resBModels.status, 200);
+    const jsonBModels = (await resBModels.json()) as { deviceId: string | null; models: Array<{ id: string }> };
+    assert.equal(jsonBModels.deviceId, hostB.device.id, "Tenant B /acp/models must resolve to hostB");
+    assert.equal(jsonBModels.models[0]?.id, "beta-public-model");
+
+    const resCModels = await fetch(`${baseUrl}/v1/assistant/acp/models?harness=omp`, {
+      headers: { authorization: `Bearer ${viewerC.token}` },
+    });
+    assert.equal(resCModels.status, 200);
+    const jsonCModels = (await resCModels.json()) as { deviceId: string | null; models: unknown[] };
+    assert.equal(jsonCModels.deviceId, null, "Tenant C /acp/models must NEVER receive Tenant A's in-flight models");
+    assert.deepEqual(jsonCModels.models, []);
+
+    releaseHostAModel();
+    const [resA1M, resA2M] = await Promise.all([reqA1Models, reqA2Models]);
+    const jsonA1M = (await resA1M.json()) as { deviceId: string | null; models: Array<{ id: string }> };
+    const jsonA2M = (await resA2M.json()) as { deviceId: string | null; models: Array<{ id: string }> };
+    assert.equal(jsonA1M.deviceId, hostA.device.id);
+    assert.equal(jsonA2M.deviceId, hostA.device.id);
+    assert.equal(jsonA1M.models[0]?.id, "alpha-private-model");
+    assert.equal(hostAModelRpcCount, 1, "same-tenant concurrent /acp/models callers should still coalesce into 1 RPC");
+  });
+
+  it("rate-limits PUT /v1/social/handle/profile per tenant and per IP before 409 handle_taken to stop handle-claim enumeration", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-b32-social-write-rl-"));
+    let clock = 1_767_300_000_000;
+    const relay = new Relay({
+      dbPath: join(dir, "relay.db"),
+      adminToken: "admin-b32-write-rl",
+      releasePollIntervalMs: 0,
+      autoSyncUiBundles: false,
+      pluginModelSyncIntervalMs: 0,
+      log: () => {},
+      official: {
+        requireDeviceBindProof: false,
+        now: () => clock,
+        socialDiscovery: { writeLimitPerWindow: 2, writeWindowMs: 60_000 },
+      },
+    });
+    cleanups.push(async () => {
+      await relay.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const port = await relay.listen(0, "127.0.0.1");
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const devVictim = relay.store.createDevice({ name: "Victim-Phone", kind: "viewer" });
+    const devAttacker1 = relay.store.createDevice({ name: "Attacker-1", kind: "viewer" });
+    const devAttacker2 = relay.store.createDevice({ name: "Attacker-2", kind: "viewer" });
+    relay.official.tenants.bindDevice(makeTenantCtx("tenant-victim", devVictim.device.id), devVictim.device.id, { proof: { kind: "device_token", token: devVictim.token } });
+    relay.official.tenants.bindDevice(makeTenantCtx("tenant-attacker-1", devAttacker1.device.id), devAttacker1.device.id, { proof: { kind: "device_token", token: devAttacker1.token } });
+    relay.official.tenants.bindDevice(makeTenantCtx("tenant-attacker-2", devAttacker2.device.id), devAttacker2.device.id, { proof: { kind: "device_token", token: devAttacker2.token } });
+
+    // Victim registers hidden handle (visibility="off"), then advance clock to start a fresh window for the attacker
+    const putVictim = await fetch(`${baseUrl}/v1/social/handle/profile`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${devVictim.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ handle: "@secret_hidden_user", visibility: "off", displayName: "Hidden" }),
+    });
+    assert.equal(putVictim.status, 200);
+    clock += 61_000;
+
+    // Attacker 1 probes hidden handle twice via PUT -> 409 handle_taken (consumes 2/2 write quota)
+    const probe1 = await fetch(`${baseUrl}/v1/social/handle/profile`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${devAttacker1.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ handle: "secret_hidden_user", visibility: "off" }),
+    });
+    assert.equal(probe1.status, 409);
+
+    const probe2 = await fetch(`${baseUrl}/v1/social/handle/profile`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${devAttacker1.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ handle: "secret_hidden_user", visibility: "off" }),
+    });
+    assert.equal(probe2.status, 409);
+
+    // Probe 3 by Attacker 1 -> MUST return 429 rate_limited BEFORE conflict check (no 409 oracle!)
+    const probe3 = await fetch(`${baseUrl}/v1/social/handle/profile`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${devAttacker1.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ handle: "secret_hidden_user", visibility: "off" }),
+    });
+    assert.equal(probe3.status, 429);
+    assert.ok(Number(probe3.headers.get("retry-after")) >= 1);
+    const probe3Json = (await probe3.json()) as { error: { code: string } };
+    assert.equal(probe3Json.error.code, "rate_limited");
+
+    // Second tenant from the same IP is ALSO rate-limited by IP write quota (prevents multi-account rotation)
+    const probeOtherTenantSameIp = await fetch(`${baseUrl}/v1/social/handle/profile`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${devAttacker2.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ handle: "secret_hidden_user", visibility: "off" }),
+    });
+    assert.equal(probeOtherTenantSameIp.status, 429);
+    assert.ok(Number(probeOtherTenantSameIp.headers.get("retry-after")) >= 1);
+
+    // Advancing clock beyond sliding window restores write quota
+    clock += 61_000;
+    const afterWindow = await fetch(`${baseUrl}/v1/social/handle/profile`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${devAttacker2.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ handle: "@fresh_legit_user", visibility: "exact", displayName: "Legit" }),
+    });
+    assert.equal(afterWindow.status, 200);
+  });
 });

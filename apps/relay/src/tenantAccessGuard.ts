@@ -41,6 +41,17 @@ export class TenantAccessGuard {
   }
 
   /**
+   * Returns a deterministic isolation scope key for caller-scoped single-flight / coalescing maps
+   * so concurrent requests from distinct tenants (or admin vs. tenant) never share in-flight results.
+   */
+  callerScopeKey(caller: Device | "admin"): string {
+    if (!this.isEnforced()) return "global";
+    if (caller === "admin") return "admin";
+    const tenant = this.tenants.getDeviceTenant(caller.id);
+    return tenant !== null ? `tenant:${tenant}` : `unbound:${caller.id}`;
+  }
+
+  /**
    * Returns true iff `caller` is permitted to see, control, or receive events for `targetDeviceId`.
    * Pass `knownTargetTenant` when the target device's binding was already removed (e.g. `device_removed`).
    */
