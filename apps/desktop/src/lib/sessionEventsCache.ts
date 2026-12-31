@@ -186,6 +186,27 @@ export function getCachedSessionEvents(
   return hit;
 }
 
+const agentSessionKeys = new Map<string, string>();
+const MAX_KNOWN_AGENT_SESSIONS = 256;
+
+export function recordAgentSessionKey(agentKey: string, sessionKey: string | null | undefined): void {
+  const ak = agentKey.trim();
+  const sk = typeof sessionKey === "string" ? sessionKey.trim() : "";
+  if (!ak || !sk) return;
+  agentSessionKeys.delete(ak);
+  agentSessionKeys.set(ak, sk);
+  while (agentSessionKeys.size > MAX_KNOWN_AGENT_SESSIONS) {
+    const oldest = agentSessionKeys.keys().next().value;
+    if (oldest === undefined) break;
+    agentSessionKeys.delete(oldest);
+  }
+}
+
+export function getKnownAgentSessionKey(agentKey: string): string | null {
+  const ak = agentKey.trim();
+  return ak ? (agentSessionKeys.get(ak) ?? null) : null;
+}
+
 /** Writes or updates cached events for `(agentKey, sessionKey)`, capping tail size and LRU capacity. */
 export function setCachedSessionEvents(
   agentKey: string,
@@ -196,6 +217,7 @@ export function setCachedSessionEvents(
 ): void {
   const key = cacheKey(agentKey, sessionKey);
   if (!key) return;
+  recordAgentSessionKey(agentKey, sessionKey);
   const prev = cache.get(key);
   const clamped = clampEvents(events);
   let resolvedCursor: string | null = olderCursor !== undefined ? olderCursor : (prev?.olderCursor ?? null);
@@ -233,9 +255,11 @@ export function invalidateCachedSession(agentKey: string, sessionKey?: string | 
       cache.delete(key);
       bumpKeyEpoch(key);
     }
+    if (agentSessionKeys.get(ak) === sessionKey.trim()) agentSessionKeys.delete(ak);
     invalidateCachedOlderPages(sessionKey);
     return;
   }
+  agentSessionKeys.delete(ak);
   // Always bump per-agent epoch even on cold cache so in-flight prefetches for `ak` are invalidated.
   bumpAgentEpoch(ak);
   const prefix = `${ak}\u0000`;
@@ -264,6 +288,7 @@ export function clearSessionEventsCache(): void {
   keyEvictedFloor = 0;
   agentEvictedFloor = 0;
   globalEpoch += 1;
+  agentSessionKeys.clear();
   olderPageCache.clear();
   olderPageInflight.clear();
   olderPageQueue.length = 0;

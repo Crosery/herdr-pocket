@@ -4,6 +4,7 @@ import { clearAssistantAttachmentBlobCache } from "./assistantAttachmentCache";
 import { buildFullFileReadViewerScope, clearFullFileReadCache, setFullFileReadViewerScope } from "./fullFileReadCache";
 import { clearAssistantStateEtagCache } from "./assistantStateEtag";
 import { reconcileHostSpacesWithOptimistic } from "./optimisticSpaceState";
+import { routeSessionEventsRpc } from "./sessionEventsRouter";
 import { adjustInFlightRpcCount } from "./freezeWatchdogClient";
 import {
   DIRECT_UDP_PUNCH_RPC_TIMEOUT_MS, PROTOCOL_VERSION, decodeBinaryPortalBatch, decodeBinaryPortalStreamFrame, decodePortalVideoFrame,
@@ -2899,12 +2900,12 @@ export async function rpcCall<M extends RpcMethod>(
   const client = activeClient;
   adjustInFlightRpcCount(1);
   try {
-    return (await readCoalescer.run(to, method, params, () => client.call(to, method, params, timeoutMs))) as RpcResult<M>;
+    const run = (p: RpcParams<M>, t = timeoutMs) => readCoalescer.run(to, method, p, () => client.call(to, method, p, t));
+    return (await (method === "session.events" ? routeSessionEventsRpc({ deviceId: to, params: params as RpcParams<"session.events">, timeoutMs, callBaseRpc: (p, t) => run(p as RpcParams<M>, t) as Promise<RpcResult<"session.events">> }) : run(params))) as RpcResult<M>;
   } finally {
     adjustInFlightRpcCount(-1);
   }
 }
-
 /** Background read RPCs share in-flight requests and back off from a stalled host (see rpcCoalesce.ts). */
 export const readCoalescer = createReadCoalescer();
 
