@@ -2,6 +2,7 @@ import { installerRelay } from "../lib/onboarding";
 import { Copy, RefreshCw } from "lucide-react";
 import { RELEASE_REPO } from "@herdr-pocket/protocol";
 import { copyToClipboard, detectPlatform, type HostdLocalStatus, type LocalDep } from "../lib/bridge";
+import { localDepDisplayName } from "../lib/hrpOptional";
 import { PocketBadge, PocketButton, useToast } from "./PocketUI";
 
 const DEPS: Record<LocalDep["id"], { what: string; missing: string }> = {
@@ -66,7 +67,7 @@ export function LocalHostDeps({
         return (
           <div key={dep.id} className="between" style={{ gap: 12, alignItems: "flex-start" }}>
             <div style={{ minWidth: 0 }}>
-              <div className="mono" style={{ fontWeight: 700 }}>{dep.id === "herdr-pocket" ? "hrp" : dep.id === "uniflo" ? "Uniflo" : dep.id}</div>
+              <div className="mono" style={{ fontWeight: 700 }}>{localDepDisplayName(dep.id)}</div>
               <div className="faint">{state.note}</div>
             </div>
             <PocketBadge tone={state.tone}>{state.label}</PocketBadge>

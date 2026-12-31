@@ -417,17 +417,17 @@ $Node = PrivateNode
 $Installed = InstallBundle
 Say "Atmamis $Installed is in $Dir"
 
-# Primary commands (`hrp.cmd`, `atma.cmd`) and compatibility alias (`herdr-pocket.cmd`), with paths
-# relative to themselves (any user name works) and HRP_INVOKED_AS preserved per command.
+# Primary command (`atma.cmd`) and deprecated compatibility shims (`hrp.cmd`, `herdr-pocket.cmd`), with paths
+# relative to themselves (any user name works) and ATMA_INVOKED_AS / HRP_INVOKED_AS preserved per command.
 $Bin = Join-Path $Dir "bin"
 New-Item -ItemType Directory -Force -Path $Bin | Out-Null
 foreach ($entry in @(
-  @{ Name = "hrp"; Note = "Update with: hrp update" },
-  @{ Name = "atma"; Note = "Atmamis CLI shim. Update with: atma update" },
-  @{ Name = "herdr-pocket"; Note = "Compatibility alias for hrp. Update with: hrp update" }
+  @{ Name = "atma"; Note = "Atmamis primary CLI shim. Update with: atma update" },
+  @{ Name = "hrp"; Note = "Deprecated compatibility shim for atma. Update with: atma update" },
+  @{ Name = "herdr-pocket"; Note = "Deprecated compatibility alias for atma. Update with: atma update" }
 )) {
   $shimPath = Join-Path $Bin "$($entry.Name).cmd"
-  $shim = "@echo off`r`nsetlocal`r`nrem Written by install-host.ps1 ($($entry.Note))`r`nif not defined HRP_INVOKED_AS set `"HRP_INVOKED_AS=$($entry.Name)`"`r`n`"%~dp0..\node\node.exe`" --no-warnings `"%~dp0..\current\apps\hostd\src\cli.ts`" %*`r`n"
+  $shim = "@echo off`r`nsetlocal`r`nrem Written by install-host.ps1 ($($entry.Note))`r`nif not defined ATMA_INVOKED_AS set `"ATMA_INVOKED_AS=$($entry.Name)`"`r`nif not defined HRP_INVOKED_AS set `"HRP_INVOKED_AS=$($entry.Name)`"`r`n`"%~dp0..\node\node.exe`" --no-warnings `"%~dp0..\current\apps\hostd\src\cli.ts`" %*`r`n"
   [IO.File]::WriteAllText($shimPath, $shim, [Text.Encoding]::ASCII)
 }
 AddToPath $Bin
@@ -470,9 +470,9 @@ if ($NoService -or -not $registered) {
   $s = if ($Server) { " --server $Server" } else { "" }
   Write-Host ""
   Write-Host "Next"
-  Write-Host "  hrp up$s     register (if needed) and keep this computer online"
-  Write-Host "  hrp service install   start it hidden at logon"
-  Write-Host "  hrp update            install new releases (aliases: atma, herdr-pocket)"
+  Write-Host "  atma up$s     register (if needed) and keep this computer online"
+  Write-Host "  atma service install   start it hidden at logon"
+  Write-Host "  atma update            install new releases (deprecated compat aliases: hrp, herdr-pocket)"
   return
 }
 
@@ -500,4 +500,4 @@ Write-Host "  Logs     $log"
 Write-Host "  Update   atma update"
 Write-Host "  Invite   atma pair     (QR code for a phone or another computer)"
 Write-Host "  Stop     atma service remove"
-Write-Host "  Aliases  hrp, herdr-pocket (compatibility shims)"
+Write-Host "  Aliases  hrp, herdr-pocket (deprecated compatibility shims)"

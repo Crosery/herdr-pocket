@@ -110,10 +110,17 @@ pub(crate) fn extra_program_candidates(name: &str, home: Option<&Path>) -> Vec<P
                 out.push(h.join(".local/bin/herdr-core"));
             }
         }
+        "atma" => {
+            if let Some(h) = home {
+                out.push(h.join(".local/bin/atma"));
+                out.push(h.join(".local/share/atmamis/bin/atma"));
+                out.push(h.join(".local/share/herdr-pocket/bin/atma"));
+            }
+        }
         "herdr-pocket" => {
             if let Some(h) = home {
-                out.push(h.join(".local/bin/hrp"));
                 out.push(h.join(".local/bin/atma"));
+                out.push(h.join(".local/bin/hrp"));
             }
         }
         "uniflo" => {

@@ -28,6 +28,29 @@ export function hrpNoServiceInstallCommand(platform?: string): string {
   return platform === "windows" ? HRP_NO_SERVICE_INSTALL_WIN : HRP_NO_SERVICE_INSTALL_POSIX;
 }
 
+export interface PrimaryCliDisplayInfo {
+  cliPath: string | null;
+  usingLegacyOnlyCli: boolean;
+}
+
+/** Resolves the primary CLI path shown/revealed/copied in Settings, preferring `atma` over legacy `hrp`. */
+export function resolvePrimaryCliDisplay(
+  status: { atmaPath?: string | null; hrpPath?: string | null; legacyPath?: string | null } | null | undefined,
+): PrimaryCliDisplayInfo {
+  const cliPath = status?.atmaPath || status?.hrpPath || status?.legacyPath || null;
+  return {
+    cliPath,
+    usingLegacyOnlyCli: Boolean(cliPath && !status?.atmaPath),
+  };
+}
+
+/** User-facing CLI dependency name in Settings (maps legacy `herdr-pocket` id to primary `atma`). */
+export function localDepDisplayName(depId: string): string {
+  if (depId === "herdr-pocket") return "atma";
+  if (depId === "uniflo") return "Uniflo";
+  return depId;
+}
+
 export interface HrpCommandSnippet {
   id: string;
   label: string;
@@ -45,8 +68,8 @@ export const AI_BROWSER_HRP_SNIPPETS: readonly HrpCommandSnippet[] = [
   {
     id: "skill-install",
     label: "按需安装命令行技能",
-    command: "atma skill install # 兼容 hrp skill install",
-    note: "安装技能入口，仅在使用 atma / hrp 或已启用插件时触发",
+    command: "atma skill install",
+    note: "安装 atma 技能入口，仅在使用 atma 或已启用插件时触发（旧 hrp 已废弃，仅作兼容）",
   },
   {
     id: "skill-sync",

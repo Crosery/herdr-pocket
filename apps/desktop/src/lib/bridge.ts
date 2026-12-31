@@ -1737,6 +1737,7 @@ export interface HrpIndexedPluginItem {
 
 export interface HrpCliStatus {
   installed: boolean;
+  atmaPath?: string | null;
   hrpPath: string | null;
   legacyPath: string | null;
   onPath: boolean;

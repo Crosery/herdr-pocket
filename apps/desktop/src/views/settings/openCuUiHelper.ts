@@ -315,7 +315,7 @@ export function formatOpenCuDiagnosisItem(chk: OpenCuDoctorCheck, platform?: str
   };
   const preset = presets[chk.id];
   if (preset) return { id: chk.id, label: chk.label, status: chk.status, ...preset, ...(fixCommand ? { fixCommand } : {}) };
-  const sanitizedDetail = chk.detail.replace(/`?hrp\s+[^`，。；;\n]+`?/gi, "").trim();
+  const sanitizedDetail = chk.detail.replace(/`?(?:atma|hrp)\s+[^`，。；;\n]+`?/gi, "").trim();
   return {
     id: chk.id, label: chk.label, status: chk.status,
     plainDetail: sanitizedDetail || "检测到环境异常，可点击右侧按钮一键复检。",

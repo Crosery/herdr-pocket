@@ -5,7 +5,7 @@ import { dirname } from "node:path";
 import type { ConvEvent, PeerAgentRef, PeerDelivery } from "@herdr-pocket/protocol";
 
 export function peerEnvelope(id: string, from: string, text: string) {
-  return JSON.stringify({ type: "peer_message", id, from, text, replyVia: "hrp agents reply <id> <text>" });
+  return JSON.stringify({ type: "peer_message", id, from, text, replyVia: "atma agents reply <id> <text>" });
 }
 
 export function peerReplyEnvelope(id: string, from: string, text: string) {
@@ -14,7 +14,7 @@ export function peerReplyEnvelope(id: string, from: string, text: string) {
     replyTo: id,
     from,
     text,
-    note: "Peer reply delivered automatically; do NOT call hrp agents reply on a peer_reply.",
+    note: "Peer reply delivered automatically; do NOT call atma agents reply on a peer_reply.",
   });
 }
 

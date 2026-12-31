@@ -5,8 +5,8 @@
   "private": true,
   "type": "module",
   "bin": {
-    "hrp": "./bin/hrp",
     "atma": "./bin/atma",
+    "hrp": "./bin/hrp",
     "herdr-pocket": "./bin/herdr-pocket"
   },
   "scripts": {

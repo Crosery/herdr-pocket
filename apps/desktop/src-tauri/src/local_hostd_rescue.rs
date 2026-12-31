@@ -24,14 +24,14 @@ pub(crate) fn find_managed_local_hostd_cli_in_home(home: &Path) -> Option<PathBu
     #[cfg(not(windows))]
     {
         for rel in [
-            ".local/share/herdr-pocket/current/apps/hostd/bin/herdr-pocket",
-            ".local/share/herdr-pocket/current/apps/hostd/bin/hrp",
-            ".local/share/herdr-pocket/current/apps/hostd/bin/atma",
-            ".local/share/herdr-pocket/current/apps/hostd/bin/atmamis",
             ".local/share/atmamis/current/apps/hostd/bin/atma",
             ".local/share/atmamis/current/apps/hostd/bin/atmamis",
-            ".local/share/atmamis/current/apps/hostd/bin/herdr-pocket",
+            ".local/share/herdr-pocket/current/apps/hostd/bin/atma",
+            ".local/share/herdr-pocket/current/apps/hostd/bin/atmamis",
             ".local/share/atmamis/current/apps/hostd/bin/hrp",
+            ".local/share/atmamis/current/apps/hostd/bin/herdr-pocket",
+            ".local/share/herdr-pocket/current/apps/hostd/bin/hrp",
+            ".local/share/herdr-pocket/current/apps/hostd/bin/herdr-pocket",
         ] {
             let candidate = home.join(rel);
             if crate::is_program(&candidate) {
@@ -50,10 +50,14 @@ pub(crate) fn find_managed_local_hostd_cli_in_home(home: &Path) -> Option<PathBu
         .collect();
         for base in bases {
             for rel in [
+                "Programs/atmamis/current/apps/hostd/bin/atma.cmd",
+                "Programs/atmamis/current/apps/hostd/bin/atma.exe",
+                "Programs/herdr-pocket/current/apps/hostd/bin/atma.cmd",
+                "Programs/herdr-pocket/current/apps/hostd/bin/atma.exe",
+                "Programs/herdr-pocket/current/apps/hostd/bin/hrp.cmd",
                 "Programs/herdr-pocket/current/apps/hostd/bin/herdr-pocket.cmd",
                 "Programs/herdr-pocket/current/apps/hostd/bin/herdr-pocket.exe",
-                "Programs/herdr-pocket/current/apps/hostd/bin/hrp.cmd",
-                "Programs/herdr-pocket/current/apps/hostd/bin/atma.cmd",
+                "herdr-pocket/current/apps/hostd/bin/atma.cmd",
                 "herdr-pocket/current/apps/hostd/bin/herdr-pocket.cmd",
                 "herdr-pocket/current/apps/hostd/bin/herdr-pocket.exe",
             ] {
@@ -75,7 +79,7 @@ pub(crate) fn find_local_hostd_cli_path() -> Option<PathBuf> {
             return Some(managed);
         }
     }
-    for name in ["herdr-pocket", "hrp", "atma", "atmamis"] {
+    for name in ["atma", "atmamis", "hrp", "herdr-pocket"] {
         if let Some(found) = crate::find_program_path(name) {
             return Some(found);
         }

@@ -146,7 +146,7 @@ import {
 import { MAX_SPLIT_PANES, ONE_PANE, SPATIAL_ERROR_CODES, SpatialControlError, THREAD_READ_MIN_BYTES, THREAD_READ_RESULT_MAX_BYTES, encodeThreadPointer, isThreadPointer, parseGridSpec, type SpatialTabLayout, type ThreadReadResult } from "./spatialLayout.ts";
 import { itemGovernanceCommand } from "./cliItemGovernance.ts";
 import { deliverCommand } from "./cliDeliver.ts";
-import { brandHelpPayload, formatBrandedFailText, formatBrandedGuideLines, formatCliCommand, formatCliGuide, formatCliList, resolveCliBrand, writeBrandedLines } from "./cliBrand.ts";
+import { brandHelpPayload, formatBrandedFailText, formatBrandedGuideLines, formatCliCommand, formatCliGuide, formatCliList, maybeEmitHrpDeprecationWarning, resolveCliBrand, writeBrandedLines } from "./cliBrand.ts";
 
 const activeBrand = () => resolveCliBrand();
 
@@ -446,6 +446,7 @@ function shortServerHost(server: string | undefined): string {
 // ---------------------------------------------------------------------------
 
 async function main(): Promise<void> {
+  maybeEmitHrpDeprecationWarning();
   const { flags: leadingFlags, rest: args } = extractLeadingOutputFlags(process.argv.slice(2));
   const [cmd, ...rest] = args;
 
@@ -3979,6 +3980,7 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
 
   const { values, positionals } = parsed;
   const sub = positionals[0] || "status";
+  const bin = activeBrand().bin;
   if (values.help || sub === "help") {
     printSkillHelp(ctx);
     return;
@@ -3997,7 +3999,7 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
           references: bundle.references,
           indexedPlugins: bundle.indexedPlugins,
         },
-        { next: ["hrp skill status", "hrp skill install", "hrp skill sync"] },
+        { next: formatCliList(["hrp skill status", "hrp skill install", "hrp skill sync"], bin) },
       );
       return;
     }
@@ -4013,12 +4015,14 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
       failCtx(ctx, "skill status", "usage", (err as Error).message, EXIT_USAGE, ["hrp skill status"]);
     }
     const hasOutdated = status.targets.some((t) => t.installed && !t.upToDate);
-    const next =
+    const next = formatCliList(
       status.installedCount > 0
         ? hasOutdated
           ? ["hrp skill sync", "hrp skill show", "hrp skill uninstall"]
           : ["hrp skill show", "hrp skill sync", "hrp skill uninstall"]
-        : ["hrp skill show", "hrp skill install"];
+        : ["hrp skill show", "hrp skill install"],
+      bin,
+    )!;
     if (ctx.mode === "json") {
       printJsonEnvelope("skill status", status, { next });
       return;
@@ -4026,7 +4030,7 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
     if (ctx.mode === "ai") {
       const pluginsSummary = status.indexedPlugins.map((p) => `${p.id}=${p.enabled ? "enabled" : "disabled"}`).join(", ");
       const lines = [
-        `hrp skill status · ok · ${status.installedCount}/${status.targets.length} installed · ${status.lines} lines`,
+        `${bin} skill status · ok · ${status.installedCount}/${status.targets.length} installed · ${status.lines} lines`,
         `indexed_plugins: ${pluginsSummary || "none"}`,
         `references: ${status.referenceFiles.join(", ")}`,
         formatMarkdownTable(
@@ -4046,7 +4050,7 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
     const st = createStyle(ctx);
     const lines = [
       st.section(
-        "hrp 动态索引 Skill 状态",
+        `${bin} 动态索引 Skill 状态`,
         "pink",
         `${status.installedCount}/${status.targets.length} 已安装 · ${status.lines} 行 · ${status.referenceFiles.length} 个参考文件`,
       ),
@@ -4061,9 +4065,9 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
       .join("   ");
     lines.push("", st.kvRow("索引域", `平台管理   ${pluginSummary}`), st.kvRow("子文件", st.dim(status.referenceFiles.join(" · "))));
     if (status.installedCount === 0) {
-      lines.push("", st.dim("可选安装: hrp skill install [--harness claude|codex|agents|gemini|all]"));
+      lines.push("", st.dim(`可选安装: ${bin} skill install [--harness claude|codex|agents|gemini|all]`));
     } else if (hasOutdated) {
-      lines.push("", st.dim("检测到插件状态变化: 运行 hrp skill sync 刷新已安装索引"));
+      lines.push("", st.dim(`检测到插件状态变化: 运行 ${bin} skill sync 刷新已安装索引`));
     }
     process.stdout.write(`${lines.join("\n")}\n`);
     return;
@@ -4080,29 +4084,29 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
       ]);
     }
     if (ctx.mode === "json") {
-      printJsonEnvelope("skill install", res, { next: ["hrp skill status", "hrp skill sync", "hrp skill uninstall"] });
+      printJsonEnvelope("skill install", res, { next: formatCliList(["hrp skill status", "hrp skill sync", "hrp skill uninstall"], bin) });
       return;
     }
     if (ctx.mode === "ai") {
       const lines = [
-        `hrp skill install · ok · ${res.targets.length} target(s) · ${res.lines} lines · refs=${res.referenceFiles.join(",")}`,
+        `${bin} skill install · ok · ${res.targets.length} target(s) · ${res.lines} lines · refs=${res.referenceFiles.join(",")}`,
         formatMarkdownTable(
           ["harness", "status", "path"],
           res.targets.map((t) => [t.harness, t.status, t.path]),
         ),
-        "next: hrp skill status | hrp skill sync",
+        `next: ${bin} skill status | ${bin} skill sync`,
       ];
       process.stdout.write(`${lines.join("\n")}\n`);
       return;
     }
     const st = createStyle(ctx);
     const lines = [
-      st.section("已安装 hrp 动态索引 Skill", "emerald", `${res.targets.length} 处 · ${res.lines} 行 + ${res.referenceFiles.length} 个子文件`),
+      st.section(`已安装 ${bin} 动态索引 Skill`, "emerald", `${res.targets.length} 处 · ${res.lines} 行 + ${res.referenceFiles.length} 个子文件`),
     ];
     for (const t of res.targets) {
       lines.push(`  ${st.dot("ok")} ${padEndDisplay(t.harness, 8)} ${padEndDisplay(t.status, 10)} ${st.dim(t.path)}`);
     }
-    lines.push("", st.dim(`子文件: ${res.referenceFiles.join(" · ")}`), st.dim("刷新索引: hrp skill sync   随时移除: hrp skill uninstall"));
+    lines.push("", st.dim(`子文件: ${res.referenceFiles.join(" · ")}`), st.dim(`刷新索引: ${bin} skill sync   随时移除: ${bin} skill uninstall`));
     process.stdout.write(`${lines.join("\n")}\n`);
     return;
   }
@@ -4114,7 +4118,7 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
     } catch (err) {
       failCtx(ctx, "skill sync", "usage", (err as Error).message, EXIT_USAGE, ["hrp skill sync", "hrp skill status"]);
     }
-    const next = res.syncedCount > 0 ? ["hrp skill status", "hrp skill show"] : ["hrp skill install", "hrp skill status"];
+    const next = formatCliList(res.syncedCount > 0 ? ["hrp skill status", "hrp skill show"] : ["hrp skill install", "hrp skill status"], bin)!;
     if (ctx.mode === "json") {
       printJsonEnvelope("skill sync", res, { next });
       return;
@@ -4122,7 +4126,7 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
     if (ctx.mode === "ai") {
       const pluginsSummary = res.indexedPlugins.map((p) => `${p.id}=${p.enabled ? "enabled" : "disabled"}`).join(", ");
       const lines = [
-        `hrp skill sync · ok · synced=${res.syncedCount} updated=${res.updatedCount} · ${res.lines} lines`,
+        `${bin} skill sync · ok · synced=${res.syncedCount} updated=${res.updatedCount} · ${res.lines} lines`,
         `indexed_plugins: ${pluginsSummary || "none"}`,
         formatMarkdownTable(
           ["harness", "status", "path"],
@@ -4135,7 +4139,7 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
     }
     const st = createStyle(ctx);
     const lines = [
-      st.section("同步 hrp 动态索引 Skill", "cyan", `已同步 ${res.syncedCount} 处 · 更新 ${res.updatedCount} 处`),
+      st.section(`同步 ${bin} 动态索引 Skill`, "cyan", `已同步 ${res.syncedCount} 处 · 更新 ${res.updatedCount} 处`),
     ];
     for (const t of res.targets) {
       const dot = t.status === "updated" ? st.dot("ok") : t.status === "unchanged" ? st.dot("ok") : st.dot("off");
@@ -4144,7 +4148,7 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
       lines.push(`  ${dot} ${padEndDisplay(t.harness, 8)} ${padEndDisplay(label, 12)} ${st.dim(t.path)}`);
     }
     if (res.syncedCount === 0) {
-      lines.push("", st.dim("未发现已安装的 hrp Skill（sync 绝不自动安装）；按需安装: hrp skill install"));
+      lines.push("", st.dim(`未发现已安装的 ${bin} Skill（sync 绝不自动安装）；按需安装: ${bin} skill install`));
     }
     process.stdout.write(`${lines.join("\n")}\n`);
     return;
@@ -4158,12 +4162,12 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
       failCtx(ctx, "skill uninstall", "usage", (err as Error).message, EXIT_USAGE, ["hrp skill uninstall"]);
     }
     if (ctx.mode === "json") {
-      printJsonEnvelope("skill uninstall", res, { next: ["hrp skill status"] });
+      printJsonEnvelope("skill uninstall", res, { next: formatCliList(["hrp skill status"], bin) });
       return;
     }
     if (ctx.mode === "ai") {
       const lines = [
-        `hrp skill uninstall · ok · removed=${res.removedCount}`,
+        `${bin} skill uninstall · ok · removed=${res.removedCount}`,
         formatMarkdownTable(
           ["harness", "removed", "path"],
           res.targets.map((t) => [t.harness, t.removed ? "yes" : "no", t.path]),
@@ -4173,7 +4177,7 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
       return;
     }
     const st = createStyle(ctx);
-    const lines = [st.section("卸载 hrp Skill", "amber", `已移除 ${res.removedCount} 处`)];
+    const lines = [st.section(`卸载 ${bin} Skill`, "amber", `已移除 ${res.removedCount} 处`)];
     for (const t of res.targets) {
       lines.push(`  ${t.removed ? st.dot("ok") : st.dot("off")} ${padEndDisplay(t.harness, 8)} ${t.removed ? "已移除" : st.dim("未安装")} ${st.dim(t.path)}`);
     }

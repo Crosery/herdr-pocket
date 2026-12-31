@@ -6,5 +6,6 @@ while [ -L "$self" ]; do
   target=$(readlink "$self")
   case "$target" in /*) self="$target" ;; *) self="$(dirname "$self")/$target" ;; esac
 done
-export HRP_INVOKED_AS="${HRP_INVOKED_AS:-$invoked}"
+export ATMA_INVOKED_AS="${ATMA_INVOKED_AS:-${HRP_INVOKED_AS:-$invoked}}"
+export HRP_INVOKED_AS="${HRP_INVOKED_AS:-$ATMA_INVOKED_AS}"
 exec node --no-warnings "$(cd "$(dirname "$self")/.." && pwd)/src/cli.ts" "$@"

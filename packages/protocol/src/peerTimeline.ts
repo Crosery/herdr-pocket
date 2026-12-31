@@ -52,8 +52,10 @@ const HC_ALLOWED_ATTR_NAMES = new Set(["from", "space", "mode", "to", "reply", "
 const HC_STRICT_LOCAL_ID_RE = /^(?=.*[a-z0-9])[a-z0-9_-]{2,24}$/i;
 const HC_STRICT_CANONICAL_ID_RE = /^[a-z0-9_-]{2,64}\/hc:[a-z0-9_-]{1,32}$/i;
 const PEER_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const PEER_MESSAGE_REPLY_VIA = "hrp agents reply <id> <text>";
-const PEER_REPLY_AUTO_NOTE = "Peer reply delivered automatically; do NOT call hrp agents reply on a peer_reply.";
+const PEER_MESSAGE_REPLY_VIA = "atma agents reply <id> <text>";
+const LEGACY_PEER_MESSAGE_REPLY_VIA = "hrp agents reply <id> <text>";
+const PEER_REPLY_AUTO_NOTE = "Peer reply delivered automatically; do NOT call atma agents reply on a peer_reply.";
+const LEGACY_PEER_REPLY_AUTO_NOTE = "Peer reply delivered automatically; do NOT call hrp agents reply on a peer_reply.";
 
 export interface ParsedPeerProtocolEnvelope {
   kind: "peer_message" | "peer_reply";
@@ -104,7 +106,7 @@ export function parsePeerProtocolEnvelope(raw: string): ParsedPeerProtocolEnvelo
       typeof from !== "string" ||
       !HC_STRICT_CANONICAL_ID_RE.test(from) ||
       typeof text !== "string" ||
-      replyVia !== PEER_MESSAGE_REPLY_VIA
+      (replyVia !== PEER_MESSAGE_REPLY_VIA && replyVia !== LEGACY_PEER_MESSAGE_REPLY_VIA)
     ) {
       return null;
     }
@@ -118,7 +120,7 @@ export function parsePeerProtocolEnvelope(raw: string): ParsedPeerProtocolEnvelo
       typeof from !== "string" ||
       !HC_STRICT_CANONICAL_ID_RE.test(from) ||
       typeof text !== "string" ||
-      note !== PEER_REPLY_AUTO_NOTE
+      (note !== PEER_REPLY_AUTO_NOTE && note !== LEGACY_PEER_REPLY_AUTO_NOTE)
     ) {
       return null;
     }

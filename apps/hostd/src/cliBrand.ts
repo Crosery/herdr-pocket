@@ -1,17 +1,21 @@
 /**
- * CLI invocation brand & alias resolution for Atmamis (`atma`) and Herdr Pocket (`hrp` / `herdr-pocket`).
+ * CLI invocation brand, alias resolution, and legacy `hrp` deprecation notices
+ * for Atmamis (`atma` primary; `hrp` / `herdr-pocket` compatibility aliases).
  *
- * Phase 1 compatibility rule:
- * - `hrp`, `atma`, and `herdr-pocket` share the exact same runtime, config, daemon, and protocol.
- * - When invoked as `hrp` (or `node .../cli.ts`), all text/JSON outputs preserve existing `hrp` contracts verbatim.
- * - When invoked as `atma` (via `bin/atma`, symlink `atma`, `atma.cmd`, or `HRP_INVOKED_AS=atma`), help/usage/hint
- *   output echoes `atma` consistently while keeping all machine-readable contracts and exit codes identical.
+ * - `atma` is the primary CLI binary (`~/.local/bin/atma`, Windows `atma.cmd`/`atma.exe`).
+ * - `hrp` and `herdr-pocket` remain 100% functional compatibility aliases sharing the exact same runtime.
+ * - Invoking via `hrp` (`hrp`, `hrp.cmd`, `hrp.exe` via `ATMA_INVOKED_AS`, `HRP_INVOKED_AS`, or `process.argv[1]`)
+ *   emits a clear migration notice to `stderr` ONLY, never polluting `stdout` or `--json` pipelines.
+ * - Invoking directly via `atma` produces zero deprecation output.
  */
 
 export type CliBinName = "hrp" | "atma";
 
 export const CLI_BRAND_TRANSITION_NAME = "Atmamis";
 export const CLI_LEGACY_BRAND_NAME = "Herdr Pocket";
+
+export const HRP_DEPRECATION_MESSAGE =
+  "[DEPRECATED] 'hrp' is deprecated and replaced by 'atma'. Please migrate all commands, skills, and scripts to 'atma' (example: 'atma <subcommand>').";
 
 export interface CliBrandInfo {
   bin: CliBinName;
@@ -37,17 +41,57 @@ function normalizeBinToken(raw: string | undefined): string {
   return base.replace(/\.(?:cmd|exe|bat|ps1|sh|mjs|cjs|js|ts)$/i, "").toLowerCase();
 }
 
-/** Detects whether the CLI was invoked as `atma` (`atmamis`) or `hrp` (default, including `herdr-pocket`). */
+function resolveInvokedToken(
+  argv1: string | undefined = process.argv[1],
+  env: Record<string, string | undefined> = process.env,
+): string {
+  return normalizeBinToken(env.ATMA_INVOKED_AS) || normalizeBinToken(env.HRP_INVOKED_AS) || normalizeBinToken(argv1);
+}
+
+/** Detects whether the CLI was invoked as `atma` (`atmamis`) or legacy `hrp` (`herdr-pocket`). */
 export function detectCliBin(
   argv1: string | undefined = process.argv[1],
   env: Record<string, string | undefined> = process.env,
 ): CliBinName {
-  const fromEnv = normalizeBinToken(env.HRP_INVOKED_AS);
-  if (fromEnv === "atma" || fromEnv === "atmamis") return "atma";
-  if (fromEnv === "hrp" || fromEnv === "herdr-pocket") return "hrp";
+  const fromAtmaEnv = normalizeBinToken(env.ATMA_INVOKED_AS);
+  if (fromAtmaEnv === "atma" || fromAtmaEnv === "atmamis") return "atma";
+  if (fromAtmaEnv === "hrp" || fromAtmaEnv === "herdr-pocket") return "hrp";
+  const fromHrpEnv = normalizeBinToken(env.HRP_INVOKED_AS);
+  if (fromHrpEnv === "atma" || fromHrpEnv === "atmamis") return "atma";
+  if (fromHrpEnv === "hrp" || fromHrpEnv === "herdr-pocket") return "hrp";
   const fromArgv = normalizeBinToken(argv1);
   if (fromArgv === "atma" || fromArgv === "atmamis") return "atma";
   return "hrp";
+}
+
+/**
+ * Returns true when explicitly invoked via the deprecated `hrp` command/alias
+ * (`hrp`, `hrp.cmd`, `hrp.exe`, etc. from `ATMA_INVOKED_AS`, `HRP_INVOKED_AS`, or `process.argv[1]`).
+ * Direct `atma` invocations and internal `node .../cli.ts` daemon/test entrypoints return false.
+ */
+export function isDeprecatedHrpInvocation(
+  argv1: string | undefined = process.argv[1],
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const fromAtmaEnv = normalizeBinToken(env.ATMA_INVOKED_AS);
+  if (fromAtmaEnv) return fromAtmaEnv === "hrp";
+  const fromHrpEnv = normalizeBinToken(env.HRP_INVOKED_AS);
+  if (fromHrpEnv) return fromHrpEnv === "hrp";
+  return normalizeBinToken(argv1) === "hrp";
+}
+
+/**
+ * Writes the deprecation notice to `stderr` ONLY when invoked via `hrp`.
+ * Strictly never writes to `stdout`, preserving `--json` and piped consumers.
+ */
+export function maybeEmitHrpDeprecationWarning(
+  argv1: string | undefined = process.argv[1],
+  env: Record<string, string | undefined> = process.env,
+  stderr: Pick<NodeJS.WriteStream, "write"> = process.stderr,
+): boolean {
+  if (!isDeprecatedHrpInvocation(argv1, env)) return false;
+  stderr.write(`${HRP_DEPRECATION_MESSAGE}\n`);
+  return true;
 }
 
 /** Resolves full invocation identity, compatibility aliases, and display title. */
@@ -56,7 +100,7 @@ export function resolveCliBrand(
   env: Record<string, string | undefined> = process.env,
 ): CliBrandInfo {
   const bin = detectCliBin(argv1, env);
-  const raw = normalizeBinToken(env.HRP_INVOKED_AS) || normalizeBinToken(argv1);
+  const raw = resolveInvokedToken(argv1, env);
   const invokedAs = raw === "atma" || raw === "atmamis" ? "atma" : raw === "herdr-pocket" ? "herdr-pocket" : "hrp";
   return {
     bin,

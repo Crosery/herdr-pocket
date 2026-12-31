@@ -414,28 +414,30 @@ NODE=$(find_node)
 install_bundle
 say "Atmamis $INSTALLED is in $DIR (Node: $NODE)"
 
-# Primary commands (`hrp`, `atma`) and compatibility alias (`herdr-pocket`), with fixed paths
-# so they work without Node on PATH and preserve the invoked CLI name via HRP_INVOKED_AS.
-CMD="$BIN_DIR/hrp"
+# Primary command (`atma`) and deprecated compatibility symlinks (`hrp`, `herdr-pocket`), with fixed paths
+# so they work without Node on PATH and preserve the invoked CLI name via ATMA_INVOKED_AS / HRP_INVOKED_AS.
+CMD="$BIN_DIR/atma"
 if [ -e "$CMD" ] && ! [ -L "$CMD" ] && ! grep -q "install-host.sh" "$CMD" 2>/dev/null; then
   mv "$CMD" "$CMD.bak"
   warn "moved the previous $CMD to $CMD.bak"
 fi
+rm -f "$CMD"
 cat >"$CMD" <<EOF
 #!/bin/sh
-# Written by install-host.sh. Update with: hrp update (or: atma update)
-export HRP_INVOKED_AS="\${HRP_INVOKED_AS:-\$(basename "\$0")}"
+# Written by install-host.sh. Update with: atma update (deprecated compat aliases: hrp, herdr-pocket)
+export ATMA_INVOKED_AS="\${ATMA_INVOKED_AS:-\${HRP_INVOKED_AS:-\$(basename "\$0")}}"
+export HRP_INVOKED_AS="\${HRP_INVOKED_AS:-\$ATMA_INVOKED_AS}"
 exec "$NODE" --no-warnings "$DIR/current/apps/hostd/src/cli.ts" "\$@"
 EOF
 chmod 755 "$CMD"
 
-for alias_name in herdr-pocket atma; do
+for alias_name in hrp herdr-pocket; do
   ALIAS_CMD="$BIN_DIR/$alias_name"
   if [ -e "$ALIAS_CMD" ] && ! [ -L "$ALIAS_CMD" ] && ! grep -q "install-host.sh" "$ALIAS_CMD" 2>/dev/null; then
     mv "$ALIAS_CMD" "$ALIAS_CMD.bak"
     warn "moved the previous $ALIAS_CMD to $ALIAS_CMD.bak"
   fi
-  ln -sfn "hrp" "$ALIAS_CMD"
+  ln -sfn "atma" "$ALIAS_CMD"
 done
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) warn "$BIN_DIR is not on your PATH: add  export PATH=\"$BIN_DIR:\$PATH\"  to your shell profile" ;; esac
 
@@ -479,8 +481,8 @@ if [ "$NO_SERVICE" = 1 ] || [ "$registered" = 0 ]; then
   cat >&2 <<EOF
 
 Next
-  hrp up${SERVER:+ --server $SERVER}     register (if needed) and keep this computer online
-  hrp update                  install new releases (aliases: atma, herdr-pocket)
+  atma up${SERVER:+ --server $SERVER}     register (if needed) and keep this computer online
+  atma update                  install new releases (deprecated compat aliases: hrp, herdr-pocket)
 EOF
   exit 0
 fi
@@ -569,5 +571,5 @@ Atmamis runs in the background and starts with your session.
   Logs     $logs
   Update   atma update
   Invite   atma pair     (QR code for a phone or another computer)
-  Aliases  hrp, herdr-pocket (compatibility symlinks -> hrp)
+  Aliases  hrp, herdr-pocket (deprecated compatibility symlinks -> atma)
 EOF

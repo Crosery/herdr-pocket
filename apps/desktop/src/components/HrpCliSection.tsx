@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, Copy, Download, FolderOpen, RefreshCw, Sparkles, Terminal, Trash2 } from "lucide-react";
 import { copyToClipboard, detectPlatform, isTauri } from "../lib/bridge";
 import { useClientConfig } from "../lib/config";
-import { hrpNoServiceInstallCommand } from "../lib/hrpOptional";
+import { hrpNoServiceInstallCommand, resolvePrimaryCliDisplay } from "../lib/hrpOptional";
 import { revealInFolderShortLabel, revealLocalFile } from "../lib/localFileActions";
 import { native, type HrpCliStatus, type HrpIndexedPluginItem } from "../lib/native";
 import { PocketBadge, PocketButton, useToast } from "./PocketUI";
@@ -10,8 +10,8 @@ import { PocketBadge, PocketButton, useToast } from "./PocketUI";
 /**
  * Optional CLI & Dynamic Index Skill management section for Desktop Settings.
  *
- * - Row 1: `hrp` CLI binary detection, reveal in file manager, refresh, and copyable `--no-service` install.
- * - Row 2: `hrp` Dynamic Index Skill (`SKILL.md` + `reference/*.md`) live status, indexed domains/plugins,
+ * - Row 1: `atma` CLI primary binary detection (`~/.local/bin/atma`), reveal in file manager, refresh, and copyable `--no-service` install.
+ * - Row 2: `atma` Dynamic Index Skill (`SKILL.md` + `reference/*.md`) live status, indexed domains/plugins,
  *   and one-click install / sync / uninstall (with copyable CLI fallbacks outside Tauri or before CLI install).
  */
 export function HrpCliSection() {
@@ -59,15 +59,15 @@ export function HrpCliSection() {
     [toast],
   );
 
+  const { cliPath, usingLegacyOnlyCli } = resolvePrimaryCliDisplay(status);
   const handleReveal = useCallback(async () => {
-    const targetPath = status?.hrpPath || status?.legacyPath;
-    if (!targetPath) return;
+    if (!cliPath) return;
     try {
-      await revealLocalFile({ path: targetPath });
+      await revealLocalFile({ path: cliPath });
     } catch (e) {
       toast((e as Error).message || "打开所在目录失败", true);
     }
-  }, [status?.hrpPath, status?.legacyPath, toast]);
+  }, [cliPath, toast]);
 
   const runSkillAction = useCallback(
     async (action: "install" | "sync" | "uninstall") => {
@@ -92,7 +92,6 @@ export function HrpCliSection() {
     [inTauri, refresh, toast],
   );
 
-  const cliPath = status?.hrpPath || status?.legacyPath || null;
   const cliInstalled = Boolean(status?.installed);
   const skillInstalledCount = status?.skillInstalledCount ?? 0;
   const installedTargets = useMemo(
@@ -133,6 +132,7 @@ export function HrpCliSection() {
                 <>
                   <PocketBadge tone="mint">已安装</PocketBadge>
                   {status?.version ? <PocketBadge tone="sky">v{status.version}</PocketBadge> : null}
+                  {usingLegacyOnlyCli ? <PocketBadge tone="warn">旧版 hrp 兼容路径</PocketBadge> : null}
                   {status && !status.onPath ? <PocketBadge tone="warn">未加入 PATH</PocketBadge> : null}
                 </>
               ) : (

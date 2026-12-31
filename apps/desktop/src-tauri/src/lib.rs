@@ -7,6 +7,7 @@ use std::time::Duration;
 use tauri::Manager;
 
 mod agent_pty;
+mod atma_cli;
 pub mod brand;
 pub mod browser;
 pub mod browser_ai;
@@ -637,7 +638,7 @@ fn run_local_hostd_upgrade_blocking(
 ) -> Result<LocalHostdUpgradeResult, String> {
     let args = build_local_hostd_upgrade_args(channel.as_deref(), target_version.as_deref())?;
     let bin = find_local_hostd_cli_path()
-        .ok_or_else(|| "未在本机找到 herdr-pocket / hrp / atma 命令行，请先完成本机后台安装".to_string())?;
+        .ok_or_else(|| "未在本机找到 atma（兼容 hrp / herdr-pocket）命令行，请先完成本机后台安装".to_string())?;
     let mut res = run_local_hostd_upgrade_with_bin(
         &bin,
         &args,
@@ -740,7 +741,7 @@ pub(crate) fn hostd_status_now() -> HostdLocalStatus {
         },
         LocalDep {
             id: "herdr-pocket",
-            found: running == Some(true) || find_program("herdr-pocket"),
+            found: running == Some(true) || find_program("atma") || find_program("hrp") || find_program("herdr-pocket"),
             optional: false,
         },
         LocalDep {
