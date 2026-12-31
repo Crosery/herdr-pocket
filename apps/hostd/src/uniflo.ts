@@ -32,7 +32,7 @@ import {
   type SubSession,
   type UsageRow,
 } from "@herdr-pocket/protocol";
-import { AntigravityWorkerIdentity } from "./antigravityWorkerIdentity.ts";
+import { AntigravityWorkerIdentity, countAntigravitySwarmWorkersSync } from "./antigravityWorkerIdentity.ts";
 import { HistoryPageCoalescer } from "./unifloHistoryCoalesce.ts";
 import { SessionUsageSwrCache } from "./usagePerformanceHelpers.ts";
 import { readJsonlHeadThinkingFromFd } from "./jsonlHeadThinking.ts";
@@ -3470,8 +3470,8 @@ export class UnifloAdapter {
         contextTokens: s.usage?.last_context_tokens,
         contextLimit: typeof s.usage?.context_limit === "number" ? s.usage.context_limit : undefined,
         ...(cacheHitPct !== undefined ? { cacheHitPct } : {}),
-        subagents: kids?.[0],
-        subagentsWorking: kids?.[1],
+        subagents: kids?.[0], subagentsWorking: kids?.[1],
+        ...(kids?.[0] && ["127.0.0.1", "localhost", "[::1]"].includes(new URL(this.base).hostname) ? (() => { const sw = countAntigravitySwarmWorkersSync(s.key, s.source ? resolveTranscriptPath(s.source) : undefined, this.childByParent); return sw ? { swarmWorkers: sw[0], swarmWorkersWorking: sw[1] } : {}; })() : {}),
         ...(failedKids > 0 ? { subagentsFailed: failedKids, warningNote: `有 ${failedKids} 个子任务失败` } : {}),
         updatedAt: Math.max(a.updatedAt, s.updated_at),
       };
@@ -4020,7 +4020,7 @@ export class UnifloAdapter {
       (known ? known === parent : !this.sessions.some(s => s.key === child.key && !s.parent));
   }
 
-  /** Direct children of a session, newest first (single-flight + roster-signature SWR cache). */
+  async classifySubSession(parentKey: string, subKey: string) { if (!parentKey.startsWith("antigravity:") || !subKey.startsWith("antigravity:") || !["127.0.0.1", "localhost", "[::1]"].includes(new URL(this.base).hostname)) return null; return this.workerIdentities.classifyChild(parentKey, subKey, async () => { const s = await this.sessionSourcePath(parentKey).catch(() => undefined); return s ? resolveTranscriptPath(s) : undefined; }); }
   async children(parentKey: string): Promise<SubSession[]> {
     if (this.missing.has(parentKey)) return [];
     const convert = (rows: UnifloSession[]) => this.workerIdentities.enrich(parentKey,
@@ -4038,7 +4038,7 @@ export class UnifloAdapter {
       rows.sort((a, b) => b.updated_at - a.updated_at);
       return this.childrenCache.getOrLoad(parentKey, ChildrenRosterCache.rosterSignature(rows), CHILDREN_ROSTER_CACHE_TTL_LIVE_MS, () => convert(rows));
     }
-    const shouldCache = (sessions: SubSession[]) => !parentKey.startsWith("antigravity:") || sessions.every((s) => Boolean(s.role));
+    const shouldCache = (sessions: SubSession[]) => !parentKey.startsWith("antigravity:") || sessions.every((s) => Boolean(s.role || (s.kind === "subagent" && s.parentCall) || (s.kind === "swarm_worker" && s.swarmRosterName)));
     return this.childrenCache.getOrLoad(parentKey, ChildrenRosterCache.rosterSignature(null), CHILDREN_ROSTER_CACHE_TTL_FALLBACK_MS, async () => {
       const q = new URLSearchParams({ q: `parent:${parentKey}`, limit: String(CHILDREN_RESULT_LIMIT) });
       return convert((await this.get(`/v1/sessions?${q}`, "interactive")) as UnifloSession[]);

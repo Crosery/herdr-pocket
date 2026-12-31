@@ -4,7 +4,7 @@
  * owns its own isolated adapter module under `packages/protocol/src/harnesses/`.
  */
 
-import type { Agent, SubSession } from "../index.ts";
+import type { Agent, SubSession, SubSessionKind } from "../index.ts";
 
 /** Visual paradigm for a harness's nested worker / child sessions. */
 export type HarnessSubagentParadigm = "hive" | "team" | "subagent";
@@ -24,6 +24,8 @@ export interface SwarmHiveWorkerSummary {
   roleLabel: string;
   roleTone: "lav" | "sky" | "mint" | "pink" | "warn";
   status: SubSession["status"];
+  /** Classification distinguishing genuine `/swarm` board workers from regular `invoke_subagent` subagents. */
+  kind?: SubSessionKind;
   model?: string;
   steps?: number;
   costUsd?: number;
@@ -47,6 +49,16 @@ export interface SwarmHiveOverview {
   idleCount: number;
   doneCount: number;
   workers: SwarmHiveWorkerSummary[];
+  /** Number of genuine `/swarm` workers (subset of `totalCount`) when known. */
+  swarmWorkerCount?: number;
+  /** Number of actively working genuine `/swarm` workers. */
+  swarmWorkingCount?: number;
+  /** Number of regular `invoke_subagent` / standard subagent children. */
+  subagentCount?: number;
+  /** Number of actively working regular subagent children. */
+  subagentWorkingCount?: number;
+  /** True when a session contains both genuine `/swarm` workers and regular subagents simultaneously. */
+  hasMixedSubagents?: boolean;
 }
 
 export interface DshTuiTelemetrySnapshot {
@@ -72,10 +84,13 @@ export interface HarnessModuleAdapter {
   /** Whether this harness has its own internal subagent/swarm mechanism (while HRP handles cross-session). */
   readonly hasNativeSubagents: boolean;
   detectSpecialModes(
-    agent: Pick<Agent, "harness" | "model" | "thinkingLevel" | "title" | "status" | "subagents">,
+    agent: Pick<
+      Agent,
+      "harness" | "model" | "thinkingLevel" | "title" | "status" | "subagents" | "swarmWorkers" | "swarmWorkersWorking"
+    >,
     subs?: readonly SubSession[],
   ): HarnessModeBadge[];
   classifyWorkerRole?(
-    sub: Pick<SubSession, "key" | "title" | "role" | "preview">,
+    sub: Pick<SubSession, "key" | "title" | "role" | "preview" | "kind" | "swarmRosterName">,
   ): { roleLabel: string; roleTone: "lav" | "sky" | "mint" | "pink" | "warn" } | null;
 }

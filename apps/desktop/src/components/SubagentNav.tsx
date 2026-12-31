@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import {
   buildSwarmHiveOverview,
+  partitionSwarmAndSubagents,
   resolveSubagentRouteTarget,
   SUBAGENT_STATUS,
   prioritizeWorkers,
@@ -47,6 +48,9 @@ const ROLE_LABELS: Record<string, { label: string; tone: "lav" | "sky" | "mint" 
   test: { label: "测试", tone: "sky" },
   tester: { label: "测试", tone: "sky" },
   qa: { label: "质检", tone: "warn" },
+  pm: { label: "产品", tone: "lav" },
+  advisor: { label: "顾问", tone: "sky" },
+  "strict-leader": { label: "监督", tone: "warn" },
   plan: { label: "规划", tone: "lav" },
   planner: { label: "规划", tone: "lav" },
   "image-generator": { label: "生图", tone: "pink" },
@@ -368,6 +372,7 @@ export function SubagentCatalogTrigger({
   harness,
   parentSubKey,
   knownCount,
+  swarmWorkerCount,
   subs,
   activeSubKey,
   variant = "count",
@@ -383,6 +388,7 @@ export function SubagentCatalogTrigger({
   harness?: string;
   parentSubKey?: string;
   knownCount: number;
+  swarmWorkerCount?: number;
   subs: SubSession[];
   activeSubKey?: string;
   variant?: "count" | "switcher";
@@ -413,8 +419,8 @@ export function SubagentCatalogTrigger({
   const dshTuiEnabled = cfg.experimental?.dshTuiAdapter !== false;
   const items = useMemo(() => prioritizeWorkers(subs.length > 0 ? subs : rootFetched ?? []), [rootFetched, subs]);
   const hiveOverview = useMemo(
-    () => buildSwarmHiveOverview(harness, items, knownCount),
-    [harness, items, knownCount],
+    () => buildSwarmHiveOverview(harness, items, knownCount, swarmWorkerCount !== undefined ? { swarmWorkerCount } : undefined),
+    [harness, items, knownCount, swarmWorkerCount],
   );
   const totalCount = hiveOverview.totalCount;
   const workingCount = hiveOverview.workingCount;
@@ -442,6 +448,12 @@ export function SubagentCatalogTrigger({
       );
     });
   }, [filter, items, query]);
+  const { swarmWorkers: swarmItems, subagents: regularItems } = useMemo(() => partitionSwarmAndSubagents(harness, filteredItems), [filteredItems, harness]);
+  const swarmStripOverview = useMemo(
+    () => (hiveOverview.hasMixedSubagents && swarmItems.length > 0 ? buildSwarmHiveOverview(harness, swarmItems, swarmItems.length, { swarmWorkerCount: swarmItems.length }) : hiveOverview),
+    [harness, hiveOverview, swarmItems],
+  );
+  const treeItems = isSwarmHive && swarmItems.length > 0 && regularItems.length > 0 ? regularItems : filteredItems;
 
   useEffect(() => {
     setRootFetched(null);
@@ -722,10 +734,10 @@ export function SubagentCatalogTrigger({
                   });
                 } : undefined}
               >
-                {isSwarmHive && items.length > 0 ? (
+                {isSwarmHive && swarmItems.length > 0 ? (
                   <SwarmHiveMapStrip
-                    overview={hiveOverview}
-                    items={items}
+                    overview={swarmStripOverview}
+                    items={swarmItems}
                     agentKey={agentKey}
                     activeSubKey={activeSubKey}
                     defaultShowGraph
@@ -748,33 +760,18 @@ export function SubagentCatalogTrigger({
                     />
                   </div>
                 ) : null}
+                {isSwarmHive && swarmItems.length > 0 && regularItems.length > 0 ? (
+                  <div className="swarm-roster-group-hd" data-testid="subnav-mixed-subagents-header" style={{ padding: "6px 12px 2px" }}>
+                    <span>子 Agent</span><span className="mono num">{regularItems.length}</span>
+                  </div>
+                ) : null}
                 <div className="sub-pop-body" role="tree" aria-label="子 Agent 树">
                   {rootLoading && items.length === 0 ? (
-                    <div className="sub-pop-notice">
-                      <span className="act-spin" aria-hidden />
-                      <span>正在加载子 Agent…</span>
-                    </div>
-                  ) : filteredItems.length === 0 ? (
-                    <div className="sub-pop-notice">
-                      {items.length === 0 ? "暂无子 Agent 记录" : "没有匹配当前筛选的子 Agent"}
-                    </div>
+                    <div className="sub-pop-notice"><span className="act-spin" aria-hidden /><span>正在加载子 Agent…</span></div>
+                  ) : treeItems.length === 0 ? (
+                    <div className="sub-pop-notice">{items.length === 0 ? "暂无子 Agent 记录" : "没有匹配当前筛选的子 Agent"}</div>
                   ) : (
-                    <SubTreeRows
-                      deviceId={deviceId}
-                      agentKey={agentKey}
-                      items={filteredItems}
-                      trailPrefix={baseTrail}
-                      activeSubKey={activeSubKey}
-                      childrenMap={childrenMap}
-                      loadingMap={loadingMap}
-                      expanded={expanded}
-                      now={now}
-                      level={1}
-                      onToggleBranch={toggleBranch}
-                      onSelectSub={onSelectSub}
-                      onOpenAside={onOpenAside}
-                      closeMenu={closeMenu}
-                    />
+                    <SubTreeRows deviceId={deviceId} agentKey={agentKey} items={treeItems} trailPrefix={baseTrail} activeSubKey={activeSubKey} childrenMap={childrenMap} loadingMap={loadingMap} expanded={expanded} now={now} level={1} onToggleBranch={toggleBranch} onSelectSub={onSelectSub} onOpenAside={onOpenAside} closeMenu={closeMenu} />
                   )}
                 </div>
               </div>
@@ -871,7 +868,7 @@ export function SubagentHeaderLineage({
 /** Pure routing helper resolving how a subagent / Swarm worker panel dispatches user messages. */
 export function resolveSubagentTarget(
   agent: Pick<Agent, "harness" | "key">,
-  activeSub: Pick<SubSession, "key" | "harness" | "title" | "role" | "preview">,
+  activeSub: Pick<SubSession, "key" | "harness" | "title" | "role" | "preview" | "kind" | "swarmRosterName">,
 ): SubagentRouteTarget {
   return resolveSubagentRouteTarget(agent, activeSub);
 }
@@ -937,7 +934,7 @@ export function SubagentComposerBar({
     setSending(true);
     setFeedback(null);
     try {
-      const res = await rpcCall(agent.deviceId, "subagent.send", { agent: agent.key, sub: reqSubKey, text: clean, ...(target.rosterName ? { rosterName: target.rosterName } : {}), subLabel: target.subLabel }, 15_000);
+      const res = await rpcCall(agent.deviceId, "subagent.send", { agent: agent.key, sub: reqSubKey, text: clean, ...(target.rosterName ? { rosterName: target.rosterName } : {}), ...(current.kind ? { subKind: current.kind } : {}), subLabel: target.subLabel }, 15_000);
       setSubagentDraft(reqScope, "");
       const msg = res.delivery === "direct" ? `已直达 ${res.targetLabel}` : res.queued ? `已加入主协调者队列 → ${res.targetLabel}` : `已转交主协调者 → ${res.targetLabel}`;
       onSentOptimistic?.({ id: `sub-opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, subKey: reqSubKey, text: clean, targetLabel: res.targetLabel, delivery: res.delivery, queued: res.queued, ts: Date.now() });

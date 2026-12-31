@@ -89,6 +89,8 @@ export function sameAgentRowFields(a: Agent, b: Agent): boolean {
     a.sessionKey !== b.sessionKey ||
     a.subagents !== b.subagents ||
     a.subagentsWorking !== b.subagentsWorking ||
+    a.swarmWorkers !== b.swarmWorkers ||
+    a.swarmWorkersWorking !== b.swarmWorkersWorking ||
     a.subagentsFailed !== b.subagentsFailed ||
     a.warningNote !== b.warningNote ||
     a.queued !== b.queued

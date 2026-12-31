@@ -7,8 +7,11 @@ export interface Crumb {
   t: string;
 }
 
-export function subLabel(s: Pick<SubSession, "title" | "preview" | "harness">): string {
-  return s.title?.trim() || s.preview?.trim().split("\n")[0] || s.harness;
+export function subLabel(s: Pick<SubSession, "title" | "preview" | "harness" | "role">): string {
+  const title = s.title?.trim();
+  const preview = s.preview?.trim().split("\n")[0]?.trim();
+  if (title && !/^(?:self|subagent)$/i.test(title)) return title;
+  return preview || s.role?.trim() || title || s.harness;
 }
 
 export function parseTrail(raw: string | string[] | undefined): Crumb[] {

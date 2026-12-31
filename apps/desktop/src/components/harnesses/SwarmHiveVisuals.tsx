@@ -817,14 +817,8 @@ export interface SidebarSwarmTreeProps {
  * Architectural nested Swarm Worker tree rendered directly underneath an Antigravity
  * coordinator row inside the main Sidebar Agent list.
  */
-export const SidebarSwarmTree = memo(function SidebarSwarmTree({
-  overview,
-  items,
-  loading,
-  totalCount,
-  onSelectWorker,
-  onOpenAll,
-}: SidebarSwarmTreeProps) {
+export const SidebarSwarmTree = memo(function SidebarSwarmTree({ overview, items, loading, totalCount, onSelectWorker, onOpenAll }: SidebarSwarmTreeProps) {
+  const isHive = overview.isSwarmHive;
   const subByKey = new Map(items.map((s) => [s.key, s]));
   const ordered = [
     ...overview.workers.filter((w) => w.status === "working"),
@@ -835,14 +829,14 @@ export const SidebarSwarmTree = memo(function SidebarSwarmTree({
   const hiddenCount = Math.max(0, Math.max(totalCount, ordered.length) - visible.length);
 
   return (
-    <div className="v3-swarm-tree" data-testid="sidebar-swarm-tree" role="group" aria-label="工蜂群成员列表">
+    <div className="v3-swarm-tree" data-testid="sidebar-swarm-tree" role="group" aria-label={isHive ? "工蜂群成员列表" : "子 Agent 列表"}>
       {loading && items.length === 0 ? (
         <div className="v3-swarm-tree-notice">
           <span className="act-spin" aria-hidden="true" />
-          <span>加载工蜂列表…</span>
+          <span>{isHive ? "加载工蜂列表…" : "加载子 Agent 列表…"}</span>
         </div>
       ) : visible.length === 0 ? (
-        <div className="v3-swarm-tree-notice">暂无工蜂记录</div>
+        <div className="v3-swarm-tree-notice">{isHive ? "暂无工蜂记录" : "暂无子 Agent 记录"}</div>
       ) : (
         <>
           {visible.map((w) => {
@@ -853,9 +847,10 @@ export const SidebarSwarmTree = memo(function SidebarSwarmTree({
               graphLabel: formatSwarmGraphLabel(w.rosterName),
               isGenericFallback: false,
             };
-            const labelText = overview.isSwarmHive && !info.isGenericFallback ? `@${info.displayName}` : info.displayName;
+            const isSwarmRow = isHive && w.kind !== "subagent";
+            const labelText = isSwarmRow && !info.isGenericFallback ? `@${info.displayName}` : info.displayName;
             return (
-              <div key={w.key} className="v3-swarm-tree-item" data-testid="sidebar-swarm-worker">
+              <div key={w.key} className="v3-swarm-tree-item" data-testid={isSwarmRow ? "sidebar-swarm-worker" : "sidebar-subagent-row"}>
                 <button
                   type="button"
                   className={`v3-swarm-tree-btn status-${w.status}`}
@@ -893,7 +888,7 @@ export const SidebarSwarmTree = memo(function SidebarSwarmTree({
                 onOpenAll();
               }}
             >
-              查看其余 {hiddenCount} 只工蜂
+              {isHive ? (overview.hasMixedSubagents ? `查看其余 ${hiddenCount} 项` : `查看其余 ${hiddenCount} 只工蜂`) : `查看其余 ${hiddenCount} 个子 Agent`}
             </button>
           ) : null}
         </>

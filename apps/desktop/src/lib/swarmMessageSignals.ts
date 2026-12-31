@@ -399,8 +399,8 @@ export function extractSwarmMessageSignals(events: readonly ConvEvent[]): SwarmM
 
       if (SUBAGENT_TOOL_RE.test(toolName)) {
         const target =
-          normalizeHandle(input.name ?? input.role ?? input.subagent_type ?? input.agent) || callId;
-        const snippet = compactSnippet(input.prompt ?? input.description ?? input.task);
+          normalizeHandle(input.name ?? input.Role ?? input.role ?? input.TypeName ?? input.subagent_type ?? input.agent) || callId;
+        const snippet = compactSnippet(input.Prompt ?? input.prompt ?? input.description ?? input.task);
         register({
           id: `sub:${callId}:${SWARM_QUEEN_KEY}->${target}`,
           from: SWARM_QUEEN_KEY,

@@ -1,4 +1,4 @@
-import type { SpaceInfo } from "./workspaceImport.ts"; import { computeFencedLineMask, isOsAbsoluteRootPath, stripNonCodeInlineImageTags } from "./agentDeliveryFence.ts";
+import type { SpaceInfo } from "./workspaceImport.ts"; import { computeFencedLineMask, isOsAbsoluteRootPath, stripNonCodeInlineImageTags } from "./agentDeliveryFence.ts"; import { resolveAntigravitySwarmRosterName, sanitizeSwarmRosterName } from "./harnesses/antigravity.ts";
 import type { AssistantStopReason, Reminder } from "./assistantWorkspace.ts";
 export * from "./workspaceImport.ts";
 export * from "./portalAudio.ts";
@@ -281,8 +281,7 @@ export interface Agent {
   /** Prompt cache hit ratio (`0`–`100`, 1 decimal place) computed from observed session usage. */
   cacheHitPct?: number;
   /** Subagent sessions spawned by the matched session (Uniflo `parent`). */
-  subagents?: number;
-  subagentsWorking?: number;
+  subagents?: number; subagentsWorking?: number; swarmWorkers?: number; swarmWorkersWorking?: number;
   /**
    * Messages typed into it while it was busy that its program has not taken
    * yet (Claude Code and the like hold them in the input box until the turn
@@ -536,6 +535,8 @@ export function prioritizeWorkers<T extends {status: WorkerStatus}>(rows: readon
   return [...rows].sort((a,b) => priority[a.status] - priority[b.status]);
 }
 
+export type SubSessionKind = "swarm_worker" | "subagent";
+
 export interface SubSession {
   key: string;
   /** Session key of the direct parent (an agent's session or another subagent). */
@@ -556,6 +557,10 @@ export interface SubSession {
   steps?: number;
   /** Optional role/category extracted from parent tool call or harness metadata. */
   role?: string;
+  /** Authoritative classification (`swarm_worker` vs regular `subagent`) when known by hostd. */
+  kind?: SubSessionKind;
+  /** Authoritative Swarm roster handle when `kind === "swarm_worker"`. */
+  swarmRosterName?: string;
   /** Its own subagents. */
   children: number;
 }
@@ -1309,18 +1314,6 @@ export function parseQuickRewindCommand(text: string): { raw: string; args: stri
   return { raw: trimmed, args: (m[1] ?? "").trim() };
 }
 
-/** Strict Antigravity Swarm worker roster slug (`^[a-z0-9][a-z0-9_-]{0,23}$`), blocking reserved targets. */
-export const SWARM_ROSTER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
-
-/** Validates a swarm worker roster slug and explicitly blocks `@all` / `coordinator` / `coordinator-*` spoofing. */
-export function sanitizeSwarmRosterName(raw?: string | null): string | null {
-  if (typeof raw !== "string") return null;
-  const clean = raw.trim();
-  if (!clean || !SWARM_ROSTER_NAME_RE.test(clean)) return null;
-  if (clean === "all" || clean === "coordinator" || clean.startsWith("coordinator-")) return null;
-  return clean;
-}
-
 export function sanitizeSubagentLabel(raw?: string | null, fallback = "子 Agent"): string {
   if (typeof raw !== "string") return fallback;
   const clean = raw
@@ -1344,32 +1337,26 @@ export interface SubagentRouteTarget {
 
 /**
  * Resolves the interactive messaging route for a viewed subagent / swarm worker panel.
- * Antigravity swarm workers with a valid roster slug route to `@<rosterName>` via coordinator;
- * all other subagents (or invalid/reserved titles) route safely with context to the parent conversation.
+ * Only genuine Antigravity `/swarm` workers route to `@<rosterName>` via coordinator;
+ * regular `invoke_subagent` subagents (and invalid/reserved titles) route safely with context to the parent conversation.
  */
 export function resolveSubagentRouteTarget(
   agent: Pick<Agent, "harness" | "key">,
-  sub: Pick<SubSession, "key" | "harness" | "title" | "role" | "preview">,
+  sub: Pick<SubSession, "key" | "harness" | "title" | "role" | "preview" | "kind" | "swarmRosterName">,
 ): SubagentRouteTarget {
-  const subHarness = canonicalUnifloHarnessId(sub.harness) ?? sub.harness.toLowerCase();
   const parentHarness = canonicalUnifloHarnessId(agent.harness) ?? agent.harness.toLowerCase();
   const label = sanitizeSubagentLabel(sub.title || sub.role || sub.preview || sub.key, "子 Agent");
-  const isAntigravityWorker = subHarness === "antigravity" || (parentHarness === "antigravity" && !subHarness);
-  const rosterName = isAntigravityWorker ? sanitizeSwarmRosterName(sub.title) : null;
+  const rosterName = resolveAntigravitySwarmRosterName(sub, parentHarness);
   if (rosterName) {
     return {
-      kind: "swarm_worker",
-      rosterName,
-      subLabel: label,
+      kind: "swarm_worker", rosterName, subLabel: label,
       pillLabel: `发给工蜂 @${rosterName}（经主协调者转发）`,
       placeholder: `给 @${rosterName} 下达指令（经主协调者转达消息板）…`,
       canOpenStandalone: Boolean(sub.key),
     };
   }
   return {
-    kind: "coordinator_context",
-    rosterName: null,
-    subLabel: label,
+    kind: "coordinator_context", rosterName: null, subLabel: label,
     pillLabel: `发给主对话（上下文：${label}）`,
     placeholder: `围绕「${label}」给主对话发送指令…`,
     canOpenStandalone: Boolean(sub.key),
@@ -2657,7 +2644,7 @@ export interface RpcMethods {
   };
   /** Route a message to a viewed subagent / swarm worker (direct Uniflo watchdog delivery or coordinator relay). */
   "subagent.send": {
-    params: { agent: string; sub: string; text: string; rosterName?: string; subLabel?: string };
+    params: { agent: string; sub: string; text: string; rosterName?: string; subLabel?: string; subKind?: SubSessionKind };
     result: {
       ok: true;
       delivery: "direct" | "coordinator_relay";

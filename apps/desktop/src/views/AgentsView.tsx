@@ -5964,6 +5964,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 agentKey={agent.key}
                 harness={agent.harness}
                 knownCount={knownSubCount}
+                swarmWorkerCount={agent.swarmWorkers}
                 subs={subs}
                 onSelectSub={selectSubInPlace}
                 onOpenAside={openSubAsideView}

@@ -63,7 +63,7 @@ import {
   agentKey, buildSubagentRelayMessage, classifySlashAction, encodeBinaryPortalStreamFrame, encodePortalVideoFrame,
   portalMimeToCodec, extractTerminalQueuedMessages, getRewindCapabilityInfo, isAntigravityHarness,
   isKnownAgentHarness, parseAgentKey, resolveHcSenderAgentKey, rowsChange, sanitizePlausibleModelId,
-  sanitizeSwarmRosterName, type Agent, normalizeSwitchHarness, parseTerminalModelAndThinking, parseModelSwitchText,
+  type Agent, normalizeSwitchHarness, parseTerminalModelAndThinking, parseModelSwitchText,
   parseConvPos, type AgentModelsResult, type AgentProcessInfo, type AgentInteraction, type AgentListeningPort,
   type AgentSource, type AgentStatus, type ConvEvent, type HerdrDoc,
   type HostToolId,
@@ -99,6 +99,7 @@ import {
   type ScreenInlineError, type ScreenSwarmWarning, type UnifloTailError,
 } from "./screenErrorDetector.ts";
 import { AgyReviewBlockGate } from "./agyReviewBlockGate.ts";
+import { resolveHostSubagentSendTarget } from "./antigravityWorkerIdentity.ts";
 import { executeSlashCommand } from "./slashCapture.ts";
 import type { ScreenLines } from "./hcscreen.ts";
 import { CloseTargetError, closeHerdrPane } from "./closeTargets.ts";
@@ -8989,19 +8990,13 @@ export class Host {
       const subMeta = this.sources.includes("uniflo")
         ? await this.uniflo.getSessionMeta(subKey).catch(() => null)
         : null;
-
-      // Authoritative roster resolution: prefer Uniflo child title for Antigravity workers, always strictly sanitized
-      // (`^[a-z0-9][a-z0-9_-]{0,23}$`, explicitly blocking `all`, `coordinator`, and `coordinator-*` spoofing).
-      const metaRoster =
-        subMeta && (subMeta.harness === "antigravity" || a.harness.toLowerCase() === "antigravity")
-          ? sanitizeSwarmRosterName(subMeta.title)
-          : null;
-      const requestedRoster = sanitizeSwarmRosterName(p.rosterName);
-      const effectiveRoster = metaRoster ?? (subMeta?.title ? null : requestedRoster);
-      const rawLabel =
-        (typeof p.subLabel === "string" && p.subLabel.trim()) ||
-        subMeta?.title?.trim() ||
-        subKey;
+      const resolvedLocal = this.sources.includes("uniflo")
+        ? await this.uniflo.classifySubSession?.(a.sessionKey, subKey).catch(() => null)
+        : null;
+      const { effectiveRoster, rawLabel } = resolveHostSubagentSendTarget({
+        parentHarness: a.harness, subKey, subMeta, resolvedLocal,
+        requestedRoster: p.rosterName, requestedSubKind: p.subKind, requestedSubLabel: p.subLabel,
+      });
 
       const relay = buildSubagentRelayMessage({
         text: cleanText,

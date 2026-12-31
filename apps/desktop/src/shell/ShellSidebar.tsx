@@ -470,23 +470,27 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
   const hasRow2 = Boolean(subLabel || showDeviceChip || badge || hasVisibleGlyph);
   const clientCfg = useClientConfig();
   const swarmHiveEnabled = clientCfg.experimental?.swarmHiveView !== false;
-  const isSwarmHiveAgent =
-    swarmHiveEnabled &&
-    ((agent.harness ?? "").trim().toLowerCase() === "antigravity" ||
-      (agent.harness ?? "").trim().toLowerCase() === "agy");
+  const isAgyHarness =
+    (agent.harness ?? "").trim().toLowerCase() === "antigravity" ||
+    (agent.harness ?? "").trim().toLowerCase() === "agy";
   const errMeta = readAgentErrorMeta(agent);
-  const showSwarmCluster = Boolean(online && isSwarmHiveAgent && totalSubCount > 0);
+  const showSwarmCluster = Boolean(online && isAgyHarness && totalSubCount > 0);
   const hasErrorNote = Boolean(online && (errMeta.errored ? errMeta.statusNote : errMeta.warningNote));
   const hasActivityRow = Boolean(subWorking || showSwarmCluster || (online && errMeta.subagentsFailed > 0) || ports.length > 0);
   const hasSubLine = hasRow2 || hasActivityRow || hasErrorNote;
   const [swarmOpen, setSwarmOpen] = useState(false);
-  const swarmSubsEntry = useSwarmSubs(showSwarmCluster && swarmOpen ? agent.key : undefined);
+  const swarmSubsEntry = useSwarmSubs(showSwarmCluster ? agent.key : undefined);
   const swarmOverview = useMemo(
     () =>
-      showSwarmCluster && swarmOpen
-        ? buildSwarmHiveOverview(agent.harness, swarmSubsEntry.items, totalSubCount)
+      showSwarmCluster
+        ? buildSwarmHiveOverview(agent.harness, swarmSubsEntry.items, totalSubCount, { swarmWorkerCount: agent.swarmWorkers })
         : null,
-    [agent.harness, showSwarmCluster, swarmOpen, swarmSubsEntry.items, totalSubCount],
+    [agent.harness, agent.swarmWorkers, showSwarmCluster, swarmSubsEntry.items, totalSubCount],
+  );
+  const showAsSwarmHive = Boolean(swarmHiveEnabled && swarmOverview?.isSwarmHive);
+  const hasMixedChildren = Boolean(
+    swarmOverview?.hasMixedSubagents ||
+      (typeof agent.swarmWorkers === "number" && agent.swarmWorkers > 0 && agent.swarmWorkers < totalSubCount),
   );
   const handleToggleSwarmTree = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation();
@@ -626,15 +630,19 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
                 <button
                   type="button"
                   draggable={false}
-                  className={`v3-subagent-chip is-swarm-hive${swarmOpen ? " is-open" : ""}`}
+                  className={`v3-subagent-chip${showAsSwarmHive ? " is-swarm-hive" : ""}${swarmOpen ? " is-open" : ""}`}
                   data-testid="sidebar-swarm-toggle"
                   aria-expanded={swarmOpen}
-                  title={`Antigravity 工蜂群（${workingSubCount > 0 ? `${workingSubCount}/${totalSubCount} 作业` : `共 ${totalSubCount} 只`}）· 点击${swarmOpen ? "收起" : "展开"}列表`}
-                  aria-label={`展开或收起工蜂群列表（${totalSubCount}）`}
+                  title={
+                    showAsSwarmHive
+                      ? `${hasMixedChildren ? "工蜂群与子 Agent" : "Antigravity 工蜂群"}（${workingSubCount > 0 ? `${workingSubCount}/${totalSubCount} 作业` : `共 ${totalSubCount} 项`}）· 点击${swarmOpen ? "收起" : "展开"}列表`
+                      : `子 Agent（${workingSubCount > 0 ? `${workingSubCount}/${totalSubCount} 运行中` : `共 ${totalSubCount} 个`}）· 点击${swarmOpen ? "收起" : "展开"}列表`
+                  }
+                  aria-label={showAsSwarmHive ? `展开或收起工蜂群列表（${totalSubCount}）` : `展开或收起子 Agent 列表（${totalSubCount}）`}
                   onMouseDown={(e) => e.stopPropagation()}
                   onClick={handleToggleSwarmTree}
                 >
-                  <SwarmHexIcon size={10} />
+                  {showAsSwarmHive ? <SwarmHexIcon size={10} /> : <Bot size={10} aria-hidden />}
                   <span className="mono num">
                     {workingSubCount > 0 ? `${workingSubCount}/${totalSubCount}` : totalSubCount}
                   </span>

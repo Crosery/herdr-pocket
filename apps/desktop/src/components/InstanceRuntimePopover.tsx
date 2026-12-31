@@ -58,13 +58,13 @@ import {
 import { overlayStore, useToast } from "./PocketUI";
 import { requestOpenProcessDetail } from "./ProcessDetailModal";
 import {
-  SubTreeRows,
   SWARM_HIVE_POPOVER_MAX_HEIGHT_PX,
   clampPopoverPos,
   parseSubagentDisplay,
   type PopoverPos,
 } from "./SubagentNav";
 import { SwarmHexIcon, SwarmHiveMapStrip } from "./harnesses/SwarmHiveVisuals";
+import { resolveMixedSubagentPartitions, SubagentMixedRegularSection } from "./harnesses/SubagentMixedSections";
 import { setSwarmSubsSnapshot } from "./harnesses/swarmSubsStore";
 import "../styles/runtime-dock.css";
 
@@ -441,15 +441,19 @@ export function InstanceRuntimePopoverContent({
   const swarmHiveEnabled = clientCfg.experimental?.swarmHiveView !== false;
   const dshTuiEnabled = clientCfg.experimental?.dshTuiAdapter !== false;
   const hiveOverview = useMemo(
-    () => buildSwarmHiveOverview(agent.harness, subs, subTotalCount),
-    [agent.harness, subs, subTotalCount],
+    () => buildSwarmHiveOverview(agent.harness, subs, subTotalCount, { swarmWorkerCount: agent.swarmWorkers }),
+    [agent.harness, agent.swarmWorkers, subs, subTotalCount],
   );
   const isSwarmHive = swarmHiveEnabled && hiveOverview.isSwarmHive;
+  const mixedSubs = useMemo(
+    () => resolveMixedSubagentPartitions(agent.harness, filteredSubs, hiveOverview, isSwarmHive),
+    [agent.harness, filteredSubs, hiveOverview, isSwarmHive],
+  );
   const isDshTeam =
     dshTuiEnabled &&
     hiveOverview.paradigm === "team" &&
     /^(?:dsh|dsh-tui|dst|deepseek-harness)$/i.test((agent.harness ?? "").trim());
-  const subsTabTitle = isSwarmHive ? "工蜂群" : isDshTeam ? "编队" : "子 Agent";
+  const subsTabTitle = isSwarmHive ? (hiveOverview.hasMixedSubagents ? "工蜂与子 Agent" : "工蜂群") : isDshTeam ? "编队" : "子 Agent";
   const crowdedPorts = ports.length >= CROWDED_PORTS_THRESHOLD;
   const groupedPorts = useMemo(
     () =>
@@ -905,45 +909,33 @@ export function InstanceRuntimePopoverContent({
               </div>
             ) : null}
 
-            {isSwarmHive && filteredSubs.length > 0 ? (
+            {isSwarmHive && mixedSubs.swarmWorkers.length > 0 ? (
               <SwarmHiveMapStrip
-                overview={hiveOverview}
-                items={filteredSubs}
+                overview={mixedSubs.swarmOverview}
+                items={mixedSubs.swarmWorkers}
                 agentKey={agent.key}
                 defaultShowGraph
-                onSelectWorker={(w) => {
-                  onSelectSub(w, []);
-                  closeMenu();
-                }}
-                onOpenWorkerAside={(w) => {
-                  onOpenAside(w, []);
-                  closeMenu();
-                }}
+                onSelectWorker={(w) => { onSelectSub(w, []); closeMenu(); }}
+                onOpenWorkerAside={(w) => { onOpenAside(w, []); closeMenu(); }}
               />
-            ) : subsLoading && subs.length === 0 ? (
-              <div className="sub-pop-notice">
-                <span className="act-spin" aria-hidden />
-                <span>正在加载子 Agent…</span>
-              </div>
-            ) : filteredSubs.length === 0 ? (
-              <div className="sub-pop-notice">{subs.length === 0 ? "暂无子 Agent 记录" : "没有匹配的子 Agent"}</div>
-            ) : (
-              <SubTreeRows
-                deviceId={agent.deviceId}
-                agentKey={agent.key}
-                items={filteredSubs}
-                trailPrefix={[]}
-                childrenMap={childrenMap}
-                loadingMap={loadingMap}
-                expanded={expanded}
-                now={now}
-                level={1}
-                onToggleBranch={onToggleBranch}
-                onSelectSub={onSelectSub}
-                onOpenAside={onOpenAside}
-                closeMenu={closeMenu}
-              />
-            )}
+            ) : null}
+            <SubagentMixedRegularSection
+              deviceId={agent.deviceId}
+              agentKey={agent.key}
+              subs={subs}
+              filteredSubs={filteredSubs}
+              regularSubs={mixedSubs.subagents}
+              hasSwarmSection={isSwarmHive && mixedSubs.swarmWorkers.length > 0}
+              subsLoading={subsLoading}
+              expanded={expanded}
+              childrenMap={childrenMap}
+              loadingMap={loadingMap}
+              now={now}
+              onToggleBranch={onToggleBranch}
+              onSelectSub={onSelectSub}
+              onOpenAside={onOpenAside}
+              closeMenu={closeMenu}
+            />
           </>
         )}
       </div>
@@ -1011,10 +1003,6 @@ export function InstanceRuntimePopover({
   const localHostId = useLocalHostDeviceId();
   const clientCfg = useClientConfig();
   const swarmHiveEnabled = clientCfg.experimental?.swarmHiveView !== false;
-  const isSwarmAgent =
-    swarmHiveEnabled &&
-    ((agent.harness ?? "").trim().toLowerCase() === "antigravity" ||
-      (agent.harness ?? "").trim().toLowerCase() === "agy");
   const exitedToShell = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
   const runtimeCacheKey = buildRuntimeCacheKey({
     key: agent.key,
@@ -1105,12 +1093,11 @@ export function InstanceRuntimePopover({
     if (subs.length > 0) setSwarmSubsSnapshot(agent.key, subs);
   }, [agent.key, subs]);
   const subTotalCount = Math.max(subHead?.knownCount ?? agent.subagents ?? 0, subs.length);
-  const clientCfgOuter = useClientConfig();
   const isSwarmHiveOuter = useMemo(
     () =>
-      clientCfgOuter.experimental?.swarmHiveView !== false &&
-      buildSwarmHiveOverview(agent.harness, subs, subTotalCount).isSwarmHive,
-    [agent.harness, clientCfgOuter.experimental?.swarmHiveView, subTotalCount, subs],
+      swarmHiveEnabled &&
+      buildSwarmHiveOverview(agent.harness, subs, subTotalCount, { swarmWorkerCount: agent.swarmWorkers }).isSwarmHive,
+    [agent.harness, agent.swarmWorkers, subTotalCount, subs, swarmHiveEnabled],
   );
   const workingCount =
     subs.length > 0 ? subs.filter((s) => s.status === "working").length : (agent.subagentsWorking ?? 0);
@@ -1260,10 +1247,10 @@ export function InstanceRuntimePopover({
       const el = wrapRef.current;
       if (!el) return;
       const prefHeight =
-        tab === "subs" && isSwarmAgent ? SWARM_HIVE_POPOVER_MAX_HEIGHT_PX : undefined;
+        tab === "subs" && isSwarmHiveOuter ? SWARM_HIVE_POPOVER_MAX_HEIGHT_PX : undefined;
       setCoords(clampPopoverPos(el.getBoundingClientRect(), RUNTIME_POPOVER_WIDTH_PX, prefHeight));
     },
-    [isSwarmAgent],
+    [isSwarmHiveOuter],
   );
 
   const openOn = useCallback(
@@ -1582,16 +1569,12 @@ export function InstanceRuntimePopover({
           />
         );
       }
-      case "subs": {
-        const isSwarm =
-          swarmHiveEnabled &&
-          buildSwarmHiveOverview(agent.harness, subs, subTotalCount).isSwarmHive;
-        return isSwarm ? (
+      case "subs":
+        return isSwarmHiveOuter ? (
           <SwarmHexIcon size={12} className={facet.active ? "rt-ic-live-sub" : undefined} />
         ) : (
           <Bot size={11.5} aria-hidden className={facet.active ? "rt-ic-live-sub" : undefined} />
         );
-      }
     }
   };
 
@@ -1637,7 +1620,7 @@ export function InstanceRuntimePopover({
               <button
                 type="button"
                 className={`inst-rail-btn is-tone-${facet.tone}${
-                  facet.kind === "subs" && isSwarmAgent ? " is-swarm-hive" : ""
+                  facet.kind === "subs" && isSwarmHiveOuter ? " is-swarm-hive" : ""
                 }${
                   facet.active ? " is-live" : ""
                 }${isRunningState ? " is-running" : " is-idle"}${

@@ -126,7 +126,7 @@ export function shallowEqualAgent(a: Agent, b: Agent): boolean {
     a.spaceId !== b.spaceId || a.spaceName !== b.spaceName || a.tabId !== b.tabId || a.cwd !== b.cwd || a.model !== b.model || a.thinkingLevel !== b.thinkingLevel ||
     a.preview !== b.preview || a.costUsd !== b.costUsd || a.contextTokens !== b.contextTokens ||
     a.contextLimit !== b.contextLimit || a.cacheHitPct !== b.cacheHitPct ||
-    a.subagents !== b.subagents || a.subagentsWorking !== b.subagentsWorking || a.subagentsFailed !== b.subagentsFailed || a.warningNote !== b.warningNote ||
+    a.subagents !== b.subagents || a.subagentsWorking !== b.subagentsWorking || a.swarmWorkers !== b.swarmWorkers || a.swarmWorkersWorking !== b.swarmWorkersWorking || a.subagentsFailed !== b.subagentsFailed || a.warningNote !== b.warningNote ||
     a.queued !== b.queued || a.queuedText !== b.queuedText || a.queuedSince !== b.queuedSince ||
     a.sessionKey !== b.sessionKey || a.sessionClearedAt !== b.sessionClearedAt ||
     a.harness !== b.harness || a.isShell !== b.isShell || a.exitedToShell !== b.exitedToShell ||

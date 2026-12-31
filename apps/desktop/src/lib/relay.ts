@@ -245,7 +245,7 @@ export function shallowEqualAgent(a: Agent, b: Agent): boolean {
     a.contextLimit !== b.contextLimit ||
     a.cacheHitPct !== b.cacheHitPct ||
     a.subagents !== b.subagents ||
-    a.subagentsWorking !== b.subagentsWorking ||
+    a.subagentsWorking !== b.subagentsWorking || a.swarmWorkers !== b.swarmWorkers || a.swarmWorkersWorking !== b.swarmWorkersWorking ||
     a.queued !== b.queued ||
     a.queuedText !== b.queuedText ||
     a.queuedSince !== b.queuedSince ||

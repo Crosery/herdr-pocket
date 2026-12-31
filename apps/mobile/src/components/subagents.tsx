@@ -1,4 +1,4 @@
-import { prioritizeWorkers } from "@herdr-pocket/protocol";
+import { classifySubagentRoleLabel, isSwarmWorkerSub, prioritizeWorkers } from "@herdr-pocket/protocol";
 import { useCallback, useEffect, useState, type ComponentProps } from "react";
 import { FlatList, Modal, Platform, Pressable, ScrollView, View } from "react-native";
 import { Text as PaperText } from "react-native-paper";
@@ -702,6 +702,8 @@ export function SubagentList({
 function SubRow({ s, onPress }: { s: SubSession; onPress: () => void }) {
   const p = usePalette();
   const c = statusColors(s.status === "working" ? "working" : "idle", p);
+  const isSwarm = isSwarmWorkerSub(s);
+  const kindTag = isSwarm ? "工蜂" : classifySubagentRoleLabel(s).roleLabel;
   const label = subLabel(s);
   const preview = s.preview?.trim().split("\n")[0];
   const metaParts = [
@@ -713,13 +715,16 @@ function SubRow({ s, onPress }: { s: SubSession; onPress: () => void }) {
   return (
     <Card
       onPress={onPress}
-      accessibilityLabel={`子 agent ${label}，${SUB_STATUS[s.status]}`}
+      accessibilityLabel={`${isSwarm ? "工蜂" : "子 agent"} ${label}，${SUB_STATUS[s.status]}`}
       style={{ flexDirection: "row", alignItems: "center", gap: space.md, padding: space.md, paddingLeft: space.lg, minHeight: 72 }}
     >
       <HarnessAvatar harness={s.harness} isShell={false} size={38} />
       <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-          <MaterialCommunityIcons name="robot-outline" size={14} color={p.accentText} />
+          <MaterialCommunityIcons name={isSwarm ? "hexagon-multiple-outline" : "robot-outline"} size={14} color={p.accentText} />
+          <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: radius.pill, backgroundColor: isSwarm ? p.accentContainer : p.surface2, borderWidth: 1, borderColor: isSwarm ? p.primary : p.divider }}>
+            <Text style={{ fontSize: 10.5, fontFamily: fonts.bodySemi, color: isSwarm ? p.accentText : p.muted }}>{kindTag}</Text>
+          </View>
           <Text numberOfLines={1} style={{ flex: 1, fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>
             {label}
           </Text>

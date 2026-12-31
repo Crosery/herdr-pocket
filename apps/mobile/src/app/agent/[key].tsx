@@ -533,13 +533,10 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
   const target = useMemo(
     () =>
       resolveSubagentRouteTarget(agent, {
-        key: sub,
-        harness: me?.harness ?? agent.harness,
-        title: me?.title ?? title,
-        role: me?.role,
-        preview: me?.preview,
+        key: sub, harness: me?.harness ?? agent.harness, title: me?.title ?? title,
+        role: me?.role, preview: me?.preview, kind: me?.kind, swarmRosterName: me?.swarmRosterName,
       }),
-    [agent, me?.harness, me?.preview, me?.role, me?.title, sub, title],
+    [agent, me?.harness, me?.kind, me?.preview, me?.role, me?.swarmRosterName, me?.title, sub, title],
   );
 
   const subInputRef = useRef<ComponentRef<typeof RNTextInput>>(null);
@@ -553,10 +550,9 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
     setSending(true);
     try {
       const res = await call(agent.deviceId, "subagent.send", {
-        agent: agent.key,
-        sub,
-        text: clean,
+        agent: agent.key, sub, text: clean,
         ...(target.rosterName ? { rosterName: target.rosterName } : {}),
+        ...(me?.kind ? { subKind: me.kind } : {}),
         subLabel: target.subLabel,
       });
       if (!mountedRef.current || scopeKeyRef.current !== reqScope) return;
