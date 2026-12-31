@@ -52,6 +52,7 @@ export interface StaticPromptInputs {
   /** Revision-frozen core memory block (no per-query recall, no internal `(mem_xxx)` tags). */
   readonly stableCoreMemory: string;
   readonly staticPluginHints: string;
+  readonly staticCapabilityIndex?: string;
   readonly staticTriageFramework?: string;
   readonly staticGoalRules?: string;
 }
@@ -193,6 +194,7 @@ export function compileStaticPrefix(inputs: StaticPromptInputs): StaticSystemPre
     inputs.staticTriageFramework?.trim() || "",
     inputs.stableCoreMemory.trim() ? escapeTagPayload(inputs.stableCoreMemory.trim()) : "",
     inputs.staticPluginHints.trim(),
+    inputs.staticCapabilityIndex?.trim() || "",
     inputs.staticGoalRules?.trim() || "",
   ].filter(Boolean);
   return parts.join("\n\n") as StaticSystemPrefix;

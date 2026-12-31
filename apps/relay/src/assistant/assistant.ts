@@ -362,6 +362,7 @@ import { isDynamicConnectorToolName, resolveDynamicConnectorToolDefs, type Conne
 import type { ConnectorReadyEvent } from "@herdr-pocket/protocol";
 import type { Sealer } from "./configstore.ts";
 import { evaluateToolSafetyBoundaryForTurn, createFiveLayerRuntime, executeFiveLayerTool, FIVE_LAYER_TOOL_DEFS, type FiveLayerRuntime } from "./fiveLayerTools.ts";
+import { APP_CAPABILITY_TOOL_DEFS, APP_CAPABILITY_TOOL_NAMES, createAssistantCapabilityRegistry, resolveAssistantTurnAuthority, type AppCapabilityRegistry, type CapabilityFeishuBridgeLike } from "./capabilities/index.ts";
 import {
   DelegatedFollowThroughStore,
   WAKE_TOOL_ROUNDS,
@@ -462,6 +463,7 @@ export interface AssistantOptions {
   connectors?: AssistantConnectorConfig[];
   /** A phone-backed relay never mirrors external conversations into the app workspace. */
   getSocialPhone?: () => SocialPhoneService;
+  getFeishuBridge?: () => CapabilityFeishuBridgeLike | null;
   /** Live enriched snapshot of all external IM connectors (aggregated from active bridge runtimes). */
   getSocialChannelSnapshots?: () => AssistantConnectorConfig[];
   /** Optional observer invoked when assistant executes external IM channel tools (pushes live social_phone_event frames). */
@@ -895,6 +897,7 @@ export class Assistant {
   private readonly channelBoundary = new ChannelContextBoundarySeam();
   private readonly channelCoalescer: ChannelIngressCoalescer<string>;
   private readonly scheduledRetry: ScheduledRetryManager;
+  readonly capabilities: AppCapabilityRegistry;
   private closed = false;
   name: string;
 
@@ -939,6 +942,21 @@ export class Assistant {
           } }) },
     });
     this.fiveLayer.collabBots?.bind({ ...owner, runtime: this.projectBots });
+    this.capabilities = createAssistantCapabilityRegistry({
+      now: () => this.now(), projectBots: this.projectBots, unifiedMemory: this.unifiedMemory, skills: this.fiveLayer.skills,
+      workspace: this.workspace, vault: this.fiveLayer.vault,
+      getDevices: () => this.host.devices(), getAgents: () => this.host.agents(),
+      callHost: <T = unknown>(id: string, method: string, params: Record<string, unknown>, timeoutMs?: number) => this.ask(id, method as RpcMethod, params as never, timeoutMs) as unknown as Promise<T>,
+      resolveHostDeviceId: (ref) => (typeof ref === "string" && ref.trim() ? this.resolveDevice(ref) : this.host.devices().find((d) => d.kind === "host" && d.online)?.id ?? this.resolveDevice(ref)),
+      deviceName: (id) => this.deviceName(id), resolveAgent: (ref) => this.resolveAgent(ref),
+      getConnectors: () => this.opts.getSocialChannelSnapshots?.() ?? this.connectors,
+      getFeishuBridge: () => this.opts.getFeishuBridge?.() ?? null, getSocialPhone: () => this.opts.getSocialPhone?.() ?? null,
+      getSettings: () => this.settings(), updateSettings: (patch, by) => this.updateSettings(patch as Parameters<Assistant["updateSettings"]>[0], by),
+      getEnabledPlugins: () => this.pluginMap(), getTeaSourceSummary: () => this.opts.getTeaSourceSummary?.() ?? null,
+      broadcastWorkspaceRow: (row) => { const v = (row as { version?: number } | null)?.version; if (typeof v === "number") this.host.toViewers({ type: "assistant_workspace", version: v }); },
+      sendOutboundFeishu: async (o) => { const r = await this.outboundGateway.sendChannelReply({ targetChannel: "feishu", text: o.text, ...(o.threadId ? { threadId: o.threadId } : {}), chatType: o.chatType === "group" ? "group" : "dm", confirmed: true }); return { ok: r.status === "sent", error: r.reason }; },
+      onAudit: (e) => this.event({ kind: "assistant.capability", level: e.allowed ? "info" : "warn", msg: `${e.domain}.${e.action} (${e.decisionCode})`, data: { auditId: e.auditId, channel: e.channel, ok: e.ok } }),
+    });
     this.memoStore.bindGenerationResolver((aid) => (aid.toLowerCase() === "main" ? null : (this.projectBots.store.collaboration.generation(aid) ?? null)), (aid, ex) => this.projectBots.store.hasRetiredGeneration(aid, ex));
     this.turnSlots = opts.turnSlots ?? new TurnSlots({ maxSlots: 1 + MAX_CONCURRENT_BACKGROUND_GOALS, reservedForegroundSlots: 1, now: () => this.now() });
     this.attachments = opts.attachments;
@@ -3012,7 +3030,8 @@ export class Assistant {
     if (this.closed) return "";
     const clean = req.text.trim().slice(0, 4000);
     if (!clean) return "";
-    if (parseProjectRequest(clean)) return "涉及协作助理，请从已配对的应用直接操作。";
+    const isOwnerChannelDm = req.senderRole === "owner" && (req.origin?.chatType ?? "dm") === "dm";
+    if (!isOwnerChannelDm && parseProjectRequest(clean)) return "涉及协作助理，请从已配对的应用直接操作。";
     const label = req.channel.trim() || "连接";
     const resolvedChannel = normalizeOriginChannel(req.origin?.channel ?? label);
     if (this.opts.getSocialPhone && resolvedChannel === "app" && isPhoneConversationChannel(req.origin?.channel ?? label)) return "";
@@ -3065,8 +3084,12 @@ export class Assistant {
           ? this.createAcpLlmForSession("assistant:phone:" + partitionId, { permissionModeOverride:"ask", fallbackLlm:this.llm })
           : this.llm;
         if (!llm) throw new Error("phone_model_unavailable");
+        const phoneCaps = isOwnerDm ? this.capabilities.createPhoneAdapter(resolveAssistantTurnAuthority({
+          occasion: "text", origin: turnOrigin, senderRole: req.senderRole, userQuery: cleanBody,
+          askFirst: this.confirmMode() === "always", isExternalPartition: false, items: this.items,
+        })) : undefined;
         return await draftPhoneReply({
-          assistantName:this.name, llm, origin:turnOrigin, boundary, partitionId, signal, team, maxTokens:TEXT_MAX_OUTPUT_TOKENS,
+          assistantName:this.name, llm, origin:turnOrigin, boundary, partitionId, signal, team, capabilities: phoneCaps, maxTokens:TEXT_MAX_OUTPUT_TOKENS,
         });
       } catch (err) {
         if (signal.aborted || this.closed) return "";
@@ -4115,6 +4138,7 @@ export class Assistant {
           assistantName: this.name, occasion: opts.occasion, confirmMode: !this.direct(turn),
           stableCoreMemory: mem.stableCoreBlock,
           staticPluginHints: pluginPromptHints(plugins, { actionChainEnabled, pluginRuntime: this.pluginRuntime }),
+          staticCapabilityIndex: isExternalPartition ? undefined : this.capabilities.buildCompactPromptIndex(),
           staticTriageFramework: splitTriage.stable,
         },
         {
@@ -4147,6 +4171,7 @@ export class Assistant {
       const combined = [
         ...filterBuiltinToolsByPlugins(TOOLS, plugins),
         ...FIVE_LAYER_TOOL_DEFS,
+        ...APP_CAPABILITY_TOOL_DEFS,
         ...pluginToolDefs(plugins, webhooks, { actionChainEnabled, pluginRuntime: this.pluginRuntime }),
         ...lazyChannelTools,
         ...(unlockedConnectorTools?.size ? resolveDynamicConnectorToolDefs(unlockedConnectorTools) : []),
@@ -6795,8 +6820,16 @@ export class Assistant {
       case CHANNEL_REPLY_TOOL_MAP.dingtalk:
         return executeChannelReply(name, input, turn, this.outboundGateway, this.opts.onSocialActivity, this.pluginRuntime);
       default: {
+        const turnAuthority = resolveAssistantTurnAuthority({
+          occasion: turn.occasion, origin: turn.origin, senderRole: turn.senderRole,
+          isBackgroundTask: turn.isBackgroundTask, userQuery: turn.userQuery, askFirst: !this.direct(turn), items: this.items,
+        });
+        if (APP_CAPABILITY_TOOL_NAMES.has(name)) {
+          const capRes = await this.capabilities.executeTool(name, input, turnAuthority, { signal: turn.signal });
+          if (capRes) return capRes;
+        }
         const fiveLayerRes = await executeFiveLayerTool(name, input, {
-          runtime: this.fiveLayer, askFirst: !this.direct(turn), preVerifiedDecision: safetyCheck.decision,
+          runtime: this.fiveLayer, askFirst: !this.direct(turn), ownerAuthority: turnAuthority, preVerifiedDecision: safetyCheck.decision,
           resolveHostDeviceId: (ref) => (typeof ref === "string" && ref.trim() ? this.resolveDevice(ref) : this.host.devices().find((d) => d.kind === "host" && d.online)?.id ?? this.resolveDevice(ref)),
           callHost: <T = unknown>(id: string, method: string, params: Record<string, unknown>, timeoutMs?: number) => this.ask(id, method as RpcMethod, params as never, timeoutMs, turn.signal) as unknown as Promise<T>,
         });

@@ -97,6 +97,7 @@ export const EXTERNAL_CONTACT_FORBIDDEN_TOOLS: ReadonlySet<string> = new Set([
   "costs",
   "quotas",
   "alerts",
+  "app_capabilities_invoke",
 ]);
 
 export type ChannelContactScope =

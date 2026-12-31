@@ -41,7 +41,8 @@ export const SAFETY_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "read_logs", "list_reminders", "list_user_memory", "recall_memories",
   "list_calendar_tasks", "computer_devices", "goal_status", "web_search",
   "fetch_webpage", "list_social_channels", "search_tools",
-  // Snake_case 5-layer read-only tools + legacy dot aliases
+  // Snake_case 5-layer read-only tools + unified capability discovery + legacy dot aliases
+  "collab_bot_list", "app_capabilities_list",
   "assistant_service_list", "assistant_service_logs", "subagent_status", "subagent_collect",
   "skill_list", "skill_load", "webhook_list", "hook_list", "memory_rule_list", "memory_profile_list",
   "connector_request_setup", "connector_github_api", "connector_rss_read", "connector_calendar_sync",
@@ -65,6 +66,7 @@ const LOCAL_SAFE_EXACT_TOOLS = new Set([
   "subagent_spawn", "subagent_cancel", "subagent.spawn", "subagent.cancel",
   "assistant_service_restart", "assistant_service_stop", "assistant.service.restart", "assistant.service.stop",
   "confirm_action", "cancel_action", "set_ask_first",
+  "app_capabilities_invoke",
 ]);
 
 const OWNER_BOUND_DM_TOOLS = new Set(["reply_wechat", "reply_qq", "reply_feishu_dm"]);

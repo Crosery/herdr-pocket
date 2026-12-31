@@ -25,6 +25,7 @@ import {
   SWITCH_ACCOUNT_AND_RECOVER_TOOL_NAME,
 } from "./accountRecoveryTools.ts";
 import { COLLAB_BOT_TOOLS } from "./collabBotToolCatalog.ts";
+import { APP_CAPABILITIES_INVOKE_TOOL, APP_CAPABILITIES_LIST_TOOL, APP_CAPABILITY_READ_ONLY_TOOLS } from "./capabilities/registry.ts";
 import type { ToolDef } from "./llm.ts";
 import { PLUGIN_READ_ONLY_TOOLS } from "./plugins.ts";
 import { FIVE_LAYER_READ_ONLY_TOOLS } from "./fiveLayerTools.ts";
@@ -68,7 +69,7 @@ export const READ_ONLY_TOOLS = new Set([
   "list_sessions", "read_session", "usage", "quotas", LIST_ACCOUNTS_TOOL_NAME, "alerts", "costs",
   "read_logs", "list_reminders", "list_user_memory", "recall_memories",
   "list_calendar_tasks", "computer_devices", "goal_status", "connector_feishu_user_query",
-  LIST_SOCIAL_CHANNELS_TOOL_NAME, ...PLUGIN_READ_ONLY_TOOLS, ...FIVE_LAYER_READ_ONLY_TOOLS,
+  LIST_SOCIAL_CHANNELS_TOOL_NAME, ...PLUGIN_READ_ONLY_TOOLS, ...FIVE_LAYER_READ_ONLY_TOOLS, ...APP_CAPABILITY_READ_ONLY_TOOLS,
 ]);
 
 export const CALENDAR_TRIGGER_TOOLS = new Set([
@@ -78,12 +79,12 @@ export const CALENDAR_TRIGGER_TOOLS = new Set([
   "link_memories", "browser_act", "browser_net",
 ]);
 
-/** Tier-0 core tool set (15 tools <= 16 cap) exposed on casual chat, side questions, and background reviews. */
+/** Tier-0 core tool set (16 tools <= 16 cap) exposed on casual chat, side questions, and background reviews. */
 export const CORE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "alerts", "cancel_action", "confirm_action", "list_agents", "list_devices",
   "list_reminders", "quotas", "read_agent", "read_logs", "recall_memories",
   "remember_about_user", "send_to_agent", "set_reminder", SEARCH_TOOLS_TOOL_NAME,
-  CONNECTOR_SETUP_TOOL_NAME,
+  CONNECTOR_SETUP_TOOL_NAME, APP_CAPABILITIES_LIST_TOOL,
 ]);
 
 export type ToolDomainPackId =
@@ -97,7 +98,8 @@ export type ToolDomainPackId =
   | "partner"
   | "workspace_ops"
   | "subagent_ops"
-  | "hooks_skills";
+  | "hooks_skills"
+  | "app_capabilities";
 
 export const TOOL_DOMAIN_PACKS: Readonly<Record<ToolDomainPackId, ReadonlySet<string>>> = {
   browser: new Set(["browser_act", "browser_run", "browser_net", "web_search", "fetch_webpage"]),
@@ -137,6 +139,7 @@ export const TOOL_DOMAIN_PACKS: Readonly<Record<ToolDomainPackId, ReadonlySet<st
     "skill_list", "skill_load", "webhook_create", "webhook_list", "webhook_delete",
     "hook_create", "hook_list", "hook_delete", "hook_evaluate",
   ]),
+  app_capabilities: new Set([APP_CAPABILITIES_LIST_TOOL, APP_CAPABILITIES_INVOKE_TOOL, "collab_bot_list", "collab_bot_create", "collab_bot_update", "collab_bot_delete"]),
 };
 
 const INTENT_PACK_MATCHERS: ReadonlyArray<{ pack: ToolDomainPackId; re: RegExp }> = [
@@ -151,6 +154,7 @@ const INTENT_PACK_MATCHERS: ReadonlyArray<{ pack: ToolDomainPackId; re: RegExp }
   { pack: "workspace_ops", re: /(?:托管服务|后台常驻服务|守护进程|assistant[_.]service|launchd|systemd|注册.*服务|重启.*服务|停止.*服务|服务日志)/i },
   { pack: "subagent_ops", re: /(?:并行子任务|子任务|派发.*子任务|subagent|并行调研|后台并行)/i },
   { pack: "hooks_skills", re: /(?:webhook|入站回调|条件\s*hook|边沿触发|作业手册|playbook|skill[_.]load|pr\s*评审|代码评审|深度调研|故障排查|告警分诊)/i },
+  { pack: "app_capabilities", re: /(?:协作助理|助理|管理助理|能力|飞书|空间|任务|备忘|记忆|额度|切号|价格|插件|技能|浏览器|设备|伙伴|设置|capability)/i },
 ];
 
 export function detectToolIntentPacks(query: string): ToolDomainPackId[] {
@@ -661,6 +665,12 @@ export function describeRelayToolRunningTitle(name: string, input: Record<string
   if (ownerTool) return ownerTool.runningTitle;
   if (name === DIAGNOSE_PLUGIN) return "检查插件配置";
   if (name === SETUP_PLUGIN) return "核对插件设置";
+  if (name === APP_CAPABILITIES_LIST_TOOL) return "查看软件能力目录";
+  if (name === APP_CAPABILITIES_INVOKE_TOOL) {
+    const dom = typeof input.domain === "string" && input.domain.trim() ? clip(oneLine(input.domain), 20) : "";
+    const act = typeof input.action === "string" && input.action.trim() ? clip(oneLine(input.action), 20) : "";
+    return dom && act ? `执行能力 ${dom}.${act}` : "执行软件能力";
+  }
   const dev = typeof input.device === "string" && input.device.trim() ? `（${clip(oneLine(input.device), 20)}）` : "";
   if (name === "browser_act") {
     const op = typeof input.op === "string" ? input.op.trim().toLowerCase() : "";

@@ -17,7 +17,7 @@ import type {
 } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
 import type { Sealer } from "./configstore.ts";
-import { CollabBotCrudScope } from "./collabBotCrudTools.ts";
+import { CollabBotCrudScope, type CollabBotTurnAuthority } from "./collabBotCrudTools.ts";
 import { COLLAB_BOT_TOOL_NAMES, COLLAB_BOT_TOOLS } from "./collabBotToolCatalog.ts";
 import { EventHooksStore } from "./eventHooks.ts";
 import type { Llm, ToolDef } from "./llm.ts";
@@ -350,6 +350,7 @@ export function createFiveLayerRuntime(opts: CreateFiveLayerRuntimeOptions): Fiv
 export interface FiveLayerToolExecutionDeps {
   runtime: FiveLayerRuntime;
   askFirst: boolean;
+  ownerAuthority?: CollabBotTurnAuthority;
   preVerifiedDecision?: SafetyBoundaryDecision;
   resolveHostDeviceId: (ref?: unknown) => string;
   callHost: <T = unknown>(deviceId: string, method: string, params: Record<string, unknown>, timeoutMs?: number) => Promise<T>;
@@ -408,7 +409,7 @@ export async function executeFiveLayerTool(
     rawInput,
     async (args) => {
       if (COLLAB_BOT_TOOL_NAMES.has(name)) {
-        return await runtime.collabBots?.execute(name, args, deps.askFirst)
+        return await runtime.collabBots?.execute(name, args, deps.askFirst, deps.ownerAuthority)
           ?? { out: JSON.stringify({ error: "请由已配对的机主直接说明操作和目标，未更改任何助理。" }) };
       }
       switch (name) {

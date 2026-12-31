@@ -832,7 +832,7 @@ export class Relay {
       llm: this.buildLlm(), subLlm: this.buildSubLlm(), executionMode: this.eff.executionMode,
       autoFailover: this.eff.autoFailover, acp: this.eff.acp, subAssistant: this.eff.subAssistant,
       connectors: this.eff.connectors, getSocialChannelSnapshots: () => this.getSocialChannelSnapshots(),
-      getSocialPhone: () => this.socialPhone, onSocialActivity: (ev) => { this.socialPhone?.emitActivity(ev); },
+      getSocialPhone: () => this.socialPhone, getFeishuBridge: () => this.feishuBridge, onSocialActivity: (ev) => { this.socialPhone?.emitActivity(ev); },
       model: opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
       collabTargets: { target: (id, model) => this.config.targetFor(id, model), providerLabels: () => this.config.effective().view.providers },
       configuredEffort: this.primaryConfiguredEffort(), name: this.eff.name, voice: !!this.eff.live?.apiKey, confirm: opts.assistantConfirm, ...opts.assistantTiming,
