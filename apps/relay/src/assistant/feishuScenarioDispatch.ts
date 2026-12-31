@@ -297,7 +297,7 @@ export class FeishuScenarioDispatcher {
 
       const stage2Error = (stage2 as { error?: string }).error;
       if (stage2.outcome === "silent" && stage2Error) {
-        await progress.finalizeFailure();
+        await progress.finalizeFailure({ rawError: stage2Error, sendTextFallback: speaker.mentionedDirectly });
         this.deps.recordSocialFailure?.({
           assistantId: speakerAssistantId,
           bindingId: speaker.binding.bindingId,

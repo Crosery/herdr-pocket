@@ -132,7 +132,7 @@
 .ap-shell[data-standard] .ap-navigation .pk-btn svg { width: 18px; height: 18px; }
 .ap-shell[data-standard] .ap-home-pill { background: var(--ap-metal); width: 24%; height: 3px; }
 .ap-shell[data-standard] .ap-screen button:focus-visible { outline: 2px solid var(--ap-accent); outline-offset: -2px; }
-.ap-shell[data-standard] .ap-row-avatar-wrap > :first-child { border: 0; border-radius: 15px; }
+.ap-shell[data-standard] .ap-row-avatar-wrap > :first-child { border: 0; border-radius: 50%; }
 .ap-shell[data-standard] .ap-row-avatar { background: var(--ap-accent-soft); color: var(--ap-accent); }
 .ap-shell[data-standard] .ap-row-source-badge { border: 2px solid var(--ap-screen); border-radius: 50%; }
 .ap-shell[data-standard] .ap-thread-list .pk-btn.ap-row { border-radius: 13px; padding-block: 11px; }
@@ -181,7 +181,7 @@
 .ap-shell[data-standard] .ap-screen .rd-panel :is(.pk-btn,.pk-icon-btn) { border-radius: 9px; }
 .ap-shell[data-standard] .ap-screen .rd-panel .pk-input { border-radius: 12px; }
 .ap-shell[data-standard] .rd-panel .ap-thread-head { background: var(--ap-screen); }
-.ap-shell[data-standard] .ap-msg-meta .ap-msg-mini-avatar { border-radius: 50%; }
+.ap-shell[data-standard] .ap-msg-meta .ap-msg-mini-avatar { width: 22px; height: 22px; border-radius: 50%; }
 .ap-shell[data-standard] .ap-empty { gap: 9px; }
 .ap-shell[data-standard] .ap-empty strong { font-weight: 700; }
 .ap-mail-stack, .ap-inbox-emblem, .ap-channel-badges {
@@ -240,7 +240,7 @@
 .ap-shell[data-standard] .rd-conversation .ap-thread-avatar-mini {
   color: var(--ap-accent);
   background: var(--ap-accent-soft);
-  border-radius: 12px;
+  border-radius: 50%;
 }
 .ap-shell[data-standard] .rd-conversation .ap-messages { background: transparent; }
 .ap-shell[data-standard] .rd-stamp {

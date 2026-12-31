@@ -16,6 +16,7 @@ import {
   type SocialPhoneThread,
 } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
+import { sanitizeAvatarUrl } from "./feishuAvatarProfile.ts";
 import { SOCIAL_PHONE_RECALL_SCHEMA_DDL } from "./feishuRecallAndContent.ts";
 
 export const SQLITE_BUSY_TIMEOUT_MS = 5_000;
@@ -131,6 +132,7 @@ export const SOCIAL_PHONE_SCHEMA_DDL = `
     external_thread_id TEXT NOT NULL DEFAULT '',
     chat_type TEXT NOT NULL DEFAULT 'dm',
     title TEXT NOT NULL,
+    avatar_url TEXT,
     sender_summary TEXT NOT NULL DEFAULT '',
     snippet TEXT NOT NULL DEFAULT '',
     unread_count INTEGER NOT NULL DEFAULT 0,
@@ -156,6 +158,7 @@ export const SOCIAL_PHONE_SCHEMA_DDL = `
     sender_kind TEXT NOT NULL,
     sender_id TEXT,
     sender_name TEXT NOT NULL,
+    sender_avatar_url TEXT,
     text TEXT NOT NULL DEFAULT '',
     attachments_json TEXT NOT NULL DEFAULT '[]',
     external_message_id TEXT,
@@ -208,6 +211,73 @@ export const SOCIAL_PHONE_SCHEMA_DDL = `
   ${SOCIAL_PHONE_RECALL_SCHEMA_DDL}
 `;
 
+export function ensureSocialPhoneAvatarColumns(db: DatabaseSync): void {
+  const threadCols = new Set(
+    (db.prepare("PRAGMA table_info(social_phone_threads)").all() as Array<{ name?: string }>).map((c) => String(c.name ?? "")),
+  );
+  if (!threadCols.has("avatar_url")) db.exec("ALTER TABLE social_phone_threads ADD COLUMN avatar_url TEXT");
+  const msgCols = new Set(
+    (db.prepare("PRAGMA table_info(social_phone_messages)").all() as Array<{ name?: string }>).map((c) => String(c.name ?? "")),
+  );
+  if (!msgCols.has("sender_avatar_url")) db.exec("ALTER TABLE social_phone_messages ADD COLUMN sender_avatar_url TEXT");
+}
+
+export function isGenericSocialPhoneTitle(title: string): boolean {
+  const t = title.trim();
+  if (!t) return true;
+  return /^(?:(?:飞书|微信|QQ|钉钉|企微)(?:群聊|私聊|会话|群\s+\S+)|oc_[a-zA-Z0-9_-]+|ou_[a-zA-Z0-9_-]+)$/.test(t);
+}
+
+export function updateThreadPresentationInDb(
+  db: DatabaseSync,
+  input: { threadId: string; title?: string; avatarUrl?: string; now: number },
+): void {
+  const cleanTitle = input.title?.trim().slice(0, 128) || "";
+  const cleanAvatar = sanitizeAvatarUrl(input.avatarUrl) || "";
+  if (!cleanTitle && !cleanAvatar) return;
+  if (cleanTitle && cleanAvatar) {
+    db.prepare("UPDATE social_phone_threads SET title = ?, avatar_url = ?, updated_at = MAX(updated_at, ?) WHERE thread_id = ?")
+      .run(cleanTitle, cleanAvatar, input.now, input.threadId);
+  } else if (cleanTitle) {
+    db.prepare("UPDATE social_phone_threads SET title = ?, updated_at = MAX(updated_at, ?) WHERE thread_id = ?")
+      .run(cleanTitle, input.now, input.threadId);
+  } else {
+    db.prepare("UPDATE social_phone_threads SET avatar_url = ?, updated_at = MAX(updated_at, ?) WHERE thread_id = ?")
+      .run(cleanAvatar, input.now, input.threadId);
+  }
+}
+
+export function updateExternalSenderProfileInDb(
+  db: DatabaseSync,
+  input: {
+    threadId: string;
+    senderId: string;
+    senderName?: string;
+    senderAvatarUrl?: string;
+    threadTitle?: string;
+    threadAvatarUrl?: string;
+    now: number;
+  },
+): void {
+  const cleanAvatar = sanitizeAvatarUrl(input.senderAvatarUrl) || "";
+  const cleanName = input.senderName?.trim().slice(0, 96) || "";
+  if (cleanAvatar && cleanName) {
+    db.prepare(
+      `UPDATE social_phone_messages SET sender_avatar_url = ?, sender_name = CASE WHEN sender_name IN ('联系人', '外部用户', '未知用户') OR sender_name LIKE '群成员(%' THEN ? ELSE sender_name END WHERE thread_id = ? AND sender_kind = 'external' AND sender_id = ?`,
+    ).run(cleanAvatar, cleanName, input.threadId, input.senderId);
+  } else if (cleanAvatar) {
+    db.prepare("UPDATE social_phone_messages SET sender_avatar_url = ? WHERE thread_id = ? AND sender_kind = 'external' AND sender_id = ?")
+      .run(cleanAvatar, input.threadId, input.senderId);
+  } else if (cleanName) {
+    db.prepare(
+      `UPDATE social_phone_messages SET sender_name = CASE WHEN sender_name IN ('联系人', '外部用户', '未知用户') OR sender_name LIKE '群成员(%' THEN ? ELSE sender_name END WHERE thread_id = ? AND sender_kind = 'external' AND sender_id = ?`,
+    ).run(cleanName, input.threadId, input.senderId);
+  }
+  if (input.threadTitle || input.threadAvatarUrl) {
+    updateThreadPresentationInDb(db, { threadId: input.threadId, title: input.threadTitle, avatarUrl: input.threadAvatarUrl, now: input.now });
+  }
+}
+
 export function mapSocialPhoneMessageRow(r: Record<string, unknown>): SocialPhoneMessage {
   const ch = isSocialPhoneChannel(r.channel) ? r.channel : "feishu";
   const attachments = parseJsonSafe<SocialPhoneMessageAttachment[]>(r.attachments_json, []);
@@ -217,6 +287,7 @@ export function mapSocialPhoneMessageRow(r: Record<string, unknown>): SocialPhon
     r.delivery_state === "sent" || r.delivery_state === "failed" || r.delivery_state === "unverified"
       ? r.delivery_state
       : undefined;
+  const senderAvatarUrl = typeof r.sender_avatar_url === "string" ? sanitizeAvatarUrl(r.sender_avatar_url) : undefined;
   return {
     id: String(r.id),
     threadId: String(r.thread_id),
@@ -227,6 +298,7 @@ export function mapSocialPhoneMessageRow(r: Record<string, unknown>): SocialPhon
     senderKind,
     ...(typeof r.sender_id === "string" && r.sender_id ? { senderId: r.sender_id } : {}),
     senderName: String(r.sender_name ?? ""),
+    ...(senderAvatarUrl ? { senderAvatarUrl } : {}),
     text: String(r.text ?? ""),
     ...(attachments.length > 0 ? { attachments } : {}),
     ...(typeof r.external_message_id === "string" && r.external_message_id ? { externalMessageId: r.external_message_id } : {}),
@@ -288,6 +360,7 @@ export function mapSocialPhoneThreadRow(
       ? r.status
       : "unreplied";
   const chatType = r.chat_type === "group" || r.chat_type === "thread" ? r.chat_type : "dm";
+  const groupAvatarUrl = typeof r.avatar_url === "string" ? sanitizeAvatarUrl(r.avatar_url) : undefined;
   return {
     id: String(r.thread_id),
     assistantId: String(r.assistant_id),
@@ -300,6 +373,7 @@ export function mapSocialPhoneThreadRow(
     chatType,
     title,
     avatarInitial: (title.trim().slice(0, 1) || socialPhoneChannelLabel(ch).slice(0, 1)).toUpperCase(),
+    ...(groupAvatarUrl ? { groupAvatarUrl } : {}),
     senderSummary: String(r.sender_summary ?? ""),
     snippet: String(r.snippet ?? ""),
     unreadCount: Number(r.unread_count ?? 0),

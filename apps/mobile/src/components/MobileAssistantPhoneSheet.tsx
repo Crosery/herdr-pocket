@@ -284,11 +284,11 @@ export const MobileAssistantPhoneSheet = memo(function MobileAssistantPhoneSheet
     [teaReady, teaEnabled, teaRooms, teaMessagesByRoom, teaUnreadByRoom, teaIdentity?.identityId],
   );
   const externalThreads = useMemo(() => {
-    const remoteMapped = mapSocialPhoneThreadsToMobileExternal(remoteSocialThreads, currentAssistant.id);
+    const remoteMapped = mapSocialPhoneThreadsToMobileExternal(remoteSocialThreads, currentAssistant.id, server);
     if (remoteMapped.length > 0) return remoteMapped;
     if (currentAssistant.id !== "main") return [];
     return scopedLegacyPhoneThreads(deriveMobileExternalThreads(items, currentAssistant.name, currentAssistant.id), remoteAccounts);
-  }, [remoteSocialThreads, remoteAccounts, currentAssistant.id, currentAssistant.name, items]);
+  }, [remoteSocialThreads, remoteAccounts, currentAssistant.id, currentAssistant.name, items, server]);
   const scoped = useMemo(() => scopedPhoneConnectors(
     currentAssistant.id, config?.connectors, remoteAccounts, isDemoRelayAddress(server), externalThreads,
   ), [currentAssistant.id, config?.connectors, remoteAccounts, server, externalThreads]);
@@ -682,7 +682,7 @@ export const MobileAssistantPhoneSheet = memo(function MobileAssistantPhoneSheet
                     <MobilePhoneThreadPane key={activeKey}
                       thread={activeThread} messages={threadMessages}
                       history={historyFor(access)}
-                      assistantName={currentAssistant.name} accountDisplayName={activeAccountDisplayName}
+                      assistantName={currentAssistant.name} assistantAvatarSource={currentAssistant.id === "main" ? resolveMobileCompanionStaticPoster("color-xiaoyang", "idle") : undefined} accountDisplayName={activeAccountDisplayName}
                       skin={skin} isDefaultTheme={isDefaultTheme} isDark={isDark}
                       server={server} deviceId={deviceId} reducedMotion={reducedMotion}
                       draft={draftByThread[activeKey] ?? ""} sendingPartner={sendingPartner}

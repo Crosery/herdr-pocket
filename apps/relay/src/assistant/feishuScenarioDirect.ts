@@ -208,7 +208,7 @@ export async function sendFeishuDirectReply(input: {
     }
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
-    await progress.finalizeFailure();
+    await progress.finalizeFailure({ rawError: errMsg, sendTextFallback: true });
     onEvent?.("error", isGroup ? "feishu group mention failed" : "feishu dm failed", {
       bindingId: binding.bindingId, connectorId: binding.connectorId, chatId, error: errMsg,
     });

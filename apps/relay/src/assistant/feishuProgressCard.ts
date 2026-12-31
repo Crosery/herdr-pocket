@@ -17,6 +17,15 @@ import { splitFeishuReplyChunks, type FeishuApiClient, type FeishuReplyMessageRe
 
 export const FEISHU_SLOW_PROGRESS_DEFAULT_DELAY_MS = 1_800;
 
+/**
+ * Default Feishu reply delivery mode:
+ * - `"text"`: natural Feishu plain-text chat messages (`msg_type: "text"`) with zero
+ *   placeholder status cards (uses lightweight native `OnIt` reaction while generating).
+ * - `"card"`: explicit opt-in legacy single-card in-place progress mode.
+ */
+export type FeishuReplyDeliveryMode = "text" | "card";
+export const FEISHU_DEFAULT_REPLY_MODE: FeishuReplyDeliveryMode = "text";
+
 export type FeishuProgressStage = "thinking" | "working" | "answer" | "settled" | "cancelled" | "pending_approval" | "failed" | "unverified";
 
 const STAGE_RANK: Readonly<Record<FeishuProgressStage, number>> = {
@@ -31,11 +40,22 @@ const STAGE_RANK: Readonly<Record<FeishuProgressStage, number>> = {
 };
 
 const PUBLIC_SAFE_FAILURE_BODY = "暂时无法完成答复，请稍后再试。";
+const PUBLIC_SAFE_TIMEOUT_TEXT_REPLY = "刚才思考超时了，没能顺利回上，你可以再发我一次试试。";
+const PUBLIC_SAFE_GENERIC_TEXT_REPLY = "刚才处理出了点小状况，稍后再发我一次试试。";
 const PUBLIC_SAFE_SETTLED_BODY = "当前没有需要补充的内容。";
 const PUBLIC_SAFE_APPROVAL_BODY = "这件事还需要确认。";
 const PUBLIC_SAFE_APPROVAL_SENT_BODY = "请查看最新消息。";
 const PUBLIC_SAFE_APPROVAL_CANCELLED_BODY = "这条消息不会公开答复。";
 const PUBLIC_SAFE_APPROVAL_UNVERIFIED_BODY = "这条回复可能已经发出，先别重复提交。";
+
+/** Maps any internal generation/bridge error to concise, public-safe natural Chinese text (zero diagnostic leaks). */
+export function formatPublicSafeFeishuFailureText(rawError?: string): string {
+  const msg = typeof rawError === "string" ? rawError : "";
+  if (/timeout|timed?\s*out|超时|etimedout/i.test(msg)) {
+    return PUBLIC_SAFE_TIMEOUT_TEXT_REPLY;
+  }
+  return PUBLIC_SAFE_GENERIC_TEXT_REPLY;
+}
 
 export interface FeishuGuardedDeliveryReceipt {
   ok: boolean;
@@ -110,6 +130,7 @@ export class FeishuProgressCardController {
   private readonly pinThread: boolean;
   private readonly assistantName?: string;
   private readonly isAllowed: () => boolean;
+  private readonly replyMode: FeishuReplyDeliveryMode;
   private readonly progressDelayMs: number;
   private readonly onStageApplied?: (stage: FeishuProgressStage, cardMessageId: string) => void;
 
@@ -130,6 +151,7 @@ export class FeishuProgressCardController {
     pinThread: boolean;
     assistantName?: string;
     isAllowed: () => boolean;
+    replyMode?: FeishuReplyDeliveryMode;
     progressDelayMs?: number;
     onStageApplied?: (stage: FeishuProgressStage, cardMessageId: string) => void;
   }) {
@@ -140,7 +162,10 @@ export class FeishuProgressCardController {
     this.pinThread = opts.pinThread;
     this.assistantName = opts.assistantName;
     this.isAllowed = opts.isAllowed;
-    this.progressDelayMs = opts.progressDelayMs ?? FEISHU_SLOW_PROGRESS_DEFAULT_DELAY_MS;
+    // Default strictly to natural plain-text chat mode (`"text"`). Legacy progress cards activate
+    // ONLY when explicitly requested via `replyMode: "card"` or a non-negative `progressDelayMs`.
+    this.replyMode = opts.replyMode ?? (opts.progressDelayMs !== undefined && opts.progressDelayMs >= 0 ? "card" : FEISHU_DEFAULT_REPLY_MODE);
+    this.progressDelayMs = opts.progressDelayMs ?? (this.replyMode === "card" ? FEISHU_SLOW_PROGRESS_DEFAULT_DELAY_MS : -1);
     this.onStageApplied = opts.onStageApplied;
   }
 
@@ -152,9 +177,9 @@ export class FeishuProgressCardController {
     );
   }
 
-  /** Arms the slow-task progress timer; short turns completing before `progressDelayMs` never create a card. */
+  /** Arms the slow-task progress timer ONLY in explicit `"card"` mode; default `"text"` mode never posts placeholder cards. */
   armSlowProgress(initialBody = "请稍候片刻…"): void {
-    if (this.closed || this.timer || this.progressDelayMs < 0 || !this.supportsInteractiveCards()) return;
+    if (this.replyMode !== "card" || this.closed || this.timer || this.progressDelayMs < 0 || !this.supportsInteractiveCards()) return;
     this.timer = setTimeout(() => {
       this.timer = null;
       void this.updateStage("thinking", initialBody);
@@ -393,18 +418,38 @@ export class FeishuProgressCardController {
   }
 
   /**
-   * If a progress card was already posted, updates that SAME card in-place to a fixed safe public
-   * failure notice (fenced by `isAllowed`). NEVER exposes raw internal errors or exception strings.
+   * Handles turn failure cleanly (fenced by `isAllowed`):
+   * - If a progress card was posted, updates that SAME card in-place to a fixed safe failure notice.
+   * - Otherwise (natural plain-text chat mode), when `opts?.sendTextFallback` is true, sends one
+   *   concise, public-safe plain-text notice via `replyTextMessage` so the user is never left hanging.
+   * NEVER exposes raw internal errors, stack traces, or exception strings.
    */
-  async finalizeFailure(): Promise<boolean> {
+  async finalizeFailure(opts?: { rawError?: string; sendTextFallback?: boolean }): Promise<boolean> {
     this.disarmTimer();
     await this.serial;
     if (this.currentRank >= 3) return false;
     this.currentRank = 3;
     this.currentStage = "failed";
     this.closed = true;
-    if (!this.cardMessageId || typeof this.api.patchInteractiveCard !== "function" || !this.isAllowed()) return false;
-    return this.patchTerminalCard("failed", PUBLIC_SAFE_FAILURE_BODY);
+    if (!this.isAllowed()) return false;
+    if (this.cardMessageId && typeof this.api.patchInteractiveCard === "function") {
+      const patched = await this.patchTerminalCard("failed", PUBLIC_SAFE_FAILURE_BODY);
+      if (patched || !opts?.sendTextFallback) return patched;
+    }
+    if (!opts?.sendTextFallback || typeof this.api.replyTextMessage !== "function") return false;
+    try {
+      const res = await this.api.replyTextMessage(
+        this.messageId,
+        formatPublicSafeFeishuFailureText(opts.rawError),
+        {
+          ...(this.pinThread ? { replyInThread: true } : {}),
+          uuid: buildFeishuReplyUuid("fail", this.bindingId, this.messageId, "0"),
+        },
+      );
+      return Boolean(typeof res?.messageId === "string" && res.messageId.trim());
+    } catch {
+      return false;
+    }
   }
 
   private async patchTerminalCard(stage: FeishuProgressStage, safeBody: string): Promise<boolean> {

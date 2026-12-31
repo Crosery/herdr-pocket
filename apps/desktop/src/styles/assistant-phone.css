@@ -205,7 +205,7 @@
 .ap-thread-avatar-mini {
   width: 28px;
   height: 28px;
-  border-radius: 9px;
+  border-radius: 50%;
   background: var(--ap-online-soft);
   color: var(--ap-online);
   overflow: hidden;
@@ -218,6 +218,7 @@
 .ap-thread-avatar-img {
   width: 100%;
   height: 100%;
+  border-radius: 50%;
   object-fit: cover;
   display: block;
 }
@@ -309,13 +310,47 @@
 }
 
 .ap-msg-mini-avatar {
-  width: 16px;
-  height: 16px;
-  border-radius: 999px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
   object-fit: cover;
   object-position: center 18%;
   border: 1px solid var(--ap-line);
   flex: none;
+}
+
+.ap-avatar-circle {
+  border-radius: 50%;
+  flex: none;
+}
+
+.ap-avatar-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  line-height: 1;
+  user-select: none;
+  background: var(--accent-soft, var(--ap-online-soft));
+  color: var(--accent-text, var(--ap-online));
+  border: 1px solid color-mix(in srgb, var(--accent-text, var(--ap-online)) 22%, transparent);
+}
+
+.ap-avatar-fallback.is-owner {
+  background: color-mix(in srgb, var(--primary, #d95b7a) 16%, var(--surface, var(--ap-surface-soft)));
+  color: var(--accent-text, var(--primary, #b83b5e));
+  border-color: color-mix(in srgb, var(--primary, #d95b7a) 32%, transparent);
+}
+
+.ap-avatar-fallback.is-group {
+  background: color-mix(in srgb, var(--ap-online, #6552a0) 14%, var(--surface, var(--ap-surface-soft)));
+  color: var(--ap-online, #6552a0);
+  border-color: color-mix(in srgb, var(--ap-online, #6552a0) 28%, transparent);
+}
+
+.ap-avatar-fallback.is-assistant {
+  background: var(--accent-soft, var(--ap-online-soft));
+  color: var(--accent-text, var(--ap-online));
 }
 
 .ap-msg-sender { color: var(--ap-muted); font-weight: 600; }

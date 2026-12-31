@@ -1,5 +1,6 @@
 /** Pure source, account, navigation and unified inbox helpers. No React Native runtime imports. */
 import { collectSocialPhonePages } from "../../../../packages/protocol/src/socialPhonePaging.ts";
+import { resolveMobileSocialAvatarUrl } from "./mobilePhoneAvatars.ts";
 import type {
   AssistantConnectorConfig,
   AssistantItem,
@@ -509,59 +510,45 @@ function normalizeSocialPhoneBaseUrl(server: string | null | undefined): string 
 export function mapSocialPhoneThreadsToMobileExternal(
   threads: readonly SocialPhoneThread[],
   assistantId: string,
+  server?: string | null,
 ): MobilePhoneExternalThread[] {
   const out: MobilePhoneExternalThread[] = [];
   for (const t of threads) {
     if ((t.assistantId || "main") !== assistantId) continue;
-    const messages: MobilePhoneMessage[] = (t.messages ?? []).map((m) => ({
-      id: m.id,
-      source: "external",
-      senderKind: m.senderKind,
-      senderName: m.senderName,
-      text: m.text,
-      timeLabel: formatHhMm(m.createdAt),
-      ts: m.createdAt,
-      ...(m.externalMessageId?.trim() ? { externalMessageId: m.externalMessageId.trim() } : {}),
-      ...(m.replyToMessageId?.trim() ? { replyToMessageId: m.replyToMessageId.trim() } : {}),
-      ...(m.deliveryState ? { deliveryState: m.deliveryState } : {}),
-      ...(m.deliveryError?.trim() ? { deliveryError: m.deliveryError.trim() } : {}),
-      ...(m.statusTag?.trim() ? { statusTag: m.statusTag.trim() } : {}),
-      ...(m.attachments && m.attachments.length > 0
-        ? {
-            attachments: m.attachments.map((att) => ({
-              id: att.id,
-              kind: att.kind === "image" || att.kind === "video" || att.kind === "audio" ? att.kind : "file",
-              name: att.name || "附件",
-              mime: att.mimeType || "application/octet-stream",
-              size: att.sizeBytes ?? 0,
-              ...(att.url ? { url: att.url } : {}),
-              ...(att.caption ? { caption: att.caption } : {}),
-            })),
-          }
-        : {}),
-    }));
+    const messages: MobilePhoneMessage[] = (t.messages ?? []).map((m) => {
+      const senderAvatarUrl = resolveMobileSocialAvatarUrl(m.senderAvatarUrl, server);
+      return {
+        id: m.id, source: "external", senderKind: m.senderKind, senderName: m.senderName,
+        ...(senderAvatarUrl ? { senderAvatarUrl } : {}),
+        text: m.text, timeLabel: formatHhMm(m.createdAt), ts: m.createdAt,
+        ...(m.externalMessageId?.trim() ? { externalMessageId: m.externalMessageId.trim() } : {}),
+        ...(m.replyToMessageId?.trim() ? { replyToMessageId: m.replyToMessageId.trim() } : {}),
+        ...(m.deliveryState ? { deliveryState: m.deliveryState } : {}),
+        ...(m.deliveryError?.trim() ? { deliveryError: m.deliveryError.trim() } : {}),
+        ...(m.statusTag?.trim() ? { statusTag: m.statusTag.trim() } : {}),
+        ...(m.attachments && m.attachments.length > 0 ? {
+          attachments: m.attachments.map((att) => ({
+            id: att.id, kind: att.kind === "image" || att.kind === "video" || att.kind === "audio" ? att.kind : "file",
+            name: att.name || "附件", mime: att.mimeType || "application/octet-stream", size: att.sizeBytes ?? 0,
+            ...(att.url ? { url: att.url } : {}), ...(att.caption ? { caption: att.caption } : {}),
+          })),
+        } : {}),
+      };
+    });
     const updatedAt = t.lastMessageAt || t.updatedAt || Date.now();
+    const groupAvatarUrl = resolveMobileSocialAvatarUrl(t.groupAvatarUrl, server);
+    const accountAvatarUrl = resolveMobileSocialAvatarUrl(t.accountAvatarUrl, server);
     out.push({
-      id: t.id,
-      source: "external",
-      channel: t.channel,
-      channelLabel: t.channelLabel || SOCIAL_CHANNEL_META[t.channel].label,
+      id: t.id, source: "external", channel: t.channel, channelLabel: t.channelLabel || SOCIAL_CHANNEL_META[t.channel].label,
       assistantId: t.assistantId || "main",
-      ...(t.bindingId ? { bindingId: t.bindingId } : {}),
-      ...(t.connectorId ? { connectorId: t.connectorId } : {}),
-      ...(t.roomId ? { roomId: t.roomId } : {}),
-      ...(t.externalThreadId?.trim() ? { externalThreadId: t.externalThreadId.trim() } : {}),
-      identityOrigin: "remote_verified",
-      chatType: t.chatType,
-      takenOver: Boolean(t.takenOver),
-      ...(t.takenOverBy?.trim() ? { takenOverBy: t.takenOverBy.trim() } : {}),
-      ...(t.status ? { status: t.status } : {}),
+      ...(t.bindingId ? { bindingId: t.bindingId } : {}), ...(t.connectorId ? { connectorId: t.connectorId } : {}),
+      ...(t.roomId ? { roomId: t.roomId } : {}), ...(t.externalThreadId?.trim() ? { externalThreadId: t.externalThreadId.trim() } : {}),
+      ...(groupAvatarUrl ? { groupAvatarUrl } : {}), ...(accountAvatarUrl ? { accountAvatarUrl } : {}),
+      identityOrigin: "remote_verified", chatType: t.chatType, takenOver: Boolean(t.takenOver),
+      ...(t.takenOverBy?.trim() ? { takenOverBy: t.takenOverBy.trim() } : {}), ...(t.status ? { status: t.status } : {}),
       title: t.title || `${SOCIAL_CHANNEL_META[t.channel].label}会话`,
       snippet: (t.snippet || messages[messages.length - 1]?.text || "").slice(0, 64),
-      timeLabel: formatHhMm(updatedAt),
-      updatedAt,
-      unreadCount: Math.max(0, t.unreadCount ?? 0),
-      messages,
+      timeLabel: formatHhMm(updatedAt), updatedAt, unreadCount: Math.max(0, t.unreadCount ?? 0), messages,
     });
   }
   return out.sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));

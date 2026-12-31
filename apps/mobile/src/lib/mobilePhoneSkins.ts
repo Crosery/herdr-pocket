@@ -583,7 +583,7 @@ export const MOBILE_PHONE_CHANNELS: readonly MobilePhoneChannelMeta[] = [
 export interface MobilePhoneMessage {
   id: string; source: "partner" | "external";
   senderKind: "external" | "assistant" | "owner_takeover" | "partner_self" | "partner_peer";
-  senderName: string; text: string; timeLabel: string; ts: number;
+  senderName: string; senderAvatarUrl?: string; text: string; timeLabel: string; ts: number;
   attachments?: readonly AssistantItemAttachment[]; verified?: boolean;
   externalMessageId?: string; replyToMessageId?: string;
   deliveryState?: "pending" | "sent" | "failed" | "unverified"; deliveryError?: string; statusTag?: string;
@@ -601,6 +601,7 @@ export interface MobilePhonePartnerThread extends MobilePhoneThreadBase {
 export interface MobilePhoneExternalThread extends MobilePhoneThreadBase {
   source: "external"; channel: "feishu" | "wechat" | "qq" | "dingtalk" | "wecom"; channelLabel: string;
   assistantId?: string; bindingId?: string; connectorId?: string; roomId?: string; externalThreadId?: string;
+  groupAvatarUrl?: string; accountAvatarUrl?: string;
   identityOrigin?: "remote_verified" | "legacy_local"; chatType?: "group" | "dm" | "thread";
   takenOver?: boolean; takenOverBy?: string; status?: string;
 }

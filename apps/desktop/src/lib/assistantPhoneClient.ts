@@ -116,7 +116,23 @@ function mapLiveState(raw: SocialPhoneAccount["liveState"], enabled: boolean): A
   return "unknown";
 }
 
-function mapAccount(a: SocialPhoneAccount): AssistantPhoneAccount {
+/** Resolves Relay-relative Social Phone avatar proxy paths (`/v1/assistant/social-phone/avatar/...`) against `server`. */
+export function resolveSocialPhoneAssetUrl(rawUrl: string | undefined, server?: string | null): string | undefined {
+  if (typeof rawUrl !== "string") return undefined;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("//")) return undefined;
+  if (/^https?:\/\//i.test(trimmed) || /^blob:/i.test(trimmed) || /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("/")) {
+    const base = server ? normalizeServer(server) : "";
+    return base ? `${base}${trimmed}` : trimmed;
+  }
+  return undefined;
+}
+
+function mapAccount(a: SocialPhoneAccount, server?: string | null): AssistantPhoneAccount {
   return {
     id: a.id,
     bindingId: a.bindingId,
@@ -126,7 +142,7 @@ function mapAccount(a: SocialPhoneAccount): AssistantPhoneAccount {
     channelLabel: a.channelLabel,
     displayName: a.botName || a.channelLabel,
     accountHint: a.appIdMasked || a.scenario,
-    avatarUrl: a.avatarUrl,
+    avatarUrl: resolveSocialPhoneAssetUrl(a.avatarUrl, server),
     liveState: mapLiveState(a.liveState, a.enabled),
     enabled: a.enabled,
     unreadCount: 0,
@@ -148,7 +164,7 @@ function topicReplyAnchor(t: SocialPhoneThread): string | undefined {
   }
 }
 
-function mapThread(t: SocialPhoneThread): AssistantPhoneThread {
+function mapThread(t: SocialPhoneThread, server?: string | null): AssistantPhoneThread {
   const expiresMin = t.pendingApproval
     ? Math.max(1, Math.round((t.pendingApproval.expiresAt - Date.now()) / 60_000))
     : 0;
@@ -161,6 +177,8 @@ function mapThread(t: SocialPhoneThread): AssistantPhoneThread {
     externalThreadId: t.externalThreadId,
     topicReplyToMessageId: topicReplyAnchor(t),
     lastMessageAt: t.lastMessageAt || undefined,
+    accountAvatarUrl: resolveSocialPhoneAssetUrl(t.accountAvatarUrl, server),
+    groupAvatarUrl: resolveSocialPhoneAssetUrl(t.groupAvatarUrl, server),
     channel: t.channel,
     channelLabel: t.channelLabel,
     title: t.title,
@@ -180,6 +198,7 @@ function mapThread(t: SocialPhoneThread): AssistantPhoneThread {
       replyToMessageId: m.replyToMessageId,
       senderKind: m.senderKind,
       senderName: m.senderName,
+      senderAvatarUrl: resolveSocialPhoneAssetUrl(m.senderAvatarUrl, server),
       text: m.text,
       timeLabel: formatHhMm(m.createdAt),
       quote: m.quote,
@@ -211,8 +230,8 @@ function mapThread(t: SocialPhoneThread): AssistantPhoneThread {
   };
 }
 
-function mapAssistantIdentity(a: SocialPhoneAssistantIdentity): AssistantPhoneIdentityOption {
-  let avatarSrc = a.avatarUrl;
+function mapAssistantIdentity(a: SocialPhoneAssistantIdentity, server?: string | null): AssistantPhoneIdentityOption {
+  let avatarSrc = resolveSocialPhoneAssetUrl(a.avatarUrl, server);
   let avatarPlate: "light" | "night" | undefined;
   if (!avatarSrc && a.kind === "project") {
     const opt = getBotAvatarOption(a.avatarId || defaultBotAvatarIdForRole("project"));
@@ -326,19 +345,20 @@ export async function loadSocialPhoneState(options?: { manual?: boolean }): Prom
         return getPage(query);
       });
       if (!currentSnapshot(creds)) return false;
-      const threads = loaded.map(mapThread);
-      const accounts = (res.accounts ?? []).map(mapAccount);
+      const threads = loaded.map((t) => mapThread(t, creds.server));
+      const accounts = (res.accounts ?? []).map((a) => mapAccount(a, creds.server));
       const recentActivity = (res.recentActivity ?? [])
         .filter((ev): ev is SocialPhoneActivityEvent => Boolean(ev && typeof ev.opId === "string"))
         .map(mapActivityEvent);
       for (const thread of threads) {
         const account = threadAccount(thread, accounts);
         if (!account) continue;
+        if (!thread.accountAvatarUrl && account.avatarUrl) thread.accountAvatarUrl = account.avatarUrl;
         account.unreadCount += Math.max(0, thread.unreadCount);
         if (thread.pendingApproval && !thread.pendingApproval.resolved) account.pendingCount++;
       }
       hydrateSocialPhoneSnapshot({
-        assistants: (res.assistants ?? []).map(mapAssistantIdentity),
+        assistants: (res.assistants ?? []).map((a) => mapAssistantIdentity(a, creds.server)),
         accounts,
         threads,
         recentActivity,
@@ -377,9 +397,9 @@ function currentRemoteRoom(threadId: string, action: "reply" | "handoff" | "read
   if (action === "read" || hasPhoneReplyTarget(phone, thread, action)) return thread;
 }
 
-function acceptRoomReceipt(expected: AssistantPhoneThread, received?: SocialPhoneThread): boolean {
+function acceptRoomReceipt(expected: AssistantPhoneThread, received?: SocialPhoneThread, server?: string | null): boolean {
   if (!received) return true;
-  const thread = mapThread(received);
+  const thread = mapThread(received, server);
   if (!samePhoneThread(expected, thread)) return false;
   upsertSocialPhoneThread(thread);
   return true;
@@ -404,7 +424,7 @@ export async function sendSocialPhoneReplyRemote(
       body: JSON.stringify({ text, replyToMessageId: expected.topicReplyToMessageId }),
     });
     if (!currentSession(creds)) return { ok: false, error: "session_changed" };
-    if (!acceptRoomReceipt(expected, res.thread)) return { ok: false, deliveryState: "unverified" };
+    if (!acceptRoomReceipt(expected, res.thread, creds.server)) return { ok: false, deliveryState: "unverified" };
     return { ok: Boolean(res.ok), deliveryState: res.deliveryState, error: res.error };
   } catch (err) {
     return { ok: false, deliveryState: "failed", error: (err as Error).message };
@@ -422,7 +442,7 @@ export async function toggleSocialPhoneTakeoverRemote(threadId: string, takenOve
       { token: creds.token, method: "POST", body: JSON.stringify(takenOver === undefined ? {} : { takenOver }) },
     );
     if (!currentSession(creds)) return false;
-    if (!acceptRoomReceipt(expected, res.thread)) return false;
+    if (!acceptRoomReceipt(expected, res.thread, creds.server)) return false;
     return Boolean(res.ok);
   } catch {
     return false;
@@ -440,7 +460,7 @@ export async function loadEarlierPhoneMessages(thread: AssistantPhoneThread, bef
   const current = currentRemoteRoom(thread.id, "read");
   if (!currentSnapshot({ ...creds, epoch }) || !current || !samePhoneThread(current, thread) ||
     currentPhoneOwner(assistantPhoneStore.get(), current)?.generationUid !== owner.generationUid) throw new Error("会话已切换");
-  return mapThread(page);
+  return mapThread(page, creds.server);
 }
 
 export async function markSocialPhoneThreadReadRemote(threadId: string, displayed?: AssistantPhoneThread): Promise<void> {
@@ -460,7 +480,7 @@ export async function markSocialPhoneThreadReadRemote(threadId: string, displaye
     // A read acknowledges the snapshot we opened. It cannot undo a later
     // handoff (which does not change the last message timestamp).
     if (res.thread && currentPhoneThread(assistantPhoneStore.get(), threadId) === expected &&
-      samePhoneThread(expected, mapThread(res.thread))) {
+      samePhoneThread(expected, mapThread(res.thread, creds.server))) {
       upsertSocialPhoneThread({ ...expected, unreadCount: res.thread.unreadCount });
     }
   } catch (err) {
@@ -487,7 +507,7 @@ export async function resolveSocialPhoneApprovalRemote(
       body: JSON.stringify({ action, text: opts?.text, version: opts?.version }),
     });
     if (!currentSession(creds)) return { ok: false, error: "session_changed" };
-    if (res.thread) upsertSocialPhoneThread(mapThread(res.thread));
+    if (res.thread) upsertSocialPhoneThread(mapThread(res.thread, creds.server));
     return { ok: Boolean(res.ok), deliveryState: res.deliveryState, error: res.error };
   } catch (err) {
     return { ok: false, deliveryState: "failed", error: (err as Error).message };
@@ -504,7 +524,7 @@ export async function promoteSocialPhoneExcerptRemote(threadId: string, excerpt:
       { token: creds.token, method: "POST", body: JSON.stringify({ confirmed: true, excerpt }) },
     );
     if (!currentSession(creds)) return false;
-    if (res.thread) upsertSocialPhoneThread(mapThread(res.thread));
+    if (res.thread) upsertSocialPhoneThread(mapThread(res.thread, creds.server));
     return Boolean(res.ok);
   } catch {
     return false;

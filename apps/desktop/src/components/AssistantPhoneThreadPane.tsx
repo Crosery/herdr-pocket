@@ -3,7 +3,7 @@ import { useImeKeyGuard } from "../lib/composerKeys";
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent, type RefObject } from "react";
 import { PhoneHistoryPager } from "@herdr-pocket/protocol";
 import { loadEarlierPhoneMessages, markSocialPhoneThreadReadRemote } from "../lib/assistantPhoneClient";
-import { ArrowLeft, MessageCircle, Send, Users } from "lucide-react";
+import { ArrowLeft, Send } from "lucide-react";
 import {
   channelLabelOf,
   openAssistantPhoneThread,
@@ -15,6 +15,7 @@ import {
   type AssistantPhoneThread,
 } from "../lib/assistantPhoneState";
 import { AssistantPhoneAttachmentGrid, AssistantPhoneThreadRouteBar } from "./AssistantPhoneAccountRoster";
+import { PhoneCircularAvatar } from "./PhoneCircularAvatar";
 import { PocketButton, PocketIconButton, PocketInput } from "./PocketUI";
 import { continuesDispatch, RadioDispatch } from "./RadioDispatch";
 
@@ -97,13 +98,14 @@ export const AssistantPhoneThreadPane = memo(function AssistantPhoneThreadPane({
           <ArrowLeft size={15} />
         </PocketIconButton>
         <div className="ap-thread-avatar-mini" aria-hidden="true">
-          {thread.groupAvatarUrl ? (
-            <img src={thread.groupAvatarUrl} alt="" className="ap-thread-avatar-img" />
-          ) : thread.chatType === "group" ? (
-            <Users size={14} />
-          ) : (
-            <MessageCircle size={14} />
-          )}
+          <PhoneCircularAvatar
+            src={thread.groupAvatarUrl}
+            name={thread.title}
+            kind={thread.chatType === "group" || thread.chatType === "thread" ? "group" : "external"}
+            size={28}
+            className="ap-thread-avatar-img"
+            testId="assistant-phone-thread-avatar"
+          />
         </div>
         <div className="ap-thread-head-info">
           <bdi className="ap-thread-name">{thread.title}</bdi>
@@ -131,7 +133,7 @@ export const AssistantPhoneThreadPane = memo(function AssistantPhoneThreadPane({
           <RadioDispatch
             key={m.id}
             side={m.senderKind}
-            avatar={m.senderKind === "external" ? m.senderAvatarUrl : companionAvatar}
+            avatar={m.senderKind === "assistant" ? companionAvatar : m.senderAvatarUrl}
             name={m.senderName}
             time={m.timeLabel}
             tag={m.deliveryState === "unverified" ? undefined : m.statusTag}
@@ -163,7 +165,7 @@ export const AssistantPhoneThreadPane = memo(function AssistantPhoneThreadPane({
             aria-label={`${currentAssistant.name}正在输入回复`}
           >
             <div className="ap-msg-meta">
-              {companionAvatar ? <img src={companionAvatar} alt="" className="ap-msg-mini-avatar" /> : null}
+              <PhoneCircularAvatar src={companionAvatar} name={currentAssistant.name} kind="assistant" size={22} className="ap-msg-mini-avatar" />
               <span className="ap-msg-sender">{currentAssistant.name}</span>
             </div>
             <div className="ap-bubble ap-drafting-steady">

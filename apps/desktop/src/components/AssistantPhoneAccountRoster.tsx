@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, lazy, memo, Suspense, type ReactNode } from "react";
 import { ArrowLeft, ChevronRight, FileText, LayoutGrid, Plus, RadioTower, Search, Signal, SlidersHorizontal, ZoomIn } from "lucide-react";
 import {
   accountLiveStateLabelOf,
@@ -372,11 +372,15 @@ export const AssistantPhoneThreadRouteBar = memo(function AssistantPhoneThreadRo
   replyAs,
   accountAvatarUrl,
 }: AssistantPhoneThreadRouteBarProps) {
+  const [avatarBroken, setAvatarBroken] = useState(false);
+  useEffect(() => {
+    setAvatarBroken(false);
+  }, [accountAvatarUrl]);
   return (
     <div className="ap-route-bar" data-testid="assistant-phone-route-bar">
       <span className="ap-route-acct">
-        {accountAvatarUrl ? (
-          <img src={accountAvatarUrl} alt="" className="ap-route-avatar" loading="lazy" />
+        {accountAvatarUrl && !avatarBroken ? (
+          <img src={accountAvatarUrl} alt="" className="ap-route-avatar" loading="lazy" onError={() => setAvatarBroken(true)} />
         ) : (
           <SocialBrandIcon brand={channel} size={14} style={{ borderRadius: 4 }} />
         )}

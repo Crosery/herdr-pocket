@@ -6,7 +6,7 @@
  * - `MobilePhoneUpdateDetailPane`: Dynamic/subscription update detail view with `← 返回消息`.
  */
 import { memo, useCallback, useState, type ReactNode } from "react";
-import { Image, Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
+import { Image, Pressable, ScrollView, StyleSheet, TextInput, View, type ImageSourcePropType } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { AssistantItemAttachment } from "@herdr-pocket/protocol";
@@ -38,6 +38,7 @@ import { isMobileAssistantConsultMessage } from "../lib/teaHouseHelpers";
 import { resolveTactilePressScale, triggerCommitHaptic } from "../theme/pocketMotion";
 import { fonts } from "../theme/tokens";
 import { MobileAssistantMediaAttachments } from "./MobileAssistantMediaAttachments";
+import { MobilePhoneAvatar } from "./MobilePhoneAvatar";
 import { useMobilePhoneHistory, type MobilePhoneHistory } from "./MobilePhoneHistory";
 
 function formatMediaDuration(sec?: number): string | null {
@@ -53,6 +54,8 @@ export interface MobilePhoneThreadPaneProps {
   messages: readonly MobilePhoneMessage[];
   history?: MobilePhoneHistory;
   assistantName: string;
+  assistantAvatarUri?: string;
+  assistantAvatarSource?: ImageSourcePropType;
   accountDisplayName?: string;
   skin: MobilePhoneSkinPalette;
   isDefaultTheme?: boolean;
@@ -86,6 +89,8 @@ export const MobilePhoneThreadPane = memo(function MobilePhoneThreadPane({
   messages: latestMessages,
   history,
   assistantName,
+  assistantAvatarUri,
+  assistantAvatarSource,
   accountDisplayName,
   skin,
   isDefaultTheme,
@@ -261,11 +266,17 @@ export const MobilePhoneThreadPane = memo(function MobilePhoneThreadPane({
         >
           <MaterialCommunityIcons name="arrow-left" size={17} color={skin.ink} />
         </Pressable>
+        <MobilePhoneAvatar
+          testID="phone-thread-head-avatar"
+          uri={thread.source === "external" ? thread.groupAvatarUrl : undefined}
+          name={thread.title}
+          kind={(thread.source === "external" && (thread.chatType === "group" || thread.chatType === "thread")) || (thread.source === "partner" && thread.roomKind === "group") ? "group" : "external"}
+          size={28}
+          skin={skin}
+        />
         <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 5 }}>
           {thread.source === "partner" ? <MaterialCommunityIcons name="shield-lock-outline" size={13} color={skin.online} /> : null}
-          <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: skin.ink, flex: 1 }}>
-            {thread.title}
-          </Text>
+          <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: skin.ink, flex: 1 }}>{thread.title}</Text>
         </View>
       </View>
 
@@ -330,13 +341,21 @@ export const MobilePhoneThreadPane = memo(function MobilePhoneThreadPane({
             const bubbleBg = isOwner ? skin.bubbleOwner : isAsst ? skin.bubbleAsst : skin.bubbleExt;
             const bubbleInk = isOwner ? skin.bubbleOwnerInk : isAsst ? skin.bubbleAsstInk : skin.ink;
             const showConsult = m.source === "partner" && isMobileAssistantConsultMessage(m.text);
-            const deliveryBadge = formatMobileMessageDeliveryBadge(m.deliveryState);
+            const deliveryBadge = formatMobileMessageDeliveryBadge(m.deliveryState, m.statusTag);
+            const msgAvatarKind = isAsst ? "assistant" : (isOwner || m.senderName === "主人" || m.senderName === "群内主人") ? "owner" : "external";
             return (
               <View key={m.id} style={[styles.msgWrap, isRight ? { alignSelf: "flex-end", alignItems: "flex-end" } : { alignSelf: "flex-start" }]}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                  <Text style={{ fontFamily: fonts.mono, fontSize: 10, color: skin.muted }}>
-                    {m.senderName} · {m.timeLabel}
-                  </Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <MobilePhoneAvatar
+                    testID={`phone-msg-avatar-${m.id}`}
+                    uri={isAsst ? assistantAvatarUri : m.senderAvatarUrl}
+                    localSource={isAsst && !assistantAvatarUri ? assistantAvatarSource : undefined}
+                    name={m.senderName}
+                    kind={msgAvatarKind}
+                    size={22}
+                    skin={skin}
+                  />
+                  <Text style={{ fontFamily: fonts.mono, fontSize: 10, color: skin.muted }}>{m.senderName} · {m.timeLabel}</Text>
                   {showConsult ? (
                     <View style={[styles.consultTag, { backgroundColor: uiAccents.activeChipBg, borderColor: uiAccents.activeChipBorder }]}>
                       <Text style={{ fontSize: 9, fontFamily: fonts.bodyBold, color: uiAccents.activeChipInk }}>助理协同</Text>
@@ -467,73 +486,7 @@ export const MobilePhoneThreadPane = memo(function MobilePhoneThreadPane({
   );
 });
 
-export interface MobilePhoneUpdateDetailPaneProps {
-  update: MobilePhoneDynamicUpdate;
-  skin: MobilePhoneSkinPalette;
-  reducedMotion: boolean;
-  onBack: () => void;
-}
-
-export const MobilePhoneUpdateDetailPane = memo(function MobilePhoneUpdateDetailPane({
-  update,
-  skin,
-  reducedMotion,
-  onBack,
-}: MobilePhoneUpdateDetailPaneProps) {
-  return (
-    <View testID="phone-update-detail" style={{ flex: 1 }}>
-      <View style={[styles.subTopBar, { backgroundColor: skin.surfaceSoft, borderBottomColor: skin.frameBorder }]}>
-        <Pressable
-          testID="phone-update-back-btn"
-          accessibilityRole="button"
-          accessibilityLabel="返回消息列表"
-          onPress={() => {
-            triggerCommitHaptic(reducedMotion);
-            onBack();
-          }}
-          style={({ pressed }) => [
-            styles.backPill,
-            {
-              backgroundColor: skin.screen,
-              borderColor: skin.frameBorder,
-              transform: [{ scale: resolveTactilePressScale(pressed, reducedMotion, 0.96) }],
-            },
-          ]}
-        >
-          <MaterialCommunityIcons name="arrow-left" size={14} color={skin.ink} />
-          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: skin.ink }}>返回消息</Text>
-        </Pressable>
-        <Text style={{ fontFamily: fonts.monoBold, fontSize: 10, color: skin.muted }}>
-          {update.dateLabel} · {update.timeLabel}
-        </Text>
-      </View>
-
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 10 }}>
-        <View style={[styles.detailCard, { backgroundColor: skin.surfaceSoft, borderColor: skin.line }]}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <View style={[styles.sourceTag, { backgroundColor: skin.onlineSoft, borderColor: skin.line }]}>
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 10, color: skin.online }}>{update.sourceLabel}</Text>
-            </View>
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: skin.ink, flex: 1 }}>{update.title}</Text>
-          </View>
-          <Text style={{ fontSize: 13, lineHeight: 20, color: skin.ink }}>{update.body}</Text>
-          {update.why ? (
-            <View style={[styles.noteInset, { backgroundColor: skin.screen, borderColor: skin.line, borderLeftColor: skin.online }]}>
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 10.5, color: skin.online }}>来源说明</Text>
-              <Text style={{ fontSize: 12, lineHeight: 18, color: skin.ink }}>{update.why}</Text>
-            </View>
-          ) : null}
-          {update.sourceQuote ? (
-            <View style={[styles.noteInset, { backgroundColor: skin.screen, borderColor: skin.line, borderLeftColor: skin.unread }]}>
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 10.5, color: skin.unread }}>原话摘录</Text>
-              <Text style={{ fontSize: 12, lineHeight: 18, color: skin.ink }}>「{update.sourceQuote}」</Text>
-            </View>
-          ) : null}
-        </View>
-      </ScrollView>
-    </View>
-  );
-});
+export { MobilePhoneUpdateDetailPane, type MobilePhoneUpdateDetailPaneProps } from "./MobilePhoneUpdateDetailPane";
 
 export interface MobilePhoneInboxPaneProps {
   skin: MobilePhoneSkinPalette;
@@ -709,8 +662,16 @@ export const MobilePhoneInboxPane = memo(function MobilePhoneInboxPane({
               const isGroup = (th.source === "partner" && th.roomKind === "group") || (th.source === "external" && th.chatType === "group");
               return (
                 <Pressable key={th.id} testID={`phone-thread-row-${th.id}`} onPress={() => onOpenThread(th.id)} style={({ pressed }) => [styles.logRow, { backgroundColor: pressed ? skin.surfaceSoft : "transparent", borderBottomWidth: isLast ? 0 : 1, borderBottomColor: skin.line }, det(pressed, 0.985)]}>
-                  <View style={[styles.rowAvatar, { backgroundColor: partnerAvatar ? "#FFFFFF" : isDefaultTheme ? skin.onlineSoft : skin.surfaceSoft, borderColor: isDefaultTheme ? "transparent" : skin.frameBorder }]}>
-                    {partnerAvatar ?? (isGroup ? <MaterialCommunityIcons name="account-group-outline" size={18} color={skin.online} /> : <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: isDefaultTheme ? skin.online : skin.ink }}>{th.title.slice(0, 1)}</Text>)}
+                  <View style={[styles.rowAvatar, { backgroundColor: partnerAvatar ? "#FFFFFF" : "transparent", borderColor: "transparent" }]}>
+                    {partnerAvatar ?? (
+                      <MobilePhoneAvatar
+                        uri={th.source === "external" ? th.groupAvatarUrl : undefined}
+                        name={th.title}
+                        kind={isGroup ? "group" : "external"}
+                        size={38}
+                        skin={skin}
+                      />
+                    )}
                     <View style={[styles.rowChannelDot, { backgroundColor: chMeta?.badgeColor ?? skin.online, borderColor: skin.screen }]}>
                       <MaterialCommunityIcons name={chMeta?.icon ?? "message-outline"} size={9} color="#FFFFFF" />
                     </View>

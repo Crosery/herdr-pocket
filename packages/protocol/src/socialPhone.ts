@@ -92,6 +92,7 @@ export interface SocialPhoneMessage {
   senderKind: "external" | "assistant" | "owner_takeover";
   senderId?: string;
   senderName: string;
+  senderAvatarUrl?: string;
   text: string;
   attachments?: SocialPhoneMessageAttachment[];
   externalMessageId?: string;
@@ -140,6 +141,8 @@ export interface SocialPhoneThread {
   chatType: "group" | "dm" | "thread";
   title: string;
   avatarInitial: string;
+  groupAvatarUrl?: string;
+  accountAvatarUrl?: string;
   senderSummary: string;
   snippet: string;
   unreadCount: number;

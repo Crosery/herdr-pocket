@@ -174,7 +174,7 @@ import { awaitBridgeReceipt } from "./assistant/bridgeReplySemantics.ts";
 import { pairedOwnerId } from "./assistant/phoneIdentity.ts";
 import { SocialPhoneService } from "./assistant/socialPhoneService.ts";
 import { wechatBindingIndex } from "./assistant/wechatBinding.ts";
-import { handleSocialPhoneRoutes } from "./assistant/socialPhoneRoutes.ts";
+import { handleSocialPhonePublicAvatarRoute, handleSocialPhoneRoutes } from "./assistant/socialPhoneRoutes.ts";
 import { WechatBridgeManager } from "./assistant/wechatBridge.ts";
 import { WecomBridgeManager } from "./assistant/wecomBridge.ts";
 import { SideAssistant, type SideAuditRecord } from "./assistant/sideAssistant.ts";
@@ -983,6 +983,7 @@ export class Relay {
       getEnrichedConnectors: () => this.getSocialChannelSnapshots(), getFeishuScenario: () => this.feishuScenario,
       pairedOwnerId:(channel,id) => pairedOwnerId(channel,this.config.getConnectorSecret(id)),
       getBridges: () => ({ feishu: this.feishuBridge, wechat: this.wechatBridge, qq: this.qqBridge, dingtalk: this.dingtalkBridge, wecom: this.wecomBridge }),
+      ...(opts.feishuBridgeFetch ? { fetchImpl: opts.feishuBridgeFetch } : {}),
       toViewers: (frame) => this.toViewers(frame),
     });
 
@@ -2506,6 +2507,7 @@ export class Relay {
         this.serveAssistantMediaBytes(req, res, found, true);
         return;
       }
+      if (await handleSocialPhonePublicAvatarRoute({ req, res, path, service: this.socialPhone, sendError })) return;
       if (await handleInboundWebhookHttp(req, res, path, this.assistant.fiveLayer.eventHooks, readBody)) return;
       if (path === "/v1/assistant/governance" || path.startsWith("/v1/assistant/governance/")) {
         const { handleGovernanceRoutes } = await import("./assistant/governanceRoutes.ts");

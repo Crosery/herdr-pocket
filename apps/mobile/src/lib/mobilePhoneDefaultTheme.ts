@@ -401,24 +401,32 @@ function normalizeActionBaseUrl(server: string | null | undefined): string | nul
 /** Human-friendly persistent delivery status tag (never exposes raw internal error codes). */
 export function formatMobileMessageDeliveryBadge(
   deliveryState: "pending" | "sent" | "failed" | "unverified" | undefined,
+  statusTag?: string,
 ): { tone: "warn" | "error"; label: string } | null {
   if (deliveryState === "unverified") {
     return { tone: "warn", label: "发送状态待核实 · 请核对原渠道" };
   }
   if (deliveryState === "failed") {
+    if (statusTag === "生成失败") return { tone: "error", label: "生成失败" };
     return { tone: "error", label: "未能送达 · 请稍后重试" };
   }
   return null;
 }
 
-/** Upserts a single updated `SocialPhoneThread` into the cached thread list cleanly. */
+/** Upserts a single updated `SocialPhoneThread` into the cached thread list cleanly, preserving resolved avatars. */
 export function upsertSocialPhoneThread(
   prev: readonly SocialPhoneThread[],
   updated: SocialPhoneThread | null | undefined,
 ): SocialPhoneThread[] {
   if (!updated) return [...prev];
-  const exists = prev.some((t) => t.id === updated.id);
-  return exists ? prev.map((t) => (t.id === updated.id ? updated : t)) : [updated, ...prev];
+  const existing = prev.find((t) => t.id === updated.id);
+  if (!existing) return [updated, ...prev];
+  const merged: SocialPhoneThread = {
+    ...updated,
+    ...(!updated.accountAvatarUrl && existing.accountAvatarUrl ? { accountAvatarUrl: existing.accountAvatarUrl } : {}),
+    ...(!updated.groupAvatarUrl && existing.groupAvatarUrl ? { groupAvatarUrl: existing.groupAvatarUrl } : {}),
+  };
+  return prev.map((t) => (t.id === updated.id ? merged : t));
 }
 
 export async function fetchMobilePhoneHistory(

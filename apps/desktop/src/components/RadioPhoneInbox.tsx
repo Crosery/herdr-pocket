@@ -10,6 +10,7 @@ import type { PhoneTeamContact } from "@herdr-pocket/protocol";
 import type { InboxRow } from "../lib/phoneInbox";
 import type { InboxFilter } from "../lib/phoneNavigation";
 import { formatTeaClock, resolveTeaAvatarSrc } from "../lib/teaHouse";
+import { PhoneCircularAvatar } from "./PhoneCircularAvatar";
 import { PhoneInboxEmpty, type EmptySources } from "./PhoneInboxEmpty";
 import { PocketButton, PocketIconButton } from "./PocketUI";
 import { SocialBrandIcon } from "./SocialBrandIcons";
@@ -224,7 +225,15 @@ export function RadioPhoneInbox(props: InboxProps) {
               <PocketButton variant="ghost" className={"ap-row" + (entry.live ? " is-live-target" : "")}
                 data-testid={entry.id} onClick={entry.onClick}>
                 <span className="ap-row-avatar-wrap">
-                  {entry.avatar ? (
+                  {row.kind === "social" ? (
+                    <PhoneCircularAvatar
+                      src={entry.avatar}
+                      name={entry.title}
+                      kind={row.thread.chatType === "group" || row.thread.chatType === "thread" ? "group" : "external"}
+                      size={36}
+                      className="ap-row-avatar-img"
+                    />
+                  ) : entry.avatar ? (
                     <img src={entry.avatar} alt="" className="ap-row-avatar-img" loading="lazy" />
                   ) : <span className="ap-row-avatar" aria-hidden>{entry.icon}</span>}
                   <span className="ap-row-source-badge" aria-hidden>{entry.badge}</span>

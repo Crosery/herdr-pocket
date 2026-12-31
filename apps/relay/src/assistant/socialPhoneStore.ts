@@ -34,15 +34,10 @@ import {
   type SocialPhoneRecallScope,
 } from "./feishuRecallLedger.ts";
 import {
-  SOCIAL_PHONE_SCHEMA_DDL,
-  SocialPhoneStoreError,
-  digestDraftText,
-  mapSocialPhoneApprovalRow,
-  mapSocialPhoneMessageRow,
-  resolveSocialPhoneDatabase,
-  sanitizeSocialPhoneAttachments,
-  summarizeSocialPhoneSnippet,
-  withSqliteBusyRetry,
+  SOCIAL_PHONE_SCHEMA_DDL, SocialPhoneStoreError, digestDraftText, ensureSocialPhoneAvatarColumns,
+  isGenericSocialPhoneTitle, mapSocialPhoneApprovalRow, mapSocialPhoneMessageRow, resolveSocialPhoneDatabase,
+  sanitizeSocialPhoneAttachments, summarizeSocialPhoneSnippet, updateExternalSenderProfileInDb,
+  updateThreadPresentationInDb, withSqliteBusyRetry,
 } from "./socialPhoneStoreSchema.ts";
 
 export { SocialPhoneStoreError } from "./socialPhoneStoreSchema.ts";
@@ -60,12 +55,9 @@ export interface RecordSocialPhoneMessageInput {
   channel: SocialPhoneChannel;
   roomId: string;
   externalThreadId?: string;
-  chatType?: "group" | "dm" | "thread";
-  title?: string;
+  chatType?: "group" | "dm" | "thread"; title?: string; avatarUrl?: string;
   senderKind: "external" | "assistant" | "owner_takeover";
-  senderId?: string;
-  senderName: string;
-  text?: string;
+  senderId?: string; senderName: string; senderAvatarUrl?: string; text?: string;
   attachments?: SocialPhoneMessageAttachment[];
   externalMessageId?: string;
   replyToMessageId?: string;
@@ -128,7 +120,7 @@ export class SocialPhoneStore {
     this.db = resolved.db;
     this.owned = resolved.owned;
     this.now = opts.now ?? Date.now;
-    withSqliteBusyRetry(() => { this.db.exec(SOCIAL_PHONE_SCHEMA_DDL); });
+    withSqliteBusyRetry(() => { this.db.exec(SOCIAL_PHONE_SCHEMA_DDL); ensureSocialPhoneAvatarColumns(this.db); });
     this.atomic(() => ensurePhoneUnreadLedger(this.db, SOCIAL_PHONE_RECALLED_STATUS_TAG));
   }
 
@@ -164,16 +156,9 @@ export class SocialPhoneStore {
   }
 
   ensureThread(input: {
-    threadId?: string;
-    assistantId?: string;
-    bindingId?: string;
-    connectorId?: string;
-    channel: SocialPhoneChannel;
-    roomId: string;
-    externalThreadId?: string;
-    chatType?: "group" | "dm" | "thread";
-    title?: string;
-    nowMs?: number;
+    threadId?: string; assistantId?: string; bindingId?: string; connectorId?: string;
+    channel: SocialPhoneChannel; roomId: string; externalThreadId?: string;
+    chatType?: "group" | "dm" | "thread"; title?: string; avatarUrl?: string; nowMs?: number;
   }): SocialPhoneThread {
     const assistantId = (input.assistantId ?? "main").trim() || "main";
     const bindingId = (input.bindingId ?? input.connectorId ?? "default").trim() || "default";
@@ -192,27 +177,27 @@ export class SocialPhoneStore {
         .prepare("SELECT * FROM social_phone_threads WHERE thread_id = ?")
         .get(threadId) as Record<string, unknown> | undefined;
       if (existing) {
-        if (input.title?.trim() && input.title.trim() !== String(existing.title)) {
-          this.db.prepare("UPDATE social_phone_threads SET title = ?, updated_at = ? WHERE thread_id = ?")
-            .run(input.title.trim().slice(0, 128), now, threadId);
+        const nextTitle = input.title?.trim();
+        const curTitle = String(existing.title ?? "");
+        const shouldUpdateTitle = Boolean(nextTitle && nextTitle !== curTitle && (!isGenericSocialPhoneTitle(nextTitle) || isGenericSocialPhoneTitle(curTitle)));
+        if (shouldUpdateTitle || input.avatarUrl?.trim()) {
+          updateThreadPresentationInDb(this.db, {
+            threadId, ...(shouldUpdateTitle ? { title: nextTitle } : {}),
+            ...(input.avatarUrl?.trim() ? { avatarUrl: input.avatarUrl } : {}), now,
+          });
         }
         if (connectorId && !String(existing.connector_id ?? "")) {
-          this.db.prepare("UPDATE social_phone_threads SET connector_id = ?, updated_at = ? WHERE thread_id = ?")
-            .run(connectorId, now, threadId);
+          this.db.prepare("UPDATE social_phone_threads SET connector_id = ?, updated_at = ? WHERE thread_id = ?").run(connectorId, now, threadId);
         }
         return this.getThread(threadId)!;
       }
-
-      const defaultTitle =
-        input.title?.trim() || `${socialPhoneChannelLabel(input.channel)}${chatType === "dm" ? "私聊" : "群聊"}`;
-      this.db
-        .prepare(
-          `INSERT INTO social_phone_threads
-            (thread_id, assistant_id, binding_id, connector_id, channel, room_id, external_thread_id, chat_type,
-             title, sender_summary, snippet, unread_count, status, taken_over, last_message_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0, 'unreplied', 0, ?, ?, ?)`,
-        )
-        .run(threadId, assistantId, bindingId, connectorId, input.channel, roomId, externalThreadId, chatType, defaultTitle.slice(0, 128), now, now, now);
+      const defaultTitle = input.title?.trim() || `${socialPhoneChannelLabel(input.channel)}${chatType === "dm" ? "私聊" : "群聊"}`;
+      this.db.prepare(
+        `INSERT INTO social_phone_threads
+          (thread_id, assistant_id, binding_id, connector_id, channel, room_id, external_thread_id, chat_type,
+           title, avatar_url, sender_summary, snippet, unread_count, status, taken_over, last_message_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0, 'unreplied', 0, ?, ?, ?)`,
+      ).run(threadId, assistantId, bindingId, connectorId, input.channel, roomId, externalThreadId, chatType, defaultTitle.slice(0, 128), input.avatarUrl?.trim() || null, now, now, now);
       return this.getThread(threadId)!;
     });
   }
@@ -235,7 +220,7 @@ export class SocialPhoneStore {
     return this.atomic(() => {
       const thread = this.ensureThread({
         threadId, assistantId, bindingId, connectorId: input.connectorId, channel: input.channel,
-        roomId, externalThreadId, chatType: input.chatType, title: input.title, nowMs: now,
+        roomId, externalThreadId, chatType: input.chatType, title: input.title, avatarUrl: input.avatarUrl, nowMs: now,
       });
       const extId = input.externalMessageId?.trim() || undefined;
       const alreadyRecalled = Boolean(
@@ -285,13 +270,13 @@ export class SocialPhoneStore {
       this.db
         .prepare(
           `INSERT INTO social_phone_messages
-            (id, thread_id, assistant_id, binding_id, channel, room_id, sender_kind, sender_id, sender_name,
+            (id, thread_id, assistant_id, binding_id, channel, room_id, sender_kind, sender_id, sender_name, sender_avatar_url,
              text, attachments_json, external_message_id, reply_to_message_id, quote, delivery_state, delivery_error, status_tag, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id, thread.id, thread.assistantId, thread.bindingId, thread.channel, thread.roomId, input.senderKind,
-          input.senderId?.trim() || null, senderName, text, JSON.stringify(attachments), extId ?? null,
+          input.senderId?.trim() || null, senderName, input.senderAvatarUrl?.trim() || null, text, JSON.stringify(attachments), extId ?? null,
           input.replyToMessageId?.trim() || null, input.quote?.trim().slice(0, 240) || null,
           storedDeliveryState, input.deliveryError?.trim().slice(0, 240) || null,
           input.statusTag?.trim().slice(0, 64) || null, now,
@@ -745,6 +730,13 @@ export class SocialPhoneStore {
       this.db.prepare("UPDATE social_phone_messages SET delivery_state = ?, delivery_error = ?, status_tag = ? WHERE thread_id = ? AND external_message_id = ? AND sender_kind = 'external' AND COALESCE(status_tag, '') <> ?")
         .run(input.state, input.error?.trim().slice(0, 240) || input.state, tag, input.threadId, extId, SOCIAL_PHONE_RECALLED_STATUS_TAG).changes ?? 0,
     ) > 0);
+  }
+
+  updateThreadPresentation(input: { threadId: string; title?: string; avatarUrl?: string }): void {
+    withSqliteBusyRetry(() => updateThreadPresentationInDb(this.db, { ...input, now: this.now() }));
+  }
+  updateExternalSenderProfile(input: { threadId: string; senderId: string; senderName?: string; senderAvatarUrl?: string; threadTitle?: string; threadAvatarUrl?: string }): void {
+    withSqliteBusyRetry(() => updateExternalSenderProfileInDb(this.db, { ...input, now: this.now() }));
   }
 
   getThread(threadId: string, maxMessages = PHONE_MESSAGE_PAGE, beforeMessageId?: string): SocialPhoneThread | null {

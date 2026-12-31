@@ -1,5 +1,6 @@
 import { PhoneTurnTracker, isReservedPhoneBinding, phoneConsultGrant, validateBridgeIdentity } from "./phoneIdentity.ts";
 import type { PhoneThreadFilter } from "./socialPhonePages.ts";
+import { SocialPhoneAvatarEnricher } from "./socialPhoneAvatarEnrich.ts";
 /**
  * Real Backend Coordinator for the isolated Assistant External IM Phone ("助理的手机").
  *
@@ -68,12 +69,14 @@ export interface SocialPhoneServiceDeps {
   deliveryTimeoutMs?: number;
   /** Relay bridges own a single-use delivery handle. A draft without that handle is not sent. */
   requireDelivery?: boolean;
+  fetchImpl?: typeof fetch;
   now?: () => number;
 }
 
 export class SocialPhoneService {
   readonly store: SocialPhoneStore;
   readonly turns = new PhoneTurnTracker();
+  readonly avatars: SocialPhoneAvatarEnricher;
   private readonly contextBoundary: ChannelContextBoundarySeam;
   private readonly deps: SocialPhoneServiceDeps;
   private readonly now: () => number;
@@ -87,6 +90,7 @@ export class SocialPhoneService {
     this.now = deps.now ?? Date.now;
     this.defaultDeliveryTimeoutMs = deps.deliveryTimeoutMs ?? SOCIAL_PHONE_DEFAULT_DELIVERY_TIMEOUT_MS;
     this.store = new SocialPhoneStore(deps.db, { now: this.now });
+    this.avatars = new SocialPhoneAvatarEnricher({ fetchImpl: deps.fetchImpl, now: this.now });
     this.contextBoundary = new ChannelContextBoundarySeam({ threadReader: this.store });
   }
 
@@ -140,8 +144,10 @@ export class SocialPhoneService {
     externalThreadId?: string;
     chatType?: "group" | "dm" | "thread";
     title?: string;
+    avatarUrl?: string;
     senderId?: string;
     senderName?: string;
+    senderAvatarUrl?: string;
     senderRole: "owner" | "external";
     text?: string;
     /** Optional inbox display text when different from honest `text` sent to the model (e.g. unread media/card). */
@@ -187,16 +193,18 @@ export class SocialPhoneService {
       const recorded = this.store.recordMessage({
         assistantId, bindingId, connectorId: input.connectorId, channel: input.channel,
         roomId: input.roomId, externalThreadId: input.externalThreadId, chatType, title: targetLabel,
+        ...(input.avatarUrl ? { avatarUrl: input.avatarUrl } : {}),
         senderKind: "external", senderId: input.senderId,
         senderName: input.senderName?.trim() || (input.senderRole === "owner" ? "主人" : "联系人"),
+        ...(input.senderAvatarUrl ? { senderAvatarUrl: input.senderAvatarUrl } : {}),
         text: inboxText, attachments: input.attachments, externalMessageId: input.externalMessageId,
         inboundPending: true,
       });
-      // A completed bridge retry or pre-recalled message must never start a turn, wake viewers, or reply.
       if (recorded.deduplicated || isSourceRecalled()) return "";
       threadId = recorded.thread.id;
       recordedInboundId = recorded.message.id;
       if (extKey) { inFlightKey = extKey; this.inFlightExternalKeys.add(extKey); }
+      this.scheduleAvatarBackfill([recorded.thread]);
     } else if (isSourceRecalled()) {
       return "";
     }
@@ -415,7 +423,8 @@ export class SocialPhoneService {
       accounts.filter((a) => a.enabled && a.liveState === "connected").map((a) => a.channel),
     );
 
-    return {
+    this.scheduleAvatarBackfill(threads);
+    return this.avatars.decorateState({
       ok: true,
       version: SOCIAL_PHONE_PROTOCOL_VERSION,
       assistants,
@@ -427,8 +436,25 @@ export class SocialPhoneService {
         && (!filter?.channel || ev.channel === filter.channel)).map(ev=>({...ev,isReplay:true})),
       onlineChannelCount: onlineChannels.size,
       generatedAt: this.now(),
-    };
+    });
   }
+
+  /** Triggers non-blocking Feishu avatar/title backfill for newly recorded threads. */
+  triggerAvatarBackfill(threads: readonly SocialPhoneThread[]): void {
+    const scenario = this.deps.getFeishuScenario?.();
+    if (!scenario) return;
+    this.avatars.scheduleBackfill({ store: this.store, scenario, getUserAccessToken: (cid) => scenario.resolveUserAccessTokenForConnector(cid) }, threads);
+  }
+
+  private decorateSingleThread(thread: SocialPhoneThread): SocialPhoneThread {
+    const rawAccountAvatar =
+      thread.channel === "feishu"
+        ? this.deps.getFeishuScenario?.()?.store.getBinding(thread.bindingId)?.feishuAvatarUrl
+        : undefined;
+    return this.avatars.decorateThread(thread, undefined, rawAccountAvatar);
+  }
+
+  private scheduleAvatarBackfill(threads: readonly SocialPhoneThread[]): void { this.triggerAvatarBackfill(threads); }
 
   pairedOwnerId(account:SocialPhoneAccount) {
     return this.deps.pairedOwnerId?.(account.channel,account.connectorId);
@@ -499,37 +525,14 @@ export class SocialPhoneService {
     );
 
     if (delivery.deliveryState === "failed") {
-      this.emitActivity({
-        opId,
-        assistantId: thread.assistantId,
-        channel: thread.channel,
-        threadId: thread.id,
-        phase: "failed",
-        targetLabel: thread.title,
-        detail: delivery.error,
-      });
-      return {
-        ok: false,
-        deliveryState: "failed",
-        error: delivery.error ?? `${thread.channel}_send_failed`,
-        thread,
-      };
+      this.emitActivity({ opId, assistantId: thread.assistantId, channel: thread.channel, threadId: thread.id, phase: "failed", targetLabel: thread.title, detail: delivery.error });
+      return { ok: false, deliveryState: "failed", error: delivery.error ?? `${thread.channel}_send_failed`, thread: this.decorateSingleThread(thread) };
     }
-
     const statusTag = delivery.deliveryState === "unverified" ? "发送结果待确认" : "你代发";
     const recorded = this.store.recordMessage({
-      threadId: thread.id,
-      assistantId: thread.assistantId,
-      bindingId: thread.bindingId,
-      connectorId,
-      channel: thread.channel,
-      roomId: thread.roomId,
-      externalThreadId: thread.externalThreadId,
-      chatType: thread.chatType,
-      title: thread.title,
-      senderKind: "owner_takeover",
-      senderName: actor,
-      text: clean,
+      threadId: thread.id, assistantId: thread.assistantId, bindingId: thread.bindingId, connectorId,
+      channel: thread.channel, roomId: thread.roomId, externalThreadId: thread.externalThreadId,
+      chatType: thread.chatType, title: thread.title, senderKind: "owner_takeover", senderName: actor, text: clean,
       externalMessageId: delivery.externalMessageId,
       replyToMessageId: replyTarget.replyToMessageId,
       deliveryState: delivery.deliveryState,
@@ -552,7 +555,7 @@ export class SocialPhoneService {
       deliveryState: delivery.deliveryState,
       ...(delivery.error ? { error: delivery.error } : {}),
       ...(delivery.externalMessageId ? { externalMessageId: delivery.externalMessageId } : {}),
-      thread: recorded.thread,
+      thread: this.decorateSingleThread(recorded.thread),
       message: recorded.message,
     };
   }
@@ -561,12 +564,12 @@ export class SocialPhoneService {
     this.scopedThread(threadId);
     const next = this.store.setTakeover(threadId, takenOver, actor);
     if (next.takenOver) this.turns.takeover(threadId);
-    return next;
+    return this.decorateSingleThread(next);
   }
 
   markThreadRead(threadId: string, visibleMessageIds: readonly string[] = []): SocialPhoneThread {
     this.scopedThread(threadId);
-    return this.store.markThreadRead(threadId, visibleMessageIds);
+    return this.decorateSingleThread(this.store.markThreadRead(threadId, visibleMessageIds));
   }
 
   earlierMessages(threadId: string, before: string, assistantId: string, generationUid?: string): SocialPhoneThread {
@@ -582,7 +585,7 @@ export class SocialPhoneService {
       (!generationUid || owner[0]?.generationUid !== generationUid || account[0]?.ownerPaired === false))) {
       throw new SocialPhoneStoreError(409, "conflict", "手机归属已变更，请刷新后重新打开");
     }
-    return this.store.getThread(threadId, undefined, before)!;
+    return this.decorateSingleThread(this.store.getThread(threadId, undefined, before)!);
   }
 
   /** Idempotently resolves a pending approval with atomic CAS single-send guarantee via REAL channel delivery. */
@@ -626,13 +629,13 @@ export class SocialPhoneService {
         deliveryState: claim.approval.deliveryState,
         ...(unverified ? { error: "delivery_unverified" } : {}),
         approval: claim.approval,
-        thread,
+        thread: this.decorateSingleThread(thread),
       };
     }
 
     if (input.action === "reject") {
       await settleFeishuApprovalCard({ approval: claim.approval, outcome: "rejected", scenario: this.deps.getFeishuScenario?.(), connectorId: this.resolveConnectorIdForThread(thread, claim.approval.bindingId), assistantName: this.resolveAssistantName(claim.approval.assistantId) });
-      return { ok: true, approval: claim.approval, thread };
+      return { ok: true, approval: claim.approval, thread: this.decorateSingleThread(thread) };
     }
 
     const textToSend = (claim.approval.finalText ?? claim.approval.draftText).trim();
@@ -681,7 +684,7 @@ export class SocialPhoneService {
       deliveryState: delivery.deliveryState,
       ...(delivery.error ? { error: delivery.error } : {}),
       approval: finalized.approval,
-      thread: finalized.thread,
+      thread: this.decorateSingleThread(finalized.thread),
       ...(finalized.message ? { message: finalized.message } : {}),
     };
   }
@@ -730,7 +733,7 @@ export class SocialPhoneService {
       excerpt,
       promotedBy: actor,
     });
-    return { item, promotion, thread };
+    return { item, promotion, thread: this.decorateSingleThread(thread) };
   }
 
   private async dispatchRealSend(
@@ -739,15 +742,9 @@ export class SocialPhoneService {
     timeoutMs: number,
   ): Promise<{ deliveryState: SocialPhoneDeliveryState; externalMessageId?: string; error?: string }> {
     const adapter = this.deps.getBridges()[channel];
-    if (!adapter) {
-      return { deliveryState: "failed", error: `${channel}_adapter_unavailable` };
-    }
-    const safeTimeout = Math.max(50, Math.min(timeoutMs, 60_000));
-    const receipt = await awaitBridgeReceipt(channel, safeTimeout, () => adapter.sendOutbound(opts));
-    return {
-      deliveryState: receipt.ok ? "sent" : receipt.unverified ? "unverified" : "failed",
-      externalMessageId: receipt.externalMessageId, error: receipt.error,
-    };
+    if (!adapter) return { deliveryState: "failed", error: `${channel}_adapter_unavailable` };
+    const receipt = await awaitBridgeReceipt(channel, Math.max(50, Math.min(timeoutMs, 60_000)), () => adapter.sendOutbound(opts));
+    return { deliveryState: receipt.ok ? "sent" : receipt.unverified ? "unverified" : "failed", externalMessageId: receipt.externalMessageId, error: receipt.error };
   }
 
   private syncFeishuApprovals(): void {
@@ -755,18 +752,13 @@ export class SocialPhoneService {
     this.store.syncFeishuPendingApprovals((bindingId) => {
       const b = scenario?.store.getBinding(bindingId);
       if (!b || isReservedPhoneBinding(b)) return null;
-      return {
-        assistantId: b.targetKind === "project" && b.botId ? b.botId : "main",
-        connectorId: b.connectorId,
-        botName: b.feishuName,
-      };
+      return { assistantId: b.targetKind === "project" && b.botId ? b.botId : "main", connectorId: b.connectorId, botName: b.feishuName };
     });
   }
 
   private resolveFeishuBindingId(channel: SocialPhoneChannel, connectorId?: string, explicit?: string): string | undefined {
     if (explicit?.trim()) return explicit.trim();
-    if (channel !== "feishu" || !connectorId) return undefined;
-    return this.deps.getFeishuScenario?.()?.store.getBindingByConnector(connectorId)?.bindingId;
+    return channel === "feishu" && connectorId ? this.deps.getFeishuScenario?.()?.store.getBindingByConnector(connectorId)?.bindingId : undefined;
   }
 
   private resolveAssistantIdForBinding(channel: SocialPhoneChannel, bindingId: string): string {
@@ -777,20 +769,12 @@ export class SocialPhoneService {
 
   private resolveAssistantName(assistantId: string): string {
     const assistant = this.deps.getAssistant();
-    if (assistantId !== "main") {
-      const bot = assistant.projectBots.store.getBot(assistantId);
-      if (bot?.name) return bot.name;
-    }
+    if (assistantId !== "main") { const bot = assistant.projectBots.store.getBot(assistantId); if (bot?.name) return bot.name; }
     return assistant.settings().customName || this.deps.getMainAssistantName() || "助理";
   }
 
   private resolveConnectorIdForThread(thread: SocialPhoneThread, bindingId?: string): string | undefined {
     if (thread.connectorId) return thread.connectorId;
-    if (thread.channel === "feishu") {
-      const bid = bindingId ?? thread.bindingId;
-      const b = this.deps.getFeishuScenario?.()?.store.getBinding(bid);
-      if (b?.connectorId) return b.connectorId;
-    }
-    return undefined;
+    return thread.channel === "feishu" ? this.deps.getFeishuScenario?.()?.store.getBinding(bindingId ?? thread.bindingId)?.connectorId : undefined;
   }
 }

@@ -536,6 +536,11 @@ export function upsertSocialPhoneThread(thread: AssistantPhoneThread): void {
     const delta = thread.unreadCount - previous.unreadCount;
     const accounts = !account || !delta ? s.accounts : s.accounts.map(a => a !== account ? a :
       { ...a, unreadCount: Math.max(0, a.unreadCount + delta) });
-    return { ...s, accounts, threads: s.threads.map(t => t === previous ? thread : t) };
+    const merged: AssistantPhoneThread = {
+      ...thread,
+      ...(!thread.accountAvatarUrl && previous.accountAvatarUrl ? { accountAvatarUrl: previous.accountAvatarUrl } : {}),
+      ...(!thread.groupAvatarUrl && previous.groupAvatarUrl ? { groupAvatarUrl: previous.groupAvatarUrl } : {}),
+    };
+    return { ...s, accounts, threads: s.threads.map(t => t === previous ? merged : t) };
   });
 }

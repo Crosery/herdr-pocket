@@ -11,6 +11,7 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isSocialPhoneChannel, type RpcErrorCode } from "@herdr-pocket/protocol";
+import { SOCIAL_PHONE_AVATAR_PATH_PREFIX } from "./feishuAvatarProfile.ts";
 import type { SocialPhoneService } from "./socialPhoneService.ts";
 import { SocialPhoneStoreError } from "./socialPhoneStore.ts";
 
@@ -41,6 +42,39 @@ function decodeSegment(raw: string): string {
   } catch {
     return raw;
   }
+}
+
+export async function handleSocialPhonePublicAvatarRoute(deps: {
+  req: IncomingMessage;
+  res: ServerResponse;
+  path: string;
+  service: SocialPhoneService;
+  sendError: (res: ServerResponse, status: number, code: RpcErrorCode, message: string) => void;
+}): Promise<boolean> {
+  const { req, res, path, service, sendError } = deps;
+  if (!path.startsWith(SOCIAL_PHONE_AVATAR_PATH_PREFIX)) return false;
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    sendError(res, 405, "bad_request", "method not allowed");
+    return true;
+  }
+  const key = path.slice(SOCIAL_PHONE_AVATAR_PATH_PREFIX.length);
+  if (!key || key.includes("/")) {
+    sendError(res, 404, "not_found", "not found");
+    return true;
+  }
+  const hit = await service.avatars.proxy.readByKey(key);
+  if (!hit) {
+    sendError(res, 404, "not_found", "头像资源不存在或已过期");
+    return true;
+  }
+  res.writeHead(200, {
+    "Content-Type": hit.contentType,
+    "Content-Length": hit.bytes.byteLength,
+    "Cache-Control": "private, max-age=3600",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(req.method === "HEAD" ? undefined : hit.bytes);
+  return true;
 }
 
 export async function handleSocialPhoneRoutes(deps: SocialPhoneRouteDeps): Promise<boolean> {

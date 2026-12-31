@@ -124,6 +124,15 @@ export class PrivateConsultation {
   }
 }
 
+/** Bounded single retry for zero-side-effect round-0 transient timeouts (e.g. host load spikes). */
+const PHONE_REPLY_TRANSIENT_TIMEOUT_MAX_RETRIES = 1;
+const TRANSIENT_PHONE_TIMEOUT_RE = /^(?:first_token_timeout|acp_stream_timeout|timeout)$|timed?\s*out|\btimeout\b|etimedout|超时/i;
+
+function isTransientPhoneTimeoutError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  return TRANSIENT_PHONE_TIMEOUT_RE.test(msg);
+}
+
 export async function draftPhoneReply(opts: {
   assistantName: string;
   llm: Llm;
@@ -151,10 +160,22 @@ export async function draftPhoneReply(opts: {
   const rounds = resolveTurnRoundBudget({occasion: "external_im"});
   for (let round = 0; round < rounds; round++) {
     signal.throwIfAborted();
-    const result = await raceWithAbortSignal(opts.llm({
+    const invoke = () => raceWithAbortSignal(opts.llm({
       system, messages: [...messages], tools, forceNewSession: true,
       promptCacheKey: "phone-" + opts.partitionId, signal, maxTokens: opts.maxTokens,
     }), signal);
+    let result: Awaited<ReturnType<Llm>>;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        result = await invoke();
+        break;
+      } catch (err) {
+        if (round === 0 && attempt < PHONE_REPLY_TRANSIENT_TIMEOUT_MAX_RETRIES && !signal.aborted && isTransientPhoneTimeoutError(err)) {
+          continue;
+        }
+        throw err;
+      }
+    }
     signal.throwIfAborted();
     const calls = result.content.filter((b): b is Extract<ContentBlock, {type:"tool_use"}> => b.type === "tool_use");
     const [call] = calls;

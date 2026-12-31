@@ -33,6 +33,7 @@ export const FEISHU_QR_ADDONS = {
         "im:message",
         "im:message.group_msg",
         "im:chat:readonly",
+        "contact:user.base:readonly",
       ]),
     ],
   },
@@ -64,6 +65,7 @@ export function buildFeishuQrAddons(opts: {
       "im:message",
       "im:message.group_msg",
       "im:chat:readonly",
+      "contact:user.base:readonly",
       ...(includeBot ? FEISHU_BOT_TO_BOT_SCOPES : []),
     ]),
   ];

@@ -428,10 +428,13 @@ export function createRelayFeishuScenario(opts: RelayFeishuScenarioFactoryOpts):
         ...(rec.attachments?.length ? { attachments: rec.attachments } : {}),
         externalMessageId: rec.externalMessageId,
       });
-      if (stored && !stored.deduplicated) phone?.emitActivity({
-        assistantId:rec.assistantId, channel:"feishu", threadId:stored.thread.id, phase:"reading", settled:true,
-        turnId:JSON.stringify([stored.thread.id, rec.externalMessageId]), targetLabel:stored.thread.title,
-      });
+      if (stored && !stored.deduplicated) {
+        phone?.triggerAvatarBackfill?.([stored.thread]);
+        phone?.emitActivity({
+          assistantId:rec.assistantId, channel:"feishu", threadId:stored.thread.id, phase:"reading", settled:true,
+          turnId:JSON.stringify([stored.thread.id, rec.externalMessageId]), targetLabel:stored.thread.title,
+        });
+      }
     },
     recordSocialActivity: (rec) => {
       const phone = opts.getSocialPhone?.();

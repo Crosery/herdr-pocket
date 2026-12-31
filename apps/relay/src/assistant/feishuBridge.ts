@@ -237,6 +237,7 @@ export class FeishuApiClient {
       data?: {
         chat_id?: string;
         name?: string;
+        avatar?: string;
         description?: string;
         owner_id?: string;
         chat_mode?: string;
@@ -248,9 +249,11 @@ export class FeishuApiClient {
     const uCount = Number(d.user_count ?? NaN);
     const bCount = Number(d.bot_count ?? NaN);
     const memberCount = Number.isFinite(uCount) ? uCount + (Number.isFinite(bCount) ? bCount : 0) : undefined;
+    const avatarUrl = typeof d.avatar === "string" && d.avatar.trim() ? d.avatar.trim() : undefined;
     return {
       chatId: typeof d.chat_id === "string" && d.chat_id ? d.chat_id : chatId,
       name: typeof d.name === "string" ? d.name : "",
+      ...(avatarUrl ? { avatarUrl } : {}),
       ...(memberCount !== undefined ? { memberCount } : {}),
       ...(typeof d.chat_mode === "string" ? { chatMode: d.chat_mode } : {}),
       ...(typeof d.description === "string" ? { description: d.description } : {}),
@@ -803,7 +806,7 @@ export interface FeishuBridgeDeps {
   getUserAccessToken?: (connectorId: string) => Promise<FeishuUserAccessTokenResolved | null>;
   resolveFallbackUserOAuthConnectorId?: () => string | null;
   onMetadataUpdated?: (connectorId: string, patch: { botName?: string; ownerPaired?: boolean; region?: FeishuRegion; lastTestOk?: boolean; lastTestMessage?: string; lastTestedAt?: number }) => void;
-  onBotIdentityResolved?: (connectorId: string, info: { openId: string; appName?: string }) => void;
+  onBotIdentityResolved?: (connectorId: string, info: { openId: string; appName?: string; avatarUrl?: string }) => void;
   /** Optional scenario interceptor evaluated BEFORE legacy filters; returning true immediately ACKs the WS frame. */
   interceptInboundEvent?: (ctx: FeishuBridgeInterceptContext) => Promise<boolean> | boolean;
   askAssistant: (req: FeishuBridgeInboundRequest) => Promise<string>;
@@ -831,7 +834,7 @@ export class FeishuBridgeManager {
   private readonly recalledMessageKeys = new Set<string>();
   private readonly chatQueues = new Map<string, Promise<void>>();
   private readonly noticeCooldowns = new Map<string, number>();
-  private readonly botIdentityListeners = new Set<(connectorId: string, info: { openId: string; appName?: string }) => void>();
+  private readonly botIdentityListeners = new Set<(connectorId: string, info: { openId: string; appName?: string; avatarUrl?: string }) => void>();
   private activeInbound = 0;
   private queuedInbound = 0;
   private readonly waiters: Array<() => void> = [];
@@ -842,9 +845,16 @@ export class FeishuBridgeManager {
     this.now = deps.now ?? Date.now;
   }
 
-  addBotIdentityListener(fn: (connectorId: string, info: { openId: string; appName?: string }) => void): () => void {
+  addBotIdentityListener(fn: (connectorId: string, info: { openId: string; appName?: string; avatarUrl?: string }) => void): () => void {
     this.botIdentityListeners.add(fn);
     return () => { this.botIdentityListeners.delete(fn); };
+  }
+
+  async resolveUserAccessToken(connectorId: string): Promise<string | undefined> {
+    const cid = connectorId.trim() || this.deps.resolveFallbackUserOAuthConnectorId?.() || "";
+    if (!cid || !this.deps.getUserAccessToken) return undefined;
+    const resolved = await this.deps.getUserAccessToken(cid).catch(() => null);
+    return resolved?.token || undefined;
   }
 
   /** Single-flight bot identity lookup for a runtime; shares in-flight probe with `onRuntimeConnected`. */
@@ -865,7 +875,7 @@ export class FeishuBridgeManager {
       if (info.appName && info.appName !== rt.botName) { rt.botName = info.appName; rt.secret.botName = info.appName; changed = true; }
       if (changed) this.deps.saveSecret(rt.connectorId, rt.secret, "feishu-bridge");
       if (rt.botOpenId) {
-        const resolved = { openId: rt.botOpenId, ...(rt.botName ? { appName: rt.botName } : {}) };
+        const resolved = { openId: rt.botOpenId, ...(rt.botName ? { appName: rt.botName } : {}), ...(info.avatarUrl ? { avatarUrl: info.avatarUrl } : {}) };
         this.deps.onBotIdentityResolved?.(rt.connectorId, resolved);
         for (const fn of this.botIdentityListeners) fn(rt.connectorId, resolved);
       }

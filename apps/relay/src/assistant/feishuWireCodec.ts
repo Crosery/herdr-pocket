@@ -39,6 +39,7 @@ export interface FeishuChatSummary {
 export interface FeishuChatInfo extends FeishuChatSummary {
   description?: string;
   ownerId?: string;
+  avatarUrl?: string;
 }
 
 export interface FeishuReplyMessageResult {

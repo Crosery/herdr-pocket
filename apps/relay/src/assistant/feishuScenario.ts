@@ -131,7 +131,7 @@ export class FeishuScenarioCoordinator {
       progressDelayMs: deps.progressDelayMs, onRoomConcurrencyReleased: (rid) => this.drainMentionWaitQueue(rid),
     });
     this.unsubscribeBotIdentity = deps.feishuBridge?.addBotIdentityListener?.((cid, info) => {
-      this.notifyBotIdentityResolved(cid, info.openId, info.appName);
+      this.notifyBotIdentityResolved(cid, info.openId, info.appName, info.avatarUrl);
     });
     // Resume any durable ACKed-before-shutdown pending receipts cleanly on next tick (after caller wires SocialPhone/bridge).
     setImmediate(() => { if (!this.closed) this.resumePendingInboxReceipts(); });
@@ -167,19 +167,22 @@ export class FeishuScenarioCoordinator {
     this.arbiter.close();
   }
 
-  getApiClientForConnector(connectorId: string): FeishuApiClient | null {
-    return this.deps.feishuBridge?.getApiClient?.(connectorId) ?? null;
+  getApiClientForConnector(connectorId: string): FeishuApiClient | null { return this.deps.feishuBridge?.getApiClient?.(connectorId) ?? null; }
+  resolveUserAccessTokenForConnector(connectorId: string): Promise<string | undefined> {
+    return this.deps.feishuBridge?.resolveUserAccessToken?.(connectorId) ?? Promise.resolve(undefined);
   }
 
   /** Called when real `botOpenId` is verified via `getBotInfo()`; drains cold-start deferred `@mention` events without name guessing. */
-  notifyBotIdentityResolved(connectorId: string, openId: string, appName?: string): void {
+  notifyBotIdentityResolved(connectorId: string, openId: string, appName?: string, avatarUrl?: string): void {
     const cleanOpenId = openId.trim();
     if (this.closed || !cleanOpenId) return;
     const live = this.store.getBindingByConnector(connectorId);
     let updatedBinding = live;
-    if (live && live.status === "active" && (live.botOpenId !== cleanOpenId || (appName?.trim() && !live.feishuName))) {
+    const cleanAvatar = avatarUrl?.trim() || "";
+    if (live && live.status === "active" && (live.botOpenId !== cleanOpenId || (appName?.trim() && !live.feishuName) || (cleanAvatar && live.feishuAvatarUrl !== cleanAvatar))) {
       updatedBinding = this.store.updateBinding(live.bindingId, {
-        botOpenId: cleanOpenId, ...(appName?.trim() && !live.feishuName ? { feishuName: appName.trim() } : {}), bumpVersion: false,
+        botOpenId: cleanOpenId, ...(appName?.trim() && !live.feishuName ? { feishuName: appName.trim() } : {}),
+        ...(cleanAvatar ? { feishuAvatarUrl: cleanAvatar } : {}), bumpVersion: false,
       });
     }
     const entries = this.deferredIdentity.drain(connectorId);
