@@ -27,6 +27,7 @@ import { guardAgentPaste, type AgentPasteOptions } from "./hcWriteGuard.ts";
 import { clipBlockedNote, extractHcCompletionMeta } from "./hcCompletionMeta.ts";
 import { extractHcSpaceIdentity } from "./hcSpaceIdentity.ts";
 import { runVerifiedHcPaste } from "./pasteEnterGuard.ts";
+import { isPeriodicTimerOverrun } from "./relayHeartbeatGuard.ts";
 import {
   AGY_MODAL_APPROVAL_BASE_RE, AUTH_MODAL_RE, AUTH_PROMPT_TAIL_LINES, INTERACTIVE_APPROVAL_BASE_RE,
   INTERACTIVE_APPROVAL_TAIL_LINES, INTERACTIVE_PROMPT_TAIL_BASE_RE, INTERACTIVE_PROMPT_TAIL_LINES,
@@ -1479,11 +1480,10 @@ export class HcAdapter extends EventEmitter {
   }
 
   start(): void {
-    this.stopped = false;
-    this.connect();
+    this.stopped = false; this.connect(); let lastWatchTick = Date.now();
     this.timer = setInterval(() => {
-      // A subscription that went quiet (no heartbeat) is reopened; its snapshot resyncs everything.
-      if (this.child && this.lastLine && Date.now() - this.lastLine > 45_000) this.child.kill();
+      const now = Date.now(); const elapsed = now - lastWatchTick; lastWatchTick = now;
+      if (isPeriodicTimerOverrun(elapsed, 20_000)) this.lastLine = now; else if (this.child && this.lastLine && now - this.lastLine > 45_000) this.child.kill();
       void this.list();
     }, 20_000);
   }
@@ -1612,10 +1612,10 @@ export class HcAdapter extends EventEmitter {
         return;
       }
       if (p.type === "title" && t) {
-        // Spinner frames arrive many times per second; only the human part matters.
-        const before = cleanTitle(t.title);
-        t.title = p.data?.title ?? t.title;
-        if (cleanTitle(t.title) !== before) this.titleFlush();
+        const before = cleanTitle(t.title); t.title = p.data?.title ?? t.title;
+        if (cleanTitle(t.title) !== before) {
+          this.titleFlush(); if (!t.status && SHELL_HARNESSES.has(HcAdapter.harness(t).toLowerCase())) this.resync();
+        }
         return;
       }
       if (p.type === "status" && p.data && "status" in p.data) {

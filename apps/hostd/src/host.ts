@@ -140,6 +140,7 @@ import { ChunkedPutManager, FILES_DIR, HC_PUT_MAX_BYTES, checkFiles, isHcPutSize
 import { emitHostFileReadDiagnostic, emitHostFileTicketDiagnostic } from "./fileTransferDiagnostics.ts";
 import { LogBuffer, clipChars, levelOf } from "./logbuf.ts";
 import { startHostTelemetry } from "./sysTelemetry.ts";
+import { RelayHeartbeatGuard } from "./relayHeartbeatGuard.ts";
 import { measureHostStage } from "./hostStages.ts";
 import {
   CONFIG_DIR, isRestoreSettingsPatch, restoreSettings, syncRestoreSettings,
@@ -896,7 +897,7 @@ export class Host {
   private runtimeDemand = new Set<string>(); // one entry per active binding, pruned when it disappears
   private backgroundRuntimeBusy = false;
   private readonly bgRpcSem = new BoundedUnifloSemaphore(4);
-  private async withBgRpc<T>(fn: () => Promise<T>): Promise<T> { const rel = await this.bgRpcSem.acquire(new AbortController().signal); try { return await fn(); } finally { rel(); } }
+  private async withBgRpc<T>(fn: () => Promise<T>, priority: "high" | "normal" = "normal"): Promise<T> { const rel = await this.bgRpcSem.acquire(new AbortController().signal, priority); try { return await fn(); } finally { rel(); } }
   private todoBackfillActive = 0;
   private todoBackfillWaiters: Array<() => void> = [];
   private async runWithTodoBackfillSlot<T>(fn: () => Promise<T>): Promise<T> {
@@ -2643,23 +2644,21 @@ export class Host {
     const ws = new WebSocket(url, { headers: { Authorization: `Bearer ${token}` }, handshakeTimeout: 15_000 });
     this.ws = ws;
     this.welcomedSocket = null;
-    // The relay can vanish without a close (server restart behind a proxy, sleep, network
-    // switch): tolerate 1 transient missed ping on weak uplinks, drop on 2nd consecutive miss.
-    let missedPongs = 0;
+    // Tolerate 1 transient missed ping on weak uplinks and guard against local event-loop/sleep timer overruns.
+    const heartbeatGuard = new RelayHeartbeatGuard(this.heartbeatMs);
     const beat = setInterval(() => {
       if (ws.readyState !== WebSocket.OPEN) return;
-      if (missedPongs >= 2) {
+      const decision = heartbeatGuard.onTick({ localStall: this.heartbeatMs >= 5_000 && this.loadCtrl.pressure === "critical" });
+      if (decision.action === "terminate") {
         this.log("relay stopped answering, reconnecting");
         ws.terminate();
         return;
       }
-      missedPongs += 1;
       ws.ping();
     }, this.heartbeatMs);
-    ws.on("pong", () => {
-      missedPongs = 0;
-    });
+    ws.on("pong", () => { heartbeatGuard.onInbound(); });
     ws.on("open", () => {
+      heartbeatGuard.onOpen();
       this.reconnectAttempt = 0;
       const rawSock = (ws as unknown as { _socket?: { setNoDelay?: (b: boolean) => void; setKeepAlive?: (b: boolean, ms: number) => void } })._socket;
       if (rawSock && typeof rawSock.setNoDelay === "function") rawSock.setNoDelay(true);
@@ -2672,7 +2671,7 @@ export class Host {
       this.flushLogs();
     });
     ws.on("message", (data) => {
-      missedPongs = 0;
+      heartbeatGuard.onInbound();
       let f: ServerFrame;
       try {
         const parsed = JSON.parse(data.toString()) as unknown;
@@ -6544,7 +6543,7 @@ export class Host {
       if (!target) return { sessions: [] };
       return readSessionChildrenWithFallback({
         cacheKey: JSON.stringify([target.owner, p.sub ?? "", target.key]),
-        revision: `${target.owner}:${this.uniflo.sessionRevision(target.key)}`,
+        revision: `${target.owner}:${this.uniflo.childrenRevision(target.key)}`,
         ttlMs: this.uniflo.live ? 30_000 : SESSION_CHILDREN_READ_TTL_MS,
         staleFallbackMs: SESSION_CHILDREN_STALE_FALLBACK_MS,
         sessionKey: target.key,
@@ -7233,7 +7232,7 @@ export class Host {
       if (a.isShell) return { harness: a.harness, commands: [] };
       const cacheKey = `${a.harness}\0${a.cwd ?? ""}`;
       const [commands, agyVersion] = await Promise.all([
-        this.commandsReads.get(cacheKey, () => this.withBgRpc(() => scanAgentSlashCommands(a.harness, a.cwd))), this.agyVersion(a),
+        this.commandsReads.get(cacheKey, () => this.withBgRpc(() => scanAgentSlashCommands(a.harness, a.cwd), "high")), this.agyVersion(a),
       ]);
       return { harness: a.harness, commands, ...(agyVersion ? { agyVersion } : {}) };
     },
@@ -7627,7 +7626,7 @@ export class Host {
             const current = this.modelReadKey(after) === key && version === this.observedModels.version(a);
             if (current && this.observedModels.observe(a, observed, version)) this.publishNow();
             return projectModelReadback(result, this.resolve(p.agent), current ? observed : {});
-          }));
+          }, "high"));
         } catch (err) {
           // Transient sessionKey/PID bind mid-fetch: retry once against the fresh agent binding before failing.
           if (allowRetry && err instanceof RpcFailure && err.code === "conflict") {

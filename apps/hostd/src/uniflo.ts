@@ -5,6 +5,7 @@ import {
   LOOPBACK_BACKGROUND_HTTP_AGENT, LOOPBACK_HTTP_AGENT, parseStreamRecord, shouldUseKeepAliveHttp,
 } from "./unifloTransport.ts";
 import { consumeLiveStream, parseLiveFrame, type LiveMessage } from "./unifloStream.ts";
+import { collectLiveDescendantsFromIndex, computeChildrenRevision, fetchDescendantsBfs, isSubagentLifecycleToolName, UnifloEventsFlightCoordinator } from "./unifloSyncHelpers.ts";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import {
@@ -1751,11 +1752,8 @@ export class UnifloAdapter {
       history?: { token: symbol; revision?: string };
     }
   >();
-  /** Per-`sessionKey` head single-flight coordinator preventing concurrent limit-mismatch storms on failing sessions. */
-  private eventsSessionInflight = new Map<
-    string,
-    { limit: number; dispatched: boolean; servedStale: boolean; promise: Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> }
-  >();
+  private eventsFlights = new UnifloEventsFlightCoordinator<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }>();
+  private childrenToolEpoch = new Map<string, number>();
   /** Bounded per-`sessionKey` consecutive 5xx/timeout failure cooldown backoff preventing retry storms. */
   private eventsFailureState = new Map<
     string,
@@ -1891,7 +1889,8 @@ export class UnifloAdapter {
     this.ancestry.clear();
     this.lineage.clear();
     this.eventsCache.clear();
-    this.eventsSessionInflight.clear();
+    this.eventsFlights.clear();
+    this.childrenToolEpoch.clear();
     this.eventsFailureState.clear();
     this.eventsResilience.clear();
     this.historyCoalescer.clear();
@@ -2092,7 +2091,7 @@ export class UnifloAdapter {
     for (const k of [...this.eventsCache.keys()]) {
       if (k.startsWith(prefix)) this.eventsCache.delete(k);
     }
-    this.eventsSessionInflight.delete(sessionKey);
+    this.eventsFlights.deleteSession(sessionKey);
     this.eventsFailureState.delete(sessionKey);
   }
 
@@ -2263,9 +2262,10 @@ export class UnifloAdapter {
       this.recentCommandBySession.clear();
       this.ancestry.clear();
       this.lineage.clear();
-      this.eventsSessionInflight.clear();
+      this.eventsFlights.clear();
       this.eventsFailureState.clear();
       this.childrenCache.clear();
+      this.childrenToolEpoch.clear();
       this.historyCoalescer.clear();
       this.lastSubRefreshAt = 0;
       this.subSessionsLoaded = false;
@@ -2297,7 +2297,8 @@ export class UnifloAdapter {
       }
       const kind = j.event.kind;
       if (kind !== "usage") this.namedWait.clear(eventSession);
-      if ((kind === "tool_call" || kind === "tool_result") && this.childByParent.has(eventSession)) {
+      if ((kind === "tool_call" || kind === "tool_result") && this.childByParent.has(eventSession) && isSubagentLifecycleToolName(j.event.name)) {
+        this.childrenToolEpoch.set(eventSession, (this.childrenToolEpoch.get(eventSession) ?? 0) + 1);
         this.childrenCache.invalidateParent(eventSession);
       }
       if ((kind === "user_message" || kind === "assistant_message" || kind === "turn_start" || kind === "turn_end") && !this.known.has(eventSession)) {
@@ -3834,29 +3835,14 @@ export class UnifloAdapter {
     const todaySubagentTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
     if (opts?.includeSubagents !== false) {
-      const descendants: UnifloSession[] = [];
-      const visited = new Set<string>([sessionKey]);
-      let frontier = [sessionKey];
-      for (let depth = 0; depth < 3 && frontier.length > 0 && descendants.length < 80; depth += 1) {
-        const batch = frontier.slice(0, 10);
-        frontier = [];
-        const lists = await Promise.all(
-          batch.map((pk) => {
-            const q = new URLSearchParams({ q: `parent:${pk}`, limit: "100" });
-            return (this.get(`/v1/sessions?${q}`, "background").catch(() => []) as Promise<UnifloSession[]>);
-          }),
-        );
-        for (const list of lists) {
-          for (const child of Array.isArray(list) ? list : []) {
-            if (!child?.key || visited.has(child.key)) continue;
-            visited.add(child.key);
-            descendants.push(child);
-            if ((this.childCounts.get(child.key)?.[0] ?? 0) > 0 && descendants.length < 80) {
-              frontier.push(child.key);
-            }
-          }
-        }
-      }
+      const descendants =
+        this.live && this.subSessionsLoaded && !this.subSessionsTruncated && this.lastSubRefreshAt > 0
+          ? collectLiveDescendantsFromIndex(sessionKey, this.childByParent, this.subSessionsByKey, 3, 80)
+          : await fetchDescendantsBfs<UnifloSession>(
+              sessionKey,
+              (pk) => this.get(`/v1/sessions?${new URLSearchParams({ q: `parent:${pk}`, limit: "100" })}`, "background").catch(() => []) as Promise<UnifloSession[]>,
+              (k) => (this.childCounts.get(k)?.[0] ?? 0) > 0,
+            );
 
       subagentCount = descendants.length;
       const crossDayChildren: UnifloSession[] = [];
@@ -3992,6 +3978,14 @@ export class UnifloAdapter {
     }
   }
 
+  childrenRevision(parentKey: string): string {
+    return computeChildrenRevision(parentKey, {
+      live: this.live, subSessionsLoaded: this.subSessionsLoaded, subSessionsTruncated: this.subSessionsTruncated,
+      lastSubRefreshAt: this.lastSubRefreshAt, childByParent: this.childByParent, subSessionsByKey: this.subSessionsByKey,
+      childrenToolEpoch: this.childrenToolEpoch.get(parentKey) ?? 0, fallbackRevision: this.sessionRevision(parentKey),
+    });
+  }
+
   private toSubSession(s: UnifloSession, parentKey: string): SubSession {
     return {
       key: s.key,
@@ -4025,7 +4019,7 @@ export class UnifloAdapter {
     if (this.missing.has(parentKey)) return [];
     const convert = (rows: UnifloSession[]) => this.workerIdentities.enrich(parentKey,
       rows.filter(s => this.allowsListedChild(parentKey, s)).slice(0, CHILDREN_RESULT_LIMIT).map(s => this.toSubSession(s, parentKey)),
-      path => this.get(path, "interactive"), async () => {
+      path => this.get(path, "background"), async () => {
         if (!["127.0.0.1", "localhost", "[::1]"].includes(new URL(this.base).hostname)) return;
         const source = await this.sessionSourcePath(parentKey);
         return source ? resolveTranscriptPath(source) : undefined;
@@ -4136,7 +4130,7 @@ export class UnifloAdapter {
       }
     }
     if (cacheable) {
-      const sessionFlight = this.eventsSessionInflight.get(sessionKey);
+      const sessionFlight = this.eventsFlights.getJoinable(sessionKey, priority);
       if (sessionFlight) {
         if (!sessionFlight.dispatched) sessionFlight.limit = Math.max(sessionFlight.limit, clampedLimit);
         if (sessionFlight.limit >= clampedLimit) {
@@ -4182,10 +4176,10 @@ export class UnifloAdapter {
           throw gone ?? err;
         }
         if (!current()) throw err;
-        this.recordEventsFailure(failureKey, err);
+        if (priority === "interactive") this.recordEventsFailure(failureKey, err);
         const stale = tryStaleFallback(err);
         if (stale) {
-          const activeFlight = this.eventsSessionInflight.get(sessionKey);
+          const activeFlight = this.eventsFlights.getActive(sessionKey, priority);
           if (activeFlight) activeFlight.servedStale = true;
           return stale;
         }
@@ -4280,10 +4274,10 @@ export class UnifloAdapter {
       cacheKey = `${sessionKey}\0${clampedLimit}`;
       return fetchPage();
     }).finally(() => {
-      if (this.eventsSessionInflight.get(sessionKey) === flight) this.eventsSessionInflight.delete(sessionKey);
+      this.eventsFlights.deleteIf(sessionKey, priority, flight);
     });
     const flight = { limit: clampedLimit, servedStale: false, dispatched: false, promise: p };
-    this.eventsSessionInflight.set(sessionKey, flight);
+    this.eventsFlights.set(sessionKey, priority, flight);
     return p.then(result => sliceCachedEventsPage(result, requested));
   }
 }

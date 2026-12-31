@@ -48,6 +48,7 @@ export function isLoopbackHttpBase(base: string): boolean {
 
 const UNIFLO_SESSION_EVENTS_PATH_RE = /^\/v1\/sessions\/[^/?]+\/events(?:$|\?)/;
 const UNIFLO_SESSION_CHILDREN_PATH_RE = /^\/v1\/sessions\?(?:.*&)?q=parent(?::|%3A)/i;
+const UNIFLO_SESSION_META_PATH_RE = /^\/v1\/sessions\/[^/?]+$/;
 const UNIFLO_BACKGROUND_PATH_RE =
   /^\/v1\/(?:usage(?:$|\?)|sessions\/[^/?]+\/usage(?:$|\?)|sessions\?(?:.*&)?q=is:(?:root|sub)(?:&|$))/;
 
@@ -67,6 +68,10 @@ export function isUnifloSessionChildrenPath(path: string): boolean {
   return UNIFLO_SESSION_CHILDREN_PATH_RE.test(path);
 }
 
+export function isUnifloSessionMetaPath(path: string): boolean {
+  return UNIFLO_SESSION_META_PATH_RE.test(path);
+}
+
 /** Forces background-only Uniflo endpoints (`/v1/usage`, `/sessions/<k>/usage`, periodic `is:root`/`is:sub` sweeps) onto the background lane unless explicitly overridden for urgent session binding. */
 export function resolveUnifloRequestPriority(
   path: string,
@@ -78,7 +83,7 @@ export function resolveUnifloRequestPriority(
   return "interactive";
 }
 
-/** Gives local loopback interactive `session.events` (15s) and `session.children` (10s) a resilient timeout floor when using the default 5s budget, while honoring explicit custom timeouts. */
+/** Gives local loopback interactive `session.events` (15s), `session.children`/session metadata (10s), and background stale-refresh `/events` (10s) a resilient timeout floor when using the default 5s budget, while honoring explicit custom timeouts. */
 export function resolveEffectiveUnifloTimeoutMs(
   base: string,
   path: string,
@@ -88,12 +93,17 @@ export function resolveEffectiveUnifloTimeoutMs(
 ): number | undefined {
   let effective = requestedTimeoutMs;
   if (
-    priority === "interactive" &&
     isLoopbackHttpBase(base) &&
     (requestedTimeoutMs === undefined || requestedTimeoutMs === DEFAULT_UNIFLO_GET_TIMEOUT_MS)
   ) {
-    if (isUnifloSessionEventsPath(path)) effective = UNIFLO_LOOPBACK_INTERACTIVE_EVENTS_TIMEOUT_MS;
-    else if (isUnifloSessionChildrenPath(path)) effective = UNIFLO_LOOPBACK_INTERACTIVE_CHILDREN_TIMEOUT_MS;
+    if (priority === "interactive") {
+      if (isUnifloSessionEventsPath(path)) effective = UNIFLO_LOOPBACK_INTERACTIVE_EVENTS_TIMEOUT_MS;
+      else if (isUnifloSessionChildrenPath(path) || isUnifloSessionMetaPath(path)) {
+        effective = UNIFLO_LOOPBACK_INTERACTIVE_CHILDREN_TIMEOUT_MS;
+      }
+    } else if (isUnifloSessionEventsPath(path)) {
+      effective = UNIFLO_LOOPBACK_INTERACTIVE_CHILDREN_TIMEOUT_MS;
+    }
   }
   const boundedClient = clampClientTimeoutMs(clientTimeoutMs);
   if (boundedClient !== undefined) {

@@ -1,12 +1,13 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Activity, Coins, Cpu, Monitor } from "lucide-react";
-import { sanitizePlausibleModelId, type Agent, type Device } from "@herdr-pocket/protocol";
+import { sanitizePlausibleModelId } from "@herdr-pocket/protocol";
 import type { HostQuotaTarget } from "../lib/hostQuotasStore";
 import { isWindowEffectivelyHidden } from "../lib/energyClock";
 import { HOST_USAGE_POLL_MS, fetchMultiHostUsage, useMultiHostUsage } from "../lib/hostUsageStore";
-import { hasPromptEvidence } from "../lib/agentPromptEvidence";
-import { liveStore } from "../lib/store";
+import { spaceCloseStore } from "../shell/spaceCloseLifecycle";
+import { liveStore, settingsStore } from "../lib/store";
+import { summarizeFleetTelemetry } from "../shell/fleetSummary";
 import { openSettingsFrame } from "../shell/shellStore";
 import { ConnectionQuickPopover } from "./ConnectionQuickPopover";
 import { VendorIcon } from "./MascotAndVendor";
@@ -45,6 +46,9 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
 }: StatusRightTelemetryProps) {
   const devicesMap = liveStore.use((s) => s.devices);
   const agentsMap = liveStore.use((s) => s.agents);
+  const spacesMap = liveStore.use((s) => s.spaces);
+  const showShells = settingsStore.use((s) => s.showShells);
+  const spaceCloseEntries = spaceCloseStore.use((s) => s.entries);
   const usage24h = useMultiHostUsage(hosts, "24h");
 
   const [hovered, setHovered] = useState<{
@@ -98,31 +102,17 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
     };
   }, [hosts]);
 
-  const fleet = useMemo(() => {
-    const hostDevices: Device[] = Object.values(devicesMap)
-      .filter((d) => d.kind === "host")
-      .sort((a, b) => Number(b.online) - Number(a.online) || (a.name || a.id).localeCompare(b.name || b.id));
-    const onlineCount = hostDevices.filter((d) => d.online).length;
-    const allLive: Agent[] = [];
-    let focusedAgent: Agent | null = null;
-    for (const list of Object.values(agentsMap)) {
-      for (const a of list) {
-        if (a.key === focusedAgentKey) focusedAgent = a;
-        if (!a.isShell && !a.exitedToShell) allLive.push(a);
-      }
-    }
-    const working = allLive.filter((a) => a.status === "working");
-    const blocked = allLive.filter((a) => devicesMap[a.deviceId]?.online && a.status === "blocked" && hasPromptEvidence(a));
-    return {
-      hostDevices,
-      onlineCount,
-      totalHosts: hostDevices.length,
-      totalAgents: allLive.length,
-      working,
-      blocked,
-      focusedAgent,
-    };
-  }, [agentsMap, devicesMap, focusedAgentKey]);
+  const fleet = useMemo(
+    () =>
+      summarizeFleetTelemetry({
+        agentsMap,
+        devicesMap,
+        spacesMap,
+        focusedAgentKey,
+        showShells,
+      }),
+    [agentsMap, devicesMap, focusedAgentKey, showShells, spaceCloseEntries, spacesMap],
+  );
 
   const focused = fleet.focusedAgent;
   const focusedCtxPct =
