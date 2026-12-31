@@ -69,7 +69,6 @@ import { createChatFindScan, pinChatMatch, resolveChatFind, type ChatFindTarget 
 import { revealChatRange } from "../lib/chatFindRange";
 import { captureRewindTarget, createAgentSearchPager, rewindOwner, type RewindTarget } from "@herdr-pocket/protocol";
 import "../styles/chat-search-target.css";
-import { fetchOlderHistoryPageWithRetry } from "../lib/olderHistoryResilience";
 import {
   buildChoiceSelectKeys, createChoiceReader, type AskDeckActionKind,
   resolveAsyncQuestionOptionReply, resolveAsyncQuestionWriteInReply,
@@ -83,11 +82,10 @@ import { ChatReadingSession, chatReadingOwner } from "../lib/chatReadingSession"
 import { CHAT_AUTO_FILL_BUFFER_PX, CHAT_AUTO_FILL_BURST_PAGES, CHAT_AUTO_FILL_MAX_ROUNDS, CHAT_HISTORY_LOAD_EDGE_PX, CHAT_LAYOUT_GAP_SETTLE_DELAY_MS, CHAT_SMOOTH_SCROLL_SETTLE_MS, CHAT_USER_SCROLL_UP_SLOP_PX, CHAT_USER_WHEEL_UP_GRACE_MS, bufferedChatPosition, computeClampedBottomScrollTop, computeOverscrollPastBottomPx, computeSessionReplacePagination, createChatLayoutGapReporter, foregroundTailKeep, isPureProgrammaticScrollEcho, pressureTailPosition, reconcilePinnedChatScroll, rememberChatTailSizes, restoreReadingAnchor, shouldAutoFillOlderHistory, shouldContinueAutoFillBurst, shouldPageHistory, type ReadingAnchor } from "../lib/chatLayoutTelemetry";
 import { startInlineSubagentStream } from "../lib/inlineSubagentStream";
 import { canUseChatUi } from "../shell/agentInfo";
-import { LOCAL_FAST_PATH_DEFAULT_MIN_VISIBLE_TURNS, fetchSessionEventsFastPath } from "../lib/localSessionFastPath";
+import { LOCAL_FAST_PATH_DEFAULT_MIN_VISIBLE_TURNS, fetchOlderSessionPageWithPrefetchAndRetry, fetchSessionEventsFastPath } from "../lib/localSessionFastPath";
 import {
   INITIAL_EVENTS_FETCH_LIMIT,
   INITIAL_LOADING_REVEAL_DELAY_MS,
-  consumeOrAwaitPrefetchedOlderPage,
   createSessionPrefetcher,
   getCachedSessionEvents,
   invalidateCachedSession,
@@ -3128,12 +3126,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   // Only callbacks from the current page may start a read. An auto-fill burst
   // owns all its intermediate cursors, including after a partial paint.
   const loadOlderEvents = useCallback(async (opts?: { autoFill?: boolean }) => {
-    const startCursor = olderCursorRef.current ?? olderCursor;
-    if (!startCursor || inFlightCursorRef.current !== null) return;
-    inFlightCursorRef.current = startCursor;
-    loadingOlderRef.current = true;
     const isAutoFill = Boolean(opts?.autoFill);
-    if (isAutoFill) autoFillCountRef.current += 1;
+    const startCursor = isAutoFill ? (olderCursorRef.current ?? olderCursor) : olderCursor;
+    if (!startCursor || (!isAutoFill && startCursor !== olderCursorRef.current) || inFlightCursorRef.current !== null) return;
+    inFlightCursorRef.current = startCursor;
+    if (typeof loadingOlderRef !== "undefined") loadingOlderRef.current = true;
+    if (isAutoFill && typeof autoFillCountRef !== "undefined") autoFillCountRef.current += 1;
     // A later return-to-bottom must win over a slow page response.
     if (!isAutoFill) {
       historyInputRef.current = false; stickRef.current = false; setAtBottom(false);
@@ -3145,61 +3143,24 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     let accumulated: ConvEvent[] = [];
     try {
       const pageLimit = isAutoFill ? 300 : 200;
-      const maxBurstPages = isAutoFill ? CHAT_AUTO_FILL_BURST_PAGES : 1;
+      const maxBurstPages = isAutoFill ? (typeof CHAT_AUTO_FILL_BURST_PAGES === "number" ? CHAT_AUTO_FILL_BURST_PAGES : 4) : 1;
       const maxEmptyPages = 4;
       const maxEvents = typeof MAX_PAGINATED_EVENTS === "number" ? MAX_PAGINATED_EVENTS : 20_000;
       const checkCap = (thread: ChatThread, pageEvents: ConvEvent[], nextCur: string | null) =>
-        thread.events.length >= maxEvents &&
-        (Boolean(nextCur) || (pageEvents.length > 0 && !thread.events.some((e) => e.id === pageEvents[0]!.id)));
-      let curCursor: string | null = startCursor;
-      let latestOwner = eventsOwnerRef.current;
+        thread.events.length >= maxEvents && (Boolean(nextCur) || (pageEvents.length > 0 && !thread.events.some((e) => e.id === pageEvents[0]!.id)));
+      let curCursor: string | null = startCursor, latestOwner = eventsOwnerRef.current, loadedPages = 0, emptyPages = 0;
       let runningThread: ChatThread | null = typeof eventsStateRef !== "undefined" ? eventsStateRef.current : null;
-      let loadedPages = 0;
-      let emptyPages = 0;
-
-      const isLocalDirect = Boolean(localHostIdStore.get() && localHostIdStore.get() === agent.deviceId);
       while (curCursor && loadedPages < maxBurstPages && emptyPages < maxEmptyPages) {
         const reqCursor: string = curCursor;
-        const prefetched = reqSessionKey && typeof consumeOrAwaitPrefetchedOlderPage === "function"
-          ? await consumeOrAwaitPrefetchedOlderPage(reqSessionKey, reqCursor)
-          : null;
-        if (reqEpoch !== sessionEpochRef.current) return;
-        const fetched = prefetched
-          ? { stale: false as const, result: { sessionKey: prefetched.sessionKey, events: prefetched.events, more: prefetched.more, nextBefore: prefetched.nextBefore } }
-          : typeof fetchOlderHistoryPageWithRetry === "function"
-            ? await fetchOlderHistoryPageWithRetry({
-                isAutoFill,
-                isLocalDirect,
-                isStale: () => reqEpoch !== sessionEpochRef.current,
-                fetchPage: (limit, _attempt, clientTimeoutMs) =>
-                  fetchSessionEventsFastPath({
-                    deviceId: agent.deviceId,
-                    agentKey: agent.key,
-                    sessionKey: reqSessionKey,
-                    before: reqCursor,
-                    limit,
-                    minVisibleTurns: LOCAL_FAST_PATH_DEFAULT_MIN_VISIBLE_TURNS,
-                    rpcTimeoutMs: clientTimeoutMs,
-                  }),
-              })
-            : {
-                stale: false as const,
-                result: await fetchSessionEventsFastPath({
-                  deviceId: agent.deviceId,
-                  agentKey: agent.key,
-                  sessionKey: reqSessionKey,
-                  before: reqCursor,
-                  limit: pageLimit,
-                  minVisibleTurns: LOCAL_FAST_PATH_DEFAULT_MIN_VISIBLE_TURNS,
-                }),
-              };
+        const fetched = typeof fetchOlderSessionPageWithPrefetchAndRetry === "function"
+          ? await fetchOlderSessionPageWithPrefetchAndRetry({ deviceId: agent.deviceId, agentKey: agent.key, sessionKey: reqSessionKey, before: reqCursor, isAutoFill, isStale: () => reqEpoch !== sessionEpochRef.current })
+          : { stale: false as const, result: await rpcCall(agent.deviceId, "session.events", { agent: agent.key, before: reqCursor, limit: pageLimit }) };
         if (fetched.stale || reqEpoch !== sessionEpochRef.current) return;
         const res = fetched.result;
         const verdict = reconcileSessionEventsBatch({
           kind: "older", prevEvents: [], owner: latestOwner, track: sessionTrackRef.current,
           requestAgentKey: reqAgentKey, requestSessionKey: reqSessionKey,
-          responseSessionKey: res.sessionKey, responseEvents: res.events,
-          more: res.more, nextBefore: res.nextBefore, beforeCursor: curCursor,
+          responseSessionKey: res.sessionKey, responseEvents: res.events, more: res.more, nextBefore: res.nextBefore, beforeCursor: curCursor,
         });
         if (verdict.action === "discard") return;
         latestOwner = verdict.nextOwner;
@@ -3207,9 +3168,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         eventsOwnerRef.current = latestOwner;
         let clippedByCap = false;
         if (res.events.length > 0) {
-          accumulated = accumulated.length
-            ? mergeConvEvents(accumulated, res.events, { maxEvents: Math.max(4000, accumulated.length + res.events.length) })
-            : res.events;
+          accumulated = accumulated.length ? mergeConvEvents(accumulated, res.events, { maxEvents: Math.max(4000, accumulated.length + res.events.length) }) : res.events;
           // Flush each page incrementally so autoFill fills the viewport immediately.
           const pageEvents = res.events, committedSessionKey = latestOwner.sessionKey;
           if (runningThread) {
@@ -3221,41 +3180,22 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             if (checkCap(next, pageEvents, curCursor)) clippedByCap = true;
             return next;
           });
-          loadedPages += 1;
-          emptyPages = 0;
-        } else {
-          emptyPages += 1;
-        }
+          loadedPages += 1; emptyPages = 0;
+        } else { emptyPages += 1; }
         if (clippedByCap) {
-          curCursor = null;
-          setHasLoadedOlder(false);
-          olderCursorRef.current = null;
-          setOlderCursor(null);
-          break;
+          curCursor = null; setHasLoadedOlder(false); olderCursorRef.current = null; setOlderCursor(null); break;
         }
         if (res.events.length > 0 || !curCursor) setHasLoadedOlder(true);
         olderCursorRef.current = curCursor; setOlderCursor(curCursor);
-        if (res.events.length === 0) {
-          if (!curCursor) break;
-          continue;
-        }
+        if (res.events.length === 0) { if (!curCursor) break; continue; }
+        if (!isAutoFill || !curCursor || foldConvEvents(accumulated, chatDisplayMode).length >= 10) break;
         const scrollEl = chatScrollRef.current;
-        const viewportFilled = Boolean(scrollEl && scrollEl.clientHeight > 0 && scrollEl.scrollHeight > scrollEl.clientHeight + CHAT_AUTO_FILL_BUFFER_PX);
-        if (!shouldContinueAutoFillBurst({ isAutoFill, nextCursor: curCursor, prevCursor: reqCursor, loadedPages, maxBurstPages, accumulatedFoldedRows: foldConvEvents(accumulated, chatDisplayMode).length, totalEventCount: runningThread?.events.length ?? accumulated.length, viewportFilled })) break;
+        const viewportFilled = Boolean(scrollEl && scrollEl.clientHeight > 0 && scrollEl.scrollHeight > scrollEl.clientHeight + (typeof CHAT_AUTO_FILL_BUFFER_PX === "number" ? CHAT_AUTO_FILL_BUFFER_PX : 96));
+        if (typeof shouldContinueAutoFillBurst === "function" && !shouldContinueAutoFillBurst({ isAutoFill, nextCursor: curCursor, prevCursor: reqCursor, loadedPages, maxBurstPages, accumulatedFoldedRows: foldConvEvents(accumulated, chatDisplayMode).length, totalEventCount: runningThread?.events.length ?? accumulated.length, viewportFilled })) break;
       }
-      if (curCursor && latestOwner.sessionKey && reqEpoch === sessionEpochRef.current) {
-        const nextCur = curCursor;
-        const nextSk = latestOwner.sessionKey;
-        void prefetchAdjacentOlderPage(nextSk, nextCur, () =>
-          fetchSessionEventsFastPath({
-            deviceId: agent.deviceId,
-            agentKey: reqAgentKey,
-            sessionKey: nextSk,
-            before: nextCur,
-            limit: 200,
-            minVisibleTurns: LOCAL_FAST_PATH_DEFAULT_MIN_VISIBLE_TURNS,
-          }),
-        );
+      if (curCursor && latestOwner.sessionKey && reqEpoch === sessionEpochRef.current && typeof prefetchAdjacentOlderPage === "function" && typeof fetchSessionEventsFastPath === "function") {
+        const nextCur = curCursor, nextSk = latestOwner.sessionKey;
+        void prefetchAdjacentOlderPage(nextSk, nextCur, () => fetchSessionEventsFastPath({ deviceId: agent.deviceId, agentKey: reqAgentKey, sessionKey: nextSk, before: nextCur, limit: 200 }));
       }
     } catch (e) {
       if (isAutoFill && accumulated.length > 0) return;
@@ -3265,7 +3205,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       }
     } finally {
       if (reqEpoch === sessionEpochRef.current && inFlightCursorRef.current === startCursor) {
-        inFlightCursorRef.current = null; loadingOlderRef.current = false; setLoadingOlder(false);
+        inFlightCursorRef.current = null;
+        if (typeof loadingOlderRef !== "undefined") loadingOlderRef.current = false;
+        setLoadingOlder(false);
       }
     }
   }, [agent.deviceId, agent.key, agent.sessionKey, chatDisplayMode, olderCursor, syncReadingPosition, toast]);
@@ -3303,9 +3245,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       scrollEl.scrollHeight,
       scrollEl.clientHeight,
     );
-    if (gap?.anomaly === "underfilled_with_more" && shouldAutoFillOlderHistory({ visible: visibleRef.current, activeMode, hasActiveSub: activeSubRef.current, isPlainShellChat: isPlainShellChatRef.current, initialPositioned: initialPositionedRef.current, olderCursor: olderCursorRef.current, loadingOlder: loadingOlderRef.current, inFlight: inFlightCursorRef.current !== null, loadOlderError: loadOlderErrorRef.current, clientHeight: scrollEl.clientHeight, scrollHeight: scrollEl.scrollHeight, autoFillCount: autoFillCountRef.current, loadedEventCount: eventsLenRef.current, visibleRowCount: foldedRowsLenRef.current })) {
-      void loadOlderEventsRef.current({ autoFill: true });
-    } else if (gap?.anomaly === "pinned_bottom_drift" && effectiveStick) {
+    if (gap?.anomaly === "pinned_bottom_drift" && effectiveStick) {
       clampAndPinBottom(scrollEl, true);
     } else if (gap?.anomaly === "overscroll_bottom_void") {
       if (effectiveStick) {
@@ -3316,6 +3256,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         scrollEl.scrollTop = computeClampedBottomScrollTop(scrollEl.scrollHeight, scrollEl.clientHeight);
         prevScrollTopRef.current = scrollEl.scrollTop;
       }
+    } else if (gap?.anomaly === "underfilled_with_more" && shouldAutoFillOlderHistory({ visible: visibleRef.current, activeMode, hasActiveSub: activeSubRef.current, isPlainShellChat: isPlainShellChatRef.current, initialPositioned: initialPositionedRef.current, olderCursor: olderCursorRef.current, loadingOlder: loadingOlderRef.current, inFlight: inFlightCursorRef.current !== null, loadOlderError: loadOlderErrorRef.current, clientHeight: scrollEl.clientHeight, scrollHeight: scrollEl.scrollHeight, autoFillCount: autoFillCountRef.current, loadedEventCount: eventsLenRef.current, visibleRowCount: foldedRowsLenRef.current })) {
+      void loadOlderEventsRef.current({ autoFill: true });
     }
   }, [activeMode, clampAndPinBottom, hasChatSelectionInside, markProgrammaticScroll]);
   const measureAndReportChatLayoutGapRef = useRef(measureAndReportChatLayoutGap);

@@ -172,8 +172,8 @@ function DirectHeader({ settings, presence, home, roster, configure, topics, roo
           <span className="asst-collab-stage-portrait">
             <ConversationPortrait bot={portraitBot} state={presence} size={58} />
           </span>
-          <span className="asst-stage-caption">
-            <span className="truncate">{bot.name}</span>
+          <span className="asst-stage-caption cb-title">
+            <strong className="truncate" title={bot.name}>{bot.name}</strong>
             {onToggleProfile ? <ChevronRight size={14} aria-hidden="true" /> : null}
           </span>
         </button>
