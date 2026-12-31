@@ -20,7 +20,8 @@ import { liveStore, settingsStore, updateSettings, type ThemeChoice } from "../l
 import { getThemePack, themeStore } from "../lib/themes";
 import { isDesktopUpdateBadgeVisible, updateStore } from "../lib/updates";
 import { classifyServerMode } from "../shell/ShellSidebar";
-import { AssistantSettings, type AssistantTab } from "../views/settings/AssistantSettings";
+import { MobileAssistantConfigPanel } from "../components/AssistantPhoneConfigSubPages";
+import type { AssistantConfigDeepLink } from "../lib/phoneNavigation";
 import { ExperimentalPane } from "../views/settings/ExperimentalPane";
 import { LogsPane } from "../views/settings/LogsPane";
 import { UpdatesPane } from "../views/settings/Panes";
@@ -73,7 +74,7 @@ export function ExperimentalSettingsWeb({
   const hasUpdate = updateStore.use((s) => !isH5Web() && isDesktopUpdateBadgeVisible(s));
 
   const [sub, setSubState] = useState<SubSheet>(null);
-  const [assistantTab, setAssistantTab] = useState<AssistantTab>("models");
+  const [assistantTab, setAssistantTab] = useState<AssistantConfigDeepLink>("models");
   const [teamModalTab, setTeamModalTab] = useState<"assistant" | "plugins" | "quotas">("assistant");
   const [confirmSignOut, setConfirmSignOut] = useState(false);
 
@@ -158,7 +159,7 @@ export function ExperimentalSettingsWeb({
                   </button>
                 ))}
               </div>
-              {teamModalTab === "assistant" ? <AssistantSettings subTab={assistantTab} onSubTab={setAssistantTab} /> : null}
+              {teamModalTab === "assistant" ? <MobileAssistantConfigPanel subTab={assistantTab} onSubTab={setAssistantTab} /> : null}
               {teamModalTab === "plugins" ? <PluginsPane embedded initialTab="all" /> : null}
               {teamModalTab === "quotas" ? <QuotasPane /> : null}
             </div>

@@ -77,13 +77,13 @@ describe("v0.3.33 companion 1:1 avatar picker, silky drawer decoupling, settings
     assert.match(appCss, /\.is-centered-dot \.v3-asst-body > :is\(\.v3-dot-card, \.v3-dot-drawer\)\[data-motion="closing"\]/);
   });
 
-  it("removes the confusing 24-session binding wall from ProvidersSection and exposes opt-in setup guide in AssistantSettings", () => {
+  it("removes the confusing 24-session binding wall from ProvidersSection and exposes opt-in setup guide in Companion Phone OS settings", () => {
     const providersSrc = readFileSync(resolve(DESKTOP_SRC, "views/settings/ProvidersSection.tsx"), "utf8");
-    const settingsSrc = readFileSync(resolve(DESKTOP_SRC, "views/settings/AssistantSettings.tsx"), "utf8");
+    const phoneSettingsSrc = readFileSync(resolve(DESKTOP_SRC, "components/AssistantPhoneSettingsTab.tsx"), "utf8");
 
     assert.ok(!providersSrc.includes('data-testid="provider-rail-agent-driver"'), "Confusing rail item must be removed");
     assert.ok(!providersSrc.includes("<AgentHarnessDriverPanel />"), "Confusing 24-session binding panel must not render");
-    assert.match(settingsSrc, /data-testid="settings-assistant-guide-btn"/);
+    assert.match(phoneSettingsSrc, /data-testid="phone-settings-guide-row"/);
   });
 
   it("separates genuinely interrupted working sessions from archived history so topbar does not alarm on idle history", () => {

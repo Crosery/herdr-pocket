@@ -14,7 +14,7 @@ import { fetchHostQuotas, useHostQuotas } from "../lib/hostQuotasStore";
 import { resolveCleanHarnessDisplayLabel } from "../lib/modelLabelPolish";
 import { isMockServer } from "../lib/mock";
 import { liveStore, settingsStore } from "../lib/store";
-import { openSettingsFrame } from "../shell/shellStore";
+import { openAssistantPhoneSettings } from "../shell/assistantSettingsNav";
 import { AssistantUnifiedModelPopover } from "./AssistantUnifiedModelPopover";
 import { EffortSliderControl } from "./EffortSliderControl";
 import { ModelBrandIcon } from "./ModelBrandIcon";
@@ -632,8 +632,8 @@ export function CollabBotModelControls({ settings, save, disabled }: {
                   harnessQuotaBadges={quotaBadges} resolveModelQuotaBadge={resolveModelQuotaForRow} topSlot={topSlot} onSelectAcp={handleSelectAcp}
                   onSelectEffort={(effort) => handleSelectEffort(normalizeBotThinkingEffort(effort), false)}
                   onSelectHttpModel={handleSelectHttpModel} onSelectHttpEffort={handleSelectHttpEffort}
-                  onOpenSettings={() => { setPart(null); openSettingsFrame("assistant", "reply"); }}
-                  onOpenProviderSettings={() => { setPart(null); openSettingsFrame("assistant", "models"); }}
+                  onOpenSettings={() => { setPart(null); openAssistantPhoneSettings("reply"); }}
+                  onOpenProviderSettings={() => { setPart(null); openAssistantPhoneSettings("models"); }}
                   testId="collab-unified-model-popover"
                 />
                 {error ? <div className="cb-ump-error-bar" role="alert" data-testid="collab-ump-error">{error}</div> : null}

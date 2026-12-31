@@ -1,27 +1,8 @@
 /*
- * Settings > 小羊助理 > 文字模型 (views/settings/ModelsSection.tsx, ProvidersSection.tsx).
+ * Assistant text models & providers (views/settings/ModelsSection.tsx, ProvidersSection.tsx).
  * Mirrors the mobile model screen: numbered rail, one action per row, inline panels.
  * Font sizes follow the text-size setting through --ts (set by App).
  */
-
-/* Sub-tab bar: labels never break; a narrow window scrolls it sideways (QA U1). */
-.segmented.assistant-tabs {
-  display: flex;
-  width: max-content;
-  max-width: 100%;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.segmented.assistant-tabs::-webkit-scrollbar {
-  display: none;
-}
-
-.segmented.assistant-tabs button {
-  flex: 0 0 auto;
-  white-space: nowrap;
-  font-size: calc(12.5px * var(--ts, 1));
-}
 
 .mm-stack {
   display: flex;

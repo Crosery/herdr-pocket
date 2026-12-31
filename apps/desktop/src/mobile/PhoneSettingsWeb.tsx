@@ -22,7 +22,7 @@ import { LogsPane } from "../views/settings/LogsPane";
 import { UpdatesPane } from "../views/settings/Panes";
 import { PluginsPane } from "../views/settings/PluginsPane";
 import { QuotasPane } from "../views/settings/QuotasPane";
-import type { AssistantTab } from "../views/settings/AssistantSettings";
+import type { AssistantConfigDeepLink } from "../lib/phoneNavigation";
 import { resolveMobileUiLayoutCopy } from "./mobileUiDefaultPolicy";
 import { resolveSettingsDisclosure } from "./settingsDisclosure";
 
@@ -42,7 +42,7 @@ const DETAILS = {
 type Detail = keyof typeof DETAILS;
 type Panel = Exclude<PhoneSetting, "pair" | "support"> | "disconnect";
 
-function toAssistantSettingsDetail(tab: AssistantTab): Detail {
+function toAssistantSettingsDetail(tab: AssistantConfigDeepLink): Detail {
   return tab in DETAILS ? (tab as Detail) : "assistant";
 }
 
@@ -88,7 +88,7 @@ function MoreAction({ title, children, open }: { title: string; children?: React
 /** Entry screen stays mounted below drill-downs so Back restores both the tap context and the scroll offset. */
 export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevices, assistantDeepLink, onBackToTab }: {
   onBack: () => void; onPairPhone: () => void; onConnectRelay: () => void; onDevices: () => void;
-  assistantDeepLink?: { tab: AssistantTab; seq: number; returnTo?: string } | null;
+  assistantDeepLink?: { tab: AssistantConfigDeepLink; seq: number; returnTo?: string } | null;
   onBackToTab?: (tab: string) => void;
 }) {
   const s = settingsStore.use(value => value);

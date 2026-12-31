@@ -107,6 +107,7 @@ import {
 } from "../lib/assistant";
 import { mergeAcpHarnessCatalog } from "../components/AcpHarnessGridPicker";
 import { openFileTab, openSettingsFrame, openTasksTab } from "../shell/shellStore";
+import { openAssistantPhoneSettings, type AssistantConfigDeepLink } from "../shell/assistantSettingsNav";
 import { openAgentFileTarget, parseFileTarget } from "../lib/openFileTarget";
 import {
   appendAgentDriverNotice, assistantDriverStore, resolveEffectiveDriverAgent,
@@ -191,7 +192,7 @@ interface AssistantViewProps {
   workingCount?: number;
   onOpenSources?: () => void;
   onOpenMemories?: () => void; onOpenAdvancedMemories?: (ctx?: { assistantId?: string; assistantName?: string; memoId?: string }) => void; onOpenTasks?: () => void; memoriesOpenMemo?: boolean;
-  onOpenConfig?: () => void;
+  onOpenConfig?: (subPage?: AssistantConfigDeepLink) => void;
   onOpenOnboarding?: () => void;
   onToggleProfile?: () => void;
   profileOpen?: boolean;
@@ -669,8 +670,8 @@ function AssistantConversation({
       if (!baseCfg) return;
       const currentModels = baseCfg.models ?? [];
       if (!chosenRef && currentModels.length === 0) {
-        if (onOpenConfig) onOpenConfig();
-        else openSettingsFrame("assistant", "models");
+        if (onOpenConfig) onOpenConfig("models");
+        else openAssistantPhoneSettings("models");
         return;
       }
       const targetIdx = chosenRef
@@ -1840,7 +1841,7 @@ function AssistantConversation({
                 className="asst-memory-shortcut"
                 data-testid="assistant-memory-shortcut"
                 title={compactPhone || memoriesOpenMemo ? "打开随身备忘录" : memoryCount !== null ? `打开云端网状记忆（${memoryCount} 条）` : "打开云端网状记忆"}
-                onClick={() => (onOpenMemories ? onOpenMemories() : openSettingsFrame("assistant", "memories"))}
+                onClick={() => (onOpenMemories ? onOpenMemories() : openAssistantPhoneSettings("memories"))}
               >
                 <Brain size={13} />
                 <span>{compactPhone || memoriesOpenMemo ? "备忘录" : "记忆"}</span>
@@ -1868,7 +1869,7 @@ function AssistantConversation({
               className="asst-memory-shortcut"
               data-testid="assistant-memory-shortcut"
               title={compactPhone || memoriesOpenMemo ? "打开随身备忘录" : memoryCount !== null ? `打开云端网状记忆（${memoryCount} 条）` : "打开云端网状记忆"}
-              onClick={() => (onOpenMemories ? onOpenMemories() : openSettingsFrame("assistant", "memories"))}
+              onClick={() => (onOpenMemories ? onOpenMemories() : openAssistantPhoneSettings("memories"))}
             >
               <Brain size={13} />
               <span>{compactPhone || memoriesOpenMemo ? "备忘录" : "记忆"}</span>
@@ -1907,9 +1908,9 @@ function AssistantConversation({
               <PocketButton size="sm" variant="soft" data-testid="mobile-open-tasks-btn" onClick={onOpenTasks}><CalendarDays size={13} /><span>任务</span></PocketButton>
             )) : null}
             {compactPhone ? (
-              <PocketIconButton size="sm" tooltip="备忘录" aria-label="备忘录" data-testid="assistant-memory-shortcut" onClick={() => (onOpenMemories ? onOpenMemories() : openSettingsFrame("assistant", "memories"))}><NotebookPen size={16} /></PocketIconButton>
+              <PocketIconButton size="sm" tooltip="备忘录" aria-label="备忘录" data-testid="assistant-memory-shortcut" onClick={() => (onOpenMemories ? onOpenMemories() : openAssistantPhoneSettings("memories"))}><NotebookPen size={16} /></PocketIconButton>
             ) : (
-              <PocketButton size="sm" variant="soft" data-testid="assistant-memory-shortcut" title={memoriesOpenMemo ? "打开随身备忘录" : undefined} onClick={() => (onOpenMemories ? onOpenMemories() : openSettingsFrame("assistant", "memories"))}>
+              <PocketButton size="sm" variant="soft" data-testid="assistant-memory-shortcut" title={memoriesOpenMemo ? "打开随身备忘录" : undefined} onClick={() => (onOpenMemories ? onOpenMemories() : openAssistantPhoneSettings("memories"))}>
                 <Brain size={13} /><span>{memoriesOpenMemo ? "备忘录" : memoryCount !== null ? `记忆 ${memoryCount}` : "记忆"}</span>
               </PocketButton>
             )}
@@ -1939,7 +1940,7 @@ function AssistantConversation({
           <PocketCard soft>
             <div className="between wrap" style={{ gap: 8 }}>
               <div className="faint">先选一个模型，或让在线电脑上的助手来回复。</div>
-              <PocketButton size="sm" variant="soft" onClick={() => (onOpenConfig ? onOpenConfig() : openSettingsFrame("assistant"))}>
+              <PocketButton size="sm" variant="soft" onClick={() => (onOpenConfig ? onOpenConfig("models") : openAssistantPhoneSettings("models"))}>
                 <Settings size={12.5} />
                 <span>选择模型</span>
               </PocketButton>
@@ -1990,7 +1991,7 @@ function AssistantConversation({
               }
               onRetryLoad={handleRetryLoad}
               onPickEngine={() => setDriverMenuMode("model")}
-              onOpenSettings={() => (onOpenConfig ? onOpenConfig() : openSettingsFrame("assistant"))}
+              onOpenSettings={() => (onOpenConfig ? onOpenConfig("reply") : openAssistantPhoneSettings("reply"))}
               onOpenOnboarding={onOpenOnboarding}
             />
           ) : (
@@ -2012,11 +2013,11 @@ function AssistantConversation({
                   onPrimary={(isAcp) => {
                     if (isAcp) setDriverMenuMode("model");
                     else if (onOpenOnboarding) onOpenOnboarding();
-                    else if (onOpenConfig) onOpenConfig();
-                    else openSettingsFrame("assistant", "reply");
+                    else if (onOpenConfig) onOpenConfig("reply");
+                    else openAssistantPhoneSettings("reply");
                   }}
                   onSecondary={(isAcp) =>
-                    onOpenConfig ? onOpenConfig() : openSettingsFrame("assistant", isAcp ? "reply" : "models")
+                    onOpenConfig ? onOpenConfig(isAcp ? "reply" : "models") : openAssistantPhoneSettings(isAcp ? "reply" : "models")
                   }
                 />
               ) : null}
@@ -2256,8 +2257,8 @@ function AssistantConversation({
                             onSelectHttpModel={(ref) => void switchToHttpModel(ref)}
                             onSelectHttpEffort={(effort, ref) => void switchHttpModelEffort(effort, ref)}
                             onSelectLiveAgent={(a) => { setAssistantDriverMode("agent", a.key); setDriverMenuMode(null); }}
-                            onOpenSettings={() => { setDriverMenuMode(null); if (onOpenConfig) onOpenConfig(); else openSettingsFrame("assistant", "reply"); }}
-                            onOpenProviderSettings={() => { setDriverMenuMode(null); if (onOpenConfig) onOpenConfig(); else openSettingsFrame("assistant", "models"); }}
+                            onOpenSettings={() => { setDriverMenuMode(null); if (onOpenConfig) onOpenConfig("reply"); else openAssistantPhoneSettings("reply"); }}
+                            onOpenProviderSettings={() => { setDriverMenuMode(null); if (onOpenConfig) onOpenConfig("models"); else openAssistantPhoneSettings("models"); }}
                             testId="composer-unified-model-popover"
                           />
                         </div></PocketComposerArrival>

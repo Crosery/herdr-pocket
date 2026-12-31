@@ -17,7 +17,8 @@ import { liveStore, settingsStore, updateSettings, type ThemeChoice } from "../l
 import { availableThemes, getThemePack, themeStore } from "../lib/themes";
 import { isDesktopUpdateBadgeVisible, updateStore } from "../lib/updates";
 import { classifyServerMode } from "../shell/ShellSidebar";
-import { AssistantSettings, type AssistantTab } from "../views/settings/AssistantSettings";
+import { MobileAssistantConfigPanel } from "../components/AssistantPhoneConfigSubPages";
+import type { AssistantConfigDeepLink } from "../lib/phoneNavigation";
 import { ExperimentalPane } from "../views/settings/ExperimentalPane";
 import { LogsPane } from "../views/settings/LogsPane";
 import { UpdatesPane } from "../views/settings/Panes";
@@ -58,7 +59,7 @@ const PORTAL_MODES: Array<{ value: PortalDisplayMode; label: string }> = [
 import type { MobileTabId } from "./MobileAppShell";
 
 export interface MobileAssistantSettingsDeepLink {
-  readonly tab: AssistantTab;
+  readonly tab: AssistantConfigDeepLink;
   readonly seq: number;
   readonly returnTo?: MobileTabId;
 }
@@ -102,7 +103,7 @@ export function MobileSettingsTab({
 
   const [subPane, setSubPaneState] = useState<SubPane>(() => (assistantDeepLink ? "assistant" : null));
   const [extTab, setExtTab] = useState<MarketplaceTab>("all");
-  const [assistantTab, setAssistantTab] = useState<AssistantTab>(() => assistantDeepLink?.tab ?? "models");
+  const [assistantTab, setAssistantTab] = useState<AssistantConfigDeepLink>(() => assistantDeepLink?.tab ?? "models");
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const deepLinkReturnTabRef = useRef<MobileTabId | null>(assistantDeepLink?.returnTo ?? null);
   const handledDeepLinkSeqRef = useRef<number>(assistantDeepLink?.seq ?? 0);
@@ -175,7 +176,7 @@ export function MobileSettingsTab({
         <div className="mp-scroll">
           {subPane === "quotas" ? <QuotasPane /> : null}
           {subPane === "experimental" ? <ExperimentalPane /> : null}
-          {subPane === "assistant" ? <AssistantSettings subTab={assistantTab} onSubTab={setAssistantTab} /> : null}
+          {subPane === "assistant" ? <MobileAssistantConfigPanel subTab={assistantTab} onSubTab={setAssistantTab} /> : null}
           {subPane === "extensions" ? <PluginsPane embedded initialTab={extTab} /> : null}
           {subPane === "voice" ? <VoiceInputSetup audioOnly /> : null}
           {subPane === "display" ? (

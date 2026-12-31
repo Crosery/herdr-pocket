@@ -22,7 +22,7 @@ import {
 import { assistantStore, useTeaHouseEnabled } from "../lib/assistant";
 import { assistantPhoneStore, setAssistantPhoneOpen } from "../lib/assistantPhoneState";
 import { setPendingPhoneMemoResume } from "../lib/phoneMemoStore";
-import { launchPhoneSection } from "../lib/phoneNavigation";
+import { launchPhoneSection, type AssistantConfigDeepLink } from "../lib/phoneNavigation";
 import { getTotalTeaUnread, stopTeaHouse, teaHouseStore } from "../lib/teaHouse";
 import { TeaHouseFullStage, TeaHouseModals } from "../components/TeaHouseSurface";
 import { allAgents, liveStore, settingsStore, updateSettings } from "../lib/store";
@@ -38,7 +38,6 @@ import { MobileAgentDetail } from "./MobileAgentDetail";
 import { MobileDevicesTab } from "./MobileDevicesTab";
 import { MobileSettingsTab, type MobileAssistantSettingsDeepLink } from "./MobileSettingsTab";
 import { isEligibleWebQuickSessionAgent, recordWebRecentAgentKey } from "./mobileQuickSessions";
-import type { AssistantTab } from "../views/settings/AssistantSettings";
 import { AssistantView } from "../views/AssistantView";
 import type {} from "../lib/bridge";
 import "../styles/mobile-v3.css";
@@ -197,7 +196,7 @@ export function MobileAppShell({
     setSettingsSubOpen(false);
     onTab("settings");
   };
-  const openAssistantSettingsTab = (subTab: AssistantTab) => {
+  const openAssistantSettingsTab = (subTab: AssistantConfigDeepLink) => {
     const returnTo: MobileTabId = tab === "settings" ? settingsReturn.current : tab;
     settingsReturn.current = returnTo;
     assistantLinkSeqRef.current += 1;

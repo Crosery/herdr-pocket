@@ -75,6 +75,20 @@
   padding: 10px 11px;
 }
 
+.pso-profile-btn {
+  width: 100%;
+  box-sizing: border-box;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.pso-profile-btn:hover {
+  background: var(--ap-surface-soft);
+}
+
 .pso-avatar {
   width: 38px;
   height: 38px;
@@ -261,4 +275,297 @@
   text-align: center;
   font-size: 11.5px;
   color: var(--ap-muted);
+}
+
+/* ── Companion Phone OS Pushed Settings Subpages (286-306px safe) ──────── */
+
+.pso-subpage {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.pso-sub-head {
+  flex: none;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  background: color-mix(in srgb, var(--ap-screen) 94%, transparent);
+  border-bottom: 1px solid var(--ap-line);
+}
+
+.pso-sub-back {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--accent-text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 640;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px 4px 2px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.pso-sub-back:hover {
+  background: var(--accent-soft);
+}
+
+.pso-sub-back:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.pso-sub-title {
+  margin: 0;
+  text-align: center;
+  font-size: calc(13.5px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ap-ink);
+}
+
+.pso-sub-spacer {
+  width: 42px;
+}
+
+.pso-sub-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 10px 10px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+
+.pso-sub-scroll > * {
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+/* Voice & Identity form inside Phone OS and Mobile H5 */
+.pso-voice-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.pso-voice-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.pso-voice-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.pso-voice-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.pso-voice-field label {
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+}
+
+.pso-voice-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.pso-voice-save-row {
+  display: flex;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+/* Compact phone-viewport adaptations (286-306px inner width: zero clipping, zero overflow-x) */
+.pso-subpage .v3-inset-page {
+  gap: 12px;
+}
+
+.pso-subpage .v3-engine-mode-switch,
+.pso-subpage .v3-engine-mode-bar,
+.pso-subpage .pv-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.pso-subpage .v3-engine-mode-pill,
+.pso-subpage .v3-engine-mode-card {
+  padding: 9px 10px;
+}
+
+.pso-subpage .v3-inset-row {
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px 10px;
+  min-height: 42px;
+}
+
+.pso-subpage .v3-inset-row + .v3-inset-row::before {
+  left: 10px;
+  right: 10px;
+}
+
+.pso-subpage .v3-inset-end,
+.pso-subpage .v3-inset-row-ctrl {
+  max-width: 100%;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pso-subpage .v3-inset-end.is-select,
+.pso-subpage .v3-inset-row-ctrl {
+  max-width: 100%;
+  width: 100%;
+}
+
+.pso-subpage .v3-inset-end.is-select .pk-select-trigger,
+.pso-subpage .pso-voice-field .pk-select-trigger {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.pso-subpage .v3-inset-subdrawer {
+  padding: 9px 10px;
+}
+
+.pso-subpage .v3-ump-shell.is-embedded .v3-ump-body {
+  height: 220px;
+}
+
+.pso-subpage .v3-ump-rail {
+  width: 98px;
+  flex: 0 0 98px;
+  padding: 4px;
+}
+
+.pso-subpage .v3-ump-rail-btn {
+  padding: 4px 5px;
+  gap: 5px;
+  font-size: 11.5px;
+}
+
+.pso-subpage .v3-ump-list {
+  padding: 4px;
+}
+
+.pso-subpage .v3-ump-row {
+  padding: 5px 6px;
+}
+
+.pso-subpage .v3-ump-foot {
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+}
+
+.pso-subpage .mm-head {
+  gap: 6px;
+}
+
+.pso-subpage .mm-head-actions {
+  gap: 5px;
+}
+
+.pso-subpage .xy-model-row {
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 8px;
+}
+
+.pso-subpage .xy-model-name {
+  flex: 1 1 120px;
+}
+
+.pso-subpage .xy-model-meta {
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.pso-subpage .pv-detail {
+  padding: 10px;
+}
+
+.pso-subpage .pv-detail-head-top,
+.pso-subpage .pv-detail-foot,
+.pso-subpage .mm-panel-foot {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pso-subpage .pk-card {
+  padding: 11px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.pso-subpage .asst-style-chip {
+  height: auto;
+  min-height: 24px;
+  padding: 3px 8px;
+  white-space: normal;
+  text-align: left;
+  line-height: 1.35;
+}
+
+/* Mobile H5 / HarmonyOS settings sub-pane */
+.pso-mobile-config-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.pso-mobile-config-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.pso-mobile-config-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: visible;
+}
+
+.pso-mobile-config-tabs > button {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
 }

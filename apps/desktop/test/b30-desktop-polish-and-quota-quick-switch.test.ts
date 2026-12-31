@@ -409,12 +409,13 @@ describe("Item 3: Composer clearance >= 108px, 44px fade mask & inner-clamped ju
 });
 
 describe("Item 4: Settings 4-group metadata & progressive disclosure rules", () => {
-  test("preserves exact 4 groups and 15 sections, supports search keywords, and hides disabled child rows", () => {
+  test("preserves exact 4 groups and 14 sections (retiring legacy assistant settings), supports search keywords, and hides disabled child rows", () => {
     const groups = buildSettingsNavGroups("macos");
     assert.deepEqual(groups.map((g) => g.label), [...SETTINGS_NAV_GROUP_LABELS]);
     const allIds = groups.flatMap((g) => g.items.map((i) => i.id));
-    assert.equal(allIds.length, 15);
-    assert.equal(new Set(allIds).size, 15);
+    assert.equal(allIds.length, 14);
+    assert.equal(new Set(allIds).size, 14);
+    assert.equal(allIds.includes("assistant" as never), false);
 
     const quotaMatches = filterSettingsNavGroups(groups, "换号").flatMap((g) => g.items.map((i) => i.id));
     assert.deepEqual(quotaMatches, ["quotas"]);

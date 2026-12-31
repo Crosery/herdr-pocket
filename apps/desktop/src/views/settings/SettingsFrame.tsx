@@ -26,11 +26,9 @@ import type { MarketplaceTab } from "./PluginsPane";
 import { KeyboardPane, LookPane, MachinesPane, PrivacyPane } from "./FramePanes";
 import { PaneTitle } from "./rows";
 import { buildSettingsNavGroups, filterSettingsNavGroups, type SettingsNavItem } from "./settingsGroups";
-import type { AssistantTab } from "./AssistantSettings";
 import "../../styles/settings-frame.css";
 
 // Heavy secondary settings panes load lazily on first visit to keep cold-start bundle & memory lean.
-const AssistantSettings = lazy(() => import("./AssistantSettings").then((m) => ({ default: m.AssistantSettings })));
 const PluginsPane = lazy(() => import("./PluginsPane").then((m) => ({ default: m.PluginsPane })));
 const QuotasPane = lazy(() => import("./QuotasPane").then((m) => ({ default: m.QuotasPane })));
 const LogsPane = lazy(() => import("./LogsPane").then((m) => ({ default: m.LogsPane })));
@@ -66,18 +64,9 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
   const navRef = useRef<HTMLElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const focusResult = useRef(false);
-  // Kept while the frame is closed, so 小羊助理 reopens on the same sub-tab.
-  const [assistantTab, setAssistantTab] = useState<AssistantTab>("models");
   const [navQuery, setNavQuery] = useState("");
   const [narrowView, setNarrowView] = useState<"detail" | "nav">("detail");
   const [headerActionsEl, setHeaderActionsEl] = useState<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (section !== "assistant" || !subTab) return;
-    if (subTab === "reply" || subTab === "models" || subTab === "voice" || subTab === "prompts" || subTab === "memories") {
-      setAssistantTab(subTab);
-    }
-  }, [section, subTab]);
 
   const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
   useIsomorphicLayoutEffect(() => {
@@ -218,15 +207,6 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
             <VoiceInputSetup />
           </div>
         );
-      case "assistant":
-        return (
-          // AssistantSettings says where these live itself, per sub-tab.
-          <div className="pane">
-            <Suspense fallback={<div className="faint">正在打开…</div>}>
-              <AssistantSettings subTab={assistantTab} onSubTab={setAssistantTab} />
-            </Suspense>
-          </div>
-        );
       case "plugins": {
         const validTab =
           subTab === "themes" ||
@@ -275,7 +255,7 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
           data-modal-suspended={suspended ? "true" : undefined}
         />
         <Dialog.Content
-          className={`settings-frame${section === "assistant" && assistantTab === "memories" ? " is-memory-wide" : ""}${section === "plugins" ? " is-plugins-wide" : ""}${section === "quotas" || section === "logs" ? " is-wide-pane" : ""}${suspended ? " pk-modal-suspended" : ""}`}
+          className={`settings-frame${section === "plugins" ? " is-plugins-wide" : ""}${section === "quotas" || section === "logs" ? " is-wide-pane" : ""}${suspended ? " pk-modal-suspended" : ""}`}
           data-tour="settings-frame"
           data-narrow-view={narrowView}
           data-modal-suspended={suspended ? "true" : undefined}

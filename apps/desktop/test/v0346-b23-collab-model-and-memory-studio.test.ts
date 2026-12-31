@@ -51,7 +51,7 @@ const {
   normalizeBotThinkingEffort,
   resolveCollabAcpHostId,
 } = await import("../src/components/CollabBotModelControls.tsx");
-const { AssistantSettings } = await import("../src/views/settings/AssistantSettings.tsx");
+const { MobileAssistantConfigPanel } = await import("../src/components/AssistantPhoneConfigSubPages.tsx");
 const { AssistantMemoryPane } = await import("../src/views/settings/AssistantMemoryPane.tsx");
 const {
   classifyMemoryStudioBucket,
@@ -255,7 +255,7 @@ describe("T-053: Main AssistantSettings 4-tab topbar, style card, and upgraded M
       });
 
       const voiceHtml = render(
-        h(ToastProvider, null, h(AssistantSettings, { subTab: "voice", onSubTab: () => {} })),
+        h(ToastProvider, null, h(MobileAssistantConfigPanel, { subTab: "voice", onSubTab: () => {} })),
       );
       const tabLabels = [...voiceHtml.matchAll(/<button\b[^>]*role="tab"[^>]*>([^<]+)<\/button>/g)].map((m) => m[1]);
       assert.deepEqual(tabLabels, ["回复方式", "服务商与模型", "名字与语音", "记忆"]);
@@ -265,7 +265,7 @@ describe("T-053: Main AssistantSettings 4-tab topbar, style card, and upgraded M
 
       // Legacy deep link subTab="prompts" must land cleanly on voice with style editor expanded
       const legacyHtml = render(
-        h(ToastProvider, null, h(AssistantSettings, { subTab: "prompts", onSubTab: () => {} })),
+        h(ToastProvider, null, h(MobileAssistantConfigPanel, { subTab: "prompts", onSubTab: () => {} })),
       );
       assert.match(legacyHtml, /role="tab"[^>]*aria-selected="true"[^>]*>名字与语音<\/button>/);
       assert.match(legacyHtml, /data-testid="assistant-style-instructions-body"/);
@@ -553,14 +553,15 @@ describe("Real Headless Chrome E2E: Collab unified popover + AssistantSettings 4
       import { botModelToChat, collabBotHeader } from "@herdr-pocket/protocol";
       import { ToastProvider } from "/src/components/PocketUI.tsx";
       import { CollabBotModelControls } from "/src/components/CollabBotModelControls.tsx";
-      import { AssistantSettings, type AssistantTab } from "/src/views/settings/AssistantSettings.tsx";
+      import { MobileAssistantConfigPanel } from "/src/components/AssistantPhoneConfigSubPages.tsx";
+      import type { AssistantConfigDeepLink } from "/src/lib/phoneNavigation.ts";
       import { assistantConfigStore, assistantMemoryStore, clearAssistantMemorySearch, loadAssistantConfig, loadAssistantMemories } from "/src/lib/assistant.ts";
       import { DEMO_URL, mockApi } from "/src/lib/mock.ts";
       import { liveStore, settingsStore } from "/src/lib/store.ts";
 
       function Harness() {
         const [ready, setReady] = useState(false);
-        const [tab, setTab] = useState<AssistantTab>("voice");
+        const [tab, setTab] = useState<AssistantConfigDeepLink>("voice");
         const [botModel, setBotModel] = useState(() => botModelToChat({ executionMode: "follow_main", thinkingEffort: "default", enabled: true }));
         const [rev, setRev] = useState(1);
 
@@ -584,7 +585,7 @@ describe("Real Headless Chrome E2E: Collab unified popover + AssistantSettings 4
             document.documentElement.setAttribute("data-theme", theme);
             document.documentElement.style.colorScheme = theme;
           };
-          w.__setTab = (next: AssistantTab) => setTab(next);
+          w.__setTab = (next: AssistantConfigDeepLink) => setTab(next);
           w.__getBotModel = () => botModel;
           w.__injectDupMemory = () => {
             const cur = assistantMemoryStore.get();
@@ -634,7 +635,7 @@ describe("Real Headless Chrome E2E: Collab unified popover + AssistantSettings 4
                 </div>
               </section>
               <section style={{ maxWidth: 860, width: "100%", marginInline: "auto" }}>
-                <AssistantSettings subTab={tab} onSubTab={setTab} />
+                <MobileAssistantConfigPanel subTab={tab} onSubTab={setTab} />
               </section>
             </div>
           </ToastProvider>
@@ -733,8 +734,8 @@ describe("Real Headless Chrome E2E: Collab unified popover + AssistantSettings 4
       const afterEffort = await cdp.eval<{ thinkingEffort: string }>(`window.__getBotModel()`);
       assert.equal(afterEffort.thinkingEffort, "high");
 
-      // 2. Verify AssistantSettings 4-tab bar & expand Style card in Voice tab
-      const tabs = await cdp.eval<string[]>(`[...document.querySelectorAll('.assistant-tabs button[role="tab"]')].map((b) => b.textContent.trim())`);
+      // 2. Verify MobileAssistantConfigPanel 4-tab bar & expand Style card in Voice tab
+      const tabs = await cdp.eval<string[]>(`[...document.querySelectorAll('.pso-mobile-config-tabs button[role="tab"]')].map((b) => b.textContent.trim())`);
       assert.deepEqual(tabs, ["回复方式", "服务商与模型", "名字与语音", "记忆"]);
       await cdp.eval(`document.querySelector('[data-testid="assistant-style-toggle-btn"]').click(); true`);
       await cdp.waitUntil(`Boolean(document.querySelector('[data-testid="assistant-style-instruction-input"]'))`, "style input expanded");

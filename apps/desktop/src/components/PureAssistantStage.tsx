@@ -66,13 +66,13 @@ import {
   useBrowserSpaces,
 } from "../lib/browserSpaces";
 import {
-  AssistantInlineConfigSpace,
   AssistantInlineMemoriesSpace,
   useMotionPresence,
 } from "./AssistantInlineWorkspace";
 import { settingsStore } from "../lib/store";
 import { useAssistantFleet } from "./useAssistantFleet";
-import type { AssistantTab } from "../views/settings/AssistantSettings";
+import { openAssistantPhoneSettings } from "../shell/assistantSettingsNav";
+import type { AssistantConfigDeepLink } from "../lib/phoneNavigation";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 import {
   isOutboundUiStateSyncSuppressed,
@@ -110,7 +110,7 @@ import {
   useToast,
 } from "./PocketUI";
 
-type CenteredModalKind = "memories" | "config" | null;
+type CenteredModalKind = "memories" | null;
 
 export const AssistantHeader = memo(function AssistantHeader({
   openTasks,
@@ -318,7 +318,6 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
 
   const [threadsOpen, setThreadsOpen] = useState(false);
   const [modalView, setModalView] = useState<CenteredModalKind>(null);
-  const [configSubTab, setConfigSubTab] = useState<AssistantTab>("reply");
   const [browserExclusive, setBrowserExclusive] = useState(false);
   const [bodyWidth, setBodyWidth] = useState(Infinity);
   const body = useRef<HTMLDivElement>(null);
@@ -620,9 +619,8 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
 
   const openSources = useCallback(() => openPhone("sources"), []);
   const openAdvancedMemories = useCallback(() => setModalView("memories"), []);
-  const openAdvancedConfig = useCallback((tab: AssistantTab = "reply") => {
-    setConfigSubTab(tab);
-    setModalView("config");
+  const openPhoneConfig = useCallback((tab?: AssistantConfigDeepLink) => {
+    openAssistantPhoneSettings(tab ?? null);
   }, []);
   const openTasks = useCallback(() => {
     openTasksPage({ returnMode: "assistant" });
@@ -636,7 +634,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     }
     if (!assistantStore.get().voice) {
       toast("先选好声音，再开始通话");
-      openAdvancedConfig("voice");
+      openPhoneConfig("voice");
       return;
     }
     try {
@@ -648,7 +646,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     } catch (e) {
       toast(assistantActionError(e, "暂时无法开始通话"), true);
     }
-  }, [openAdvancedConfig, toast]);
+  }, [openPhoneConfig, toast]);
 
   const clearResidualStageSelection = useCallback((target?: EventTarget | null) => {
     if (typeof window === "undefined" || typeof window.getSelection !== "function") return;
@@ -776,7 +774,6 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
           <AssistantPhoneSurface
             layout={phoneLayout}
             onOpenAdvancedMemories={openAdvancedMemories}
-            onOpenAdvancedConfig={() => openAdvancedConfig("reply")}
             onDismiss={() => {
               setAssistantPhoneOpen(false);
               recordLocalFocusPosition({ workbenchMode: "assistant", assistantSection: "chat" });
@@ -799,7 +796,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
               onOpenAgent={jumpFromAssistantToAgent}
               onOpenSources={openSources}
               onOpenMemories={openAdvancedMemories}
-              onOpenConfig={openAdvancedConfig}
+              onOpenConfig={openPhoneConfig}
               onOpenOnboarding={replayAssistantStageGuide}
               profileOpen={false}
             />
@@ -929,19 +926,6 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       >
         <div style={{ height: "min(72vh, 640px)", display: "flex", flexDirection: "column" }}>
           <AssistantInlineMemoriesSpace />
-        </div>
-      </PocketModal>
-
-      <PocketModal
-        open={modalView === "config"}
-        onOpenChange={(open) => {
-          if (!open) setModalView(null);
-        }}
-        title="助理设置"
-        width={840}
-      >
-        <div style={{ height: "min(72vh, 640px)", display: "flex", flexDirection: "column", overflow: "auto" }}>
-          <AssistantInlineConfigSpace subTab={configSubTab} onSubTab={setConfigSubTab} />
         </div>
       </PocketModal>
 

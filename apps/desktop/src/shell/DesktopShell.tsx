@@ -2,6 +2,7 @@ import { canInterruptFocused } from "../lib/interactionScope";
 import { isAgentHiddenBySpaceClose, resolveDesktopAgentSpace, resolveSpawnSpaceTarget, spaceCloseStore } from "./spaceCloseState";
 import { shouldDesktopShellYieldKeyToMonaco } from "../lib/monacoSetup";
 import { installPlainCopyGuard } from "../lib/plainCopyGuard";
+import { PHONE_ASSISTANT_SETTINGS_COMMAND } from "./assistantSettingsNav";
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   ArrowDown,
@@ -1024,6 +1025,7 @@ const DesktopPaletteHost = memo(function DesktopPaletteHost({
         run: () => openSettingsFrame(f.id),
       });
     }
+    list.push(PHONE_ASSISTANT_SETTINGS_COMMAND);
     list.push({
       id: "term-font",
       group: "设置",

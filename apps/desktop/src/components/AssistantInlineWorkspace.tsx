@@ -27,8 +27,6 @@ import {
 } from "@herdr-pocket/protocol";
 import {
   AcpHarnessGridPicker,
-  AssistantDrawerModelsQuickPanel,
-  AssistantReplyEnginePanel,
 } from "./AcpHarnessGridPicker";
 import {
   PRESET_AUTOMATIONS, activePresetTask, applyAssistantOnboarding, assistantActionError,
@@ -45,9 +43,9 @@ import { isMockServer } from "../lib/mock";
 import { assistantAvatarStore, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
 import { assistantDriverStore } from "../lib/assistantDriver";
 import { voiceCallStore } from "../lib/voiceCall";
-import { openSettingsFrame, openTasksPage } from "../shell/shellStore";
+import { openTasksPage } from "../shell/shellStore";
+import { openAssistantPhoneSettings } from "../shell/assistantSettingsNav";
 import { deleteTaskCard, taskBoardStore } from "../lib/taskBoardStore";
-import { AssistantSettings, type AssistantTab } from "../views/settings/AssistantSettings";
 import { AssistantMemoryPane } from "../views/settings/AssistantMemoryPane";
 import {
   PocketBadge,
@@ -314,9 +312,11 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
 export function AssistantInlineOnboarding({
   onClose,
   onApplied,
+  onOpenModels,
 }: {
   onClose: () => void;
   onApplied: () => void;
+  onOpenModels?: () => void;
 }) {
   const toast = useToast();
   const cfg = assistantConfigStore.use((s) => s.config);
@@ -729,7 +729,7 @@ export function AssistantInlineOnboarding({
                 <PocketButton
                   size="sm"
                   variant="soft"
-                  onClick={() => openSettingsFrame("assistant", "models")}
+                  onClick={() => (onOpenModels ? onOpenModels() : openAssistantPhoneSettings("models"))}
                 >
                   <ExternalLink size={12.5} />
                   <span>设置服务商</span>
@@ -1851,45 +1851,6 @@ export function AssistantAutomationSpace() {
           )}
         </div>
       </PocketCard>
-    </div>
-  );
-}
-
-const BUILTIN_ACP_HARNESS_OPTIONS: ReadonlyArray<{ value: string; label: string }> =
-  COMMON_ACP_HARNESS_CATALOG.map((h) => ({ value: h.id, label: h.label }));
-const EFFORT_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
-  { value: "", label: "使用默认值" },
-  { value: "low", label: "低（快速省流）" },
-  { value: "medium", label: "中（均衡）" },
-  { value: "high", label: "高（深度推理）" },
-  { value: "xhigh", label: "超高（极深推理）" },
-];
-
-export function AssistantInlineConfigSpace({ subTab, onSubTab }: {
-  subTab: AssistantTab;
-  onSubTab: (tab: AssistantTab) => void;
-}) {
-  const cfg = assistantConfigStore.use((s) => s.config);
-  const panel = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => { if (panel.current) panel.current.scrollTop = 0; }, [subTab]);
-  void BUILTIN_ACP_HARNESS_OPTIONS;
-  void EFFORT_OPTIONS;
-
-  return (
-    <div className="v3-asst-inline-page" ref={panel} data-testid="assistant-inline-config-space">
-      <AssistantSettings
-        subTab={subTab}
-        onSubTab={onSubTab}
-        replyPanel={<AssistantReplyEnginePanel onOpenModelsTab={() => onSubTab("models")} />}
-        drawerModelsPanel={
-          cfg ? (
-            <AssistantDrawerModelsQuickPanel
-              cfg={cfg}
-              onSwitchToReplyTab={() => onSubTab("reply")}
-            />
-          ) : undefined
-        }
-      />
     </div>
   );
 }

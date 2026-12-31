@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft, Brain, Calendar, Check, ChevronDown, ChevronRight, Cpu,
-  ExternalLink, KeyRound, Laptop, Layers, Plus, RefreshCw, ShieldCheck, Sparkles, Trash2,
+  KeyRound, Laptop, Layers, Plus, RefreshCw, ShieldCheck, Sparkles, Trash2,
 } from "lucide-react";
 import { isGenericLocalEngineLabel, resolveCleanHarnessDisplayLabel } from "../lib/modelLabelPolish";
 import {
@@ -38,7 +38,6 @@ import {
 } from "../lib/assistant";
 import { assistantDriverStore, setAssistantDriverMode } from "../lib/assistantDriver";
 import { liveStore } from "../lib/store";
-import { openSettingsFrame } from "../shell/shellStore";
 import { ModelsSection } from "../views/settings/ModelsSection";
 import { ProviderEditor } from "../views/settings/ProvidersSection";
 import { PROTOCOL_LABEL, keyState, providerName } from "../views/settings/modelTests";
@@ -1065,15 +1064,6 @@ export function AssistantDrawerModelsQuickPanel({
 
         <div className="v3-inset-foot">
           <span className="faint" style={{ fontSize: 12 }}>修改后多端实时同步</span>
-          <PocketButton
-            size="sm"
-            variant="ghost"
-            data-testid="drawer-open-full-models-btn"
-            onClick={() => openSettingsFrame("assistant", "models")}
-          >
-            <ExternalLink size={12} />
-            <span>独立窗口打开</span>
-          </PocketButton>
         </div>
       </div>
     );
@@ -1191,15 +1181,6 @@ export function AssistantDrawerModelsQuickPanel({
 
       <div className="v3-inset-foot">
         <span className="faint" style={{ fontSize: 12 }}>点选服务商即可编辑</span>
-        <PocketButton
-          size="sm"
-          variant="ghost"
-          data-testid="drawer-open-full-models-btn"
-          onClick={() => openSettingsFrame("assistant", "models")}
-        >
-          <ExternalLink size={12} />
-          <span>独立窗口管理</span>
-        </PocketButton>
       </div>
     </div>
   );

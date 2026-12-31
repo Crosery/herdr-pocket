@@ -250,12 +250,6 @@ html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
   padding: 16px 24px 40px;
 }
 
-.settings-frame.is-memory-wide .sf-page {
-  max-width: 1152px;
-  margin-inline: auto;
-  padding: 16px 24px 32px;
-}
-
 .settings-frame.is-wide-pane .sf-page {
   max-width: 1040px;
   margin-inline: auto;
@@ -1303,7 +1297,6 @@ html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
 
   .settings-frame .sf-page,
   .settings-frame.is-plugins-wide .sf-page,
-  .settings-frame.is-memory-wide .sf-page,
   .settings-frame.is-wide-pane .sf-page {
     padding: 14px 14px 28px;
   }

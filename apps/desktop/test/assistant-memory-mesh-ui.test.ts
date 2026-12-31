@@ -52,7 +52,7 @@ registerHooks({
 
 const { ToastProvider } = await import("../src/components/PocketUI.tsx");
 const { AssistantMemoryPane } = await import("../src/views/settings/AssistantMemoryPane.tsx");
-const { AssistantSettings } = await import("../src/views/settings/AssistantSettings.tsx");
+const { MobileAssistantConfigPanel } = await import("../src/components/AssistantPhoneConfigSubPages.tsx");
 
 const DESKTOP_ROOT = resolve(import.meta.dirname, "..");
 
@@ -261,12 +261,12 @@ test("MEMORY-MESH-0330-05: SSR renders calm minimalist AssistantMemoryPane (list
   assert.match(graphHtml, /amm-graph-pill-bg/);
   assert.doesNotMatch(graphHtml, /amm-graph-node-circle/);
 
-  // Also ensure 4th tab "记忆" is wired in AssistantSettings
+  // Also ensure 4th tab "记忆" is wired in MobileAssistantConfigPanel
   const settingsHtml = renderToStaticMarkup(
     createElement(
       ToastProvider,
       null,
-      createElement(AssistantSettings, { subTab: "memories", onSubTab: () => {} }),
+      createElement(MobileAssistantConfigPanel, { subTab: "memories", onSubTab: () => {} }),
     ),
   );
   assert.match(settingsHtml, /role="tab"[^>]*aria-selected="true"[^>]*>记忆<\/button>/);
@@ -276,7 +276,7 @@ test("MEMORY-MESH-0330-05: SSR renders calm minimalist AssistantMemoryPane (list
 test("MEMORY-MESH-0330-06: source & CSS guardrails (100% Pocket primitives, zero #fff/#000/:has(/emoji, wired shortcuts)", () => {
   const paneSrc = readFileSync(resolve(DESKTOP_ROOT, "src/views/settings/AssistantMemoryPane.tsx"), "utf8");
   const cssSrc = readFileSync(resolve(DESKTOP_ROOT, "src/styles/assistant-memory.css"), "utf8");
-  const settingsFrameSrc = readFileSync(resolve(DESKTOP_ROOT, "src/views/settings/SettingsFrame.tsx"), "utf8");
+  const assistantNavSrc = readFileSync(resolve(DESKTOP_ROOT, "src/shell/assistantSettingsNav.ts"), "utf8");
   const assistantViewSrc = readFileSync(resolve(DESKTOP_ROOT, "src/views/AssistantView.tsx"), "utf8");
   const relaySrc = readFileSync(resolve(DESKTOP_ROOT, "src/lib/relay.ts"), "utf8");
 
@@ -299,8 +299,8 @@ test("MEMORY-MESH-0330-06: source & CSS guardrails (100% Pocket primitives, zero
   assert.equal(emojiRe.test(paneSrc), false, "AssistantMemoryPane.tsx must contain zero emojis");
   assert.equal(emojiRe.test(cssSrc), false, "assistant-memory.css must contain zero emojis");
 
-  // Wired navigation & live frame routing
-  assert.match(settingsFrameSrc, /subTab === "memories"/, "SettingsFrame must sync subTab='memories'");
-  assert.match(assistantViewSrc, /openSettingsFrame\("assistant",\s*"memories"\)/, "AssistantView must wire 记忆 shortcut");
+  // Wired navigation & live frame routing (routed to Companion Phone OS memo tab)
+  assert.match(assistantNavSrc, /target === "memories"/, "assistantSettingsNav must route memories target to Companion Phone OS");
+  assert.match(assistantViewSrc, /openAssistantPhoneSettings\("memories"\)/, "AssistantView must wire 记忆 shortcut to Companion Phone OS");
   assert.match(relaySrc, /case "assistant_memories":/, "relay.ts must route assistant_memories frame");
 });

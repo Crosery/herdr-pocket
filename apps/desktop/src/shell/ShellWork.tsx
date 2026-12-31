@@ -149,6 +149,7 @@ import {
   syncedUiStateStore,
   withoutOutboundUiStateSync,
 } from "../lib/uiStateSync";
+import { openAssistantPhoneSettings } from "./assistantSettingsNav";
 import {
   activeTabIdForSpace,
   closeBrowserSpaceTabs,
@@ -5770,7 +5771,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
       }
       return;
     }
-    setVoiceSetupHint("先在「设置 › 小羊助理」选择语音模型，就可以通话了。");
+    setVoiceSetupHint("先在「小羊手机 › 设置 › 名字与语音」选择语音模型，就可以通话了。");
   };
 
   return (
@@ -5970,7 +5971,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
                   variant="primary"
                   onClick={() => {
                     setVoiceSetupHint(null);
-                    openSettingsFrame("assistant", "voice");
+                    openAssistantPhoneSettings("voice");
                   }}
                 >
                   选择语音模型

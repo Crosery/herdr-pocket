@@ -57,7 +57,7 @@ const { ToastProvider } = await import("../src/components/PocketUI.tsx");
 const { FeishuBotBindingCard } = await import("../src/components/FeishuBotBindingCard.tsx");
 const { FeishuSocialAccountsEnhance } = await import("../src/components/FeishuSocialAccountsEnhance.tsx");
 const { CollabProfileFields, collabProfileDraft } = await import("../src/components/CollabBotConfigPanel.tsx");
-const { AssistantSettings } = await import("../src/views/settings/AssistantSettings.tsx");
+const { AssistantVoiceIdentityPanel } = await import("../src/components/AssistantPhoneConfigSubPages.tsx");
 const { BOT_AVATAR_IDS } = await import("../src/lib/botAvatars.ts");
 const { botModelToChat } = await import("@herdr-pocket/protocol");
 
@@ -289,7 +289,7 @@ describe("T-072 Desktop component render & UI/CSS guardrails", () => {
     assert.equal(boundHtml.includes("/v1/assistant/"), false);
   });
 
-  test("rendered outputs across Card, CollabProfileFields, and AssistantSettings plus CSS pass zero-native-control, zero-emoji, and Light/Dark token guardrails", () => {
+  test("rendered outputs across Card, CollabProfileFields, and AssistantVoiceIdentityPanel plus CSS pass zero-native-control, zero-emoji, and Light/Dark token guardrails", () => {
     const draft = collabProfileDraft(
       {
         bot: { projectId: "bot_collab_1", name: "小研", specialty: "架构审查", allowedTools: [] },
@@ -305,9 +305,9 @@ describe("T-072 Desktop component render & UI/CSS guardrails", () => {
     assert.match(collabHtml, /飞书机器人/);
 
     const settingsHtml = renderToStaticMarkup(
-      h(ToastProvider, null, h(AssistantSettings, { subTab: "voice", onSubTab: () => {} })),
+      h(ToastProvider, null, h(AssistantVoiceIdentityPanel)),
     );
-    assert.equal(settingsHtml.includes('data-testid="feishu-bot-binding-card"'), false, "AssistantSettings(voice) must stay clean without duplicate Feishu card");
+    assert.equal(settingsHtml.includes('data-testid="feishu-bot-binding-card"'), false, "AssistantVoiceIdentityPanel must stay clean without duplicate Feishu card");
 
     const socialFeishuHtml = renderToStaticMarkup(h(ToastProvider, null, h(FeishuSocialAccountsEnhance, null)));
     assert.match(socialFeishuHtml, /data-testid="social-feishu-scenario-enhance"/);
@@ -317,7 +317,7 @@ describe("T-072 Desktop component render & UI/CSS guardrails", () => {
     const visibleNativeSelects = (html: string) =>
       [...html.matchAll(/<select\b[^>]*>/gi)].filter((m) => !/aria-hidden=["']true["']/i.test(m[0]));
 
-    for (const [label, html] of [["CollabProfileFields", collabHtml], ["FeishuSocialAccountsEnhance", socialFeishuHtml], ["AssistantSettings(voice)", settingsHtml]] as const) {
+    for (const [label, html] of [["CollabProfileFields", collabHtml], ["FeishuSocialAccountsEnhance", socialFeishuHtml], ["AssistantVoiceIdentityPanel", settingsHtml]] as const) {
       assert.equal(EMOJI_RE.test(html), false, `${label} rendered HTML must contain zero Emoji`);
       assert.deepEqual(visibleNativeSelects(html), [], `${label} must render zero visible native <select>`);
       assert.equal(/<input\b[^>]*type\s*=\s*["']checkbox["']/i.test(html), false, `${label} must render zero native checkbox`);

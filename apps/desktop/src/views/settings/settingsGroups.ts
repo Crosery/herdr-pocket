@@ -2,8 +2,9 @@
  * Desktop Settings 4-group navigation metadata, search filtering, and
  * progressive-disclosure visibility predicates.
  *
- * Preserves all 15 setting sections across the 4 clear user-goal groups
- * while hiding dependent child controls whenever their master toggle is off.
+ * Organizes the 14 desktop setting sections across 4 clear user-goal groups
+ * (assistant settings live inside Companion Phone OS) while hiding dependent
+ * child controls whenever their master toggle is off.
  */
 
 import type { ComponentType } from "react";
@@ -22,7 +23,6 @@ import {
   ScrollText,
   Server,
   Shield,
-  Sparkles,
 } from "lucide-react";
 import { detectPlatform } from "../../lib/bridge";
 import { lookSettings } from "../../lib/interactionScope";
@@ -115,13 +115,6 @@ export function buildSettingsNavGroups(
     {
       label: "助理与扩展",
       items: [
-        {
-          id: "assistant",
-          title: "小羊助理",
-          subtitle: "模型、服务商、提示词与记忆",
-          keys: "文字模型 服务商 扫描 音色 提示词 记忆 记忆网 联想 assistant model provider memory mesh",
-          icon: Sparkles,
-        },
         {
           id: "voice",
           title: "语音唤醒与声纹",

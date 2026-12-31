@@ -59,7 +59,6 @@ const ALL_SECTION_IDS = [
   "quotas",
   "browser",
   "privacy",
-  "assistant",
   "voice",
   "plugins",
   "performance",
@@ -276,7 +275,7 @@ describe("Wave 4 Track W4-B: Fixed SettingsFrame (0-Jump, 4 Groups, Narrow Mode,
     })()`);
 
     assert.deepEqual(navAudit.groups, [...EXPECTED_GROUP_LABELS], "Left rail must organize into the 4 user-goal groups");
-    assert.deepEqual(navAudit.sectionIds, [...ALL_SECTION_IDS], "All 15 original section IDs must be preserved");
+    assert.deepEqual(navAudit.sectionIds, [...ALL_SECTION_IDS], "All 14 desktop section IDs must be preserved (assistant retired to Phone OS)");
     assert.equal(navAudit.sepCount, 0, "Hard divider lines between nav groups must be removed");
     assert.equal(navAudit.navWidth, EXPECTED_NAV_WIDE_PX, `Wide left rail must be ${EXPECTED_NAV_WIDE_PX}px`);
     assert.equal(navAudit.itemHeight, EXPECTED_NAV_ITEM_HEIGHT_PX, `Nav item height must be ${EXPECTED_NAV_ITEM_HEIGHT_PX}px`);
@@ -314,14 +313,10 @@ describe("Wave 4 Track W4-B: Fixed SettingsFrame (0-Jump, 4 Groups, Narrow Mode,
 
         const tabsToCheck: ReadonlyArray<readonly [string, string | undefined]> =
           vw === 1440 && vh === 900
-            ? [
-                ...ALL_SECTION_IDS.map((id) => [id, undefined] as const),
-                ["assistant", "memories"] as const,
-              ]
+            ? ALL_SECTION_IDS.map((id) => [id, undefined] as const)
             : [
                 ["look", undefined],
                 ["plugins", undefined],
-                ["assistant", "memories"],
                 ["quotas", undefined],
                 ["about", undefined],
               ];
@@ -359,7 +354,6 @@ describe("Wave 4 Track W4-B: Fixed SettingsFrame (0-Jump, 4 Groups, Narrow Mode,
             closeHitSelf: boolean;
             sfPageW: number;
             hasPluginsWide: boolean;
-            hasMemoryWide: boolean;
             pluginsCols: number;
           }>(`(() => {
             const frame = document.querySelector('.settings-frame');
@@ -382,7 +376,6 @@ describe("Wave 4 Track W4-B: Fixed SettingsFrame (0-Jump, 4 Groups, Narrow Mode,
               closeHitSelf: Boolean(hit && (hit === closeBtn || closeBtn.contains(hit))),
               sfPageW: Math.round(page?.getBoundingClientRect().width || 0),
               hasPluginsWide: frame.classList.contains('is-plugins-wide'),
-              hasMemoryWide: frame.classList.contains('is-memory-wide'),
               pluginsCols: cols,
             };
           })()`);
@@ -405,9 +398,6 @@ describe("Wave 4 Track W4-B: Fixed SettingsFrame (0-Jump, 4 Groups, Narrow Mode,
               );
               assert.equal(sample.pluginsCols, 4, `${tag}: plugins gallery must render 4 columns`);
             }
-          }
-          if (sec === "assistant" && sub === "memories") {
-            assert.equal(sample.hasMemoryWide, true, `${tag}: must preserve .is-memory-wide class`);
           }
         }
       }

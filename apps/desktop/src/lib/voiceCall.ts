@@ -505,7 +505,7 @@ class WebVoiceSession {
     }
     if (this.ended) return null;
     if (assistantStore.get().loaded && !assistantStore.get().voice) {
-      const msg = "尚未选择语音模型，请前往「设置 › 小羊助理」选择";
+      const msg = "尚未选择语音模型，请前往「小羊手机 › 设置 › 名字与语音」选择";
       this.cleanup(msg, true);
       return msg;
     }

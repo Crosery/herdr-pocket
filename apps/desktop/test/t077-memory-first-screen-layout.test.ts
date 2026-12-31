@@ -296,7 +296,8 @@ import "/src/styles/ui-flagship-polish.css";
 import "/src/styles/assistant-compact-header.css";
 import { ToastProvider } from "/src/components/PocketUI.tsx";
 import { MobileAppShell, type MobileTabId } from "/src/mobile/MobileAppShell.tsx";
-import { AssistantSettings, type AssistantTab } from "/src/views/settings/AssistantSettings.tsx";
+import { MobileAssistantConfigPanel } from "/src/components/AssistantPhoneConfigSubPages.tsx";
+import type { AssistantConfigDeepLink } from "/src/lib/phoneNavigation.ts";
 import { assistantConfigStore, assistantMemoryStore, assistantStore } from "/src/lib/assistant.ts";
 import { liveStore, settingsStore } from "/src/lib/store.ts";
 
@@ -506,7 +507,7 @@ let setHarnessGlobal: ((patch: { mode?: HarnessMode; tab?: MobileTabId; theme?: 
 function HarnessApp() {
   const [mode, setMode] = useState<HarnessMode>("mobile");
   const [tab, setTab] = useState<MobileTabId>("assistant");
-  const [desktopTab, setDesktopTab] = useState<AssistantTab>("memories");
+  const [desktopTab, setDesktopTab] = useState<AssistantConfigDeepLink>("memories");
   const [theme, setTheme] = useState<"light" | "dark">("light");
 
   useEffect(() => {
@@ -544,7 +545,7 @@ function HarnessApp() {
         ) : (
           <div style={{ flex: 1, minHeight: 0, overflow: "auto", padding: "20px 28px", boxSizing: "border-box" }}>
             <div style={{ maxWidth: 1080, marginInline: "auto" }}>
-              <AssistantSettings subTab={desktopTab} onSubTab={setDesktopTab} />
+              <MobileAssistantConfigPanel subTab={desktopTab} onSubTab={setDesktopTab} />
             </div>
           </div>
         )}

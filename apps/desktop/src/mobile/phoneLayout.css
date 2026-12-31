@@ -243,22 +243,7 @@ button.phone-slot { cursor: pointer; }
   }
 }
 
-/* A settings subpage is narrower than its desktop host. Wrap the tab strip, not
-   the labels, so even the last tab stays reachable next to the guide action. */
 .phone-settings .phone-detail { width: min(100%, 1040px); padding-top: 4px; }
-.phone-detail .row:has(> .assistant-tabs) { flex-wrap: wrap; }
-.phone-detail .segmented.assistant-tabs {
-  min-width: 0;
-  flex-wrap: wrap;
-  flex-basis: 440px !important;
-  overflow: visible;
-  border-radius: 16px;
-}
-.phone-detail .segmented.assistant-tabs button {
-  flex: 1 0 auto;
-  padding-inline: 7px;
-  min-height: 38px;
-}
 .mp-shell.is-v3 .rt-pin-bar:has(> .rt-pin-open-btn) { min-height: 32px; }
 
 /* This layout has no desktop sidebar. Use the available width of

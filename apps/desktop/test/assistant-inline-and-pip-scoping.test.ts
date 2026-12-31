@@ -134,7 +134,7 @@ describe("Companion Phone OS v2 unobstructed stage, on-demand modals, and onboar
     assert.doesNotMatch(stage, /AssistantDotCompanionCard/, "Removed right floating companion card must not mount on stage");
     assert.match(stage, /<AssistantPhoneSurface\b/, "Companion Phone OS must mount on stage");
     assert.match(stage, /<AssistantFirstRunGuide\b/, "First-run 3-step progressive guide must mount on stage");
-    assert.match(stage, /AssistantInlineConfigSpace/, "Advanced config opens via PocketModal on demand");
+    assert.match(stage, /openAssistantPhoneSettings/, "Assistant settings route directly into Companion Phone OS");
     assert.match(stage, /AssistantInlineMemoriesSpace/, "Memory graph opens via PocketModal on demand");
     assert.match(stage, /<PocketModal\b/, "Low-frequency tools must use PocketModal");
     assert.match(inlineWs, /daily_memory_digest/, "Must include daily memory digest preset");

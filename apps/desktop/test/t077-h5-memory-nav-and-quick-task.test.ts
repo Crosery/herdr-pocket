@@ -635,7 +635,7 @@ function HarnessApp() {
     const searchRect = search ? search.getBoundingClientRect() : null;
     const headerControls = Array.from(
       document.querySelectorAll<HTMLElement>(
-        '.asst-settings-head .segmented.assistant-tabs button, [data-testid="settings-assistant-guide-btn"]',
+        '.pso-mobile-config-head .pso-mobile-config-tabs button, [data-testid="mobile-assistant-guide-btn"]',
       ),
     ).filter((el) => el.offsetWidth > 0 && el.offsetHeight > 0);
     const clips: Array<{ label: string; left: number; right: number; top: number; bottom: number }> = [];
@@ -653,12 +653,12 @@ function HarnessApp() {
         occlusions.push({ label, hit: hit ? (hit.getAttribute("data-testid") || hit.textContent?.trim().slice(0, 30) || hit.tagName) : "null" });
       }
     }
-    const activeTab = document.querySelector<HTMLElement>('.asst-settings-head .segmented.assistant-tabs button[aria-selected="true"]');
+    const activeTab = document.querySelector<HTMLElement>('.pso-mobile-config-head .pso-mobile-config-tabs button[aria-selected="true"]');
     return {
       vw,
       vh,
       memoryPaneVisible: Boolean(document.querySelector('[data-testid="assistant-memory-pane"]')),
-      settingsRootVisible: Boolean(document.querySelector('[data-testid="assistant-settings-root"]')),
+      settingsRootVisible: Boolean(document.querySelector('[data-testid="mobile-assistant-config-root"]')),
       activeTabText: activeTab?.innerText?.trim() ?? "",
       searchWidth: searchRect ? Math.round(searchRect.width) : 0,
       searchLeft: searchRect ? Math.round(searchRect.left) : -1,
@@ -825,7 +825,7 @@ describe("Real Headless Chrome E2E: H5 Memory/Model Settings Nav & Quick Tasks (
         );
         assert.equal(await cdp.eval<boolean>(`window.__T32_API__.clickSelector('.v3-ump-settings-btn')`), true);
         await cdp.waitUntil<boolean>(
-          `Boolean(document.querySelector('[data-testid="assistant-settings-root"]'))`,
+          `Boolean(document.querySelector('[data-testid="mobile-assistant-config-root"]'))`,
           `settings opened from model picker (${vp.width} ${vp.theme})`,
         );
 
@@ -855,7 +855,7 @@ describe("Real Headless Chrome E2E: H5 Memory/Model Settings Nav & Quick Tasks (
         // Manual Settings -> 小羊助理 -> 记忆 path also has wide search input & zero clipping
         assert.equal(await cdp.eval<boolean>(`window.__T32_API__.clickButtonByText('小羊助理')`), true);
         await cdp.waitUntil<boolean>(
-          `Boolean(document.querySelector('[data-testid="assistant-settings-root"]'))`,
+          `Boolean(document.querySelector('[data-testid="mobile-assistant-config-root"]'))`,
           `manual assistant settings opened (${vp.width} ${vp.theme})`,
         );
         assert.equal(await cdp.eval<boolean>(`window.__T32_API__.clickButtonByText('记忆')`), true);

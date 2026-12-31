@@ -23,11 +23,13 @@ registerHooks({
 const DESKTOP_SRC = resolve(import.meta.dirname, "../src");
 
 describe("Clean single-column side drawer, harness-first quick onboarding, and 1-click ACP composer switcher", () => {
-  test("side drawer models tab renders single-column quick switcher instead of cramped 2-column ProviderMasterDetailWorkbench", async () => {
-    const { AssistantInlineConfigSpace, AssistantInlineOnboarding } = await import(
+  test("Companion Phone OS models subpage renders single-column quick switcher instead of cramped 2-column ProviderMasterDetailWorkbench", async () => {
+    const { AssistantInlineOnboarding } = await import(
       "../src/components/AssistantInlineWorkspace"
     );
-    const { AssistantSettings } = await import("../src/views/settings/AssistantSettings");
+    const { AssistantPhoneConfigSubPage, MobileAssistantConfigPanel } = await import(
+      "../src/components/AssistantPhoneConfigSubPages"
+    );
     const { ToastProvider } = await import("../src/components/PocketUI");
     const { assistantConfigStore } = await import("../src/lib/assistant");
 
@@ -64,37 +66,37 @@ describe("Clean single-column side drawer, harness-first quick onboarding, and 1
       },
     });
 
-    const drawerModelsHtml = renderToStaticMarkup(
+    const phoneModelsHtml = renderToStaticMarkup(
       createElement(
         ToastProvider,
         null,
-        createElement(AssistantInlineConfigSpace, { subTab: "models", onSubTab: () => {} }),
+        createElement(AssistantPhoneConfigSubPage, { subPage: "models", onNavigate: () => {}, onBack: () => {} }),
       ),
     );
 
     assert.ok(
-      !drawerModelsHtml.includes('data-testid="assistant-providers-studio"'),
-      "Narrow 500px side drawer MUST NOT cram the 2-column ProviderMasterDetailWorkbench into subTab=models",
+      !phoneModelsHtml.includes('data-testid="assistant-providers-studio"'),
+      "Compact Phone OS viewport MUST NOT cram the 2-column ProviderMasterDetailWorkbench into subPage=models",
     );
     assert.ok(
-      drawerModelsHtml.includes('data-testid="assistant-drawer-models-quick"'),
-      "Side drawer models tab must render dedicated single-column quick model & engine panel",
+      phoneModelsHtml.includes('data-testid="assistant-drawer-models-quick"'),
+      "Phone OS models subpage must render dedicated single-column quick model & provider panel",
     );
     assert.ok(
-      drawerModelsHtml.includes('data-testid="drawer-open-full-models-btn"'),
-      "Side drawer models tab must hand off heavy provider/key CRUD to full Settings window",
+      !phoneModelsHtml.includes('data-testid="drawer-open-full-models-btn"'),
+      "Phone OS models subpage must not render dead button to retired desktop Assistant Settings window",
     );
 
-    const fullSettingsModelsHtml = renderToStaticMarkup(
+    const mobileModelsHtml = renderToStaticMarkup(
       createElement(
         ToastProvider,
         null,
-        createElement(AssistantSettings, { subTab: "models", onSubTab: () => {} }),
+        createElement(MobileAssistantConfigPanel, { subTab: "models", onSubTab: () => {} }),
       ),
     );
     assert.ok(
-      fullSettingsModelsHtml.includes('data-testid="assistant-providers-studio"'),
-      "Full-window Settings must still render the full 2-column ProviderMasterDetailWorkbench",
+      mobileModelsHtml.includes('data-testid="assistant-providers-studio"'),
+      "Wide mobile config panel still renders the full ProviderMasterDetailWorkbench",
     );
 
     assistantConfigStore.set({ ...assistantConfigStore.get(), config: null });

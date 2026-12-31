@@ -8,6 +8,8 @@ import {
 
 export type PhoneTab = "messages" | "contacts" | "partners" | "memo" | "journal" | "sources" | "settings";
 export type PhoneRoute = PhoneTab | "dress";
+export type PhoneSettingsSubPage = "reply" | "models" | "voice" | "guide";
+export type AssistantConfigDeepLink = PhoneSettingsSubPage | "prompts" | "memories";
 export type InboxFilter = "all" | "team" | "partners" | "social" | "updates";
 export type SourceFocus = "accounts" | "subscriptions";
 export type PartnerPage =
@@ -17,6 +19,7 @@ export type PartnerPage =
 
 interface Location {
   route: PhoneRoute;
+  settingsPage: PhoneSettingsSubPage | null;
   page: PartnerPage | null;
   sourceFocus: SourceFocus | null;
   filter: InboxFilter;
@@ -39,7 +42,7 @@ interface PhoneNavigation extends View {
   }) | null;
 }
 const home: PhoneNavigation = {
-  route: "messages", page: null, sourceFocus: null, filter: "all", briefKey: null, teamRoom: null, dressing: null, command: null,
+  route: "messages", settingsPage: null, page: null, sourceFocus: null, filter: "all", briefKey: null, teamRoom: null, dressing: null, command: null,
 };
 export const phoneNavigationStore = createStore<PhoneNavigation>(home);
 const positions = new Map<string, Position & { nav: PhoneNavigation }>();
@@ -127,6 +130,15 @@ export function openPhone(route: PhoneRoute | SourceFocus, assistantId = assista
   });
 }
 
+/** Open the Companion Phone OS "设置" tab directly at its root or at a pushed subpage. */
+export function openPhoneSettingsPage(
+  settingsPage: PhoneSettingsSubPage | null = null,
+  assistantId = "main",
+) {
+  showAssistantPhone(assistantId);
+  present({ ...home, route: "settings", settingsPage });
+}
+
 export function filterInbox(filter: InboxFilter, accountId: string | null = null) {
   present({ ...home, filter }, { activeAccountId: filter === "social" ? accountId : null });
 }
@@ -169,11 +181,13 @@ export function openPartnerPage(page: PartnerPage) {
 }
 
 export function backInPhone() {
-  const { page, briefKey, teamRoom, dressing, command } = phoneNavigationStore.get();
+  const { settingsPage, page, briefKey, teamRoom, dressing, command } = phoneNavigationStore.get();
   const key = identityKey(assistantPhoneStore.get().activeAssistantId);
   if (dressing) {
     if (dressing.key === key) present({ ...dressing.view, dressing: null, command }, dressing.position);
     else present(home);
+  } else if (settingsPage) {
+    phoneNavigationStore.set({ settingsPage: null });
   } else if (page || briefKey || teamRoom) {
     phoneNavigationStore.set({ page: null, briefKey: null, teamRoom: null });
   } else if (command) {

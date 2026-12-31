@@ -258,7 +258,7 @@ test("the stage has one live portrait and a labelled profile trigger, including 
 
 test("the three abilities and a separate preferences entry have readable names and errors", () => {
   const views = [stage, inline, source("views/AssistantView.tsx"), source("views/settings/AssistantMemoryPane.tsx"),
-    source("views/settings/AssistantSettings.tsx"), source("views/settings/ModelsSection.tsx"), source("views/settings/ProvidersSection.tsx")];
+    source("components/AssistantPhoneConfigSubPages.tsx"), source("components/AssistantPhoneSettingsTab.tsx"), source("views/settings/ModelsSection.tsx"), source("views/settings/ProvidersSection.tsx")];
   for (const code of views) {
     assert.equal(/\u8fde\u63a5\u5668|\u5b9a\u65f6\u4e0e\u8fde\u63a5|\u5de5\u5177\u7bb1|\u914d\u7f6e|外部来源|消息来源|管理工具|\/v1\//.test(code), false);
     assert.equal(/toast\(\(\w+ as Error\)\.message/.test(code), false);
@@ -266,8 +266,7 @@ test("the three abilities and a separate preferences entry have readable names a
   const phoneSettings = source("components/AssistantPhoneSettingsTab.tsx");
   for (const label of ["定时与主动提醒", "连接与外观", "管理连接"]) assert.ok((stage + inline + phoneSettings).includes(label));
   assert.match(stage, /<AssistantInlineMemoriesSpace/);
-  assert.match(stage, /<AssistantInlineConfigSpace/);
-  assert.match(stage, /openAdvancedConfig/);
+  assert.match(stage, /openAssistantPhoneSettings/);
   assert.match(inline, /await loadAssistantConfig\(\)/);
   assert.match(source("views/settings/AssistantMemoryPane.tsx"), /assistantActionError\(.*state\.error/);
 });
@@ -280,19 +279,18 @@ test("compact header folds secondary controls in a single 44px row and the model
   assert.match(source("styles/shell.css"), /\.v3-root:has\(\.is-assistant-mode\) ~ \.toast-viewport\s*\{[^}]*left: 14px/);
 });
 
-test("reply preferences, models and voice are directly reachable without scrolling past other forms", async () => {
-  const { AssistantInlineConfigSpace } = await import("../src/components/AssistantInlineWorkspace.tsx");
+test("reply preferences, models and voice are directly reachable inside Companion Phone OS without scrolling past other forms", async () => {
+  const { AssistantPhoneConfigSubPage } = await import("../src/components/AssistantPhoneConfigSubPages.tsx");
   const { ToastProvider } = await import("../src/components/PocketUI.tsx");
-  for (const tab of ["reply", "models", "voice", "prompts"] as const) {
+  for (const subPage of ["reply", "models", "voice", "guide"] as const) {
     const html = renderToStaticMarkup(createElement(ToastProvider, null,
-      createElement(AssistantInlineConfigSpace, { subTab: tab, onSubTab: () => {} })));
-    const tabs = [...html.matchAll(/<button\b[^>]*role="tab"[^>]*>([^<]+)<\/button>/g)];
-    assert.deepEqual(tabs.map(m => m[1]), ["回复方式", "模型", "名字与语音", "提示词"]);
-    assert.equal(tabs.filter(m => m[0].includes('aria-selected="true"')).length, 1);
-    assert.equal(html.includes('data-testid="assistant-save-engine-btn"'), tab === "reply");
-    assert.equal(html.includes("选择语音模型"), tab === "voice");
+      createElement(AssistantPhoneConfigSubPage, { subPage, onNavigate: () => {}, onBack: () => {} })));
+    assert.equal(html.includes(`data-testid="phone-settings-subpage-${subPage}"`), true);
+    assert.equal(html.includes('data-testid="phone-settings-subpage-back"'), true);
+    assert.equal(html.includes('data-testid="assistant-save-engine-btn"'), subPage === "reply");
+    assert.equal(html.includes("选择语音模型"), subPage === "voice");
   }
-  assert.match(stage, /if \(!assistantStore\.get\(\)\.voice\)[^}]*openAdvancedConfig\("voice"\)/);
+  assert.match(stage, /if \(!assistantStore\.get\(\)\.voice\)[^}]*openPhoneConfig\("voice"\)/);
   const providers = source("views/settings/ProvidersSection.tsx");
   assert.match(providers, /resolveEffectiveDriverAgent\(driverAgentKey, onlineAgents\)/);
   assert.doesNotMatch(providers, /免额外云端|故障顺延/);

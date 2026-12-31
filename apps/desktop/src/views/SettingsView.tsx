@@ -1,5 +1,5 @@
 import { useEffect, useState, type ComponentType } from "react";
-import { AppWindow, Bell, Blocks, ChevronLeft, ChevronRight, Cpu, FlaskConical, Gauge, Info, Link2, Mic, RefreshCw, ScrollText, Settings2, Sparkles } from "lucide-react";
+import { AppWindow, Bell, Blocks, ChevronLeft, ChevronRight, Cpu, FlaskConical, Gauge, Info, Link2, Mic, RefreshCw, ScrollText, Settings2 } from "lucide-react";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { PocketBadge } from "../components/PocketUI";
 import { serverLabel } from "../components/Sidebar";
@@ -8,7 +8,6 @@ import { isH5Web, isTauri } from "../lib/bridge";
 import { setPageContext } from "../lib/pageTelemetry";
 import { liveStore, settingsStore } from "../lib/store";
 import { isDesktopUpdateBadgeVisible, updateStore } from "../lib/updates";
-import { AssistantSettings, type AssistantTab } from "./settings/AssistantSettings";
 import { AboutPane, BrowserPane, ConnectionPane, GeneralPane, NotificationsPane, PerformancePane, UpdatesPane, linkLabel } from "./settings/Panes";
 import { PluginsPane } from "./settings/PluginsPane";
 import { LogsPane } from "./settings/LogsPane";
@@ -22,7 +21,6 @@ export type SettingsSection =
   | "quotas"
   | "voice"
   | "notifications"
-  | "assistant"
   | "plugins"
   | "browser"
   | "updates"
@@ -37,7 +35,6 @@ const SECTIONS: Array<{ id: SettingsSection; title: string; icon: ComponentType<
   { id: "quotas", title: "订阅与额度", icon: Gauge },
   { id: "voice", title: "语音唤醒与声纹", icon: Mic },
   { id: "notifications", title: "通知", icon: Bell },
-  { id: "assistant", title: "小羊助理", icon: Sparkles },
   { id: "plugins", title: "插件中心", icon: Blocks },
   { id: "browser", title: "浏览器与文件", icon: AppWindow },
   { id: "updates", title: "更新", icon: RefreshCw },
@@ -60,7 +57,6 @@ export function SettingsView({
   onPairPhone,
   onConnectRelay,
   onReopenGuide,
-  initialAssistantTab,
 }: {
   section: SettingsSection;
   onSection: (s: SettingsSection) => void;
@@ -68,13 +64,7 @@ export function SettingsView({
   onPairPhone: () => void;
   onConnectRelay: () => void;
   onReopenGuide: () => void;
-  initialAssistantTab?: AssistantTab;
 }) {
-  const [assistantTab, setAssistantTab] = useState<AssistantTab>(initialAssistantTab ?? "models");
-
-  useEffect(() => {
-    if (initialAssistantTab) setAssistantTab(initialAssistantTab);
-  }, [initialAssistantTab]);
   // Narrow windows show the list first, then one pane with a way back.
   const [mobilePane, setMobilePane] = useState(false);
   const updateReady = updateStore.use((s) => !isH5Web() && isDesktopUpdateBadgeVisible(s));
@@ -88,17 +78,12 @@ export function SettingsView({
 
   useEffect(() => {
     const l2 = mobileLayout && !mobilePane ? "settings:list" : `settings:${activeSection}`;
-    const l3 =
-      (!mobileLayout || mobilePane) && activeSection === "assistant"
-        ? `subtab:${assistantTab}`
-        : undefined;
     setPageContext({
       l1: "settings",
       l2,
-      ...(l3 ? { l3 } : {}),
-      meta: { section: activeSection, mobileLayout, ...(l3 ? { subTab: assistantTab } : {}) },
+      meta: { section: activeSection, mobileLayout },
     });
-  }, [activeSection, assistantTab, mobileLayout, mobilePane]);
+  }, [activeSection, mobileLayout, mobilePane]);
 
   const pane = (() => {
     switch (activeSection) {
@@ -117,13 +102,6 @@ export function SettingsView({
         );
       case "notifications":
         return <NotificationsPane onOpenQuotas={() => onSection("quotas")} />;
-      case "assistant":
-        return (
-          <div className="pane">
-            <PaneTitle title="小羊助理" about="手机和电脑共用这些设置" />
-            <AssistantSettings subTab={assistantTab} onSubTab={setAssistantTab} />
-          </div>
-        );
       case "plugins":
         return <PluginsPane />;
       case "browser":

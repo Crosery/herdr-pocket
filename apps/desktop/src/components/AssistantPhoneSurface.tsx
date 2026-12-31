@@ -58,6 +58,7 @@ import {
   openPhoneBrief,
   openInternalRoom,
   openPhone,
+  openPhoneSettingsPage,
   openPartnerPage,
   showAssistantPhone,
   resumePhoneInbox,
@@ -67,6 +68,7 @@ import {
 import { consumePendingTeaOpenRoom, ensureTeaHouseStarted, getTotalTeaUnread, teaHouseStore } from "../lib/teaHouse";
 import { AssistantPartyRail } from "./AssistantPartyRail";
 import { briefKey as keyForBrief, mergePhoneInbox, threadAccount } from "../lib/phoneInbox";
+import { AssistantPhoneConfigSubPage } from "./AssistantPhoneConfigSubPages";
 import { AssistantPhoneJournalTab, PhoneBriefDetail, usePhoneBriefs } from "./AssistantPhoneJournalTab";
 import { AssistantPhoneMemoryTab } from "./AssistantPhoneMemoryTab";
 import { AssistantPhonePartnerTab } from "./AssistantPhonePartnerTab";
@@ -100,14 +102,12 @@ export interface AssistantPhoneSurfaceProps {
   layout: AssistantPhoneLayout;
   onDismiss?: () => void;
   onOpenAdvancedMemories?: (ctx?: { assistantId?: string; assistantName?: string; memoId?: string }) => void;
-  onOpenAdvancedConfig?: () => void;
 }
 
 export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
   layout,
   onDismiss,
   onOpenAdvancedMemories,
-  onOpenAdvancedConfig,
 }: AssistantPhoneSurfaceProps) {
   const toast = useToast();
   const phone = assistantPhoneStore.use((s) => s);
@@ -125,7 +125,8 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
   const teaEnabled = teaAvailable && currentAssistant.id === "main";
   const tea = teaHouseStore.use((s) => s);
   const navigation = phoneNavigationStore.use((s) => s);
-  const { route, page, command, sourceFocus, filter, briefKey, teamRoom } = navigation;
+  const { route, settingsPage, page, command, sourceFocus, filter, briefKey, teamRoom } = navigation;
+  const activeSettingsSubPage = route === "settings" && currentAssistant.id === "main" ? settingsPage : null;
   const partnerOpen = teaEnabled && (route === "partners" || page !== null);
   const mainPartnerUnread = teaAvailable && tea.ready && !tea.vaultLocked ? getTotalTeaUnread(tea) : 0;
   const partnerUnread = teaEnabled ? mainPartnerUnread : 0;
@@ -152,10 +153,10 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
   const sourceSetup = command?.setup
     ? (command.setup === "accounts" ? "connection" : "subscription")
     : localSetup;
-  const detail = Boolean(page || briefKey || teamRoom || phone.activeThreadId || sourceSetup);
+  const detail = Boolean(page || briefKey || teamRoom || phone.activeThreadId || sourceSetup || activeSettingsSubPage);
   const { shell: shellRef, attach, remember, depart } = usePhoneMotion({
-    key: JSON.stringify([route, page?.kind, detail, switching, phone.lightboxImage != null]),
-    depth: switching || phone.lightboxImage ? 3 : route === "dress" || route === "sources" ? 2 : Number(detail),
+    key: JSON.stringify([route, activeSettingsSubPage, page?.kind, detail, switching, phone.lightboxImage != null]),
+    depth: switching || phone.lightboxImage ? 3 : route === "dress" || route === "sources" || Boolean(activeSettingsSubPage) ? 2 : Number(detail),
     index: ["messages", "contacts", "journal", "memo", "settings"].indexOf(route === "partners" ? "contacts" : route),
   }, phone.open);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
@@ -576,7 +577,7 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
                 : alert && partnerUnread ? () => openPhone("partners") : undefined
             }
             onBack={handlePhoneBack}
-            canReturn={!sourceSetup && !phone.lightboxImage && !(route === "memo" && memoEditing) && (Boolean(teamRoom) || route === "dress" || route === "sources" || Boolean(command && !page && !activeThread && !activeBrief))}
+            canReturn={!sourceSetup && !phone.lightboxImage && !(route === "memo" && memoEditing) && (Boolean(teamRoom) || Boolean(activeSettingsSubPage) || route === "dress" || route === "sources" || Boolean(command && !page && !activeThread && !activeBrief))}
           />
         )}
         {!showSwitcher && phone.lightboxImage && (
@@ -609,14 +610,21 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
               assistantAvatarSrc={activeCompanionAvatarSrc}
             />
           ) : route === "settings" ? (
-            <AssistantPhoneSettingsTab
-              assistant={currentAssistant}
-              avatarSrc={activeCompanionAvatarSrc}
-              skinName={standard ? "原生默认" : effectiveSkin.name}
-              onlineAccounts={onlineCount}
-              totalAccounts={accounts.length}
-              onOpenAdvancedConfig={onOpenAdvancedConfig}
-            />
+            activeSettingsSubPage ? (
+              <AssistantPhoneConfigSubPage
+                subPage={activeSettingsSubPage}
+                onNavigate={(next) => openPhoneSettingsPage(next, "main")}
+                onBack={() => openPhoneSettingsPage(null, "main")}
+              />
+            ) : (
+              <AssistantPhoneSettingsTab
+                assistant={currentAssistant}
+                avatarSrc={activeCompanionAvatarSrc}
+                skinName={standard ? "原生默认" : effectiveSkin.name}
+                onlineAccounts={onlineCount}
+                totalAccounts={accounts.length}
+              />
+            )
           ) : route === "sources" ? (
             <AssistantPhoneAccountRoster
               key={JSON.stringify([workspace, currentAssistant.id, generation])}
@@ -703,7 +711,7 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
             </div>
           )}
         </div>
-        {!showSwitcher && !phone.lightboxImage && !sourceSetup && !page && !teamRoom && !activeThread && !activeBrief && route !== "dress" && route !== "sources" && !memoEditing && (
+        {!showSwitcher && !phone.lightboxImage && !sourceSetup && !page && !teamRoom && !activeThread && !activeBrief && !activeSettingsSubPage && route !== "dress" && route !== "sources" && !memoEditing && (
           <PhoneNavigationBar route={route} unread={totalUnread + partnerUnread + team.unread} partners />
         )}
         <div className="ap-home-bar" aria-hidden="true">

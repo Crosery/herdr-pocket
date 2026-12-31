@@ -1,61 +1,4 @@
-/* Upgraded Main Assistant Settings & Memory Studio styles (strict theme tokens). */
-
-/* ── Assistant Settings: Voice & Style Instruction Card ────────────────── */
-
-.asst-settings-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  min-width: 0;
-}
-
-.asst-settings-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px 10px;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.asst-settings-head .segmented.assistant-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  min-width: 0;
-  max-width: 100%;
-  box-sizing: border-box;
-  overflow: visible;
-}
-
-.asst-settings-head .segmented.assistant-tabs > button {
-  flex: 1 1 auto;
-  min-width: 0;
-  white-space: nowrap;
-}
-
-@media (max-width: 640px) {
-  .asst-settings-stack {
-    gap: 10px;
-  }
-  .asst-settings-head {
-    gap: 6px 8px;
-  }
-  .asst-settings-head .segmented.assistant-tabs {
-    flex: 1 1 100% !important;
-    width: 100%;
-    max-width: 100%;
-    flex-wrap: wrap;
-    overflow: visible;
-    border-radius: 14px;
-  }
-  .asst-settings-head .segmented.assistant-tabs > button {
-    flex: 1 1 auto;
-    min-width: 0;
-    padding: 5px 8px;
-    font-size: calc(12px * var(--ts, 1));
-  }
-}
+/* Assistant Style Instruction Card & Memory Studio styles (strict theme tokens). */
 
 .asst-settings-card-head {
   display: flex;
@@ -75,30 +18,6 @@
 .asst-settings-card-sub {
   font-size: calc(12px * var(--ts, 1));
   color: var(--faint);
-}
-
-.asst-voice-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  min-width: 0;
-}
-
-@media (max-width: 640px) {
-  .asst-voice-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.asst-voice-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-
-.asst-voice-field.is-full {
-  grid-column: 1 / -1;
 }
 
 .asst-style-card {

@@ -118,7 +118,6 @@ export type FrameSection =
   | "updates"
   | "privacy"
   | "voice"
-  | "assistant"
   | "plugins"
   | "browser"
   | "performance"
@@ -133,7 +132,6 @@ export const FRAME_SECTION_OF: Record<SettingsSection, FrameSection> = {
   quotas: "quotas",
   voice: "voice",
   notifications: "alerts",
-  assistant: "assistant",
   plugins: "plugins",
   browser: "browser",
   updates: "updates",

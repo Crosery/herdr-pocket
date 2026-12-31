@@ -1,38 +1,45 @@
 /**
- * Companion Phone OS "设置" App — iOS-style grouped rounded cards absorbing:
- * 1. Assistant Identity & Advanced Config / First-Run Guide replay.
- * 2. Assistant Plugins (`enabled / total`) with live PocketSwitch toggles (replaces old right-card plugins row).
- * 3. Connections & Subscriptions ("来源", pushes `AssistantPhoneAccountRoster` inside the phone).
- * 4. Phone Dress-Up / Appearance (pushes `PhoneDressUpStudio` inside the phone).
+ * Companion Phone OS "设置" App — iOS-style grouped rounded cards housing all
+ * assistant controls inside the phone OS (zero external desktop Settings page):
+ * 1. Assistant Profile card (taps into 名字与语音).
+ * 2. Core Assistant Settings (回复方式 / 服务商与模型 / 名字与语音 / 快速引导 -> pushed phone subpages).
+ * 3. Connections & Appearance ("来源与外部渠道" / "手机外观装扮" / "重新查看助理引导").
+ * 4. Assistant Plugins (`enabled / total`) with live PocketSwitch toggles.
  * 5. Partner E2EE Privacy & Security toggle (`teaHouseEnabled`).
  */
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import {
   Blocks,
+  Bot,
   ChevronRight,
+  Compass,
+  KeyRound,
+  Mic,
   Palette,
   RadioTower,
   Search,
   ShieldCheck,
-  SlidersHorizontal,
   Sparkles,
   UserRound,
   X,
 } from "lucide-react";
 import {
   OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
+  formatAcpHarnessLabel,
   type AssistantPluginId,
 } from "@herdr-pocket/protocol";
 import {
   assistantActionError,
+  assistantConfigStore,
   assistantStore,
+  loadAssistantConfig,
   resolveAssistantPlugins,
   updateAssistantSettings,
   useTeaHouseEnabled,
 } from "../lib/assistant";
 import { assistantSourcesStore } from "../lib/assistantSourcesStore";
 import { replayAssistantStageGuide } from "../lib/assistantStageGuide";
-import { openPhone } from "../lib/phoneNavigation";
+import { openPhone, openPhoneSettingsPage } from "../lib/phoneNavigation";
 import { settingsStore } from "../lib/store";
 import { teaHouseStore } from "../lib/teaHouse";
 import type { AssistantPhoneIdentityOption } from "../lib/assistantPhoneState";
@@ -47,7 +54,6 @@ export interface AssistantPhoneSettingsTabProps {
   skinName: string;
   onlineAccounts: number;
   totalAccounts: number;
-  onOpenAdvancedConfig?: () => void;
 }
 
 export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab({
@@ -56,12 +62,12 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
   skinName,
   onlineAccounts,
   totalAccounts,
-  onOpenAdvancedConfig,
 }: AssistantPhoneSettingsTabProps) {
   const toast = useToast();
   const isMain = assistant.id === "main";
   const server = settingsStore.use((s) => s.server);
   const assistantSettings = assistantStore.use((s) => s.settings);
+  const cfg = assistantConfigStore.use((s) => s.config);
   const teaEnabled = useTeaHouseEnabled();
   const teaVaultLocked = teaHouseStore.use((s) => s.vaultLocked);
   const teaReady = teaHouseStore.use((s) => s.ready);
@@ -71,6 +77,10 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
   const [showAllPlugins, setShowAllPlugins] = useState(false);
   const [savingPluginId, setSavingPluginId] = useState<string | null>(null);
   const [savingTea, setSavingTea] = useState(false);
+
+  useEffect(() => {
+    if (isMain && !cfg) void loadAssistantConfig();
+  }, [isMain, cfg]);
 
   const activePlugins = useMemo(
     () => resolveAssistantPlugins(assistantSettings.plugins),
@@ -95,6 +105,27 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
     1 +
     (sourcesState.pocketInternalEnabled ? 1 : 0) +
     sourcesState.sources.filter((s) => s.enabled).length;
+
+  const replySummary = useMemo(() => {
+    if (!cfg) return "切换电脑智能体、API 模型与自动整理";
+    if (cfg.executionMode === "acp") {
+      const harness = formatAcpHarnessLabel(cfg.acp?.harness || "claude");
+      return cfg.acp?.model ? `电脑智能体 · ${harness} · ${cfg.acp.model}` : `电脑智能体 · ${harness}`;
+    }
+    return cfg.models[0] ? `API 模型 · ${cfg.models[0].model}` : "尚未选择回复模型";
+  }, [cfg]);
+
+  const modelsSummary = useMemo(() => {
+    if (!cfg) return "接口服务商、密钥与主备队列";
+    if (cfg.providers.length === 0 && cfg.models.length === 0) return "添加接口服务商与可用模型";
+    return `${cfg.providers.length} 个服务商 · ${cfg.models.length} 个模型在用`;
+  }, [cfg]);
+
+  const voiceSummary = useMemo(() => {
+    if (!cfg) return "助理名称、实时语音与说话风格";
+    const voiceState = cfg.voice.provider ? `语音已开启` : "语音未开启";
+    return `${cfg.name || "小羊"} · ${voiceState} · 说话风格`;
+  }, [cfg]);
 
   const handleTogglePlugin = async (id: AssistantPluginId, next: boolean) => {
     if (!server) {
@@ -133,28 +164,107 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
 
       <div className="pso-scroll">
         {/* Group 1: Assistant Profile */}
-        <div className="pso-card pso-profile-card" data-testid="phone-settings-profile-card">
-          <span className="pso-avatar" aria-hidden="true">
-            {avatarSrc ? <img src={avatarSrc} alt="" draggable={false} /> : <UserRound size={18} />}
-          </span>
-          <div className="pso-profile-meta">
-            <strong className="truncate">{assistant.name}</strong>
-            <small className="truncate">{assistant.roleLabel}</small>
+        {isMain ? (
+          <button
+            type="button"
+            className="pso-card pso-profile-card pso-profile-btn"
+            data-testid="phone-settings-profile-card"
+            onClick={() => openPhoneSettingsPage("voice", "main")}
+          >
+            <span className="pso-avatar" aria-hidden="true">
+              {avatarSrc ? <img src={avatarSrc} alt="" draggable={false} /> : <UserRound size={18} />}
+            </span>
+            <div className="pso-profile-meta">
+              <strong className="truncate">{assistant.name}</strong>
+              <small className="truncate">{replySummary}</small>
+            </div>
+            <ChevronRight size={15} className="pso-chevron" aria-hidden="true" />
+          </button>
+        ) : (
+          <div className="pso-card pso-profile-card" data-testid="phone-settings-profile-card">
+            <span className="pso-avatar" aria-hidden="true">
+              {avatarSrc ? <img src={avatarSrc} alt="" draggable={false} /> : <UserRound size={18} />}
+            </span>
+            <div className="pso-profile-meta">
+              <strong className="truncate">{assistant.name}</strong>
+              <small className="truncate">{assistant.roleLabel}</small>
+            </div>
           </div>
-          {isMain && onOpenAdvancedConfig ? (
-            <PocketButton
-              size="sm"
-              variant="soft"
-              data-testid="phone-settings-advanced-config-btn"
-              onClick={onOpenAdvancedConfig}
-            >
-              <SlidersHorizontal size={12} aria-hidden="true" />
-              <span>高级设置</span>
-            </PocketButton>
-          ) : null}
-        </div>
+        )}
 
-        {/* Group 2: Connections & Sources + Phone Dress-Up */}
+        {/* Group 2: Core Assistant Settings (consolidated inside Phone OS) */}
+        {isMain ? (
+          <div className="pso-group" data-testid="phone-settings-core-group">
+            <div className="pso-group-label">助理设置</div>
+            <div className="pso-card pso-list-card">
+              <button
+                type="button"
+                className="pso-nav-row"
+                data-testid="phone-settings-reply-row"
+                onClick={() => openPhoneSettingsPage("reply", "main")}
+              >
+                <span className="pso-row-ic is-pink" aria-hidden="true">
+                  <Bot size={14} />
+                </span>
+                <span className="pso-row-copy">
+                  <strong>回复方式</strong>
+                  <small className="truncate">{replySummary}</small>
+                </span>
+                <ChevronRight size={15} className="pso-chevron" aria-hidden="true" />
+              </button>
+
+              <button
+                type="button"
+                className="pso-nav-row"
+                data-testid="phone-settings-models-row"
+                onClick={() => openPhoneSettingsPage("models", "main")}
+              >
+                <span className="pso-row-ic is-sky" aria-hidden="true">
+                  <KeyRound size={14} />
+                </span>
+                <span className="pso-row-copy">
+                  <strong>服务商与模型</strong>
+                  <small className="truncate">{modelsSummary}</small>
+                </span>
+                <ChevronRight size={15} className="pso-chevron" aria-hidden="true" />
+              </button>
+
+              <button
+                type="button"
+                className="pso-nav-row"
+                data-testid="phone-settings-voice-row"
+                onClick={() => openPhoneSettingsPage("voice", "main")}
+              >
+                <span className="pso-row-ic is-lav" aria-hidden="true">
+                  <Mic size={14} />
+                </span>
+                <span className="pso-row-copy">
+                  <strong>名字与语音</strong>
+                  <small className="truncate">{voiceSummary}</small>
+                </span>
+                <ChevronRight size={15} className="pso-chevron" aria-hidden="true" />
+              </button>
+
+              <button
+                type="button"
+                className="pso-nav-row"
+                data-testid="phone-settings-guide-row"
+                onClick={() => openPhoneSettingsPage("guide", "main")}
+              >
+                <span className="pso-row-ic is-mint" aria-hidden="true">
+                  <Compass size={14} />
+                </span>
+                <span className="pso-row-copy">
+                  <strong>快速引导</strong>
+                  <small className="truncate">2 步选好回复引擎与每日自动整理</small>
+                </span>
+                <ChevronRight size={15} className="pso-chevron" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Group 3: Connections & Sources + Phone Dress-Up */}
         <div className="pso-group">
           <div className="pso-group-label">连接与外观</div>
           <div className="pso-card pso-list-card">
@@ -212,7 +322,7 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
           </div>
         </div>
 
-        {/* Group 3: Assistant Plugins (absorbed from old right floating card) */}
+        {/* Group 4: Assistant Plugins */}
         {isMain ? (
           <div className="pso-group" data-testid="phone-settings-plugins-card">
             <div className="pso-group-head">
@@ -294,7 +404,7 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
           </div>
         ) : null}
 
-        {/* Group 4: Privacy & Partner E2EE */}
+        {/* Group 5: Privacy & Partner E2EE */}
         {isMain ? (
           <div className="pso-group" data-testid="phone-settings-social-card">
             <div className="pso-group-label">安全与伙伴社交</div>
