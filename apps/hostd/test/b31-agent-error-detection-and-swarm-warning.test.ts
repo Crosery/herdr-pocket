@@ -16,7 +16,7 @@
  */
 import assert from "node:assert/strict";
 import { describe, test, type TestContext } from "node:test";
-import { classifyAgentErrorCategory, classifyAgentErrorKind, type Agent } from "@herdr-pocket/protocol";
+import { classifyAgentErrorCategory, classifyAgentErrorKind, classifyQuotaRecoveryEligibility, type Agent } from "@herdr-pocket/protocol";
 import { detectScreenInlineError, detectScreenSwarmWarning, type HcTerminal } from "../src/hc.ts";
 import { Host } from "../src/host.ts";
 import { UnifloAdapter } from "../src/uniflo.ts";
@@ -230,6 +230,37 @@ describe("B31-AgentErrorDetection: protocol, Channel A/B screen detectors, Host 
     assert.equal(a.subagentsFailed, 3);
     assert.equal(a.warningNote, "Swarm 有 3 个子成员失败");
 
+    // P1 #1 guard: network/auth/provider inline errors MUST NEVER satisfy `hasInlineQuotaError`
+    // or trigger `quota_stuck_only` account switch recovery!
+    const recoveryDeps = (h as any).getQuotaRecovery().deps;
+    assert.equal(recoveryDeps.hasInlineQuotaError(agentKey), false, "network inline error must NOT be treated as quota error");
+    assert.equal(
+      classifyQuotaRecoveryEligibility({
+        agent: a,
+        provider: "google",
+        scope: "quota_stuck_only",
+        hasInlineQuotaError: recoveryDeps.hasInlineQuotaError(agentKey),
+        hasActiveSwarmOrSubagents: false,
+      }).eligible,
+      false,
+      "network error must never be eligible for quota_stuck_only account switch",
+    );
+
+    // Verify a genuine quota error screen DOES satisfy hasInlineQuotaError.
+    h.hc.snapshotWithMeta = async () => ({
+      text: [
+        "▲ You've reached your Google AI Ultra quota limit. Resets Dec 31 at 6:00 PM.",
+        "────────────────────────────────────────────────────────────────────────",
+        ">",
+        "────────────────────────────────────────────────────────────────────────",
+        "Gemini-3-Pro · 42% ctx · idle",
+      ].join("\n"),
+      lines: [],
+    } as any);
+    (h as any).publishNow();
+    await (h as any).refreshScreenQueues();
+    assert.equal(recoveryDeps.hasInlineQuotaError(agentKey), true, "genuine quota error must still report hasInlineQuotaError=true");
+
     // Now switch screen to a healthy working coordinator with Swarm 3 members failed:
     // Channel A clears (status returns to working), while Channel B stays non-blocking!
     h.hc.snapshotWithMeta = async () => ({
@@ -278,6 +309,31 @@ describe("B31-AgentErrorDetection: protocol, Channel A/B screen detectors, Host 
     });
     // childCounts tuple contract `[total, working]` stays untouched!
     assert.deepEqual(adapter.childCounts.get(rootKey), [3, 0]);
+
+    // P2 #4: idle -> idle child update whose status_reason flips to failure must trigger onChange() immediately!
+    let liveOnChangeCalls = 0;
+    (adapter as any).onChange = () => { liveOnChangeCalls += 1; };
+    (adapter as any).applyLiveSession({
+      key: "antigravity:sub-ok",
+      parent: rootKey,
+      harness: "antigravity",
+      updated_at: 2_010,
+      status: "idle",
+      status_reason: "provider_error",
+    });
+    assert.ok(liveOnChangeCalls >= 1, "idle->idle subagent status_reason failure transition must emit onChange()");
+    const [enrichedAfterFail] = adapter.enrich([
+      {
+        key: "hc:t9", deviceId: "dev1", source: "hc", localId: "t9", harness: "antigravity",
+        cwd: "/workspace/demo", programPid: 7777, status: "working", isShell: false, updatedAt: 1_000,
+      },
+    ], new Map([["hc:t9", 7777]]));
+    assert.equal(enrichedAfterFail!.subagentsFailed, 3);
+    // Restore sub-ok to completed before verifying baseline 2 failed count below.
+    (adapter as any).recordChildSession({
+      key: "antigravity:sub-ok", parent: rootKey, harness: "antigravity",
+      updated_at: 2_011, status: "idle", status_reason: "completed",
+    });
 
     const baseAgent: Agent = {
       key: "hc:t9",

@@ -2511,12 +2511,13 @@ export class UnifloAdapter {
     this.childrenCache.invalidateParent(parent);
     if (!deferRecompute) this.onChildrenChanged?.(parent);
     if (prevParent !== parent) this.parentBySession.set(key, parent);
+    const prevSub = this.subSessionsByKey.get(key);
     this.subSessionsByKey.set(key, s);
     let children = this.childByParent.get(parent);
     if (!children) { children = new Map(); this.childByParent.set(parent, children); }
     const previous = children.get(key);
     const status = s.status === "work" ? "work" : "idle";
-    if (previous === status) return false;
+    if (previous === status) return prevSub?.status_reason !== s.status_reason;
     children.set(key, status);
     if (!deferRecompute) this.updateAncestors(parent, previous ? { child: key, delta: status === "work" ? 1 : -1 } : undefined);
     return true;

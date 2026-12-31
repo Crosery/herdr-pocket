@@ -226,3 +226,64 @@ export async function executeFastSpaceRenameRpc(opts: {
   opts.onBackgroundRefresh();
   return { ok: true as const, result: result ?? undefined };
 }
+
+/** Bounded CAS retry cap for concurrent `"herdr-app"` doc-fallback edits (`create` / `rename`). */
+export const HERDR_DOC_CAS_MAX_ATTEMPTS = 5;
+
+export function isDocCasConflictError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { code?: unknown; message?: unknown };
+  if (rec.code === "conflict") return true;
+  return typeof rec.message === "string" && /conflict|version\s*mismatch|stale\s*version|cas\b/i.test(rec.message);
+}
+
+/**
+ * Executes a `"herdr-app"` doc edit under optimistic CAS retry: uses `initialDoc` on attempt 0
+ * when supplied, and on version conflict re-reads `hc.docGet("herdr-app")` and reapplies `mutate`
+ * onto the latest `spaces` array so concurrent doc-fallback creates and renames never drop spaces.
+ */
+export async function editHerdrDocWithCas<TReceipt>(opts: {
+  readonly hc: {
+    docGet?: (name: string) => Promise<{ value: unknown; version: number } | null>;
+    docSet?: (name: string, value: unknown, version: number) => Promise<number | null>;
+  };
+  readonly initialDoc?: { value: unknown; version: number } | null;
+  readonly onMissingDoc: () => Error;
+  readonly mutate: (
+    val: Record<string, unknown>,
+    spaces: Array<Record<string, unknown>>,
+  ) => { nextVal: Record<string, unknown>; receipt: TReceipt };
+}): Promise<TReceipt> {
+  const { hc } = opts;
+  if (!hc.docSet) throw opts.onMissingDoc();
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < HERDR_DOC_CAS_MAX_ATTEMPTS; attempt += 1) {
+    const doc =
+      attempt === 0 && opts.initialDoc
+        ? opts.initialDoc
+        : (await hc.docGet?.("herdr-app").catch(() => null)) ?? null;
+    const val =
+      doc?.value && typeof doc.value === "object" && !Array.isArray(doc.value)
+        ? (doc.value as Record<string, unknown>)
+        : null;
+    const spaces = Array.isArray(val?.spaces) ? ([...val.spaces] as Array<Record<string, unknown>>) : null;
+    if (!val || !spaces) throw opts.onMissingDoc();
+    const { nextVal, receipt } = opts.mutate(val, spaces);
+    try {
+      const nextVer = await hc.docSet("herdr-app", nextVal, doc!.version);
+      if (nextVer === null) {
+        lastErr = new Error("doc.set conflict: version mismatch");
+        if (attempt + 1 < HERDR_DOC_CAS_MAX_ATTEMPTS && hc.docGet) continue;
+        throw lastErr;
+      }
+      return receipt;
+    } catch (err) {
+      if (isDocCasConflictError(err) && attempt + 1 < HERDR_DOC_CAS_MAX_ATTEMPTS && hc.docGet) {
+        lastErr = err;
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("doc.set conflict: max CAS retries exceeded");
+}

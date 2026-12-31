@@ -15,7 +15,7 @@ import { base, run } from "./util.ts";
 import { interactiveAgentPtyArgv, launcherName } from "./agentPty.ts";
 import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
 import { isSafeLaunchModelId, MAX_LAUNCH_MODEL_CHARS } from "./launchModelId.ts";
-import { execHerdrDoCommand, resolveSpacesWithSwr } from "./spaceFastPath.ts";
+import { editHerdrDocWithCas, execHerdrDoCommand, resolveSpacesWithSwr } from "./spaceFastPath.ts";
 export { SAFE_RESOLVED_MODEL_ID_RE } from "./launchModelId.ts";
 
 /**
@@ -900,6 +900,8 @@ export class HerdrApp {
     this.lsFailUntil = 0;
     this.lsLastErr = null;
     this.lsInflight = null;
+    this.lastSpacesSnapshot = null;
+    this.docsJsonCache = null;
   }
 
   /** The window's spaces, tabs and terminals; throws when the window is not open. */
@@ -1168,83 +1170,57 @@ export class HerdrApp {
       label?: (address: string, labels: Record<string, string>) => Promise<void>;
     },
   ): Promise<{ space: string; tab: string; spaceName: string }> {
-    const doc = opts.initialDoc ?? (await hc.docGet?.("herdr-app").catch(() => null)) ?? null;
-    const val =
-      doc?.value && typeof doc.value === "object" && !Array.isArray(doc.value)
-        ? (doc.value as Record<string, unknown>)
-        : null;
-    const spaces = Array.isArray(val?.spaces) ? ([...val!.spaces] as Array<Record<string, unknown>>) : null;
-    if (!val || !spaces || !hc.docSet) {
-      throw new Error("桌面 herdr 没有打开，先在电脑上打开它");
-    }
-
-    const usedIds = new Set<string>();
-    for (const sp of spaces) {
-      if (sp && typeof sp.id === "string") usedIds.add(sp.id);
-      if (Array.isArray(sp?.tabs)) {
-        for (const tb of sp.tabs) {
-          if (tb && typeof (tb as any).id === "string") usedIds.add((tb as any).id);
+    const { spaceId, tabId, resolvedSpaceName, tabName } = await editHerdrDocWithCas({
+      hc,
+      initialDoc: opts.initialDoc,
+      onMissingDoc: () => new Error("桌面 herdr 没有打开，先在电脑上打开它"),
+      mutate: (val, spaces) => {
+        const usedIds = new Set<string>();
+        for (const sp of spaces) {
+          if (sp && typeof sp.id === "string") usedIds.add(sp.id);
+          if (Array.isArray(sp?.tabs)) {
+            for (const tb of sp.tabs) {
+              if (tb && typeof (tb as any).id === "string") usedIds.add((tb as any).id);
+            }
+          }
         }
-      }
-    }
-    const freshHexId = (prefix: string, bytes: number): string => {
-      let candidate = `${prefix}${randomBytes(bytes).toString("hex")}`;
-      while (usedIds.has(candidate)) {
-        candidate = `${prefix}${randomBytes(bytes).toString("hex")}`;
-      }
-      usedIds.add(candidate);
-      return candidate;
-    };
-
-    const reqId = opts.space?.trim() || "";
-    const reqName = opts.spaceName?.trim() || "";
-    let idx = spaces.findIndex((s) => {
-      if (!s || s.machine) return false;
-      if (reqId) return s.id === reqId;
-      if (reqName) return docSpaceDisplayName(s) === reqName;
-      return false;
-    });
-
-    if (idx < 0) {
-      const spId = reqId || freshHexId("sp", 16);
-      const spName = reqName || base(opts.folder ?? "") || "";
-      spaces.push({
-        id: spId,
-        name: spName,
-        folder: opts.folder ?? "",
-        tabs: [],
-      });
-      idx = spaces.length - 1;
-    }
-
-    const target = { ...spaces[idx]! };
-    const spaceId = typeof target.id === "string" && target.id ? target.id : freshHexId("sp", 16);
-    target.id = spaceId;
-    const tabId = freshHexId("tb", 4);
-    const paneId = freshHexId("p", 3);
-    const tabName = opts.tabName?.trim() || "";
-    const newTab: Record<string, unknown> = {
-      id: tabId,
-      name: tabName,
-      root: {
-        id: paneId,
-        type: "block",
-        content: { terminal: opts.terminal },
+        const freshHexId = (prefix: string, bytes: number): string => {
+          let candidate = `${prefix}${randomBytes(bytes).toString("hex")}`;
+          while (usedIds.has(candidate)) candidate = `${prefix}${randomBytes(bytes).toString("hex")}`;
+          usedIds.add(candidate);
+          return candidate;
+        };
+        const reqId = opts.space?.trim() || "";
+        const reqName = opts.spaceName?.trim() || "";
+        let idx = spaces.findIndex((s) => {
+          if (!s || s.machine) return false;
+          if (reqId) return s.id === reqId;
+          if (reqName) return docSpaceDisplayName(s) === reqName;
+          return false;
+        });
+        if (idx < 0) {
+          const spId = reqId || freshHexId("sp", 16);
+          spaces.push({ id: spId, name: reqName || base(opts.folder ?? "") || "", folder: opts.folder ?? "", tabs: [] });
+          idx = spaces.length - 1;
+        }
+        const target = { ...spaces[idx]! };
+        const spId = typeof target.id === "string" && target.id ? target.id : freshHexId("sp", 16);
+        target.id = spId;
+        const tbId = freshHexId("tb", 4);
+        const paneId = freshHexId("p", 3);
+        const tbName = opts.tabName?.trim() || "";
+        const prevTabs = Array.isArray(target.tabs) ? (target.tabs as Array<Record<string, unknown>>) : [];
+        target.tabs = [...prevTabs, { id: tbId, name: tbName, root: { id: paneId, type: "block", content: { terminal: opts.terminal } } }];
+        target.activeTabId = tbId;
+        spaces[idx] = target;
+        return {
+          nextVal: { ...val, spaces, activeSpaceId: spId },
+          receipt: { spaceId: spId, tabId: tbId, resolvedSpaceName: docSpaceDisplayName(target, opts.folder), tabName: tbName },
+        };
       },
-    };
-    const prevTabs = Array.isArray(target.tabs) ? (target.tabs as Array<Record<string, unknown>>) : [];
-    target.tabs = [...prevTabs, newTab];
-    target.activeTabId = tabId;
-    spaces[idx] = target;
+    });
+    this.invalidateSpaces();
 
-    const nextVal: Record<string, unknown> = {
-      ...val,
-      spaces,
-      activeSpaceId: spaceId,
-    };
-    await hc.docSet("herdr-app", nextVal, doc!.version);
-
-    const resolvedSpaceName = docSpaceDisplayName(target, opts.folder);
     const where = resolvedSpaceName ? (tabName ? `${resolvedSpaceName} / ${tabName}` : resolvedSpaceName) : "";
     await hc
       .label?.(opts.terminal, {
@@ -1272,23 +1248,18 @@ export class HerdrApp {
   ): Promise<{ id: string; name: string }> {
     const spaceId = opts.id?.trim();
     if (!spaceId) throw new Error("id 要填 id");
-    const doc = (await hc.docGet?.("herdr-app").catch(() => null)) ?? null;
-    const val =
-      doc?.value && typeof doc.value === "object" && !Array.isArray(doc.value)
-        ? (doc.value as Record<string, unknown>)
-        : null;
-    const spaces = Array.isArray(val?.spaces) ? ([...val!.spaces] as Array<Record<string, unknown>>) : null;
-    if (!val || !spaces || !hc.docSet) {
-      throw new Error("桌面 herdr 没有打开，先在电脑上打开它");
-    }
-    const idx = spaces.findIndex((s) => s && !s.machine && s.id === spaceId);
-    if (idx < 0) throw new Error("找不到这个空间");
-
-    const updatedSpace = { ...spaces[idx]!, name: opts.name.trim() };
-    spaces[idx] = updatedSpace;
-    await hc.docSet("herdr-app", { ...val, spaces }, doc!.version);
-
-    const resolvedName = docSpaceDisplayName(updatedSpace);
+    const resolvedName = await editHerdrDocWithCas({
+      hc,
+      onMissingDoc: () => new Error("桌面 herdr 没有打开，先在电脑上打开它"),
+      mutate: (val, spaces) => {
+        const idx = spaces.findIndex((s) => s && !s.machine && s.id === spaceId);
+        if (idx < 0) throw new Error("找不到这个空间");
+        const updatedSpace = { ...spaces[idx]!, name: opts.name.trim() };
+        spaces[idx] = updatedSpace;
+        return { nextVal: { ...val, spaces }, receipt: docSpaceDisplayName(updatedSpace) };
+      },
+    });
+    this.invalidateSpaces();
     const labelUpdates: Array<Promise<void>> = [];
     for (const [addr, term] of hc.terminals.entries()) {
       if (term.labels?.["herdr.space"] !== spaceId) continue;
