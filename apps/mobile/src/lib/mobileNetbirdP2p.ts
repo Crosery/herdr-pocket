@@ -18,8 +18,10 @@ import {
   DIRECT_TRANSPORT_ROUTE_PRIORITY,
   DIRECT_VPN_KEEPALIVE_MS,
   DIRECT_VPN_PONG_WAIT_MS,
+  classifyDirectRouteKind,
   computeSilentUpgradeBackoffMs,
   formatDirectMeshRouteLabel,
+  formatDirectRouteLabel,
   formatDirectRouteStatusPill,
   isPermanentDirectUnsupportedError,
   type DirectMeshProvider,
@@ -428,4 +430,16 @@ export function buildMobileDirectTransportInfo<TTraffic>(opts: {
     addr: null,
     rttMs: relayRttMs,
   };
+}
+
+export function classifyDirectAddr(
+  addr: string,
+  endpointKind?: string | null,
+  meshProvider?: DirectMeshProvider | null,
+): { kind: DirectTransportRouteKind; label: string } {
+  const kind = classifyDirectRouteKind(addr, { endpointKind });
+  if (kind === "local") return { kind, label: "本机直连" };
+  if (kind === "vpn-p2p") return { kind, label: meshProvider === "netbird" ? formatDirectMeshRouteLabel("vpn-p2p", "netbird").label : "Tailscale 直连" };
+  if (kind === "lan-p2p") return { kind, label: "局域网直连" };
+  return { kind, label: formatDirectRouteLabel(kind).label };
 }

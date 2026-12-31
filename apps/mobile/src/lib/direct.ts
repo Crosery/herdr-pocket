@@ -5,9 +5,9 @@
  */
 import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
 import {
-  DIRECT_FROM_PHONE, DIRECT_PATH, DirectCipher, classifyDirectRouteKind, computeInteractiveRttThresholdMs,
-  decodeBinaryPortalStreamFrame, detectWebRtcProxyHairpin, evaluatePortalWebRtcEligibility, formatDirectMeshRouteLabel,
-  formatDirectRouteLabel, isProxyHairpinEvictReason, portalFrameAckBudgetMs, sanitizeDirectEndpoints, utf8Decode,
+  DIRECT_FROM_PHONE, DIRECT_PATH, DirectCipher, computeInteractiveRttThresholdMs,
+  decodeBinaryPortalStreamFrame, detectWebRtcProxyHairpin, evaluatePortalWebRtcEligibility,
+  isProxyHairpinEvictReason, portalFrameAckBudgetMs, sanitizeDirectEndpoints, utf8Decode,
   type DirectAead, type DirectEndpoint, type DirectMeshProvider, type DirectOffer, type DirectTransportRouteKind,
   type RpcError, type RpcMethod, type StreamKind, type TransportTraffic,
   type WebRtcProxyHairpinReason, type WebRtcProxyHairpinVerdict,
@@ -16,7 +16,8 @@ import type { MobileRtc, MobileRtcIceStats } from "./mobileRtc";
 import { runMobileWebRtcBurstProbe, type MobileRtcGetFileOptions, type MobileRtcGetFileRequest, type MobileRtcGetFileResult, type MobileRtcPutFileOptions, type MobileRtcPutFileSource } from "./mobileRtcFileTransfer.ts";
 import { decodeMobileRelayBinaryPackets } from "./mobileRelayBinaryPortal.ts";
 import { shouldDeferMobileWsLongRpcEviction } from "./mobilePortalFastStart.ts";
-import { resolveMobileDirectKeepaliveConfig, resolveMobileMeshProviderFromOffer } from "./mobileNetbirdP2p.ts";
+import { classifyDirectAddr, resolveMobileDirectKeepaliveConfig, resolveMobileMeshProviderFromOffer } from "./mobileNetbirdP2p.ts";
+export { classifyDirectAddr };
 const fmtMsOrNa = (v: number | null | undefined): string => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? `${Math.round(v)}ms` : "n/a");
 import { buildMobileDirectDialQueue, computeMobileNetworkFingerprint, createMobileLanGraceLatch, detectMobileNetworkTopology, enforceMobileRoutePreferenceOnActiveLink, evictMobileDirectLinkForBypass, mobileRouteKey, mobileRouteMemory, registerActiveMobileDirectLink, unregisterActiveMobileDirectLink } from "./routeMemory.ts";
 export { enforceMobileRoutePreferenceOnActiveLink, evictMobileDirectLinkForBypass };
@@ -278,18 +279,6 @@ export function directRpcTimeoutVerdict(i: DirectRpcTimeoutInput): "extend_wake_
     return "extend_wake_grace";
   }
   return "timeout";
-}
-
-export function classifyDirectAddr(
-  addr: string,
-  endpointKind?: string | null,
-  meshProvider?: DirectMeshProvider | null,
-): { kind: DirectTransportRouteKind; label: string } {
-  const kind = classifyDirectRouteKind(addr, { endpointKind });
-  if (kind === "local") return { kind, label: "本机直连" };
-  if (kind === "vpn-p2p") return { kind, label: meshProvider === "netbird" ? formatDirectMeshRouteLabel("vpn-p2p", "netbird").label : "Tailscale 直连" };
-  if (kind === "lan-p2p") return { kind, label: "局域网直连" };
-  return { kind, label: formatDirectRouteLabel(kind).label };
 }
 
 export class DirectError extends Error {
