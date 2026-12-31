@@ -27,6 +27,7 @@ export interface BrowserSpace {
   name: string;
   kind: "user" | "ai";
   ownership: BrowserSpaceOwnership;
+  pinned?: boolean;
   lifetime?: "workbench" | "legacy" | "retained";
   statusText?: string;
   handoffReason?: string;
@@ -230,6 +231,35 @@ export function forgetRecentBrowserSpace(id: string): void {
   const current = browserSpacesStore.get();
   if (!current.recent?.some(sp => sp.id === id)) return;
   commit({ ...current, recent: current.recent.filter(sp => sp.id !== id) }, true);
+}
+
+/** Clears all entries from the local Recently Closed browser-space history. */
+export function clearRecentBrowserSpaces(): number {
+  const current = browserSpacesStore.get();
+  const count = current.recent?.length ?? 0;
+  if (count === 0) return 0;
+  commit({ ...current, recent: [] }, true);
+  return count;
+}
+
+/** Pins or unpins a native browser space so it is protected from auto-hibernation and 1-click idle cleanup. */
+export function toggleBrowserSpacePinned(spaceId: string, pinned?: boolean): boolean {
+  const cur = browserSpacesStore.get();
+  let nextPinned = false;
+  let found = false;
+  const spaces = cur.spaces.map((sp) => {
+    if (sp.id !== spaceId) return sp;
+    found = true;
+    nextPinned = typeof pinned === "boolean" ? pinned : !sp.pinned;
+    return {
+      ...sp,
+      ...(nextPinned ? { pinned: true } : { pinned: undefined }),
+      tabs: sp.tabs.map((t) => ({ ...t, ...(nextPinned ? { pinned: true } : { pinned: undefined }) })),
+    };
+  });
+  if (!found) return false;
+  commit({ ...cur, spaces }, true);
+  return nextPinned;
 }
 
 export function selectBrowserSpace(spaceId: string): void {

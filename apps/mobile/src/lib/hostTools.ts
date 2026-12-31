@@ -252,7 +252,7 @@ export function createHostToolSession(
     return signal.aborted ? undefined : res;
   }
 
-  /** Finishes idle resident AI browser spaces via real `browser.act({ op: "finish" })`, skipping `agentWorking`. */
+  /** Finishes idle resident AI browser spaces via real `browser.act({ op: "finish" })`, skipping `agentWorking` and manually pinned spaces. */
   async function closeIdleBrowserSpacesForLegacyUpgrade(): Promise<{
     closedCount: number;
     skippedActiveCount: number;
@@ -268,7 +268,7 @@ export function createHostToolSession(
       let failedCount = 0;
       for (const sp of spaces) {
         if (!sp?.id) continue;
-        if (sp.ownership === "agentWorking") {
+        if (sp.ownership === "agentWorking" || sp.pinned === true) {
           skippedActiveCount += 1;
           continue;
         }

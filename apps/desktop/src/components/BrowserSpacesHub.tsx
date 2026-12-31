@@ -1,8 +1,7 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   Clock,
-  Columns2,
   Laptop,
   Plus,
   RefreshCw,
@@ -14,15 +13,14 @@ import {
 import type { BrowserSpaceOwnership, BrowserSpaceSummary, PortalItem } from "@herdr-pocket/protocol";
 import {
   browserSpacesStore,
+  closeBrowserTab,
   createUserBrowserSpace,
   deleteBrowserSpace,
-  getCachedPreviewQuality,
-  setCachedPreviewQuality,
+  toggleBrowserSpacePinned,
   useBrowserSpaces,
   type BrowserSpace,
 } from "../lib/browserSpaces";
 import { useBrowserHubPreviews } from "../lib/useBrowserHubPreviews";
-import { trackBrowserThumbQuality } from "../lib/browserDiagTelemetry";
 import { evictBrowserHubSpace as evictBrowserHubSpaceFromStore } from "../lib/browserHubEvict";
 import {
   clearBrowserSpaceDeleted,
@@ -30,7 +28,18 @@ import {
   isBrowserSpaceDeleted,
   markBrowserSpaceDeleted,
 } from "../lib/deletionTombstones";
-import { analyzePreviewPixels, isValidPreviewDimensions } from "../lib/browserPreviewGuard";
+import {
+  browserPanelHibernation,
+  cleanupIdleAndExcessBrowserTabs,
+  hibernateNativePanels,
+  planDuplicateTabCleanupIds,
+  refreshBrowserPanelGovernanceSnapshot,
+  useBrowserPanelGovernance,
+} from "../lib/browserPanelHibernation";
+import {
+  classifySpaceLifecycle,
+  computeBrowserHubSummary,
+} from "../lib/browserSpaceDisplay";
 import { readPortalAiBrowserPages } from "../lib/browserTabBadges";
 import { aiBrowserViewport, normalizeBrowserAddress } from "../lib/browserUx";
 import {
@@ -46,11 +55,7 @@ import {
   portalStore,
   reconcileHostAiBrowserPortals,
   removeAiBrowserSpacePortals,
-  selectPortalFrame,
-  selectPortalItem,
-  subscribePortalFrames,
 } from "../lib/portalClient";
-import { computeCoverFrameRect } from "../lib/portalStageCoords";
 import { rpcCall } from "../lib/relay";
 import { createStore, liveStore } from "../lib/store";
 import {
@@ -66,9 +71,8 @@ import {
   shellStore,
   tabLeaves,
 } from "../shell/shellStore";
-import { AiBrowserCursorOverlay } from "./AiBrowserCursorOverlay";
-import { BrowserSpaceGovernanceBar } from "./BrowserSpaceGovernanceBar";
-import { BrowserTabIndexStrip } from "./BrowserTabIndexStrip";
+import { BrowserHubCard, type HubEngineKind, type HubSpaceEntry } from "./BrowserHubCard";
+import { BrowserHubGovernanceStrip, type HubQuickStatFilter } from "./BrowserHubGovernanceStrip";
 import {
   BrowserHistoryPopover,
   clearSharedBrowserHistory,
@@ -101,6 +105,8 @@ function nativeHubEntry(sp: BrowserSpace, localHostKey: string, localHostName: s
       name: sp.name,
       kind: sp.kind,
       ownership: sp.ownership,
+      owner: sp.kind === "ai" ? "ai" : "user",
+      ...(sp.pinned ? { pinned: true } : {}),
       statusText: sp.statusText,
       handoffReason: sp.handoffReason,
       ...(sp.previewDataUrl ? { previewDataUrl: sp.previewDataUrl } : {}),
@@ -115,18 +121,9 @@ function nativeHubEntry(sp: BrowserSpace, localHostKey: string, localHostName: s
   };
 }
 
-export type HubFilter = "all" | "handoff" | "working";
-export type HubEngineKind = "native" | "ai" | "remote";
+export type HubFilter = HubQuickStatFilter;
+export type { HubEngineKind, HubSpaceEntry };
 export type CreateSpaceEngineMode = "native" | "persistent" | "ephemeral";
-
-export interface HubSpaceEntry {
-  hostId: string;
-  hostName: string;
-  isLocalHost: boolean;
-  engineKind?: HubEngineKind;
-  nativeSpace?: BrowserSpace;
-  space: BrowserSpaceSummary;
-}
 
 export interface BrowserHubCacheState {
   spacesByHost: Record<string, BrowserSpaceSummary[]>;
@@ -368,351 +365,6 @@ function normalizeUrlInput(raw: string, fallback: string): string {
   return fallback || "about:blank";
 }
 
-function inferSourceTag(entry: HubSpaceEntry): { label: string; title: string; isEphemeral: boolean } {
-  const { space, hostName, isLocalHost, engineKind } = entry;
-  const profileLabel = space.profileLabel || "";
-  const isEphemeral = Boolean(
-    space.profileId?.startsWith("ephemeral") || profileLabel.includes("临时") || profileLabel.includes("无痕"),
-  );
-  if (engineKind === "native") {
-    return {
-      label: "原生",
-      title: "原生浏览器",
-      isEphemeral: false,
-    };
-  }
-  if (!isLocalHost) {
-    return {
-      label: hostName,
-      title: `远端电脑「${hostName}」`,
-      isEphemeral,
-    };
-  }
-  if (isEphemeral) {
-    return {
-      label: "无痕",
-      title: "无痕空间",
-      isEphemeral: true,
-    };
-  }
-  if (/chrome/i.test(profileLabel)) {
-    return {
-      label: "Chrome",
-      title: "Chrome 登录态",
-      isEphemeral: false,
-    };
-  }
-  return {
-    label: "AI 引擎",
-    title: "AI 浏览器",
-    isEphemeral: false,
-  };
-}
-
-interface SpacePreviewCardProps {
-  index: number;
-  entry: HubSpaceEntry;
-  closing: boolean;
-  docHidden: boolean;
-  previewMode: boolean;
-  onOpen: (entry: HubSpaceEntry, pageLabel?: string) => void;
-  onSplitOpen: (entry: HubSpaceEntry) => void;
-  onCloseSpace: (entry: HubSpaceEntry) => void;
-}
-
-const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardProps) {
-  const { index, entry, closing, docHidden, previewMode, onOpen, onSplitOpen, onCloseSpace } = props;
-  const { space } = entry;
-  const portalId = space.portalId || `ptl-aib-${space.id}`;
-  // Subscribe only to this card's own screencast frame and live portal state so updates never re-render sibling cards.
-  const frame = portalStore.use((s) => (entry.engineKind === "native" ? undefined : selectPortalFrame(s, entry.hostId, portalId)));
-  const livePortal = portalStore.use((s) => (entry.engineKind === "native" ? undefined : selectPortalItem(s, entry.hostId, portalId)));
-  const liveFrameSrc = frame?.data ? `data:${frame.mime || "image/jpeg"};base64,${frame.data}` : null;
-  const [imgFailed, setImgFailed] = useState(false);
-  const previewRef = useRef<HTMLDivElement | null>(null);
-  const [previewDims, setPreviewDims] = useState<{ w: number; h: number }>({ w: 280, h: 175 });
-  const activePage = space.pages.find((p) => p.active) ?? space.pages[0];
-  const hasNavigatedPreviewPage = !isBlankOrLocalPreviewUrl(activePage?.url);
-  const imgSrc =
-    !imgFailed && hasNavigatedPreviewPage
-      ? liveFrameSrc || (space.previewDataUrl && space.previewDataUrl.startsWith("data:image/") ? space.previewDataUrl : null)
-      : null;
-
-  const effectiveOwnership = livePortal?.aiBrowserOwnership ?? space.ownership;
-  const effectiveCursor = livePortal !== undefined ? livePortal.aiBrowserCursor : space.cursor;
-
-  useEffect(() => {
-    setImgFailed(false);
-  }, [liveFrameSrc, space.previewDataUrl]);
-
-  // Measure card preview box for exact cover-fit cursor projection
-  useEffect(() => {
-    if (entry.engineKind === "native" || typeof ResizeObserver === "undefined") return;
-    const el = previewRef.current;
-    if (!el) return;
-    const measure = () => {
-      const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) {
-        const w = Math.round(r.width);
-        const h = Math.round(r.height);
-        setPreviewDims((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
-      }
-    };
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [entry.engineKind]);
-
-  // Stream live frames at modest cadence for active AI cards while Hub is visible
-  useEffect(() => {
-    if (previewMode || entry.engineKind === "native" || docHidden) return;
-    if (effectiveOwnership !== "agentWorking" && effectiveOwnership !== "agentHandoff") return;
-    if (!entry.hostId || entry.hostId === "__local__") return;
-    return subscribePortalFrames(entry.hostId, portalId, {
-      fps: 8,
-      maxWidth: 480,
-      quality: 48,
-    });
-  }, [docHidden, effectiveOwnership, entry.engineKind, entry.hostId, portalId, previewMode]);
-
-  const contentW = frame?.width || effectiveCursor?.viewportW || livePortal?.width || 1280;
-  const contentH = frame?.height || effectiveCursor?.viewportH || livePortal?.height || 820;
-  const coverStageRect = useMemo(
-    () => computeCoverFrameRect(previewDims.w, previewDims.h, contentW, contentH),
-    [contentH, contentW, previewDims.h, previewDims.w],
-  );
-
-  const handlePreviewImageLoad = useCallback(
-    (e: React.SyntheticEvent<HTMLImageElement>) => {
-      // Live portal screencast frames stream up to 120fps: skip per-frame <canvas> getImageData churn (B-UI-04).
-      if (liveFrameSrc) return;
-      const srcKey = space.previewDataUrl || "";
-      if (srcKey) {
-        const cached = getCachedPreviewQuality(srcKey);
-        if (cached) {
-          if (!cached.valid) setImgFailed(true);
-          return;
-        }
-      }
-      const img = e.currentTarget;
-      const nw = img.naturalWidth || img.width || 0;
-      const nh = img.naturalHeight || img.height || 0;
-      if (nw > 0 && nh > 0 && !isValidPreviewDimensions(nw, nh)) {
-        if (srcKey) {
-          setCachedPreviewQuality(srcKey, {
-            valid: false,
-            width: nw,
-            height: nh,
-            maxChannelStd: 0,
-            dominantRatio: 1,
-            reason: "invalid_dimensions",
-          });
-        }
-        trackBrowserThumbQuality({
-          spaceId: space.id,
-          width: nw,
-          height: nh,
-          maxChannelStd: 0,
-          dominantRatio: 1,
-          accepted: false,
-          reason: "invalid_dimensions",
-        });
-        setImgFailed(true);
-        return;
-      }
-      if (typeof document === "undefined") return;
-      try {
-        const canvas = document.createElement("canvas");
-        canvas.width = 32;
-        canvas.height = 20;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return;
-        ctx.drawImage(img, 0, 0, 32, 20);
-        const { data } = ctx.getImageData(0, 0, 32, 20);
-        const quality = analyzePreviewPixels(data, 32, 20);
-        if (srcKey) {
-          setCachedPreviewQuality(srcKey, {
-            valid: quality.valid,
-            width: nw || 32,
-            height: nh || 20,
-            maxChannelStd: quality.maxChannelStd,
-            dominantRatio: quality.dominantRatio,
-            ...(quality.reason ? { reason: quality.reason } : {}),
-          });
-        }
-        trackBrowserThumbQuality({
-          spaceId: space.id,
-          width: nw || 32,
-          height: nh || 20,
-          maxChannelStd: quality.maxChannelStd,
-          dominantRatio: quality.dominantRatio,
-          accepted: quality.valid,
-          ...(quality.reason ? { reason: quality.reason } : {}),
-        });
-        if (!quality.valid) {
-          setImgFailed(true);
-        }
-      } catch {
-        // Ignore cross-origin / unavailable canvas contexts.
-      }
-    },
-    [liveFrameSrc, space.id, space.previewDataUrl],
-  );
-
-  const isHandoff = effectiveOwnership === "agentHandoff";
-  const isWorking = effectiveOwnership === "agentWorking";
-  const isUserTakenOverAi = effectiveOwnership === "user" && space.kind === "ai";
-  const domain = shortHostFromUrl(activePage?.url);
-  const pageTitle =
-    activePage?.title && activePage.title !== "新标签页"
-      ? activePage.title
-      : activePage?.url && activePage.url !== "about:blank"
-        ? domain
-        : space.name || "空白标签页";
-  const source = inferSourceTag(entry);
-  const canDelete = true;
-  const pagesNote = space.pages.length > 1 ? ` · ${space.pages.length}页` : "";
-
-  return (
-    <article
-      className={`bhub-card${isWorking ? " is-working" : ""}${isHandoff ? " is-handoff" : ""}${
-        isUserTakenOverAi ? " is-user" : ""
-      }`}
-      data-testid={`browser-space-card-${space.id}`}
-      data-ownership={effectiveOwnership}
-      data-native-preview={hasNavigatedPreviewPage && entry.engineKind === "native" ? entry.nativeSpace?.activeTabId : undefined}
-    >
-      <button
-        type="button"
-        className="bhub-card-main"
-        onClick={() => onOpen(entry)}
-      >
-        <div className="ego-hub-card-ring">
-          <div className="bhub-preview" ref={previewRef}>
-            {imgSrc ? (
-              <img
-                className="bhub-preview-img"
-                src={imgSrc}
-                alt={space.name}
-                draggable={false}
-                onLoad={handlePreviewImageLoad}
-                onError={() => setImgFailed(true)}
-              />
-            ) : (
-              <div className="bhub-preview-fallback">
-                <div className="bhub-preview-chrome">
-                  <span className="bhub-preview-dots" aria-hidden="true">
-                    <span />
-                    <span />
-                    <span />
-                  </span>
-                  <span className="bhub-preview-domain mono truncate">{domain}</span>
-                </div>
-                <div className="bhub-preview-body">
-                  <div className="bhub-preview-page-title">{pageTitle}</div>
-                  {activePage?.url && activePage.url !== "about:blank" ? (
-                    <div className="bhub-preview-url mono truncate">{activePage.url}</div>
-                  ) : (
-                    <div className="bhub-preview-url truncate">
-                      {entry.engineKind === "native"
-                        ? "原生浏览器"
-                        : !entry.isLocalHost
-                          ? `远端 · ${entry.hostName}`
-                          : "输入网址或交给 AI 浏览"}
-                    </div>
-                  )}
-                  {space.handoffReason || space.statusText ? (
-                    <div className="bhub-preview-status-note truncate">
-                      {space.handoffReason || space.statusText}
-                    </div>
-                  ) : null}
-                </div>
-              </div>
-            )}
-            {entry.engineKind !== "native" ? (
-              <AiBrowserCursorOverlay
-                cursor={effectiveCursor}
-                ownership={effectiveOwnership}
-                stageRect={coverStageRect}
-                surface="hub"
-                spaceId={space.id}
-                portalId={portalId}
-                pageKey={activePage?.label ?? space.activePage}
-                hidden={docHidden}
-              />
-            ) : null}
-          </div>
-        </div>
-
-        <div className="bhub-card-foot">
-          <div className="bhub-card-foot-left">
-            <span className="bhub-space-idx mono" title={`浏览器空间 #${index + 1}`}>
-              {index + 1}
-            </span>
-            {isHandoff ? (
-              <span className="bhub-state-pill is-handoff">需要你处理</span>
-            ) : isWorking ? (
-              <span className="bhub-state-pill is-working">AI 中</span>
-            ) : isUserTakenOverAi ? (
-              <span className="bhub-state-pill is-user">已接管</span>
-            ) : null}
-            <span className="bhub-card-name truncate" title={space.name}>
-              {space.name}
-            </span>
-          </div>
-          <span
-            className={`ego-card-source truncate${source.isEphemeral ? " is-ephemeral" : ""}`}
-            title={source.title}
-          >
-            {source.label}
-            {pagesNote}
-          </span>
-        </div>
-      </button>
-
-      <div className="bhub-card-actions">
-        {space.pages.length > 0 ? (
-          <div className="bhub-card-actions-meta">
-            <BrowserTabIndexStrip
-              pages={space.pages}
-              maxVisible={6}
-              aiWorking={isWorking || isHandoff}
-              compact
-              className="bhub-card-page-strip"
-              ariaLabel={`${space.name} 标签页`}
-              onSelectPage={(page) => onOpen(entry, page.label)}
-            />
-          </div>
-        ) : null}
-        <div className="bhub-card-actions-btns">
-          <button
-            type="button"
-            className="bhub-quick-btn"
-            title="在当前工作区右侧分屏打开"
-            onClick={() => onSplitOpen(entry)}
-          >
-            <Columns2 size={12} />
-            <span>分屏</span>
-          </button>
-          {canDelete ? (
-            <button
-              type="button"
-              className="bhub-quick-btn is-danger"
-              aria-label={`删除空间 ${space.name}`}
-              title="删除空间"
-              disabled={closing}
-              onClick={() => onCloseSpace(entry)}
-            >
-              <Trash2 size={12} />
-            </button>
-          ) : null}
-        </div>
-      </div>
-    </article>
-  );
-});
-
 /**
  * Measure the actual live workspace stage container (respecting collapsed left rails and open
  * right Files/Git drawers) before falling back to window heuristics so frame #1 matches 1:1.
@@ -783,6 +435,17 @@ export function BrowserSpacesHub({
   const [refreshing, setRefreshing] = useState(false);
   const [enablingEngine, setEnablingEngine] = useState(false);
   const [closingKey, setClosingKey] = useState<string | null>(null);
+  const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
+  const [cleaningIdle, setCleaningIdle] = useState(false);
+  const [previewOverrides, setPreviewOverrides] = useState<{
+    pinned: Record<string, boolean>;
+    hibernated: Record<string, boolean>;
+    removed: Record<string, true>;
+  }>({ pinned: {}, hibernated: {}, removed: {} });
+  const govSnapshot = useBrowserPanelGovernance();
+  useEffect(() => {
+    refreshBrowserPanelGovernanceSnapshot(localNativeState.spaces);
+  }, [localNativeState.spaces]);
   const [liveCefRunning, setLiveCefRunning] = useState(false);
   const [liveCefTabs, setLiveCefTabs] = useState<CefTabSummary[]>([]);
   const [docHidden, setDocHidden] = useState<boolean>(
@@ -840,7 +503,24 @@ export function BrowserSpacesHub({
   const onlineHostIdsKey = useMemo(() => onlineHosts.map((h) => h.id).join(","), [onlineHosts]);
 
   const allEntries = useMemo<HubSpaceEntry[]>(() => {
-    if (previewSpaces) return previewSpaces;
+    if (previewSpaces) {
+      return previewSpaces
+        .filter((e) => !previewOverrides.removed[`${e.hostId}:${e.space.id}`])
+        .map((e) => {
+          const k = `${e.hostId}:${e.space.id}`;
+          const pinnedOverride = previewOverrides.pinned[k];
+          const hibOverride = previewOverrides.hibernated[k];
+          if (pinnedOverride === undefined && hibOverride === undefined) return e;
+          return {
+            ...e,
+            space: {
+              ...e.space,
+              ...(pinnedOverride !== undefined ? { pinned: pinnedOverride } : {}),
+              ...(hibOverride !== undefined ? { hibernated: hibOverride } : {}),
+            },
+          };
+        });
+    }
     const out: HubSpaceEntry[] = [];
     const seenRemoteKeys = new Set<string>();
     const seenLocalHostdIds = new Set<string>();
@@ -1069,6 +749,7 @@ export function BrowserSpacesHub({
     nativeSupported,
     onlineHosts,
     portalItems,
+    previewOverrides,
     previewSpaces,
     shellTabs,
   ]);
@@ -1120,8 +801,13 @@ export function BrowserSpacesHub({
     const q = query.trim().toLowerCase();
     return allEntries.filter((entry) => {
       if (hostFilter !== "__all__" && entry.hostId !== hostFilter) return false;
-      if (filter === "handoff" && entry.space.ownership !== "agentHandoff") return false;
-      if (filter === "working" && entry.space.ownership !== "agentWorking") return false;
+      const flags = classifySpaceLifecycle(entry, govSnapshot);
+      if (filter === "handoff" && !flags.isHandoff) return false;
+      if (filter === "working" && !flags.isWorking) return false;
+      if (filter === "active" && !flags.isActiveLive) return false;
+      if (filter === "hibernated" && !flags.isHibernated) return false;
+      if (filter === "ai_temp" && !flags.isAiTemp) return false;
+      if (filter === "pinned" && !flags.isPinned) return false;
       if (!q) return true;
       if (entry.space.name.toLowerCase().includes(q)) return true;
       if ((entry.space.profileLabel ?? "").toLowerCase().includes(q)) return true;
@@ -1130,7 +816,22 @@ export function BrowserSpacesHub({
         (p) => p.title.toLowerCase().includes(q) || p.url.toLowerCase().includes(q),
       );
     });
-  }, [allEntries, filter, hostFilter, query]);
+  }, [allEntries, filter, govSnapshot, hostFilter, query]);
+
+  const cleanableNativeCount = useMemo(() => {
+    if (previewSpaces) return 0;
+    const idleNative = browserPanelHibernation.planManualIdleEvictions().length;
+    let duplicateTabs = 0;
+    for (const sp of localNativeState.spaces) {
+      duplicateTabs += planDuplicateTabCleanupIds(sp.tabs, sp.activeTabId).length;
+    }
+    return idleNative + duplicateTabs;
+  }, [govSnapshot.rev, localNativeState.spaces, previewSpaces]);
+
+  const hubSummary = useMemo(
+    () => computeBrowserHubSummary(allEntries, govSnapshot, cleanableNativeCount),
+    [allEntries, cleanableNativeCount, govSnapshot],
+  );
 
   const panelKey = filteredEntries.map(({ nativeSpace: sp }) => sp?.activeTabId ?? "").join("|");
   const { scroll: hubScrollRef, refresh: refreshNative } = useBrowserHubPreviews(nativeSupported && !previewSpaces, panelKey);
@@ -1358,6 +1059,191 @@ export function BrowserSpacesHub({
   );
   const handleOpenSpaceSplit = useCallback((entry: HubSpaceEntry) => handleOpenSpace(entry, true), [handleOpenSpace]);
   const handleRequestCloseSpace = useCallback((entry: HubSpaceEntry) => setCloseConfirmTarget(entry), []);
+
+  const handleTogglePinSpace = useCallback(
+    async (entry: HubSpaceEntry) => {
+      const key = `${entry.hostId}:${entry.space.id}`;
+      const flags = classifySpaceLifecycle(entry, govSnapshot);
+      const nextPinned = !flags.isPinned;
+      if (previewSpaces) {
+        setPreviewOverrides((prev) => ({
+          ...prev,
+          pinned: { ...prev.pinned, [key]: nextPinned },
+        }));
+        toast(nextPinned ? `已固定「${entry.space.name}」（免受自动回收）` : `已取消固定「${entry.space.name}」`);
+        return;
+      }
+      if (entry.engineKind === "native") {
+        const applied = toggleBrowserSpacePinned(entry.space.id, nextPinned);
+        for (const t of entry.nativeSpace?.tabs ?? []) {
+          browserPanelHibernation.registerOrTouch({ id: t.id, spaceId: entry.space.id, pinned: applied });
+        }
+        refreshBrowserPanelGovernanceSnapshot(browserSpacesStore.get().spaces);
+        toast(applied ? `已固定「${entry.space.name}」（免受自动回收）` : `已取消固定「${entry.space.name}」`);
+        return;
+      }
+      setBusyActionKey(key);
+      try {
+        await rpcCall(
+          entry.hostId,
+          "browser.act",
+          { op: "pin", actor: "user", spaceId: entry.space.id, pinned: nextPinned },
+          8_000,
+        );
+        browserHubCacheStore.set((prev) => {
+          const list = prev.spacesByHost[entry.hostId];
+          if (!list) return prev;
+          return {
+            ...prev,
+            spacesByHost: {
+              ...prev.spacesByHost,
+              [entry.hostId]: list.map((sp) => (sp.id === entry.space.id ? { ...sp, pinned: nextPinned } : sp)),
+            },
+          };
+        });
+        toast(nextPinned ? `已固定「${entry.space.name}」（免受自动回收）` : `已取消固定「${entry.space.name}」`);
+      } catch (err) {
+        toast((err as Error)?.message || "更新固定状态失败", true);
+      } finally {
+        if (mountedRef.current) setBusyActionKey(null);
+      }
+    },
+    [govSnapshot, previewSpaces, toast],
+  );
+
+  const handleHibernateSpace = useCallback(
+    async (entry: HubSpaceEntry) => {
+      const key = `${entry.hostId}:${entry.space.id}`;
+      if (previewSpaces) {
+        setPreviewOverrides((prev) => ({
+          ...prev,
+          hibernated: { ...prev.hibernated, [key]: true },
+        }));
+        toast(`已休眠「${entry.space.name}」以释放内存（点击空间随时恢复）`);
+        return;
+      }
+      if (entry.engineKind === "native") {
+        const panelIds = (entry.nativeSpace?.tabs ?? []).map((t) => t.id);
+        for (const t of entry.nativeSpace?.tabs ?? []) {
+          browserPanelHibernation.registerOrTouch({ id: t.id, spaceId: entry.space.id, url: t.url, title: t.title, live: true });
+        }
+        await hibernateNativePanels(panelIds, "manual_cleanup");
+        refreshBrowserPanelGovernanceSnapshot(browserSpacesStore.get().spaces);
+        toast(`已休眠「${entry.space.name}」以释放内存（点击空间随时恢复）`);
+        return;
+      }
+      setBusyActionKey(key);
+      try {
+        const res = await rpcCall(
+          entry.hostId,
+          "browser.act",
+          { op: "hibernate", actor: "user", spaceId: entry.space.id },
+          10_000,
+        );
+        if (res?.ok === false) {
+          toast(res.note || "休眠失败", true);
+          return;
+        }
+        browserHubCacheStore.set((prev) => {
+          const list = prev.spacesByHost[entry.hostId];
+          if (!list) return prev;
+          return {
+            ...prev,
+            spacesByHost: {
+              ...prev.spacesByHost,
+              [entry.hostId]: list.map((sp) =>
+                sp.id === entry.space.id
+                  ? { ...sp, hibernated: true, hibernatedAt: Date.now(), previewDataUrl: undefined }
+                  : sp,
+              ),
+            },
+          };
+        });
+        toast(`已休眠「${entry.space.name}」以释放内存（点击空间随时恢复）`);
+      } catch (err) {
+        toast((err as Error)?.message || "休眠浏览器空间失败", true);
+      } finally {
+        if (mountedRef.current) setBusyActionKey(null);
+      }
+    },
+    [previewSpaces, toast],
+  );
+
+  const handleCleanIdleSpaces = useCallback(async () => {
+    if (cleaningIdle) return;
+    setCleaningIdle(true);
+    try {
+      if (previewSpaces) {
+        const victims: string[] = [];
+        for (const entry of allEntries) {
+          const flags = classifySpaceLifecycle(entry, govSnapshot);
+          if (
+            entry.engineKind !== "native" &&
+            !flags.isPinned &&
+            !flags.isHandoff &&
+            entry.space.ownership !== "user" &&
+            entry.space.owner !== "user"
+          ) {
+            victims.push(`${entry.hostId}:${entry.space.id}`);
+          }
+        }
+        if (victims.length === 0) {
+          toast("当前无闲置 AI 浏览器空间（已保留固定与用户空间）");
+          return;
+        }
+        setPreviewOverrides((prev) => {
+          const nextRemoved = { ...prev.removed };
+          for (const k of victims) nextRemoved[k] = true;
+          return { ...prev, removed: nextRemoved };
+        });
+        toast(`已清理 ${victims.length} 个闲置 AI 浏览器空间（已保留固定与正在查看的空间）`);
+        return;
+      }
+
+      let cleanedAiCount = 0;
+      let protectedCount = 0;
+      const hostIdsToClean = new Set<string>();
+      for (const h of onlineHosts) hostIdsToClean.add(h.id);
+      for (const entry of allEntries) {
+        if (entry.engineKind !== "native" && entry.hostId && entry.hostId !== "__local__") {
+          hostIdsToClean.add(entry.hostId);
+        }
+      }
+      for (const hostId of hostIdsToClean) {
+        try {
+          const res = await rpcCall(hostId, "browser.act", { op: "clean_idle", actor: "user" }, 12_000);
+          if (res?.ok && Array.isArray(res.cleanedSpaceIds)) {
+            cleanedAiCount += res.cleanedSpaceIds.length;
+            protectedCount += typeof res.skippedProtectedCount === "number" ? res.skippedProtectedCount : 0;
+            for (const sid of res.cleanedSpaceIds) {
+              evictBrowserHubSpace(hostId, sid, "user_delete");
+              closeBrowserSpaceTabs({ kind: "ai", hostId, spaceId: sid });
+            }
+          }
+        } catch {
+          // Non-fatal: older hostd or offline host skipped cleanly.
+        }
+      }
+
+      const nativeRes = await cleanupIdleAndExcessBrowserTabs({
+        spaces: browserSpacesStore.get().spaces,
+        closeSpaceTab: (sid, tid) => closeBrowserTab(sid, tid),
+      });
+      const parts: string[] = [];
+      if (cleanedAiCount > 0) parts.push(`清理 ${cleanedAiCount} 个闲置 AI 空间`);
+      if (nativeRes.hibernatedCount > 0) parts.push(`休眠 ${nativeRes.hibernatedCount} 个后台页`);
+      if (nativeRes.deduplicatedCount > 0) parts.push(`去重 ${nativeRes.deduplicatedCount} 个重复页`);
+      if (nativeRes.orphansClosedCount > 0) parts.push(`回收 ${nativeRes.orphansClosedCount} 个残留页`);
+      if (parts.length > 0) {
+        toast(`已${parts.join("，")}${protectedCount > 0 ? `（已保留 ${protectedCount} 个固定/查看中空间）` : ""}`);
+      } else {
+        toast("当前无闲置 AI 或重复浏览器空间");
+      }
+      void doRefresh(true);
+    } finally {
+      if (mountedRef.current) setCleaningIdle(false);
+    }
+  }, [allEntries, cleaningIdle, doRefresh, govSnapshot, onlineHosts, previewSpaces, toast]);
 
   const handleCloseSpace = async (entry: HubSpaceEntry) => {
     if (entry.engineKind === "native") {
@@ -1672,16 +1558,16 @@ export function BrowserSpacesHub({
   const showSearch = allEntries.length + localCount >= 8 || query.length > 0;
   const showFilterSeg = allEntries.length >= 2 || handoffCount > 0 || workingCount > 0 || filter !== "all";
 
-  // Adaptive centered modal width matching clean 4-column proportion without bloating sparse grids.
+  // Adaptive centered modal width matching clean 4-column proportion without crowding the header.
   const totalCards = filteredEntries.length + 1;
   const modalWidth =
     totalCards >= 4 || allEntries.length >= 8
       ? 1140
       : totalCards === 3
         ? 880
-        : totalCards === 2 || disabledHosts.length > 0 || showHostSelect
+        : totalCards === 2 || disabledHosts.length > 0 || showHostSelect || showSearch || recent.length > 0
           ? 640
-          : 520;
+          : 560;
 
   const gridClass =
     totalCards === 1
@@ -1710,66 +1596,77 @@ export function BrowserSpacesHub({
       ? `${filteredEntries.length} 个待处理空间`
       : filter === "working"
         ? `${filteredEntries.length} 个 AI 运行中空间`
-        : `${allEntries.length} 个浏览器空间`;
+        : filter === "hibernated"
+          ? `${filteredEntries.length} 个已休眠空间`
+          : filter === "pinned"
+            ? `${filteredEntries.length} 个已固定空间`
+            : filter === "ai_temp"
+              ? `${filteredEntries.length} 个 AI 临时空间`
+              : filter === "active"
+                ? `${filteredEntries.length} 个运行中空间`
+                : `${allEntries.length} 个浏览器空间`;
 
   const hubContent = (
     <div className="bhub-shell" data-testid="browser-spaces-hub">
       <header className="ego-hub-head" data-header-dense={showFilterSeg && showHostSelect ? "1" : undefined}>
-        <div className="ego-hub-left">
-          {showFilterSeg ? (
-            <div className="bhub-filter-seg" role="tablist" aria-label="按空间状态筛选">
-              {(
-                [
-                  { id: "all", label: "全部" },
-                  { id: "handoff", label: "待处理" },
-                  { id: "working", label: "AI 中" },
-                ] as const
-              ).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={filter === item.id}
-                  className={`bhub-filter-btn${filter === item.id ? " is-active" : ""}`}
-                  onClick={() => setFilter(item.id)}
-                >
-                  <span>{item.label}</span>
-                </button>
-              ))}
+        <div className="ego-hub-brand-row">
+          <div className="ego-hub-center">
+            {canCycleFilter ? (
+              <button
+                type="button"
+                className="ego-hub-title-btn"
+                title="点击切换空间筛选视图"
+                onClick={cycleFilter}
+              >
+                <h2 className="bhub-title">{centerTitleLabel}</h2>
+                <ChevronDown size={13} />
+              </button>
+            ) : (
+              <h2 className="bhub-title">{centerTitleLabel}</h2>
+            )}
+          </div>
+
+          {showFilterSeg || showHostSelect ? (
+            <div className="ego-hub-left">
+              {showFilterSeg ? (
+                <div className="bhub-filter-seg" role="tablist" aria-label="按空间状态筛选">
+                  {(
+                    [
+                      { id: "all", label: "全部" },
+                      { id: "handoff", label: "待处理" },
+                      { id: "working", label: "AI 中" },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={filter === item.id}
+                      className={`bhub-filter-btn${filter === item.id ? " is-active" : ""}`}
+                      onClick={() => setFilter(item.id)}
+                    >
+                      <span>{item.label}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+
+              {showHostSelect ? (
+                <PocketSelect
+                  size="sm"
+                  className="bhub-host-select-trigger"
+                  prefixIcon={<Laptop size={13} />}
+                  value={hostFilter}
+                  onValueChange={setHostFilter}
+                  options={hostSelectOptions}
+                  ariaLabel="按电脑筛选浏览器空间"
+                />
+              ) : null}
             </div>
           ) : null}
-
-          {showHostSelect ? (
-            <PocketSelect
-              size="sm"
-              className="bhub-host-select-trigger"
-              prefixIcon={<Laptop size={13} />}
-              value={hostFilter}
-              onValueChange={setHostFilter}
-              options={hostSelectOptions}
-              ariaLabel="按电脑筛选浏览器空间"
-            />
-          ) : null}
-        </div>
-
-        <div className="ego-hub-center">
-          {canCycleFilter ? (
-            <button
-              type="button"
-              className="ego-hub-title-btn"
-              title="点击切换空间筛选视图"
-              onClick={cycleFilter}
-            >
-              <h2 className="bhub-title">{centerTitleLabel}</h2>
-              <ChevronDown size={13} />
-            </button>
-          ) : (
-            <h2 className="bhub-title">{centerTitleLabel}</h2>
-          )}
         </div>
 
         <div className="ego-hub-right">
-          <BrowserSpaceGovernanceBar compact onCleaned={(msg) => toast(msg)} />
           {showSearch ? (
             <div className="bhub-search-wrap">
               <span className="bhub-search-icon" aria-hidden="true">
@@ -1845,6 +1742,14 @@ export function BrowserSpacesHub({
         </div>
       </header>
 
+      <BrowserHubGovernanceStrip
+        summary={hubSummary}
+        activeFilter={filter}
+        cleaning={cleaningIdle}
+        onSelectFilter={setFilter}
+        onCleanIdle={() => void handleCleanIdleSpaces()}
+      />
+
       {disabledHosts.length > 0 ? (
         <div className="bhub-enable-banner" role="region" aria-label="AI 浏览器引擎未开启">
           <div className="bhub-enable-copy">
@@ -1893,16 +1798,20 @@ export function BrowserSpacesHub({
         <div className={gridClass}>
           {filteredEntries.map((entry, idx) => {
             const entryKey = `${entry.engineKind ?? "ai"}:${entry.hostId}:${entry.space.id}`;
+            const actionKey = `${entry.hostId}:${entry.space.id}`;
             return (
-              <SpacePreviewCard
+              <BrowserHubCard
                 key={entryKey}
                 index={idx}
                 entry={entry}
-                closing={closingKey === `${entry.hostId}:${entry.space.id}`}
+                closing={closingKey === actionKey}
+                busyAction={busyActionKey === actionKey}
                 docHidden={docHidden}
                 previewMode={Boolean(previewSpaces)}
                 onOpen={handleOpenSpaceDefault}
                 onSplitOpen={handleOpenSpaceSplit}
+                onHibernateSpace={(target) => void handleHibernateSpace(target)}
+                onTogglePinSpace={(target) => void handleTogglePinSpace(target)}
                 onCloseSpace={handleRequestCloseSpace}
               />
             );
@@ -1924,8 +1833,16 @@ export function BrowserSpacesHub({
             </div>
           </button>
         </div>
-        <BrowserRecentlyClosed key={query} entries={recent} onRestore={(sp) =>
-          handleOpenSpaceDefault(nativeHubEntry(sp, localHostId || "__local__", "本机"))} />
+        <BrowserRecentlyClosed
+          key={query}
+          entries={recent}
+          onRestore={(sp) =>
+            handleOpenSpaceDefault(nativeHubEntry(sp, localHostId || "__local__", "本机"))
+          }
+          onCleared={(count) => {
+            if (count > 0) toast(`已清空 ${count} 条最近关闭记录`);
+          }}
+        />
       </div>
 
       <PocketModal

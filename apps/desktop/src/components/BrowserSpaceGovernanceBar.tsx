@@ -72,7 +72,7 @@ export function BrowserSpaceGovernanceBar({
     }
   }, [busy, onCleaned, spaceId]);
 
-  if (totalTabs === 0 && gov.activeLiveCount === 0 && gov.hibernatedCount === 0) {
+  if (totalTabs === 0) {
     return null;
   }
 

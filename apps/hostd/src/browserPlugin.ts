@@ -175,6 +175,9 @@ function normalizeBridgeSpaces(raw: unknown, includePreviews = false): BrowserSp
       kind: s.kind === "ai" ? "ai" : "user",
       ownership:
         s.ownership === "agentWorking" || s.ownership === "agentHandoff" ? s.ownership : "user",
+      ...(s.owner === "ai" || s.owner === "user" ? { owner: s.owner } : {}),
+      ...(s.pinned === true ? { pinned: true } : {}), ...(s.hibernated === true ? { hibernated: true } : {}),
+      ...(typeof s.hibernatedAt === "number" ? { hibernatedAt: s.hibernatedAt } : {}), ...(typeof s.lastUsedAt === "number" ? { lastUsedAt: s.lastUsedAt } : {}),
       ...(typeof s.statusText === "string" ? { statusText: s.statusText } : {}),
       ...(typeof s.handoffReason === "string" ? { handoffReason: s.handoffReason } : {}),
       ...(typeof s.activePage === "string" ? { activePage: s.activePage } : {}),

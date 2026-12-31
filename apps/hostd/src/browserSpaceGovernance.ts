@@ -12,6 +12,24 @@ export const MAX_PAGES_PER_BROWSER_SPACE = 8;
 export const MAX_TOTAL_BROWSER_PAGES = 16;
 /** Idle timeout (ms) after which unprotected background tabs inside any space are automatically reaped. */
 export const IDLE_BACKGROUND_PAGE_REAP_MS = 10 * 60_000;
+/**
+ * Tier-1 AI browser idle hibernation threshold (2 minutes):
+ * unpinned, unwatched AI-created spaces release live Chromium renderer sessions after 2 minutes of
+ * inactivity while keeping URL/title metadata so resuming on demand stays instant.
+ */
+export const AI_SPACE_IDLE_HIBERNATE_MS = 2 * 60_000;
+/**
+ * Tier-2 AI browser idle auto-close threshold (10 minutes):
+ * continuously idle unpinned AI-created spaces are fully closed and their BrowserContexts disposed
+ * after 10 minutes so forgotten AI browsers never accumulate.
+ */
+export const AI_SPACE_IDLE_CLOSE_MS = 10 * 60_000;
+/**
+ * Maximum simultaneously live (non-hibernated) unpinned AI browser spaces per host (3):
+ * opening additional concurrent AI spaces LRU-hibernates the oldest unprotected idle AI space
+ * to keep Chromium renderer memory strictly bounded.
+ */
+export const MAX_CONCURRENT_ACTIVE_AI_SPACES = 3;
 
 export interface GovernedPageView {
   readonly label: string;
@@ -25,6 +43,12 @@ export interface GovernedPageView {
 export interface GovernedSpaceView<P extends GovernedPageView = GovernedPageView> {
   readonly id: string;
   readonly ownership: string;
+  readonly owner?: "ai" | "user";
+  readonly pinned?: boolean;
+  readonly hibernated?: boolean;
+  readonly hibernatedAt?: number;
+  readonly lastUsedAt?: number;
+  readonly ownerAgentId?: string;
   readonly authBlackout: boolean;
   readonly browserContextId?: string;
   readonly profileId: string;
@@ -323,4 +347,209 @@ export function disposeOrphanWorkProfilePoolsFromMap(
     entry.pool.closeAll();
   }
   return orphans.length;
+}
+
+function spaceLastActivityMs(sp: GovernedSpaceView): number {
+  return sp.lastUsedAt ?? sp.updatedAt;
+}
+
+/**
+ * Tiered AI browser-space anti-accumulation governance:
+ *  - Tier 2 (auto-close): closes and tears down unprotected idle AI spaces past their close TTL.
+ *  - Tier 1 (auto-hibernate): hibernates live unprotected AI spaces past `aiIdleHibernateMs`
+ *    (strictly shorter than the close TTL) so renderer memory is released early while metadata stays intact.
+ * Strictly protects user-owned, pinned, handoff, auth-blackout, locked, and watched spaces.
+ */
+export function runAiSpaceIdleGovernance<S extends GovernedSpaceView>(opts: {
+  spaces: Iterable<S>;
+  nowMs: number;
+  aiIdleHibernateMs: number;
+  ephemeralIdleReapMs: number;
+  finishedAgentIdleReapMs: number;
+  isProtected: (sp: S) => boolean;
+  hibernateSpace: (sp: S, reason: string) => void;
+  closeAndTeardownSpace: (sp: S, reason: string) => void;
+}): { reapedIds: string[]; hibernatedIds: string[] } {
+  const reapedIds: string[] = [];
+  const hibernatedIds: string[] = [];
+  for (const sp of [...opts.spaces]) {
+    if (opts.isProtected(sp)) continue;
+    const idleMs = Math.max(0, opts.nowMs - spaceLastActivityMs(sp));
+    const closeThreshold = sp.browserContextId ? opts.ephemeralIdleReapMs : opts.finishedAgentIdleReapMs;
+    if (closeThreshold > 0 && idleMs >= closeThreshold) {
+      opts.closeAndTeardownSpace(sp, sp.browserContextId ? "ephemeral_idle_reaped" : "agent_idle_reaped");
+      reapedIds.push(sp.id);
+      continue;
+    }
+    const canHibernate =
+      !sp.hibernated &&
+      sp.owner !== "user" &&
+      opts.aiIdleHibernateMs > 0 &&
+      (closeThreshold <= 0 || opts.aiIdleHibernateMs < closeThreshold);
+    if (canHibernate && idleMs >= opts.aiIdleHibernateMs) {
+      opts.hibernateSpace(sp, "ai_idle_auto_hibernate");
+      hibernatedIds.push(sp.id);
+    }
+  }
+  return { reapedIds, hibernatedIds };
+}
+
+/**
+ * Enforces the concurrent live AI browser-space cap (`MAX_CONCURRENT_ACTIVE_AI_SPACES`):
+ * when unpinned, unprotected live AI spaces exceed `maxActiveAiSpaces`, LRU-hibernates the oldest
+ * excess AI spaces (ephemeral first, then least-recently-used) to release renderer memory immediately.
+ */
+export function enforceActiveAiSpaceConcurrencyCap<S extends GovernedSpaceView>(opts: {
+  spaces: Iterable<S>;
+  maxActiveAiSpaces: number;
+  excludeSpaceId?: string;
+  isProtected: (sp: S) => boolean;
+  hibernateSpace: (sp: S, reason: string) => void;
+}): string[] {
+  const cap = Math.max(1, Math.floor(opts.maxActiveAiSpaces));
+  const liveAi: S[] = [];
+  for (const sp of opts.spaces) {
+    if (sp.hibernated || sp.owner === "user" || sp.ownership === "user") continue;
+    liveAi.push(sp);
+  }
+  if (liveAi.length <= cap) return [];
+  const evictable = liveAi
+    .filter((sp) => sp.id !== opts.excludeSpaceId && !opts.isProtected(sp))
+    .sort((a, b) => {
+      const aEph = a.browserContextId ? 0 : 1;
+      const bEph = b.browserContextId ? 0 : 1;
+      if (aEph !== bEph) return aEph - bEph;
+      return spaceLastActivityMs(a) - spaceLastActivityMs(b);
+    });
+  const need = liveAi.length - cap;
+  const hibernatedIds: string[] = [];
+  for (const victim of evictable.slice(0, need)) {
+    opts.hibernateSpace(victim, "ai_concurrency_cap_hibernate");
+    hibernatedIds.push(victim.id);
+  }
+  return hibernatedIds;
+}
+
+/**
+ * Cleanup of accumulated idle/hibernated AI spaces (`op: "clean_idle"`).
+ * - Always protects user-owned spaces, manually pinned spaces, human handoffs, auth-blackouts,
+ *   actively watched streams, and spaces with in-flight page operations.
+ * - When invoked by an AI caller (`actor !== "user"`), additionally enforces strict cross-agent
+ *   lease isolation (never cleans another agent's space) and inter-turn active grace (only cleans
+ *   spaces already hibernated or idle >= `agentIdleThresholdMs`).
+ */
+export function runManualIdleSpaceCleanup<S extends GovernedSpaceView>(opts: {
+  spaces: Iterable<S>;
+  actor?: "user" | "agent";
+  reqAgentKey?: string;
+  nowMs?: number;
+  agentIdleThresholdMs?: number;
+  isProtected: (sp: S) => boolean;
+  closeAndTeardownSpace: (sp: S, reason: string) => void;
+}): { cleanedSpaceIds: string[]; skippedProtectedCount: number } {
+  const isUserActor = opts.actor === "user";
+  const nowMs = opts.nowMs ?? Date.now();
+  const agentIdleThresholdMs = opts.agentIdleThresholdMs ?? AI_SPACE_IDLE_HIBERNATE_MS;
+  const cleanedSpaceIds: string[] = [];
+  let skippedProtectedCount = 0;
+  for (const sp of [...opts.spaces]) {
+    if (opts.isProtected(sp) || sp.owner === "user") {
+      skippedProtectedCount += 1;
+      continue;
+    }
+    if (!isUserActor) {
+      if (sp.ownerAgentId && (!opts.reqAgentKey || sp.ownerAgentId !== opts.reqAgentKey)) {
+        skippedProtectedCount += 1;
+        continue;
+      }
+      const idleMs = Math.max(0, nowMs - spaceLastActivityMs(sp));
+      if (!sp.hibernated && agentIdleThresholdMs > 0 && idleMs < agentIdleThresholdMs) {
+        skippedProtectedCount += 1;
+        continue;
+      }
+    }
+    opts.closeAndTeardownSpace(sp, isUserActor ? "user_clean_idle" : "agent_clean_idle");
+    cleanedSpaceIds.push(sp.id);
+  }
+  return { cleanedSpaceIds, skippedProtectedCount };
+}
+
+/**
+ * Selects an existing compatible browser space to reuse on implicit `op: "open"` so AI avoids
+ * creating duplicate spaces. Priority for agents:
+ *  1. Same-domain compatible AI space (live before hibernated, active before idle, newest first),
+ *  2. Current active compatible AI space,
+ *  3. Most-recently-used compatible unpinned AI space (reusing idle/hibernated AI space instead of spawning more).
+ * Never hijacks user-owned, agentHandoff, authBlackout, or another agent's leased spaces.
+ */
+export function pickReusableBrowserSpace<
+  P extends GovernedPageView,
+  S extends GovernedSpaceView<P>,
+>(opts: {
+  spaces: Iterable<S>;
+  activeSpaceId: string | null;
+  targetDomain: string;
+  isUserActor: boolean;
+  reqAgentKey?: string;
+  profileMode?: "persistent" | "ephemeral";
+  wantProfileId?: string;
+  auth?: "optional" | "required";
+  pageDomainOf: (sp: S, pg: P) => string;
+}): S | undefined {
+  const all = [...opts.spaces];
+  const isCompatible = (candidate: S): boolean => {
+    if (opts.profileMode === "ephemeral") return false;
+    const candidateMode: "persistent" | "ephemeral" = candidate.browserContextId ? "ephemeral" : "persistent";
+    if (opts.profileMode && candidateMode !== opts.profileMode) return false;
+    if (!opts.profileMode && candidateMode === "ephemeral") return false;
+    if (opts.wantProfileId && candidate.profileId !== opts.wantProfileId) return false;
+    if (opts.auth === "required" && Boolean(candidate.browserContextId)) return false;
+    if (!opts.isUserActor) {
+      if (candidate.ownership === "user" || candidate.ownership === "agentHandoff" || candidate.authBlackout) {
+        return false;
+      }
+      if (candidate.ownerAgentId && (!opts.reqAgentKey || candidate.ownerAgentId !== opts.reqAgentKey)) {
+        return false;
+      }
+    } else {
+      if (candidate.ownership !== "user") return false;
+    }
+    return true;
+  };
+
+  if (!opts.isUserActor && opts.targetDomain) {
+    const domainMatches = all
+      .filter((s) => isCompatible(s) && s.pages.some((p) => opts.pageDomainOf(s, p) === opts.targetDomain))
+      .sort((a, b) => {
+        const aLive = a.hibernated ? 0 : 1;
+        const bLive = b.hibernated ? 0 : 1;
+        if (aLive !== bLive) return bLive - aLive;
+        const aActive = a.id === opts.activeSpaceId ? 1 : 0;
+        const bActive = b.id === opts.activeSpaceId ? 1 : 0;
+        if (aActive !== bActive) return bActive - aActive;
+        return spaceLastActivityMs(b) - spaceLastActivityMs(a);
+      });
+    if (domainMatches[0]) return domainMatches[0];
+  }
+
+  const activeCandidate = opts.activeSpaceId ? all.find((s) => s.id === opts.activeSpaceId) : undefined;
+  if (activeCandidate && isCompatible(activeCandidate) && (opts.isUserActor || !activeCandidate.pinned)) {
+    return activeCandidate;
+  }
+
+  if (opts.isUserActor) {
+    return all.find(isCompatible);
+  }
+
+  // Reuse an existing unpinned compatible AI space (live first, then hibernated, most-recently-used first)
+  // rather than piling up additional browser spaces.
+  const reusableAi = all
+    .filter((s) => isCompatible(s) && !s.pinned)
+    .sort((a, b) => {
+      const aLive = a.hibernated ? 0 : 1;
+      const bLive = b.hibernated ? 0 : 1;
+      if (aLive !== bLive) return bLive - aLive;
+      return spaceLastActivityMs(b) - spaceLastActivityMs(a);
+    });
+  return reusableAi[0];
 }
