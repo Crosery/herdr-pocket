@@ -25,6 +25,7 @@ pub mod linux_env;
 mod local_btw;
 pub mod local_media;
 mod local_models;
+pub mod local_session_events;
 pub mod local_term;
 mod logging;
 mod mainwin;
@@ -1423,6 +1424,7 @@ pub fn run() {
             plain_clipboard::write_plain_clipboard,
             local_models::local_agent_models,
             local_models::local_set_omp_role_model,
+            local_session_events::local_session_events_page,
             fonts::terminal_list_fonts,
             fonts::terminal_font_faces,
             fonts::terminal_font_bytes,
