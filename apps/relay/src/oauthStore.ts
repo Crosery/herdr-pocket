@@ -160,6 +160,7 @@ export class OAuthStore {
         revoked_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS oauth_sessions_account ON oauth_sessions (account_id);
+      CREATE INDEX IF NOT EXISTS oauth_sessions_expires ON oauth_sessions (expires_at);
     `);
     const stateCols = new Set(
       (this.db.prepare("PRAGMA table_info(oauth_states)").all() as Array<{ name: string }>).map((c) => c.name),
@@ -451,6 +452,15 @@ export class OAuthStore {
 
   pruneExpiredStates(nowMs = Date.now()): number {
     const res = this.db.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").run(nowMs);
+    return Number(res.changes);
+  }
+
+  /** Deletes expired sessions and long-revoked sessions so `oauth_sessions` stays bounded on 4C4G hosts. */
+  pruneExpiredSessions(nowMs = Date.now(), revokedGraceMs = 86_400_000): number {
+    const revokedCutoff = nowMs - Math.max(0, Math.floor(revokedGraceMs));
+    const res = this.db
+      .prepare("DELETE FROM oauth_sessions WHERE expires_at <= ? OR (revoked_at IS NOT NULL AND revoked_at <= ?)")
+      .run(nowMs, revokedCutoff);
     return Number(res.changes);
   }
 

@@ -10,9 +10,11 @@ import { Card, PageBackground, PairSuccess } from "../components/ui";
 import { PocketButton, PocketInput } from "../components/pocket";
 import { PocketKeyboardAvoidingView } from "../components/PocketKeyboardAvoidingView";
 import { MobileOfficialServerCard } from "../components/MobileOfficialServerCard";
+import { MobileOfficialServerEntry } from "../components/MobileOfficialServerEntry";
 import { Mascot, Sparkle } from "../components/Mascot";
 import { usePalette } from "../theme/theme";
 import { fonts, space } from "../theme/tokens";
+import { getMobileOfficialRelayUrl } from "../lib/mobileOfficialRelay";
 import { completePairing, defaultDeviceName, friendlyError } from "../lib/session";
 import { resolvePairSuccessPresentation } from "../lib/mobilePairingMode";
 import { mobileRouter } from "../lib/routerReadiness";
@@ -103,6 +105,139 @@ function ConnectionForm({reopen}:{reopen?:()=>void}) {
   }
 
   const line = { flexDirection: "row" as const, alignItems: "center" as const, gap: space.sm, minHeight: 32 };
+  const officialRelayUrl = getMobileOfficialRelayUrl();
+  const hasOfficialRelay = Boolean(officialRelayUrl);
+
+  const selfHostedCard = (
+    <Card style={{ padding: compact ? space.md : space.lg, gap: compact ? 10 : space.md }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <Text style={{ fontFamily: fonts.bodyBold, color: p.ink, fontSize: 15 }}>连接这台手机</Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="试用演示"
+          disabled={busy}
+          hitSlop={8}
+          onPress={() => pair("mock://demo", "DEMO")}
+          style={({ pressed }) => ({
+            paddingHorizontal: 10,
+            paddingVertical: 4,
+            borderRadius: 999,
+            backgroundColor: pressed ? p.surface3 : p.accentContainer,
+            opacity: busy ? 0.5 : 1,
+          })}
+        >
+          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.accentText }}>试用演示</Text>
+        </Pressable>
+      </View>
+      <Text style={{ color: p.muted, fontSize: 13, lineHeight: 18.5 }}>
+        扫另一台设备或电脑 <Text style={{ fontFamily: fonts.mono, color: p.ink, fontSize: 12.5 }}>hrp pair</Text> 二维码，或粘贴邀请链接即可连上。
+      </Text>
+      <PocketButton size={compact ? "md" : "lg"} icon="qrcode-scan" onPress={() => mobileRouter.push("/scan")}>
+        扫码配对
+      </PocketButton>
+
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, marginTop: space.xs }}>
+        <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
+        <Text style={{ color: p.faint, fontSize: 12 }}>扫不了就输入</Text>
+        <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
+      </View>
+
+      <PocketInput
+        icon="key-variant"
+        accessibilityLabel="邀请链接或配对码"
+        placeholder="邀请链接或配对码"
+        value={input}
+        onChangeText={(t) => {
+          setInput(t);
+          setError(null);
+        }}
+        autoCapitalize="characters"
+        trailing={
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="从剪贴板粘贴"
+            onPress={paste}
+            style={({ pressed }) => ({ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : "transparent" })}
+          >
+            <MaterialCommunityIcons name="content-paste" size={20} color={p.accentText} />
+          </Pressable>
+        }
+      />
+
+      {parsed?.server ? (
+        <View style={line}>
+          <Text style={{ color: p.faint, fontSize: 13 }}>服务器</Text>
+          <Text numberOfLines={1} style={{ flex: 1, color: p.ink, fontFamily: fonts.mono, fontSize: 12.5 }}>
+            {bare(parsed.server)}
+          </Text>
+          <Text style={{ color: p.faint, fontSize: 12 }}>来自链接</Text>
+        </View>
+      ) : editServer ? (
+        <PocketInput
+          icon="server-network"
+          accessibilityLabel="服务器地址"
+          placeholder="https://pocket.example.com"
+          value={server}
+          onChangeText={(t) => {
+            const hit = parsePairInput(t);
+            if (hit?.server && hit?.code) {
+              setServer(hit.server);
+              setInput(hit.code);
+              setEditServer(false);
+              setError(null);
+              return;
+            }
+            setServer(t);
+            setError(null);
+          }}
+          autoCapitalize="none"
+          keyboardType="url"
+          mono
+        />
+      ) : (
+        <View style={line}>
+          <Text style={{ color: p.faint, fontSize: 13 }}>服务器</Text>
+          <Text numberOfLines={1} style={{ flex: 1, color: p.ink, fontFamily: fonts.mono, fontSize: 12.5 }}>
+            {bare(server)}
+          </Text>
+          <Pressable hitSlop={10} accessibilityRole="button" onPress={() => setEditServer(true)}>
+            <Text style={{ color: p.accentText, fontFamily: fonts.bodySemi, fontSize: 13 }}>更换</Text>
+          </Pressable>
+        </View>
+      )}
+
+      {editName ? (
+        <PocketInput icon="cellphone" accessibilityLabel="这台手机的名字" placeholder="这台手机的名字" value={name} onChangeText={setName} />
+      ) : (
+        <View style={line}>
+          <Text style={{ color: p.faint, fontSize: 13 }}>手机名</Text>
+          <Text numberOfLines={1} style={{ flex: 1, color: p.ink, fontSize: 13.5 }}>
+            {name}
+          </Text>
+          <Pressable hitSlop={10} accessibilityRole="button" onPress={() => setEditName(true)}>
+            <Text style={{ color: p.accentText, fontFamily: fonts.bodySemi, fontSize: 13 }}>改名</Text>
+          </Pressable>
+        </View>
+      )}
+
+      {error ? (
+        <View accessibilityRole="alert" style={{ flexDirection: "row", gap: 6, alignItems: "flex-start" }}>
+          <MaterialCommunityIcons name="alert-circle-outline" size={16} color={p.error} style={{ marginTop: 2 }} />
+          <Text style={{ flex: 1, color: p.error, fontSize: 13, lineHeight: 19 }}>{error}</Text>
+        </View>
+      ) : needsServer ? (
+        <Text style={{ color: p.faint, fontSize: 12.5, lineHeight: 18 }}>
+          只有配对码时还要填服务器地址，也就是电脑登记用的那个地址。扫码或粘贴邀请链接就不用填。
+        </Text>
+      ) : input.trim() && !parsed ? (
+        <Text style={{ color: p.faint, fontSize: 12.5, lineHeight: 18 }}>配对码仅可用一次，有效期见邀请页。</Text>
+      ) : null}
+
+      <PocketButton variant="soft" size="lg" onPress={() => parsed && pair(useServer, parsed.code)} loading={busy} disabled={busy || !ready}>
+        用配对码连接
+      </PocketButton>
+    </Card>
+  );
 
   return (
     <PageBackground>
@@ -149,153 +284,33 @@ function ConnectionForm({reopen}:{reopen?:()=>void}) {
             </Card>
           ) : null}
 
-          <Card style={{ padding: compact ? space.md : space.lg, gap: compact ? 10 : space.md }}>
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <Text style={{ fontFamily: fonts.bodyBold, color: p.ink, fontSize: 15 }}>连接这台手机</Text>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="试用演示"
-                disabled={busy}
-                hitSlop={8}
-                onPress={() => pair("mock://demo", "DEMO")}
-                style={({ pressed }) => ({
-                  paddingHorizontal: 10,
-                  paddingVertical: 4,
-                  borderRadius: 999,
-                  backgroundColor: pressed ? p.surface3 : p.accentContainer,
-                  opacity: busy ? 0.5 : 1,
-                })}
-              >
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.accentText }}>试用演示</Text>
-              </Pressable>
-            </View>
-            <Text style={{ color: p.muted, fontSize: 13, lineHeight: 18.5 }}>
-              扫另一台设备或电脑 <Text style={{ fontFamily: fonts.mono, color: p.ink, fontSize: 12.5 }}>hrp pair</Text> 二维码，或粘贴邀请链接即可连上。
-            </Text>
-            <PocketButton size={compact ? "md" : "lg"} icon="qrcode-scan" onPress={() => mobileRouter.push("/scan")}>
-              扫码配对
-            </PocketButton>
-
-            <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, marginTop: space.xs }}>
-              <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
-              <Text style={{ color: p.faint, fontSize: 12 }}>扫不了就输入</Text>
-              <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
-            </View>
-
-            <PocketInput
-              icon="key-variant"
-              accessibilityLabel="邀请链接或配对码"
-              placeholder="邀请链接或配对码"
-              value={input}
-              onChangeText={(t) => {
-                setInput(t);
-                setError(null);
-              }}
-              autoCapitalize="characters"
-              trailing={
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="从剪贴板粘贴"
-                  onPress={paste}
-                  style={({ pressed }) => ({ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : "transparent" })}
-                >
-                  <MaterialCommunityIcons name="content-paste" size={20} color={p.accentText} />
-                </Pressable>
+          {hasOfficialRelay ? (
+            <MobileOfficialServerEntry
+              officialRelayUrl={officialRelayUrl}
+              compact={compact}
+              officialCard={
+                <MobileOfficialServerCard
+                  serverUrl={officialRelayUrl}
+                  compact
+                  embedded
+                  deviceName={name}
+                  onSignedIn={(oauthSession, enrolled) => {
+                    if (enrolled) {
+                      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
+                      setPairedServer(oauthSession.serverUrl || officialRelayUrl);
+                      if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
+                      redirectTimerRef.current = setTimeout(() => {
+                        mobileRouter.replace("/");
+                      }, 1200);
+                    }
+                  }}
+                />
               }
+              selfHostedContent={selfHostedCard}
             />
-
-            {parsed?.server ? (
-              <View style={line}>
-                <Text style={{ color: p.faint, fontSize: 13 }}>服务器</Text>
-                <Text numberOfLines={1} style={{ flex: 1, color: p.ink, fontFamily: fonts.mono, fontSize: 12.5 }}>
-                  {bare(parsed.server)}
-                </Text>
-                <Text style={{ color: p.faint, fontSize: 12 }}>来自链接</Text>
-              </View>
-            ) : editServer ? (
-              <PocketInput
-                icon="server-network"
-                accessibilityLabel="服务器地址"
-                placeholder="https://pocket.example.com"
-                value={server}
-                onChangeText={(t) => {
-                  const hit = parsePairInput(t);
-                  if (hit?.server && hit?.code) {
-                    setServer(hit.server);
-                    setInput(hit.code);
-                    setEditServer(false);
-                    setError(null);
-                    return;
-                  }
-                  setServer(t);
-                  setError(null);
-                }}
-                autoCapitalize="none"
-                keyboardType="url"
-                mono
-              />
-            ) : (
-              <View style={line}>
-                <Text style={{ color: p.faint, fontSize: 13 }}>服务器</Text>
-                <Text numberOfLines={1} style={{ flex: 1, color: p.ink, fontFamily: fonts.mono, fontSize: 12.5 }}>
-                  {bare(server)}
-                </Text>
-                <Pressable hitSlop={10} accessibilityRole="button" onPress={() => setEditServer(true)}>
-                  <Text style={{ color: p.accentText, fontFamily: fonts.bodySemi, fontSize: 13 }}>更换</Text>
-                </Pressable>
-              </View>
-            )}
-
-            {editName ? (
-              <PocketInput icon="cellphone" accessibilityLabel="这台手机的名字" placeholder="这台手机的名字" value={name} onChangeText={setName} />
-            ) : (
-              <View style={line}>
-                <Text style={{ color: p.faint, fontSize: 13 }}>手机名</Text>
-                <Text numberOfLines={1} style={{ flex: 1, color: p.ink, fontSize: 13.5 }}>
-                  {name}
-                </Text>
-                <Pressable hitSlop={10} accessibilityRole="button" onPress={() => setEditName(true)}>
-                  <Text style={{ color: p.accentText, fontFamily: fonts.bodySemi, fontSize: 13 }}>改名</Text>
-                </Pressable>
-              </View>
-            )}
-
-            {error ? (
-              <View accessibilityRole="alert" style={{ flexDirection: "row", gap: 6, alignItems: "flex-start" }}>
-                <MaterialCommunityIcons name="alert-circle-outline" size={16} color={p.error} style={{ marginTop: 2 }} />
-                <Text style={{ flex: 1, color: p.error, fontSize: 13, lineHeight: 19 }}>{error}</Text>
-              </View>
-            ) : needsServer ? (
-              <Text style={{ color: p.faint, fontSize: 12.5, lineHeight: 18 }}>
-                只有配对码时还要填服务器地址，也就是电脑登记用的那个地址。扫码或粘贴邀请链接就不用填。
-              </Text>
-            ) : input.trim() && !parsed ? (
-              <Text style={{ color: p.faint, fontSize: 12.5, lineHeight: 18 }}>配对码仅可用一次，有效期见邀请页。</Text>
-            ) : null}
-
-            <PocketButton variant="soft" size="lg" onPress={() => parsed && pair(useServer, parsed.code)} loading={busy} disabled={busy || !ready}>
-              用配对码连接
-            </PocketButton>
-          </Card>
-
-          <MobileOfficialServerCard
-            serverUrl={useServer}
-            deviceName={name}
-            onSignedIn={(oauthSession, enrolled) => {
-              if (!server.trim() && oauthSession.serverUrl) {
-                setServer(oauthSession.serverUrl);
-                setEditServer(false);
-              }
-              if (enrolled) {
-                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
-                setPairedServer(oauthSession.serverUrl || useServer);
-                if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
-                redirectTimerRef.current = setTimeout(() => {
-                  mobileRouter.replace("/");
-                }, 1200);
-              }
-            }}
-          />
+          ) : (
+            selfHostedCard
+          )}
 
           <PocketButton variant="text" size="sm" onPress={() => pair("mock://demo", "DEMO")} disabled={busy} style={{ alignSelf: "center" }}>
             还没有服务器？先逛逛演示数据

@@ -20,15 +20,28 @@ function prepareLogin(): OfficialLoginWindow {
 
 type Props = {
   server?: string | null;
+  fixedServer?: string | null;
+  defaultExpanded?: boolean;
   deviceName?: string;
   disabled?: boolean;
   onConnecting?: (busy: boolean) => void;
   onConnected?: (pair: PairResponse) => void;
 };
 
-export function OfficialServerLoginCard({ server, deviceName, disabled, onConnecting, onConnected }: Props) {
+export function OfficialServerLoginCard({
+  server,
+  fixedServer,
+  defaultExpanded = false,
+  deviceName,
+  disabled,
+  onConnecting,
+  onConnected,
+}: Props) {
+  const lockedAddress = fixedServer ? officialServerAddress(fixedServer) : "";
+  const isFixedOfficial = Boolean(lockedAddress);
+  const effectiveServer = isFixedOfficial ? lockedAddress : server;
   const [owner] = useState(() => Symbol());
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(() => Boolean(defaultExpanded || isFixedOfficial));
   const [edited, setEdited] = useState<string | null>(null);
   const [action, setAction] = useState<"viewer" | "code" | null>(null);
   const [issue, setIssue] = useState("");
@@ -36,9 +49,10 @@ export function OfficialServerLoginCard({ server, deviceName, disabled, onConnec
   const connected = settingsStore.use(s => s.server);
   const view = useSyncExternalStore(auth.subscribe, auth.snapshot, auth.snapshot);
   const mounted = useRef(false);
-  const previousServer = useRef(server);
+  const previousServer = useRef(effectiveServer);
+  const autoProbedRef = useRef<string | null>(null);
   const account = "account" in view ? view.account : null;
-  const address = edited ?? officialServerAddress(server);
+  const address = isFixedOfficial ? lockedAddress : (edited ?? officialServerAddress(server));
   const busy = disabled || Boolean(action) || view.phase === "signingOut";
 
   useEffect(() => {
@@ -52,12 +66,20 @@ export function OfficialServerLoginCard({ server, deviceName, disabled, onConnec
     };
   }, [owner]);
   useEffect(() => {
-    if (previousServer.current !== server) {
-      previousServer.current = server;
+    if (previousServer.current !== effectiveServer) {
+      previousServer.current = effectiveServer;
       auth.cancel(owner);
       setInvite(null);
     }
-  }, [owner, server]);
+  }, [owner, effectiveServer]);
+  useEffect(() => {
+    if (!isFixedOfficial || !lockedAddress || account) return;
+    if (autoProbedRef.current === lockedAddress) return;
+    autoProbedRef.current = lockedAddress;
+    if (auth.snapshot().phase === "idle") {
+      void auth.probe(lockedAddress, owner, { silent: true });
+    }
+  }, [isFixedOfficial, lockedAddress, account, owner]);
   useEffect(() => {
     if (!account) { setIssue(""); setInvite(null); }
   }, [account]);
@@ -94,20 +116,25 @@ export function OfficialServerLoginCard({ server, deviceName, disabled, onConnec
     if (mounted.current) { setIssue(result ?? ""); setAction(null); }
   };
 
-  const open = expanded || Boolean(account);
+  const open = isFixedOfficial || expanded || Boolean(account);
   const message = issue || ("issue" in view && view.issue);
-  const targetMeta = classifyAccountServerTarget(address || server);
+  const targetMeta = classifyAccountServerTarget(address || effectiveServer);
+  const heading = isFixedOfficial ? "官方服务器登录" : targetMeta.heading;
+  const serverKind = isFixedOfficial ? "official" : targetMeta.kind;
+  const cardClass = isFixedOfficial
+    ? "choice-card primary column"
+    : "choice-card column h5-compact-secondary";
   return (
-    <section className="choice-card column h5-compact-secondary" data-testid="official-server-login" data-server-kind={targetMeta.kind} data-sensitive="true"
-      aria-label={targetMeta.heading} style={{ gap: 10, overflowWrap: "anywhere" }}>
+    <section className={cardClass} data-testid="official-server-login" data-server-kind={serverKind} data-sensitive="true"
+      aria-label={heading} style={{ gap: 10, overflowWrap: "anywhere" }}>
       <div className="row wrap" style={{ justifyContent: "space-between", gap: 6 }}>
         <strong className="choice-title row" style={{ gap: 7 }}>
-          <Cloud size={16} aria-hidden="true" />{targetMeta.heading}
+          <Cloud size={16} aria-hidden="true" />{heading}
         </strong>
         {account ? (
           <PocketButton size="sm" variant="ghost" disabled={busy} data-testid="official-logout"
             onClick={() => void auth.logout()}><LogOut size={14} />退出账号</PocketButton>
-        ) : (
+        ) : isFixedOfficial ? null : (
           <PocketButton size="sm" variant="soft" aria-expanded={open} disabled={disabled}
             data-testid="official-login-toggle" onClick={() => {
               if (open) auth.cancel(owner);
@@ -119,31 +146,44 @@ export function OfficialServerLoginCard({ server, deviceName, disabled, onConnec
       </div>
       {open && <>
         {view.phase === "idle" ? (
-          <form className="stack" style={{ gap: 8 }} onSubmit={event => {
-            event.preventDefault();
-            if (!busy) void auth.probe(address, owner);
-          }}>
-            <label className="field">
-              <span className="field-label">服务器地址</span>
-              <PocketInput aria-label="账号服务器地址" placeholder="https://pocket.example.com"
-                data-testid="official-server-address" autoComplete="off" spellCheck={false}
-                value={address} onChange={event => setEdited(event.target.value)} />
-            </label>
-            <div className="row wrap" style={{ justifyContent: "space-between", gap: 6 }}>
-              <span className="muted">请确认这是你信任的服务器。</span>
-              <PocketButton type="submit" size="sm" disabled={busy || !address.trim()} data-testid="official-probe">
-                查看登录方式<ArrowRight size={14} />
-              </PocketButton>
+          isFixedOfficial ? (
+            <div className="stack" style={{ gap: 8 }}>
+              <div className="mono muted wrap-anywhere" dir="ltr" data-testid="official-fixed-address">{lockedAddress}</div>
+              <div className="row wrap" style={{ justifyContent: "space-between", gap: 6 }}>
+                <span className="muted">登录官方账号即可一键接入设备，端到端加密密钥始终保存在本机。</span>
+                <PocketButton type="button" size="sm" variant="primary" disabled={busy} data-testid="official-probe"
+                  onClick={() => void auth.probe(lockedAddress, owner)}>
+                  查看登录方式<ArrowRight size={14} />
+                </PocketButton>
+              </div>
             </div>
-          </form>
+          ) : (
+            <form className="stack" style={{ gap: 8 }} onSubmit={event => {
+              event.preventDefault();
+              if (!busy) void auth.probe(address, owner);
+            }}>
+              <label className="field">
+                <span className="field-label">服务器地址</span>
+                <PocketInput aria-label="账号服务器地址" placeholder="https://pocket.example.com"
+                  data-testid="official-server-address" autoComplete="off" spellCheck={false}
+                  value={address} onChange={event => setEdited(event.target.value)} />
+              </label>
+              <div className="row wrap" style={{ justifyContent: "space-between", gap: 6 }}>
+                <span className="muted">请确认这是你信任的服务器。</span>
+                <PocketButton type="submit" size="sm" disabled={busy || !address.trim()} data-testid="official-probe">
+                  查看登录方式<ArrowRight size={14} />
+                </PocketButton>
+              </div>
+            </form>
+          )
         ) : (
-          <div className="mono muted wrap-anywhere" dir="ltr">{view.server}</div>
+          <div className="mono muted wrap-anywhere" dir="ltr" data-testid={isFixedOfficial ? "official-fixed-address" : undefined}>{view.server}</div>
         )}
         {view.phase === "ready" && (
           <div className="row wrap" style={{ gap: 8 }}>
             {view.providers.length === 0 && <span role="status">此服务器未开启账号登录，请使用配对码。</span>}
             {view.providers.map(id => (
-              <PocketButton key={id} variant="soft" disabled={busy} data-testid={"official-login-" + id}
+              <PocketButton key={id} variant={isFixedOfficial ? "primary" : "soft"} disabled={busy} data-testid={"official-login-" + id}
                 onClick={event => {
                   // Opening the popup consumes activation. Don't forward that gesture to the editor's clipboard listener.
                   event.stopPropagation();
@@ -152,9 +192,11 @@ export function OfficialServerLoginCard({ server, deviceName, disabled, onConnec
                 <KeyRound size={15} />{providerName[id]} 登录
               </PocketButton>
             ))}
-            <PocketButton size="sm" variant="ghost" onClick={() => auth.cancel()} data-testid="official-change-server">
-              更改地址
-            </PocketButton>
+            {!isFixedOfficial && (
+              <PocketButton size="sm" variant="ghost" onClick={() => auth.cancel()} data-testid="official-change-server">
+                更改地址
+              </PocketButton>
+            )}
           </div>
         )}
         {view.phase !== "idle" && view.phase !== "ready" && !account && (

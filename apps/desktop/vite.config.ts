@@ -44,6 +44,7 @@ export default defineConfig(({ mode }) => {
       __POCKET_TRIAL_ISOLATED__: JSON.stringify(process.env.VITE_POCKET_TRIAL_ISOLATED === "1"),
       __POCKET_TARGET__: JSON.stringify(isHarmony ? "harmony" : isWeb ? "web" : "desktop"),
       __APP_VERSION__: JSON.stringify(process.env.npm_package_version || "0.2.0"),
+      __POCKET_OFFICIAL_RELAY_URL__: JSON.stringify(process.env.VITE_POCKET_OFFICIAL_RELAY_URL || ""),
     },
     resolve: {
       alias: {

@@ -16,17 +16,44 @@ export interface OfficialServerEnvConfig {
   readonly oss: MediaOffloadConfig;
   readonly oauth: OAuthConfig;
   readonly tenantMaxBytesPerSec?: number;
+  readonly requireDeviceBindProof?: boolean;
+  readonly requireTelemetryAuth?: boolean;
+  readonly telemetryRateLimitPerMin?: number;
+  readonly maxConnectionsPerIp?: number;
 }
 
-/** Loads official server hardening settings (OSS CDN offload, OAuth 2.0, per-tenant relay bitrate cap). */
+function parseOptionalBoolEnv(raw: string | undefined): boolean | undefined {
+  const s = raw?.trim().toLowerCase();
+  if (s === "1" || s === "true") return true;
+  if (s === "0" || s === "false") return false;
+  return undefined;
+}
+
+/** Loads official server hardening settings (OSS CDN offload, OAuth 2.0, bind proof, telemetry guard, connection & bitrate caps). */
 export function loadOfficialServerEnvConfig(env: Env): OfficialServerEnvConfig {
   const rawBpsStr = env.RELAY_TENANT_RELAY_BITRATE_BPS?.trim();
   const rawBps = rawBpsStr ? Number(rawBpsStr) : Number.NaN;
   const tenantMaxBytesPerSec = Number.isFinite(rawBps) && rawBps >= 0 ? Math.floor(rawBps) : undefined;
+  const oauth = loadOAuthConfig(env);
+  const oauthEnabled = Boolean(oauth.github || oauth.google);
+  const explicitBindProof = parseOptionalBoolEnv(env.RELAY_REQUIRE_DEVICE_BIND_PROOF);
+  const requireDeviceBindProof = explicitBindProof ?? (oauthEnabled ? true : undefined);
+  const explicitTelAuth = parseOptionalBoolEnv(env.RELAY_TELEMETRY_REQUIRE_AUTH);
+  const requireTelemetryAuth = explicitTelAuth ?? (oauthEnabled ? true : undefined);
+  const rawTelRate = Number(env.RELAY_TELEMETRY_RATE_LIMIT_PER_MIN ?? "");
+  const telemetryRateLimitPerMin =
+    Number.isFinite(rawTelRate) && rawTelRate >= 1 ? Math.floor(rawTelRate) : undefined;
+  const rawMaxConn = Number(env.RELAY_MAX_CONNECTIONS_PER_IP ?? "");
+  const maxConnectionsPerIp =
+    Number.isFinite(rawMaxConn) && rawMaxConn >= 0 ? Math.floor(rawMaxConn) : undefined;
   return {
     oss: loadMediaOffloadConfig(env),
-    oauth: loadOAuthConfig(env),
+    oauth,
     ...(tenantMaxBytesPerSec !== undefined ? { tenantMaxBytesPerSec } : {}),
+    ...(requireDeviceBindProof !== undefined ? { requireDeviceBindProof } : {}),
+    ...(requireTelemetryAuth !== undefined ? { requireTelemetryAuth } : {}),
+    ...(telemetryRateLimitPerMin !== undefined ? { telemetryRateLimitPerMin } : {}),
+    ...(maxConnectionsPerIp !== undefined ? { maxConnectionsPerIp } : {}),
   };
 }
 

@@ -1,4 +1,4 @@
-import { isPairCode, type PairResponse } from "@herdr-pocket/protocol";
+import { isPairCode, readOfficialRelayUrl, type PairResponse } from "@herdr-pocket/protocol";
 
 /** The optional account is independent of the device pairing and content credentials.
  * Neither capabilities nor pending authorizations are persisted. */
@@ -61,7 +61,8 @@ function controlPlane(value: unknown) {
 /** Keep path prefixes, but never accept credentials, invitations or fragments as a server. */
 export function officialServerAddress(input?: string | null): string {
   const raw = input?.trim();
-  if (!raw || !/^https?:\/\//i.test(raw) || /[\\\s?#@]/.test(raw)) return "";
+  if (!raw) return readOfficialRelayUrl();
+  if (!/^https?:\/\//i.test(raw) || /[\\\s?#@]/.test(raw)) return "";
   try {
     const url = new URL(raw);
     if (url.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return "";
@@ -219,11 +220,11 @@ export class OfficialServerAuth {
     } finally { clearTimeout(timeout); }
   }
 
-  async probe(address: string, owner: symbol) {
+  async probe(address: string, owner: symbol, options?: { silent?: boolean }) {
     if (this.#token) return;
     this.#clear();
     const server = officialServerAddress(address);
-    if (!server) return this.#reset("请输入可信的 HTTPS 服务器地址，不要粘贴邀请链接。");
+    if (!server) return this.#reset(options?.silent ? undefined : "请输入可信的 HTTPS 服务器地址，不要粘贴邀请链接。");
     const task = this.#request = new AbortController();
     this.#owner = owner;
     this.#show({ phase: "probing", server });
@@ -236,7 +237,9 @@ export class OfficialServerAuth {
       if (result.enabled !== Boolean(providers.length)) throw new Error();
       this.#show({ phase: "ready", server, providers });
     } catch {
-      if (task === this.#request) this.#reset("未能读取登录方式，请检查地址或继续使用配对码。");
+      if (task === this.#request) {
+        this.#reset(options?.silent ? undefined : "未能读取登录方式，请检查地址或继续使用配对码。");
+      }
     }
   }
 

@@ -24,6 +24,14 @@ import {
   type BinaryStreamSource,
 } from "./fileRelayFast.ts";
 import {
+  FastFileStreamError,
+  createHostChunkBinaryStreamSource,
+} from "./fastFileHostReader.ts";
+import {
+  PerIpConnectionTracker,
+  SlidingWindowIpRateLimiter,
+} from "./officialHardeningGuards.ts";
+import {
   MediaOffloadError,
   MediaOffloadService,
   loadMediaOffloadConfig,
@@ -77,6 +85,10 @@ export interface OfficialServerOptions {
   readonly oauthDeviceBridge?: OAuthDeviceBridgeOptions;
   readonly authorizeDeviceBind?: DeviceBindAuthorizer;
   readonly requireDeviceBindProof?: boolean;
+  readonly requireTelemetryAuth?: boolean;
+  readonly telemetryRateLimitPerMin?: number;
+  readonly telemetryRateWindowMs?: number;
+  readonly maxConnectionsPerIp?: number;
   readonly e2eeVault?: E2eeVaultOptions;
   readonly dirCacheTtlMs?: number;
   readonly tenantMaxBytesPerSec?: number;
@@ -92,6 +104,7 @@ export interface OfficialServerControllerDeps extends OfficialServerOptions {
   readonly db: DatabaseSync;
   readonly store?: Store;
   readonly getPublicUrl: (req?: IncomingMessage) => string;
+  readonly getClientIp?: (req: IncomingMessage) => string;
   readonly authenticateLegacy: (req: IncomingMessage, url: URL) => Device | "admin" | null;
   readonly onDeviceEnrolled?: (device: Device) => Device;
   readonly callHost: <M extends RpcMethod>(
@@ -112,10 +125,15 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 }
 
 function sendTypedError(res: ServerResponse, err: unknown): void {
+  if (res.headersSent || res.writableEnded) {
+    if (!res.destroyed) res.destroy();
+    return;
+  }
   if (
     err instanceof TenantIsolationError ||
     err instanceof E2eeVaultError ||
-    err instanceof MediaOffloadError
+    err instanceof MediaOffloadError ||
+    err instanceof FastFileStreamError
   ) {
     sendJson(res, err.status, { error: { code: err.code, message: err.message } });
     return;
@@ -132,22 +150,35 @@ export class OfficialServerController {
   readonly oauth: OAuthAccountsService;
   readonly oauthDeviceBridge: OAuthDeviceBridge | null;
   readonly dirCache: DirectoryEtagRelayCache;
+  readonly ipConnTracker: PerIpConnectionTracker;
 
   private readonly authenticateLegacy: OfficialServerControllerDeps["authenticateLegacy"];
+  private readonly getClientIp: (req: IncomingMessage) => string;
   private readonly callHost: OfficialServerControllerDeps["callHost"];
   private readonly authorizeDeviceBind?: DeviceBindAuthorizer;
   private readonly requireDeviceBindProof: boolean;
+  private readonly requireTelemetryAuth: boolean;
+  private readonly telemetryRateLimiter: SlidingWindowIpRateLimiter;
   private readonly fastBinaryFileReader?: OfficialServerOptions["fastBinaryFileReader"];
   private readonly tenantMaxBytesPerSec: number;
   private readonly now: () => number;
 
   constructor(deps: OfficialServerControllerDeps) {
     this.authenticateLegacy = deps.authenticateLegacy;
+    this.getClientIp = deps.getClientIp ?? ((req) => req.socket?.remoteAddress ?? "?");
     this.callHost = deps.callHost;
     this.authorizeDeviceBind = deps.authorizeDeviceBind;
     const envStrictBind = process.env.RELAY_REQUIRE_DEVICE_BIND_PROOF?.trim().toLowerCase();
     this.requireDeviceBindProof =
       deps.requireDeviceBindProof ?? (envStrictBind === "1" || envStrictBind === "true");
+    const envTelAuth = process.env.RELAY_TELEMETRY_REQUIRE_AUTH?.trim().toLowerCase();
+    this.requireTelemetryAuth =
+      deps.requireTelemetryAuth ?? (envTelAuth === "1" || envTelAuth === "true");
+    this.telemetryRateLimiter = new SlidingWindowIpRateLimiter({
+      limit: deps.telemetryRateLimitPerMin,
+      windowMs: deps.telemetryRateWindowMs,
+    });
+    this.ipConnTracker = new PerIpConnectionTracker(deps.maxConnectionsPerIp ?? 0);
     this.fastBinaryFileReader = deps.fastBinaryFileReader;
     this.tenantMaxBytesPerSec = deps.tenantMaxBytesPerSec ?? RELAY_DEFAULT_TENANT_BYTES_PER_SEC;
     this.now = deps.now ?? (() => Date.now());
@@ -225,7 +256,7 @@ export class OfficialServerController {
     }
 
     if (path.startsWith("/v1/telemetry/")) {
-      return this.handleTelemetry(req, res, path);
+      return this.handleTelemetry(req, res, path, url);
     }
 
     if (path.startsWith("/v1/tenant/")) {
@@ -247,8 +278,32 @@ export class OfficialServerController {
     return false;
   }
 
-  private async handleTelemetry(req: IncomingMessage, res: ServerResponse, path: string): Promise<boolean> {
+  private async handleTelemetry(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    url: URL,
+  ): Promise<boolean> {
     if (req.method === "POST" && path === "/v1/telemetry/events") {
+      if (this.requireTelemetryAuth) {
+        const oauth = this.oauth.authenticateRequest(req);
+        const legacy = oauth ? null : this.authenticateLegacy(req, url);
+        if (!oauth && !legacy) {
+          sendJson(res, 401, { error: { code: "unauthorized", message: "authentication required" } });
+          return true;
+        }
+      }
+      const gate = this.telemetryRateLimiter.consume(this.getClientIp(req), this.now());
+      if (!gate.allowed) {
+        res.writeHead(429, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Retry-After": String(gate.retryAfterSec),
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.end(JSON.stringify({ error: { code: "rate_limited", message: "too many telemetry requests; retry later" } }));
+        return true;
+      }
       const body = await readHttpJson(req, 64 * 1024);
       if (!body) {
         sendJson(res, 400, { error: { code: "invalid_payload", message: "JSON body with events array is required" } });
@@ -263,6 +318,13 @@ export class OfficialServerController {
       return true;
     }
     if (req.method === "GET" && path === "/v1/telemetry/stats") {
+      if (this.requireTelemetryAuth) {
+        const legacy = this.authenticateLegacy(req, url);
+        if (legacy !== "admin") {
+          sendJson(res, 403, { error: { code: "forbidden", message: "admin authentication required" } });
+          return true;
+        }
+      }
       sendJson(res, 200, this.telemetry.stats());
       return true;
     }
@@ -498,11 +560,11 @@ export class OfficialServerController {
           sendJson(res, 400, { error: { code: "bad_request", message: "invalid file path" } });
           return true;
         }
-        if (!this.fastBinaryFileReader) {
-          sendJson(res, 501, { error: { code: "unsupported", message: "binary stream reader not configured for host" } });
-          return true;
-        }
-        const source = await this.fastBinaryFileReader({ deviceId, path: relPath, ctx });
+        const agent = (url.searchParams.get("agent") ?? "").trim() || undefined;
+        const cwd = (url.searchParams.get("cwd") ?? "").trim() || undefined;
+        const source = this.fastBinaryFileReader
+          ? await this.fastBinaryFileReader({ deviceId, path: relPath, ctx })
+          : await createHostChunkBinaryStreamSource(this.callHost, { deviceId, path: relPath, agent, cwd });
         await streamBinaryFileHttp(req, res, source, { maxBytesPerSec: this.tenantMaxBytesPerSec });
         return true;
       }

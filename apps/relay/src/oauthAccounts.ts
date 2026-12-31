@@ -100,6 +100,18 @@ export class OAuthAccountError extends Error {
 
 type Env = Record<string, string | undefined>;
 
+function optionalHttpEndpoint(raw: string | undefined): string | undefined {
+  const s = raw?.trim();
+  if (!s) return undefined;
+  try {
+    const u = new URL(s);
+    if (u.protocol === "https:" || u.protocol === "http:") return u.toString();
+  } catch {
+    // ignore invalid override
+  }
+  return undefined;
+}
+
 /** Loads GitHub & Google OAuth 2.0 settings from environment variables (disabled cleanly when unset). */
 export function loadOAuthConfig(env: Env): OAuthConfig {
   const ghId = env.RELAY_OAUTH_GITHUB_CLIENT_ID?.trim();
@@ -112,6 +124,16 @@ export function loadOAuthConfig(env: Env): OAuthConfig {
     Number.isFinite(rawTtl) && rawTtl >= 300 && rawTtl <= 30 * 24 * 3_600
       ? Math.floor(rawTtl)
       : DEFAULT_OAUTH_SESSION_TTL_SEC;
+  const endpoints: OAuthEndpoints = {
+    ...(optionalHttpEndpoint(env.RELAY_OAUTH_GITHUB_AUTHORIZE_URL) ? { githubAuthorize: optionalHttpEndpoint(env.RELAY_OAUTH_GITHUB_AUTHORIZE_URL) } : {}),
+    ...(optionalHttpEndpoint(env.RELAY_OAUTH_GITHUB_TOKEN_URL) ? { githubToken: optionalHttpEndpoint(env.RELAY_OAUTH_GITHUB_TOKEN_URL) } : {}),
+    ...(optionalHttpEndpoint(env.RELAY_OAUTH_GITHUB_USER_URL) ? { githubUser: optionalHttpEndpoint(env.RELAY_OAUTH_GITHUB_USER_URL) } : {}),
+    ...(optionalHttpEndpoint(env.RELAY_OAUTH_GITHUB_EMAILS_URL) ? { githubEmails: optionalHttpEndpoint(env.RELAY_OAUTH_GITHUB_EMAILS_URL) } : {}),
+    ...(optionalHttpEndpoint(env.RELAY_OAUTH_GOOGLE_AUTHORIZE_URL) ? { googleAuthorize: optionalHttpEndpoint(env.RELAY_OAUTH_GOOGLE_AUTHORIZE_URL) } : {}),
+    ...(optionalHttpEndpoint(env.RELAY_OAUTH_GOOGLE_TOKEN_URL) ? { googleToken: optionalHttpEndpoint(env.RELAY_OAUTH_GOOGLE_TOKEN_URL) } : {}),
+    ...(optionalHttpEndpoint(env.RELAY_OAUTH_GOOGLE_USERINFO_URL) ? { googleUserinfo: optionalHttpEndpoint(env.RELAY_OAUTH_GOOGLE_USERINFO_URL) } : {}),
+    ...(optionalHttpEndpoint(env.RELAY_OAUTH_GOOGLE_JWKS_URL) ? { googleJwks: optionalHttpEndpoint(env.RELAY_OAUTH_GOOGLE_JWKS_URL) } : {}),
+  };
 
   return {
     ...(ghId && ghSecret ? { github: { clientId: ghId, clientSecret: ghSecret } } : {}),
@@ -120,6 +142,7 @@ export function loadOAuthConfig(env: Env): OAuthConfig {
     allowLoopbackRedirect: env.RELAY_OAUTH_ALLOW_LOOPBACK_REDIRECT !== "0",
     sessionTtlSec,
     stateTtlMs: DEFAULT_OAUTH_STATE_TTL_MS,
+    ...(Object.keys(endpoints).length > 0 ? { endpoints } : {}),
   };
 }
 
@@ -358,6 +381,7 @@ export class OAuthAccountsService {
     }
     const nowMs = this.now();
     this.store.pruneExpiredStates(nowMs);
+    this.store.pruneExpiredSessions(nowMs);
     const pubUrl = params.publicUrl ?? this.getPublicUrl();
     const defaultRedirect = `${pubUrl.replace(/\/+$/, "")}/v1/auth/oauth/${provider}/callback`;
     const redirectUri = validateOAuthRedirectUri(params.redirectUri ?? defaultRedirect, provider, this.config, pubUrl);
@@ -469,6 +493,7 @@ export class OAuthAccountsService {
       nowMs,
     });
 
+    this.store.pruneExpiredSessions(nowMs);
     const session = this.store.issueSession(account, provider, this.config.sessionTtlSec, nowMs);
     return {
       sessionToken: session.sessionToken,

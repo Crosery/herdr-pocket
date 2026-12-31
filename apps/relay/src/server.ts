@@ -731,6 +731,7 @@ export class Relay {
       this.handleHttp(req, res).catch((err) => {
         this.log(`http error: ${err instanceof Error ? err.stack : String(err)}`);
         if (!res.headersSent) sendJson(res, 500, { error: { code: "internal", message: "internal error" } });
+        else if (!res.destroyed) res.destroy();
       });
     });
     // Screens and conversations are text that shrinks several times over; hosts usually sit behind a slow uplink.
@@ -780,7 +781,7 @@ export class Relay {
       dbPath: opts.dbPath,
     });
     this.tea = this.store.tea(sealer);
-    this.official = new OfficialServerController({ db: this.store.database(), store: this.store, getPublicUrl: (req) => req ? this.publicUrl(req) : (this.opts.publicUrl ?? "http://127.0.0.1"), authenticateLegacy: (req, url) => this.authenticate(req, url), callHost: (to, method, params, timeoutMs) => this.callHost(to, method, params, timeoutMs), onDeviceEnrolled: (device) => { const d = this.decorate(device); this.broadcast({ type: "device", seq: ++this.seq, device: d }); return d; }, ...opts.official }); this.tenantGuard = new TenantAccessGuard({ tenants: this.official.tenants, oauth: this.official.oauth });
+    this.official = new OfficialServerController({ db: this.store.database(), store: this.store, getPublicUrl: (req) => req ? this.publicUrl(req) : (this.opts.publicUrl ?? "http://127.0.0.1"), getClientIp: (req) => this.clientIp(req), authenticateLegacy: (req, url) => this.authenticate(req, url), callHost: (to, method, params, timeoutMs) => this.callHost(to, method, params, timeoutMs), onDeviceEnrolled: (device) => { const d = this.decorate(device); this.broadcast({ type: "device", seq: ++this.seq, device: d }); return d; }, ...opts.official }); this.tenantGuard = new TenantAccessGuard({ tenants: this.official.tenants, oauth: this.official.oauth });
     this.teaFedRateLimiter = new TeaFederationRateLimiter(opts.federationRateLimitMax ? { maxRequests: opts.federationRateLimitMax } : undefined);
     this.unregisterTeaTools = registerTeaToolsRuntime(this.createTeaToolsRuntime());
     this.config = new ConfigStore(this.store, sealer, {
@@ -5907,55 +5908,51 @@ export class Relay {
 
   private handleUpgrade(req: IncomingMessage, socket: import("node:stream").Duplex, head: Buffer): void {
     socket.on("error", () => {});
+    const reject = (status: string) => { if (!socket.destroyed) socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`, () => socket.destroy()); };
     let url: URL;
-    try {
-      url = new URL(req.url ?? "/", "http://relay");
-    } catch {
-      if (!socket.destroyed) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
-      return;
-    }
+    try { url = new URL(req.url ?? "/", "http://relay"); } catch { reject("400 Bad Request"); return; }
     const path = url.pathname.replace(/\/+$/, "");
     const streamEndpoint = streamEndpointForPath(path);
-    if (!streamEndpoint) {
-      socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
-      return;
-    }
+    if (!streamEndpoint) { reject("404 Not Found"); return; }
     const auth = this.authenticate(req, url, streamEndpoint);
-    if (!auth || auth === "admin") {
-      socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
-      return;
-    }
+    if (!auth || auth === "admin") { reject("401 Unauthorized"); return; }
+    if (path !== "/v1/ws" && auth.kind !== "viewer") { reject("403 Forbidden"); return; }
+    const live = path === "/v1/assistant/live" ? this.eff.live : undefined;
+    if (path === "/v1/assistant/live" && !live?.apiKey) { reject("503 Service Unavailable"); return; }
+    if (socket.destroyed) return;
+    const wsClientIp = this.clientIp(req);
+    if (!this.official.ipConnTracker.tryAcquire(wsClientIp)) { reject("429 Too Many Requests"); return; }
+    let releasedWsIp = false;
+    const releaseWsIp = () => { if (!releasedWsIp) { releasedWsIp = true; this.official.ipConnTracker.release(wsClientIp); } };
+    socket.once("close", releaseWsIp);
+    if (socket.destroyed) { releaseWsIp(); return; }
     const tcp = socket as import("node:net").Socket;
     if (typeof tcp.setNoDelay === "function") tcp.setNoDelay(true);
     if (typeof tcp.setKeepAlive === "function") tcp.setKeepAlive(true, 15_000);
-    if (path === "/v1/ws") {
-      this.wss.handleUpgrade(req, socket, head, (ws) => this.onConnection(ws, auth));
-      return;
+    try {
+      if (path === "/v1/ws") {
+        this.wss.handleUpgrade(req, socket, head, (ws) => this.onConnection(ws, auth));
+        return;
+      }
+      if (path === "/v1/notify") {
+        const since = Number(url.searchParams.get("since") ?? 0) || 0;
+        this.notifyWss.handleUpgrade(req, socket, head, (ws) => this.onNotifyConnection(ws, since));
+        return;
+      }
+      const liveHint = {
+        clientKind: url.searchParams.get("clientKind") ?? undefined,
+        viewerPlatform: url.searchParams.get("viewerPlatform") ?? undefined,
+        localHostId: url.searchParams.get("localHostId") ?? undefined,
+      };
+      const liveSourceDevice = resolveVerifiedAssistantSourceDevice(auth, liveHint, this.devices());
+      this.notifyWss.handleUpgrade(req, socket, head, (ws) => {
+        this.log(`live: call from "${auth.name}" (${auth.id})`);
+        startCall(ws, auth.id, live!, this.assistant, this.log, (ev) => this.events.record({ device: auth.id, ...ev }), liveSourceDevice);
+      });
+    } catch {
+      releaseWsIp();
+      reject("500 Internal Server Error");
     }
-    if (auth.kind !== "viewer") {
-      socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
-      return;
-    }
-    if (path === "/v1/notify") {
-      const since = Number(url.searchParams.get("since") ?? 0) || 0;
-      this.notifyWss.handleUpgrade(req, socket, head, (ws) => this.onNotifyConnection(ws, since));
-      return;
-    }
-    const live = this.eff.live;
-    if (!live?.apiKey) {
-      socket.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
-      return;
-    }
-    const liveHint = {
-      clientKind: url.searchParams.get("clientKind") ?? undefined,
-      viewerPlatform: url.searchParams.get("viewerPlatform") ?? undefined,
-      localHostId: url.searchParams.get("localHostId") ?? undefined,
-    };
-    const liveSourceDevice = resolveVerifiedAssistantSourceDevice(auth, liveHint, this.devices());
-    this.notifyWss.handleUpgrade(req, socket, head, (ws) => {
-      this.log(`live: call from "${auth.name}" (${auth.id})`);
-      startCall(ws, auth.id, live, this.assistant, this.log, (ev) => this.events.record({ device: auth.id, ...ev }), liveSourceDevice);
-    });
   }
 
   /** A phone's background push channel: notices only, never replaces the main socket. */

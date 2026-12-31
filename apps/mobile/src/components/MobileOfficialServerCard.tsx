@@ -58,6 +58,7 @@ const DEFAULT_PROBE_DEBOUNCE_MS = 220;
 export interface MobileOfficialServerCardProps {
   serverUrl?: string | null;
   compact?: boolean;
+  embedded?: boolean;
   deviceName?: string;
   onSignedIn?: (session: StoredOfficialAuthSession, enrolled?: MobileOAuthDeviceEnrollment) => void;
   onSignedOut?: () => void;
@@ -117,6 +118,7 @@ function OAuthProviderButton({
 export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
   serverUrl,
   compact = false,
+  embedded = false,
   deviceName,
   onSignedIn,
   onSignedOut,
@@ -130,6 +132,8 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
   const normalizedServer = useMemo(() => normalizeOfficialServerUrl(serverUrl), [serverUrl]);
 
   const [providers, setProviders] = useState<MobileAuthProvidersSummary | null>(null);
+  const [probeState, setProbeState] = useState<"loading" | "ready" | "unavailable">("loading");
+  const [probeNonce, setProbeNonce] = useState(0);
   const [session, setSession] = useState<StoredOfficialAuthSession | null>(null);
   const [deviceConnected, setDeviceConnected] = useState(false);
   const [startingProvider, setStartingProvider] = useState<MobileOAuthProvider | null>(null);
@@ -221,19 +225,22 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
     setPairCodeCopied(false);
     if (!normalizedServer) {
       setProviders(null);
+      setProbeState("unavailable");
       setSession(null);
       setDeviceConnected(false);
       return;
     }
 
+    setProbeState("loading");
     const controller = new AbortController();
     const runProbe = async () => {
       const [summary, saved] = await Promise.all([
-        fetchAuthProviders(normalizedServer, { fetchImpl, signal: controller.signal }),
+        fetchAuthProviders(normalizedServer, { fetchImpl, signal: controller.signal }).catch(() => null),
         loadOfficialAuthSession({ serverUrl: normalizedServer, storage }),
       ]);
       if (!aliveRef.current || probeSeqRef.current !== seq) return;
       setProviders(summary);
+      setProbeState(summary ? "ready" : "unavailable");
       if (!saved) {
         setSession(null);
         setDeviceConnected(false);
@@ -261,7 +268,7 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
     }
     const timer = setTimeout(() => void runProbe(), probeDebounceMs);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [normalizedServer, fetchImpl, storage, probeDebounceMs]);
+  }, [normalizedServer, fetchImpl, storage, probeDebounceMs, probeNonce]);
 
   const handleStartOAuth = useCallback(
     async (provider: MobileOAuthProvider) => {
@@ -345,7 +352,41 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
 
   if (!normalizedServer) return null;
   const hasEnabledProvider = Boolean(providers?.github.enabled || providers?.google.enabled);
-  if (!session && !hasEnabledProvider) return null;
+  if (!session && !hasEnabledProvider) {
+    if (!embedded) return null;
+    return (
+      <View testID="mobile-official-server-card" style={{ gap: space.sm }}>
+        {probeState === "loading" ? (
+          <View testID="official-oauth-loading" style={[styles.pendingRow, { backgroundColor: p.surface2, borderColor: p.divider }]}>
+            <PocketSpinner size={14} color={p.accentText} />
+            <Text style={{ flex: 1, fontFamily: fonts.body, fontSize: 12.5, color: p.muted }}>
+              正在连接官方服务器并获取登录方式…
+            </Text>
+          </View>
+        ) : (
+          <View testID="official-oauth-unavailable" style={{ gap: space.sm }}>
+            <View style={styles.errorRow}>
+              <MaterialCommunityIcons name="cloud-alert-outline" size={16} color={p.muted} style={{ marginTop: 1 }} />
+              <Text style={{ flex: 1, fontFamily: fonts.body, fontSize: 12.5, lineHeight: 18, color: p.muted }}>
+                {probeState === "unavailable"
+                  ? "暂时无法连接官方服务器，请检查网络或稍后重试。"
+                  : "当前官方服务器暂未开启账号登录，可展开下方「高级」使用配对码连接。"}
+              </Text>
+            </View>
+            <PocketButton
+              a11y="重新检测官方服务器"
+              variant="soft"
+              size="sm"
+              icon="refresh"
+              onPress={() => setProbeNonce((n) => n + 1)}
+            >
+              重新检测
+            </PocketButton>
+          </View>
+        )}
+      </View>
+    );
+  }
 
   const accountName = session?.account?.displayName || "已登录账号";
   const accountSub = session?.account?.primaryEmail || (session ? `租户 ${session.tenantId.slice(0, 12)}` : "");
@@ -354,17 +395,19 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
 
   const innerContent = (
     <View style={{ gap: compact ? space.sm : space.md }}>
-      <View style={styles.headerRow}>
-        <View style={[styles.iconBadge, { backgroundColor: p.accentContainer, borderColor: p.accentBorder }]}>
-          <MaterialCommunityIcons name="shield-account-outline" size={18} color={p.accentText} />
+      {!embedded ? (
+        <View style={styles.headerRow}>
+          <View style={[styles.iconBadge, { backgroundColor: p.accentContainer, borderColor: p.accentBorder }]}>
+            <MaterialCommunityIcons name="shield-account-outline" size={18} color={p.accentText} />
+          </View>
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text numberOfLines={1} style={[styles.title, { color: p.ink }]}>
+              {session ? "已登录官方服务器账号" : "使用账号登录服务器"}
+            </Text>
+            <Text numberOfLines={1} style={[styles.hostMono, { color: p.muted }]}>{hostLabel}</Text>
+          </View>
         </View>
-        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text numberOfLines={1} style={[styles.title, { color: p.ink }]}>
-            {session ? "已登录官方服务器账号" : "使用账号登录服务器"}
-          </Text>
-          <Text numberOfLines={1} style={[styles.hostMono, { color: p.muted }]}>{hostLabel}</Text>
-        </View>
-      </View>
+      ) : null}
 
       {session ? (
         <View testID="official-oauth-signed-in" style={{ gap: space.sm }}>
@@ -427,9 +470,11 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
         </View>
       ) : (
         <View style={{ gap: space.sm }}>
-          <Text style={{ fontFamily: fonts.body, fontSize: 12.5, lineHeight: 18, color: p.muted }}>
-            检测到当前服务器支持快捷账号登录，登录后可一键接入设备；端到端加密内容仍仅在本机解密。
-          </Text>
+          {!embedded ? (
+            <Text style={{ fontFamily: fonts.body, fontSize: 12.5, lineHeight: 18, color: p.muted }}>
+              检测到当前服务器支持快捷账号登录，登录后可一键接入设备；端到端加密内容仍仅在本机解密。
+            </Text>
+          ) : null}
           <View style={{ gap: space.sm }}>
             {providers?.github.enabled ? (
               <OAuthProviderButton provider="github" palette={p} loading={startingProvider === "github"} disabled={Boolean(startingProvider)} onPress={() => void handleStartOAuth("github")} />
@@ -459,6 +504,9 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
     </View>
   );
 
+  if (embedded) {
+    return <View testID="mobile-official-server-card">{innerContent}</View>;
+  }
   if (compact) {
     return <View testID="mobile-official-server-card" style={[styles.compactCard, { backgroundColor: p.surface, borderColor: p.divider }]}>{innerContent}</View>;
   }

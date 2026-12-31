@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import { AlertCircle, ArrowRight, Camera, ChevronDown, ChevronRight, ExternalLink, Fingerprint, ImageUp, Laptop, Link2, ShieldCheck } from "lucide-react";
-import { parsePairInput, type IdentityHintResponse, type PairResponse } from "@herdr-pocket/protocol";
+import { parsePairInput, readOfficialRelayUrl, RELEASE_REPO, type IdentityHintResponse, type PairResponse } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketInput, useToast } from "./PocketUI";
 import { parseServerAddressSmartInput } from "../lib/connectionDiagnosticsModel";
 import { decodeQrImageFile, extractScannedPair, H5QrScannerModal, type ScannedPairPayload } from "./H5QrScannerModal";
@@ -26,7 +26,7 @@ import { logger } from "../lib/log";
 import "../styles/entry-polish.css";
 
 export const RELAY_EXPLAINER = "扫码或输入配对码即可连接当前中继，也可展开服务器账号登录。";
-export const RELAY_DEPLOY_DOCS = "https://github.com/Crosery/herdr-pocket/tree/main/docs/deploy";
+export const RELAY_DEPLOY_DOCS = `https://github.com/${RELEASE_REPO}/tree/main/docs/deploy`;
 
 /**
  * The ways to reach a relay: local herdr-pocket login, browser H5 camera QR scan and Passkey
@@ -49,6 +49,8 @@ export function ConnectRelayPanel({
   const h5 = isH5Web();
   const lastServer = settingsStore.use((s) => s.lastServer);
   const recognized = useMemo(() => (h5 ? recognizeWebDevice() : null), [h5]);
+  const officialRelayUrl = readOfficialRelayUrl();
+  const hasOfficialRelay = Boolean(officialRelayUrl);
   const [local, setLocal] = useState<HostdLocalStatus | null>(null);
   const [server, setServer] = useState(() => (lastServer && !isMockServer(lastServer) ? lastServer : "") || (h5 && typeof window !== "undefined" ? inferRelayUrlFromLocation(window.location) : ""));
   const [code, setCode] = useState("");
@@ -56,7 +58,8 @@ export function ConnectRelayPanel({
   const [paste, setPaste] = useState("");
   const [busy, setBusy] = useState<"local" | "manual" | "reconfirm" | "scan" | "official" | null>(null);
   const [error, setError] = useState<string | null>(initialError ?? null);
-  const [manualOpen, setManualOpen] = useState(Boolean(initialError));
+  const [manualOpen, setManualOpen] = useState(() => Boolean(initialError) || hasOfficialRelay);
+  const [advancedOpen, setAdvancedOpen] = useState(() => Boolean(initialError));
   const [hint, setHint] = useState<IdentityHintResponse | null>(initialHint);
   const [scannerOpen, setScannerOpen] = useState(false);
   const qrFileRef = useRef<HTMLInputElement | null>(null);
@@ -84,7 +87,8 @@ export function ConnectRelayPanel({
 
   useEffect(() => {
     setError(initialError ?? null);
-  }, [initialError]);
+    if (initialError && hasOfficialRelay) setAdvancedOpen(true);
+  }, [initialError, hasOfficialRelay]);
 
   useEffect(() => {
     if (initialHint) setHint(initialHint);
@@ -235,30 +239,8 @@ export function ConnectRelayPanel({
   const localReady = !h5 && Boolean(local?.configured);
   const showH5Recovery = h5 && Boolean(normServer) && !isMockServer(normServer) && Boolean(hint?.anchored || hint?.passkeyLinked || isPasskeySupported());
 
-  return (
-    <div className="stack h5-connect-stack" style={{ gap: 10 }}>
-      {error ? (
-        <div className="inline-alert" role="alert">
-          <AlertCircle size={16} />
-          <span>{error}</span>
-        </div>
-      ) : null}
-
-      {!hideDeviceBanner && recognized ? (
-        <div className="h5-device-banner">
-          <ShieldCheck size={15} className="h5-device-icon" />
-          <div className="grow min-w-0">
-            <div className="row wrap" style={{ gap: 6, alignItems: "center" }}>
-              <span style={{ fontWeight: 700, fontSize: "calc(13px * var(--ts, 1))" }}>已识别当前设备</span>
-              <PocketBadge tone="pink">{recognized.name}</PocketBadge>
-            </div>
-            <div className="faint" style={{ fontSize: "calc(12px * var(--ts, 1))", marginTop: 2 }}>
-              将自动适配{recognized.formFactor === "desktop" ? "桌面多窗格" : "手机/平板触控"}界面。
-            </div>
-          </div>
-        </div>
-      ) : null}
-
+  const selfHostedSections = (
+    <>
       {h5 ? (
         <div className="choice-card primary column h5-choice-stack" data-testid="h5-qr-connect-card">
           <div className="choice-card-copy">
@@ -311,7 +293,7 @@ export function ConnectRelayPanel({
             <label className="field">
               <span className="field-label">粘贴邀请链接（最省事）</span>
               <PocketInput
-                autoFocus={autoFocus && !localReady}
+                autoFocus={autoFocus && !localReady && !hasOfficialRelay}
                 placeholder="https://pocket.example.com/p/MEOW-4821"
                 value={paste}
                 onChange={(e) => handlePaste(e.target.value)}
@@ -355,7 +337,7 @@ export function ConnectRelayPanel({
                 <ExternalLink size={13} />
                 <span>还没有中转服务器？看部署说明</span>
               </button>
-              <PocketButton variant={localReady ? "soft" : "primary"} type="submit" disabled={busy !== null}>
+              <PocketButton variant={localReady || hasOfficialRelay ? "soft" : "primary"} type="submit" disabled={busy !== null}>
                 <Link2 size={15} />
                 <span>{busy === "manual" ? "正在连接…" : "连接"}</span>
                 <ArrowRight size={15} />
@@ -389,9 +371,67 @@ export function ConnectRelayPanel({
           </PocketButton>
         </div>
       ) : null}
+    </>
+  );
 
-      <OfficialServerLoginCard server={server} deviceName={name} disabled={busy !== null}
-        onConnecting={active => setBusy(active ? "official" : null)} onConnected={onConnected} />
+  return (
+    <div className="stack h5-connect-stack" style={{ gap: 10 }}>
+      {error ? (
+        <div className="inline-alert" role="alert">
+          <AlertCircle size={16} />
+          <span>{error}</span>
+        </div>
+      ) : null}
+
+      {!hideDeviceBanner && recognized ? (
+        <div className="h5-device-banner">
+          <ShieldCheck size={15} className="h5-device-icon" />
+          <div className="grow min-w-0">
+            <div className="row wrap" style={{ gap: 6, alignItems: "center" }}>
+              <span style={{ fontWeight: 700, fontSize: "calc(13px * var(--ts, 1))" }}>已识别当前设备</span>
+              <PocketBadge tone="pink">{recognized.name}</PocketBadge>
+            </div>
+            <div className="faint" style={{ fontSize: "calc(12px * var(--ts, 1))", marginTop: 2 }}>
+              将自动适配{recognized.formFactor === "desktop" ? "桌面多窗格" : "手机/平板触控"}界面。
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {hasOfficialRelay ? (
+        <>
+          <OfficialServerLoginCard
+            fixedServer={officialRelayUrl}
+            defaultExpanded
+            deviceName={name}
+            disabled={busy !== null}
+            onConnecting={active => setBusy(active ? "official" : null)}
+            onConnected={onConnected}
+          />
+          <div className="choice-card column" data-testid="self-hosted-advanced">
+            <button
+              type="button"
+              className="choice-toggle"
+              data-testid="self-hosted-advanced-toggle"
+              onClick={() => setAdvancedOpen((v) => !v)}
+              aria-expanded={advancedOpen}
+            >
+              {advancedOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+              <span className="choice-title">高级</span>
+              <span className="faint" style={{ fontSize: "calc(12px * var(--ts, 1))", marginLeft: 4 }}>
+                使用自托管服务器
+              </span>
+            </button>
+            {advancedOpen ? (
+              <div className="stack" style={{ gap: 10 }} data-testid="self-hosted-advanced-body">
+                {selfHostedSections}
+              </div>
+            ) : null}
+          </div>
+        </>
+      ) : (
+        selfHostedSections
+      )}
 
       {h5 ? (
         <H5QrScannerModal
