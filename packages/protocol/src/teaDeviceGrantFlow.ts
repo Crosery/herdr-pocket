@@ -10,10 +10,13 @@ import {
   signTeaDeviceBindProof,
   type TeaIdentityKeys,
 } from "./teaCrypto.ts";
-import type {
-  TeaDeviceVaultRecord,
-  TeaIdentityResetResponse,
-  TeaPublicIdentity,
+import {
+  normalizeTeaAccountId,
+  type TeaBootstrapResponse,
+  type TeaDeviceVaultRecord,
+  type TeaIdentityResetResponse,
+  type TeaPublicIdentity,
+  type TeaVaultGetResponse,
 } from "./teaProtocol.ts";
 import {
   TEA_DEVICE_GRANT_FAST_WAIT_MS,
@@ -405,5 +408,47 @@ export async function processAllPendingDeviceGrants(params: {
     return count;
   } catch {
     return 0;
+  }
+}
+
+export type TeaVaultFetchPayload = Partial<TeaVaultGetResponse> & {
+  vault: TeaDeviceVaultRecord | null;
+  identity: TeaPublicIdentity | null;
+};
+
+/**
+ * Fetches the account's encrypted Tea House vault while avoiding hardcoded `?accountId=default`
+ * mismatches on devices bound to a non-default account, and self-healing legacy Relay 403s
+ * via `/v1/tea/bootstrap` when the caller did not specify an explicit accountId.
+ */
+export async function fetchTeaVaultWithAccountRecovery(params: {
+  transport: TeaTransport;
+  accountId: string;
+  explicitAccountId: boolean;
+}): Promise<{ vaultResp: TeaVaultFetchPayload; resolvedAccountId: string }> {
+  const queryPath = (acct?: string): string =>
+    acct ? `/v1/tea/vault?accountId=${encodeURIComponent(acct)}` : "/v1/tea/vault";
+  const resolveAcct = (resp: TeaVaultFetchPayload, fallback: string): string =>
+    normalizeTeaAccountId(resp.accountId ?? resp.vault?.accountId ?? resp.identity?.accountId ?? fallback);
+
+  if (params.explicitAccountId) {
+    const vaultResp = await params.transport.request<TeaVaultFetchPayload>(queryPath(params.accountId));
+    return { vaultResp, resolvedAccountId: resolveAcct(vaultResp, params.accountId) };
+  }
+
+  try {
+    const vaultResp = await params.transport.request<TeaVaultFetchPayload>(queryPath());
+    return { vaultResp, resolvedAccountId: resolveAcct(vaultResp, params.accountId) };
+  } catch (err) {
+    const e = err as { status?: number; code?: string } | null;
+    if (e?.status === 403 && e?.code === "vault_account_mismatch") {
+      const boot = await params.transport.request<Partial<TeaBootstrapResponse>>("/v1/tea/bootstrap").catch(() => null);
+      const boundAcct = boot?.identity?.accountId ? normalizeTeaAccountId(boot.identity.accountId) : null;
+      if (boundAcct && boundAcct !== params.accountId) {
+        const vaultResp = await params.transport.request<TeaVaultFetchPayload>(queryPath(boundAcct));
+        return { vaultResp, resolvedAccountId: resolveAcct(vaultResp, boundAcct) };
+      }
+    }
+    throw err;
   }
 }

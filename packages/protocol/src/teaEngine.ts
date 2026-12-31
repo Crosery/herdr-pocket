@@ -23,10 +23,10 @@ import {
   type TeaDeviceKeyGrantEnvelope, type TeaPendingDeviceGrantState,
 } from "./teaDeviceGrant.ts";
 import {
-  awaitTeaDeviceGrantFulfillment, finalizeDeviceGrantBind, fulfillSingleDeviceGrant,
-  openAndConsumeDeviceGrant, pollSingleDeviceGrantStatus, processAllPendingDeviceGrants,
-  resealCloudVaultIfDrifted, reuseOrRequestTeaDeviceGrantSession, runSilentEmptyShellReset,
-  toPendingGrantSnapshot, type ActivePendingGrantSession,
+  awaitTeaDeviceGrantFulfillment, fetchTeaVaultWithAccountRecovery, finalizeDeviceGrantBind,
+  fulfillSingleDeviceGrant, openAndConsumeDeviceGrant, pollSingleDeviceGrantStatus,
+  processAllPendingDeviceGrants, resealCloudVaultIfDrifted, reuseOrRequestTeaDeviceGrantSession,
+  runSilentEmptyShellReset, toPendingGrantSnapshot, type ActivePendingGrantSession,
 } from "./teaDeviceGrantFlow.ts";
 import {
   TEA_DEFAULT_ACCOUNT_ID, TEA_DEFAULT_CATCHUP_LIMIT, TEA_FALLBACK_DISPLAY_NAME, TEA_INVITE_TTL_MS,
@@ -111,7 +111,7 @@ interface OwnedSenderKeyRecord {
 export class TeaHouseEngine {
   private readonly transport: TeaTransport;
   private readonly deviceId: string;
-  private readonly accountId: string;
+  private accountId: string; private readonly explicitAccountId: boolean;
   private pairSecret: string;
   private readonly webOrigin?: string;
   private readonly universalInviteBaseUrl?: string;
@@ -160,6 +160,7 @@ export class TeaHouseEngine {
   constructor(opts: TeaEngineOptions) {
     this.transport = opts.transport;
     this.deviceId = opts.deviceId;
+    this.explicitAccountId = Boolean(opts.accountId?.trim());
     this.accountId = normalizeTeaAccountId(opts.accountId ?? TEA_DEFAULT_ACCOUNT_ID);
     this.pairSecret = opts.pairSecret;
     this.displayName = normalizeTeaTitle(opts.displayName) || null;
@@ -275,24 +276,21 @@ export class TeaHouseEngine {
     try { return validateTeaIdentityKeys(JSON.parse(cached)); } catch { return null; }
   }
 
-  async init(initOpts?: { allowSilentEmptyShellHeal?: boolean }): Promise<TeaPublicIdentity> {
+  async init(initOpts?: { allowSilentEmptyShellHeal?: boolean; raceRetried?: boolean }): Promise<TeaPublicIdentity> {
     if (this.ready && this.identity && this.keys) return this.identity;
     if (this.initPromise) return this.initPromise;
 
-    this.initializing = true;
-    this.vaultLocked = false;
-    this.error = null;
-    this.emit();
+    this.initializing = true; this.vaultLocked = false; this.error = null; this.emit();
 
     const run = (async (): Promise<TeaPublicIdentity> => {
       try {
         let keys: TeaIdentityKeys | null = null;
         let vaultExistsOnRelay = false;
         let localSelfHealedCloudVault: TeaDeviceVaultRecord | null = null;
-        const vaultResp = await this.transport.request<Partial<TeaVaultGetResponse> & {
-          vault: TeaDeviceVaultRecord | null;
-          identity: TeaPublicIdentity | null;
-        }>(`/v1/tea/vault?accountId=${encodeURIComponent(this.accountId)}`);
+        const { vaultResp, resolvedAccountId } = await fetchTeaVaultWithAccountRecovery({
+          transport: this.transport, accountId: this.accountId, explicitAccountId: this.explicitAccountId,
+        });
+        this.accountId = resolvedAccountId;
 
         if (typeof vaultResp.hasSocialData === "boolean") {
           this.vaultMeta = {
@@ -410,21 +408,26 @@ export class TeaHouseEngine {
         this.displayName = regResp.identity.displayName;
         this.avatarId = regResp.identity.avatarId;
 
+        const retryVaultRace = async (): Promise<TeaPublicIdentity> => {
+          this.clearLocalIdentityState(); await this.enqueueStorageRemove(this.stateEpoch);
+          this.initializing = false; this.initPromise = null;
+          return this.init({ ...initOpts, raceRetried: true });
+        };
+        if (regResp.vault && regResp.vault.identityId !== keys.identityId && !initOpts?.raceRetried) return await retryVaultRace();
         if (!vaultExistsOnRelay && !regResp.vault) {
           const sealed = await sealTeaDeviceVault(this.pairSecret, this.accountId, keys, 1);
-          const putResp = await this.transport.request<{ vault: TeaDeviceVaultRecord }>("/v1/tea/vault", {
-            method: "PUT", body: { accountId: this.accountId, ...sealed },
-          });
-          this.vaultVersion = putResp.vault?.version ?? 1;
+          try {
+            const putResp = await this.transport.request<{ vault: TeaDeviceVaultRecord }>("/v1/tea/vault", { method: "PUT", body: { accountId: this.accountId, ...sealed } });
+            this.vaultVersion = putResp.vault?.version ?? 1;
+          } catch (putErr) {
+            const pe = putErr as { status?: number; code?: string } | null;
+            if (pe?.status === 409 && pe?.code === "vault_identity_conflict" && !initOpts?.raceRetried) return await retryVaultRace();
+            throw putErr;
+          }
         } else if (localSelfHealedCloudVault && !this.isDemo) {
-          const resealedVer = await resealCloudVaultIfDrifted({
-            transport: this.transport, accountId: this.accountId, pairSecret: this.pairSecret,
-            keys, cloudVault: regResp.vault ?? localSelfHealedCloudVault,
-          });
+          const resealedVer = await resealCloudVaultIfDrifted({ transport: this.transport, accountId: this.accountId, pairSecret: this.pairSecret, keys, cloudVault: regResp.vault ?? localSelfHealedCloudVault });
           this.vaultVersion = resealedVer ?? regResp.vault?.version ?? this.vaultVersion;
-        } else if (regResp.vault) {
-          this.vaultVersion = regResp.vault.version;
-        }
+        } else if (regResp.vault) { this.vaultVersion = regResp.vault.version; }
 
         this.ready = true;
         this.initializing = false;
@@ -1399,15 +1402,10 @@ export class TeaHouseEngine {
       kind: preview.kind,
       roomId: preview.roomId,
     });
-    if (!macValid) {
-      throw new Error("邀请链接安全校验失败：握手密钥无效或发起方公钥不匹配");
-    }
+    if (!macValid) throw new Error("邀请链接安全校验失败：握手密钥无效或发起方公钥不匹配");
+    if (preview.creator.identityId === this.keys!.identityId) throw new Error("这是你自己发起的邀请链接，无法添加自己为好友");
     const pairwiseFingerprint = computePairwiseSasFingerprint(this.keys!, preview.creator);
-    return {
-      preview,
-      pairwiseFingerprint,
-      handshakeKey: parsed.handshakeKey,
-    };
+    return { preview, pairwiseFingerprint, handshakeKey: parsed.handshakeKey };
   }
 
   async acceptInvite(linkOrToken: string): Promise<{ room: TeaRoomSummary; peer: TeaPublicIdentity }> {

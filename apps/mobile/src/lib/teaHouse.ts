@@ -197,6 +197,7 @@ let activeDemoUnsub: (() => void) | null = null;
 let initInFlight: Promise<boolean> | null = null;
 let engineGeneration = 0;
 let enablingInviteUrlInFlight: string | null = null;
+let acceptInviteInFlight: { rawLink: string; promise: Promise<{ room: TeaRoomSummary; peer: TeaPublicIdentity }> } | null = null;
 let lastObservedIncomingUrl: string | null = null;
 
 /** Caches the latest raw OS deep-link URL so `/tea/invite/[token]` can recover `#k=` fragments. */
@@ -339,17 +340,18 @@ function applyEngineSnapshot(gen: number, snap: TeaEngineSnapshot): void {
     rooms: snap.rooms,
     messagesByRoom: snap.messagesByRoom,
     unreadByRoom: snap.unreadByRoom,
-    totalUnread: sumTeaUnreadCount(snap.unreadByRoom),
-    activeRoomId: snap.activeRoomId,
+    totalUnread: sumTeaUnreadCount(snap.unreadByRoom), activeRoomId: snap.activeRoomId,
   });
+  if (snap.ready && !snap.vaultLocked && snap.identity && useTeaHouse.getState().queuedInviteLink) {
+    queueMicrotask(() => { void useTeaHouse.getState().consumeQueuedInviteLink().catch(() => {}); });
+  }
 }
 
 function teardownEngine(
   preserveQueuedInvite = false,
   opts?: { preserveIncomingInvites?: boolean },
 ): void {
-  engineGeneration += 1;
-  initInFlight = null;
+  engineGeneration += 1; initInFlight = null; acceptInviteInFlight = null;
   if (activeDemoUnsub) {
     try {
       activeDemoUnsub();
@@ -658,19 +660,17 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
   },
 
   async previewInvite(linkOrToken: string): Promise<TeaPendingInvitePreview> {
-    if (useAssistant.getState().teaHouseEnabled !== true) {
-      throw new Error("伙伴功能未开启");
-    }
-    const ok = await get().ensureInitialized();
-    if (!ok || !activeEngine) {
-      throw new Error(get().error || "伙伴尚未就绪");
-    }
+    if (useAssistant.getState().teaHouseEnabled !== true) throw new Error("伙伴功能未开启");
     const normalized = normalizeMobileTeaInviteUrl(linkOrToken);
+    const ok = await get().ensureInitialized();
+    if (get().vaultLocked) {
+      if (parseTeaInviteLink(normalized)) set({ queuedInviteLink: normalized });
+      throw new Error("正在等待已登录设备自动同步加密钥匙，同步完成后将自动打开邀请确认");
+    }
+    if (!ok || !activeEngine) throw new Error(get().error || "伙伴尚未就绪");
     const result = await activeEngine.previewInvite(normalized);
     const pending: TeaPendingInvitePreview = {
-      rawLink: normalized,
-      preview: result.preview,
-      pairwiseFingerprint: result.pairwiseFingerprint,
+      rawLink: normalized, preview: result.preview, pairwiseFingerprint: result.pairwiseFingerprint,
       ...(result.handshakeKey ? { handshakeKey: result.handshakeKey } : {}),
     };
     set({ pendingInvitePreview: pending });
@@ -678,21 +678,21 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
   },
 
   async acceptPendingInvite(): Promise<{ room: TeaRoomSummary; peer: TeaPublicIdentity }> {
-    if (useAssistant.getState().teaHouseEnabled !== true) {
-      throw new Error("伙伴功能未开启");
-    }
+    if (useAssistant.getState().teaHouseEnabled !== true) throw new Error("伙伴功能未开启");
     const pending = get().pendingInvitePreview;
-    if (!pending) {
-      throw new Error("没有待确认的邀请");
-    }
-    const ok = await get().ensureInitialized();
-    if (!ok || !activeEngine) {
-      throw new Error(get().error || "伙伴尚未就绪");
-    }
-    const accepted = await activeEngine.acceptInvite(pending.rawLink);
-    set({ pendingInvitePreview: null });
-    activeEngine.setActiveRoom(accepted.room.id);
-    return accepted;
+    if (!pending) throw new Error("没有待确认的邀请");
+    if (acceptInviteInFlight && acceptInviteInFlight.rawLink === pending.rawLink) return acceptInviteInFlight.promise;
+    const run = (async () => {
+      const ok = await get().ensureInitialized();
+      if (!ok || !activeEngine) throw new Error(get().error || "伙伴尚未就绪");
+      const accepted = await activeEngine.acceptInvite(pending.rawLink);
+      set({ pendingInvitePreview: null });
+      activeEngine.setActiveRoom(accepted.room.id);
+      return accepted;
+    })();
+    const flight = { rawLink: pending.rawLink, promise: run };
+    acceptInviteInFlight = flight;
+    try { return await run; } finally { if (acceptInviteInFlight === flight) acceptInviteInFlight = null; }
   },
 
   dismissPendingInvite(): void {
@@ -723,7 +723,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
   },
 
   async consumeQueuedInviteLink(): Promise<TeaPendingInvitePreview | null> {
-    if (useAssistant.getState().teaHouseEnabled !== true) return null;
+    if (useAssistant.getState().teaHouseEnabled !== true || !get().ready || get().vaultLocked) return null;
     const link = get().queuedInviteLink;
     if (!link) return null;
     set({ queuedInviteLink: null });
@@ -801,13 +801,11 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
         assistantSettingsHydrated: true,
       });
       const ok = await get().ensureInitialized();
-      if (!ok || !activeEngine) {
-        throw new Error(get().error || "伙伴初始化失败，请稍后重试");
-      }
       if (get().vaultLocked) {
         set({ queuedInviteLink: target, pendingOpenTeaHouseTab: true });
         return null;
       }
+      if (!ok || !activeEngine) throw new Error(get().error || "伙伴初始化失败，请稍后重试");
       const preview = await get().previewInvite(target);
       set({ pendingOpenTeaHouseTab: true });
       return preview;

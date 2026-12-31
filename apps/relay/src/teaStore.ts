@@ -703,8 +703,7 @@ export class TeaStore {
       .get(accountId) as VaultRow | undefined;
     if (!vaultRow) {
       return {
-        vault: null,
-        identity: null,
+        vault: null, identity: null, accountId,
         hasSocialData: false,
         peerCount: 0,
         roomCount: 0,
@@ -713,9 +712,7 @@ export class TeaStore {
         boundDeviceNames: [],
       };
     }
-    if (binding && vaultRow.identity_id !== binding.identity_id) {
-      throw new TeaHttpError(403, "vault_account_mismatch", "当前设备已绑定其他伙伴身份，禁止读取该密钥保险箱");
-    }
+    const staleDeviceBinding = Boolean(binding && vaultRow.identity_id !== binding.identity_id);
     const idRow = this.db
       .prepare("SELECT * FROM tea_identities WHERE identity_id = ?")
       .get(vaultRow.identity_id) as IdentityRow | undefined;
@@ -760,6 +757,7 @@ export class TeaStore {
     return {
       vault: this.mapVault(vaultRow),
       identity: idRow ? this.mapIdentity(idRow) : null,
+      accountId, ...(staleDeviceBinding ? { staleDeviceBinding: true } : {}),
       hasSocialData,
       peerCount,
       roomCount,

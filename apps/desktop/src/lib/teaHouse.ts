@@ -7,7 +7,6 @@
 import {
   LIVE_AVATAR_BUILTIN_PRESET_IDS,
   LIVE_AVATAR_PRESET_IDS,
-  TEA_DEFAULT_ACCOUNT_ID,
   TEA_FALLBACK_DISPLAY_NAME,
   TEA_INVITE_TTL_MS,
   TeaHouseEngine,
@@ -351,8 +350,8 @@ let activeServerKey: string | null = null;
 let activeDemoHandle: DemoTeaTransportHandle | null = null;
 let activeInitPromise: Promise<unknown> | null = null;
 let ensureStartInFlight: { key: string; promise: Promise<TeaHouseEngine | null> } | null = null;
-let inFlightPreviewInviteUrl: string | null = null;
-let enablingInviteUrlInFlight: string | null = null;
+let inFlightPreviewInviteUrl: string | null = null; let enablingInviteUrlInFlight: string | null = null;
+let acceptInviteInFlight: { rawLink: string; promise: Promise<{ room: TeaRoomSummary; peer: TeaPublicIdentity }> } | null = null;
 let unsubWsFrames: (() => void) | null = null;
 let unsubDemoFrames: (() => void) | null = null;
 let unsubLiveLink: (() => void) | null = null;
@@ -442,6 +441,15 @@ function applyEngineSnapshot(snap: TeaEngineSnapshot, sourceEngine?: TeaHouseEng
   });
   if (snap.ready && !snap.vaultLocked && snap.identity) {
     reconcileSyncedProtocolAvatar(sourceEngine);
+    const pendingInvite = teaHouseStore.get().pendingIncomingInviteUrl;
+    if (pendingInvite && inFlightPreviewInviteUrl !== pendingInvite && enablingInviteUrlInFlight !== pendingInvite && teaHouseStore.get().confirmInvite?.rawLink !== pendingInvite) {
+      teaHouseStore.set((prev) => (prev.pendingIncomingInviteUrl === pendingInvite ? { ...prev, pendingIncomingInviteUrl: null } : prev));
+      queueMicrotask(() => {
+        void previewTeaInviteLink(pendingInvite).catch((err) => {
+          teaHouseStore.set((prev) => ({ ...prev, incomingInviteError: err instanceof Error ? err.message : "邀请链接已失效或过期" }));
+        });
+      });
+    }
   }
 }
 
@@ -486,8 +494,7 @@ export function stopTeaHouse(opts?: { clearIncomingInvites?: boolean }): void {
   activeEngine = null;
   activeServerKey = null;
   activeDemoHandle = null;
-  activeInitPromise = null;
-  ensureStartInFlight = null;
+  activeInitPromise = null; ensureStartInFlight = null; acceptInviteInFlight = null;
   activeTeaSurfaceTokens.clear();
   const prev = teaHouseStore.get();
   const clearIncoming = opts?.clearIncomingInvites === true;
@@ -540,7 +547,6 @@ function attachTeaHouseEngine(hydratedPairSecret?: string): TeaHouseEngine | nul
   const engine = new TeaHouseEngine({
     transport,
     deviceId,
-    accountId: TEA_DEFAULT_ACCOUNT_ID,
     pairSecret,
     autoHealEmptyShell: !demoMode,
     ...(demoMode ? { displayName: DEMO_DEFAULT_USER_NAME, avatarId: syncedProtocolAvatarId } : {}),
@@ -1020,36 +1026,30 @@ export function closeTeaInviteModal(): void {
 
 export async function previewTeaInviteLink(rawLink: string): Promise<TeaPendingConfirmInvite> {
   const clean = rawLink.trim();
-  const parsed = parseTeaInviteLink(clean);
-  if (!parsed) throw new Error("邀请链接格式无效，请粘贴完整的临时邀请链接");
-  const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启伙伴");
-  if (eng.getSnapshot().vaultLocked) {
-    throw new Error("正在等待已登录设备自动同步加密钥匙，同步完成后即可添加好友");
+  if (!parseTeaInviteLink(clean)) throw new Error("邀请链接格式无效，请粘贴完整的临时邀请链接");
+  const keepPendingForVaultSync = (): never => {
+    teaHouseStore.set((prev) => ({ ...prev, pendingIncomingInviteUrl: clean, inviteEnablePromptUrl: null }));
+    throw new Error("正在等待已登录设备自动同步加密钥匙，同步完成后将自动弹出好友确认卡");
+  };
+  let eng: TeaHouseEngine | null;
+  try { eng = await ensureTeaHouseStarted(); } catch (err) {
+    if (teaHouseStore.get().vaultLocked || activeEngine?.getSnapshot().vaultLocked) keepPendingForVaultSync();
+    throw err;
   }
+  if (!eng) throw new Error("请先在实验性功能中开启伙伴");
+  if (eng.getSnapshot().vaultLocked) keepPendingForVaultSync();
   inFlightPreviewInviteUrl = clean;
   try {
     const result = await eng.previewInvite(clean);
-    const pending: TeaPendingConfirmInvite = {
-      rawLink: clean,
-      preview: result.preview,
-      pairwiseFingerprint: result.pairwiseFingerprint,
-      handshakeKey: result.handshakeKey,
-    };
+    const pending: TeaPendingConfirmInvite = { rawLink: clean, preview: result.preview, pairwiseFingerprint: result.pairwiseFingerprint, handshakeKey: result.handshakeKey };
     teaHouseStore.set((prev) => ({
-      ...prev,
-      inviteModalOpen: false,
-      pendingIncomingInviteUrl:
-        prev.pendingIncomingInviteUrl === clean ? null : prev.pendingIncomingInviteUrl,
-      inviteEnablePromptUrl:
-        prev.inviteEnablePromptUrl === clean ? null : prev.inviteEnablePromptUrl,
-      confirmInvite: pending,
+      ...prev, inviteModalOpen: false, confirmInvite: pending,
+      pendingIncomingInviteUrl: prev.pendingIncomingInviteUrl === clean ? null : prev.pendingIncomingInviteUrl,
+      inviteEnablePromptUrl: prev.inviteEnablePromptUrl === clean ? null : prev.inviteEnablePromptUrl,
     }));
     return pending;
   } finally {
-    if (inFlightPreviewInviteUrl === clean) {
-      inFlightPreviewInviteUrl = null;
-    }
+    if (inFlightPreviewInviteUrl === clean) inFlightPreviewInviteUrl = null;
   }
 }
 
@@ -1061,18 +1061,20 @@ export async function triggerDemoIncomingTeaInvite(): Promise<TeaPendingConfirmI
 }
 
 export async function acceptPendingTeaInvite(activate = true): Promise<{ room: TeaRoomSummary; peer: TeaPublicIdentity }> {
-  const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启伙伴");
   const pending = teaHouseStore.get().confirmInvite;
   if (!pending) throw new Error("当前没有待确认的邀请");
-  const accepted = await eng.acceptInvite(pending.rawLink);
-  if (activate) eng.setActiveRoom(accepted.room.id);
-  teaHouseStore.set((prev) => ({
-    ...prev,
-    confirmInvite: null,
-    activeRoomId: accepted.room.id,
-  }));
-  return accepted;
+  if (acceptInviteInFlight && acceptInviteInFlight.rawLink === pending.rawLink) return acceptInviteInFlight.promise;
+  const run = (async () => {
+    const eng = await ensureTeaHouseStarted();
+    if (!eng) throw new Error("请先在实验性功能中开启伙伴");
+    const accepted = await eng.acceptInvite(pending.rawLink);
+    if (activate) eng.setActiveRoom(accepted.room.id);
+    teaHouseStore.set((prev) => ({ ...prev, confirmInvite: null, activeRoomId: accepted.room.id }));
+    return accepted;
+  })();
+  const flight = { rawLink: pending.rawLink, promise: run };
+  acceptInviteInFlight = flight;
+  try { return await run; } finally { if (acceptInviteInFlight === flight) acceptInviteInFlight = null; }
 }
 
 export function dismissPendingTeaInvite(): void {
@@ -1225,29 +1227,26 @@ export async function enableTeaHouseAndPreviewInvite(
   try {
     await updateAssistantSettings({ teaHouseEnabled: true });
     enabledOk = true;
-    const eng = await ensureTeaHouseStarted();
-    if (!eng) throw new Error("伙伴初始化失败，请稍后重试");
+    try {
+      const eng = await ensureTeaHouseStarted();
+      if (!eng) throw new Error("伙伴初始化失败，请稍后重试");
+    } catch (initErr) {
+      if (teaHouseStore.get().vaultLocked || activeEngine?.getSnapshot().vaultLocked) {
+        teaHouseStore.set((prev) => ({ ...prev, assistantSettingsHydrated: true, inviteEnablePromptUrl: null, pendingIncomingInviteUrl: target }));
+        return null;
+      }
+      throw initErr;
+    }
     const pending = await previewTeaInviteLink(target);
-    teaHouseStore.set((prev) => ({
-      ...prev,
-      assistantSettingsHydrated: true,
-      inviteEnablePromptUrl: null,
-      pendingIncomingInviteUrl: null,
-    }));
+    teaHouseStore.set((prev) => ({ ...prev, assistantSettingsHydrated: true, inviteEnablePromptUrl: null, pendingIncomingInviteUrl: null }));
     return pending;
   } catch (err) {
-    if (enabledOk) {
-      teaHouseStore.set((prev) => ({
-        ...prev,
-        inviteEnablePromptUrl: null,
-        pendingIncomingInviteUrl: null,
-      }));
+    if (enabledOk && !(teaHouseStore.get().vaultLocked || activeEngine?.getSnapshot().vaultLocked)) {
+      teaHouseStore.set((prev) => ({ ...prev, inviteEnablePromptUrl: null, pendingIncomingInviteUrl: null }));
     }
     throw err;
   } finally {
-    if (enablingInviteUrlInFlight === target) {
-      enablingInviteUrlInFlight = null;
-    }
+    if (enablingInviteUrlInFlight === target) enablingInviteUrlInFlight = null;
   }
 }
 

@@ -2,7 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import * as Popover from "@radix-ui/react-popover";
 import { Brain, Check, ChevronDown, Cloud, Laptop, RefreshCw, Route } from "lucide-react";
 import {
-  acpCatalogIssue, formatEffortLabel, formatUserModelDisplayName, mergeAcpHarnessModelChoices,
+  acpCatalogIssue, buildHarnessOverviewQuotaBadges, formatEffortLabel, formatUserModelDisplayName,
+  mergeAcpHarnessModelChoices, resolveModelRowQuotaBadge, resolveSelectedModelQuotaBadge,
   type AcpHarnessInfoView, type AcpModelOptionView, type AgentQuotaBar, type AssistantConfigView, type Device, type ModelRef,
 } from "@herdr-pocket/protocol";
 import {
@@ -74,32 +75,22 @@ export function resolveCollabAcpHostId(
 export function buildCollabHarnessQuotaBadges(
   quotas: readonly AgentQuotaBar[],
 ): Record<string, { label: string; tone?: "ok" | "warn" | "danger" }> {
-  const bestRemaining = new Map<string, number>();
-  for (const bar of quotas) {
-    if (!bar || typeof bar.usedPct !== "number" || !Number.isFinite(bar.usedPct)) continue;
-    const rawKey = (bar.originProvider || bar.source || bar.provider || "").trim().toLowerCase();
-    if (!rawKey) continue;
-    const harnessKey = rawKey.includes("claude") || rawKey === "anthropic"
-      ? "claude"
-      : rawKey.includes("codex") || rawKey === "openai"
-        ? "codex"
-        : rawKey.includes("gemini") || rawKey === "google"
-          ? "gemini"
-          : rawKey.includes("antigravity") || rawKey === "agy"
-            ? "antigravity"
-            : rawKey;
-    const remPct = Math.max(0, Math.min(100, Math.round(100 - bar.usedPct)));
-    const prev = bestRemaining.get(harnessKey);
-    if (prev === undefined || remPct < prev) {
-      bestRemaining.set(harnessKey, remPct);
-    }
-  }
-  const out: Record<string, { label: string; tone?: "ok" | "warn" | "danger" }> = {};
-  for (const [harnessKey, remPct] of bestRemaining.entries()) {
-    const tone: "ok" | "warn" | "danger" = remPct <= 10 ? "danger" : remPct <= 25 ? "warn" : "ok";
-    out[harnessKey] = { label: `余 ${remPct}%`, tone };
-  }
-  return out;
+  return buildHarnessOverviewQuotaBadges(quotas);
+}
+
+export function resolveCollabTopHostQuotaSummary(
+  quotas: readonly AgentQuotaBar[],
+  chatModel: BotChatModel,
+  mainConfig: AssistantConfigView | null | undefined,
+): { label: string; tone?: "ok" | "warn" | "danger" } | null {
+  return resolveSelectedModelQuotaBadge(quotas, {
+    executionMode: chatModel.executionMode,
+    acpHarness: chatModel.executionMode === "acp" ? chatModel.acpHarness : undefined,
+    acpModel: chatModel.executionMode === "acp" ? chatModel.acpModel : undefined,
+    mainExecutionMode: mainConfig?.executionMode,
+    mainAcpHarness: mainConfig?.acp?.harness,
+    mainAcpModel: mainConfig?.acp?.model,
+  });
 }
 
 export function describeMainAssistantModel(
@@ -556,12 +547,15 @@ export function CollabBotModelControls({ settings, save, disabled }: {
     };
   }), [onlineHosts, acpCacheVersion]);
 
-  const topHostQuotaSummary = useMemo(() => {
-    const entries = Object.values(quotaBadges);
-    if (entries.length === 0) return null;
-    const urgent = entries.find((e) => e.tone === "danger") ?? entries.find((e) => e.tone === "warn") ?? entries[0]!;
-    return urgent;
-  }, [quotaBadges]);
+  const topHostQuotaSummary = useMemo(
+    () => resolveCollabTopHostQuotaSummary(hostQuotaEntry.quotas, settings.chatModel, config),
+    [hostQuotaEntry.quotas, settings.chatModel, config],
+  );
+  const resolveModelQuotaForRow = useCallback(
+    (harnessId: string, modelId: string, modelLabel?: string) =>
+      resolveModelRowQuotaBadge(hostQuotaEntry.quotas, harnessId, modelId, modelLabel),
+    [hostQuotaEntry.quotas],
+  );
 
   const topSlot = (
     <div className="cb-ump-top-slot" data-testid="collab-ump-top-slot">
@@ -635,7 +629,7 @@ export function CollabBotModelControls({ settings, save, disabled }: {
                   onRefreshHarnesses={() => void loadHarnessesForHost(effectiveHostId, true)}
                   driverMode="model" activeAgentKey={null} devicesMap={devices} activeDeviceId={effectiveHostId || undefined}
                   followMainActive={isFollowMain} selectedAcp={selectedAcpOverride} selectedHttpModel={selectedHttpOverride}
-                  harnessQuotaBadges={quotaBadges} topSlot={topSlot} onSelectAcp={handleSelectAcp}
+                  harnessQuotaBadges={quotaBadges} resolveModelQuotaBadge={resolveModelQuotaForRow} topSlot={topSlot} onSelectAcp={handleSelectAcp}
                   onSelectEffort={(effort) => handleSelectEffort(normalizeBotThinkingEffort(effort), false)}
                   onSelectHttpModel={handleSelectHttpModel} onSelectHttpEffort={handleSelectHttpEffort}
                   onOpenSettings={() => { setPart(null); openSettingsFrame("assistant", "reply"); }}

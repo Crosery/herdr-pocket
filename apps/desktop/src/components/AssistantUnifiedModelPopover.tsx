@@ -52,6 +52,8 @@ export interface AssistantUnifiedModelPopoverProps {
   selectedHttpModel?: { provider: string; model: string; effort?: string } | null;
   /** Optional per-harness quota badges shown beside harness readiness status. */
   harnessQuotaBadges?: Readonly<Record<string, { label: string; tone?: "ok" | "warn" | "danger" }>>;
+  /** Optional per-model row quota badge resolver (used on multi-bucket harnesses like Antigravity). */
+  resolveModelQuotaBadge?: (harnessId: string, modelId: string, modelLabel?: string) => { label: string; tone?: "ok" | "warn" | "danger" } | null;
   testId?: string;
 }
 
@@ -77,9 +79,7 @@ export function AssistantUnifiedModelPopover({
   activeDeviceId: activeDeviceIdProp,
   topSlot,
   followMainActive = false,
-  selectedHttpModel,
-  harnessQuotaBadges,
-  testId,
+  selectedHttpModel, harnessQuotaBadges, resolveModelQuotaBadge, testId,
 }: AssistantUnifiedModelPopoverProps) {
   const baseMergedHarnesses = useMemo(() => mergeAcpHarnessCatalog(harnesses), [harnesses]);
   const initialReadyHarnesses = useMemo(() => baseMergedHarnesses.filter((h) => h.available), [baseMergedHarnesses]);
@@ -636,16 +636,11 @@ export function AssistantUnifiedModelPopover({
                   })()}
 
                   {windowedActiveModels.items.map((m) => {
-                    const checked =
-                      isAcpActive &&
-                      currentAcpHarness === activePaneHarness.id &&
-                      currentAcpModel === m.id;
+                    const checked = isAcpActive && currentAcpHarness === activePaneHarness.id && currentAcpModel === m.id;
+                    const rowQuota = resolveModelQuotaBadge?.(activePaneHarness.id, m.id, m.label);
                     return (
                       <button
-                        key={m.id}
-                        type="button"
-                        role="option"
-                        aria-selected={checked}
+                        key={m.id} type="button" role="option" aria-selected={checked}
                         data-testid={`ump-model-${activePaneHarness.id}-${m.id}`}
                         className={`v3-ump-row${checked ? " is-current" : ""}`}
                         onClick={() => onSelectAcp(activePaneHarness.id, m.id)}
@@ -655,9 +650,10 @@ export function AssistantUnifiedModelPopover({
                           <span className="v3-ump-row-title truncate" title={m.id !== (m.label || m.id) ? `${m.label || m.id} (${m.id})` : (m.label || m.id)}>{m.label || m.id}</span>
                           {m.detail ? <span className="v3-ump-row-detail truncate" title={m.detail}>{m.detail}</span> : null}
                         </span>
-                        <span className="v3-ump-row-check">
-                          {checked ? <Check size={13.5} /> : null}
-                        </span>
+                        {rowQuota ? (
+                          <span className={`cb-ump-quota-pill is-${rowQuota.tone ?? "ok"}`} data-testid={`ump-model-quota-${activePaneHarness.id}-${m.id}`}>{rowQuota.label}</span>
+                        ) : null}
+                        <span className="v3-ump-row-check">{checked ? <Check size={13.5} /> : null}</span>
                       </button>
                     );
                   })}

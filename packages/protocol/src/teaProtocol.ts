@@ -173,8 +173,8 @@ export interface TeaVaultMeta {
 }
 
 export interface TeaVaultGetResponse extends TeaVaultMeta {
-  vault: TeaDeviceVaultRecord | null;
-  identity: TeaPublicIdentity | null;
+  vault: TeaDeviceVaultRecord | null; identity: TeaPublicIdentity | null;
+  accountId?: string; staleDeviceBinding?: boolean;
 }
 
 export interface TeaIdentityResetResponse {
