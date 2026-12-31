@@ -9,6 +9,7 @@ import {
   TASK_SCHEDULED_TIME_RE,
   isValidCalendarDateKey,
   resolveTaskExecutor,
+  stripRawToolCallJson,
   type ConvEvent,
   type Notice,
   type NoticeVerdict,
@@ -376,7 +377,7 @@ export function hashTerminalForWakeFingerprint(terminal: string): string {
 
 /** Splits a calendar task reply cleanly into lead `body` + non-duplicating `details`. */
 export function splitCalendarNoticeBodyAndDetails(rawReply: string): { body: string; details?: string } {
-  const normalized = rawReply.replace(/\r/g, "").trim();
+  const normalized = stripRawToolCallJson(rawReply).text.replace(/\r/g, "").trim();
   if (!normalized) return { body: "" };
   const lines = normalized.split("\n").map((l) => l.trimEnd());
   const firstNonEmptyIdx = lines.findIndex((l) => l.trim().length > 0);
@@ -412,7 +413,8 @@ export function formatCalendarBriefingNoticeBody(
   rawReply: string,
   maxChars: number = CALENDAR_BRIEFING_FULL_BODY_MAX_CHARS,
 ): string {
-  const normalized = rawReply
+  const stripped = stripRawToolCallJson(rawReply).text;
+  const normalized = stripped
     .replace(/\r\n?/g, "\n")
     .split("\n")
     .map((line) => line.replace(/[ \t]+$/g, ""))

@@ -1,5 +1,6 @@
 import type { Agent, AssistantItem, ConvEvent, Device, WorkspaceState, WorkspaceTask } from "./index.ts";
 import { noticeIdentity } from "./noticeCompletion.ts";
+import { humanizeAgentRuntimeDetail, sanitizeAssistantNoticePayload, stripRawToolCallJson } from "./phoneFeedSanitizer.ts";
 
 /** Work and navigation evidence for one paired viewer. Rendering never writes the calendar. */
 export interface ActivityContext {
@@ -42,6 +43,7 @@ export interface WorkEntry {
   taskId?: string;
   incidentKey?: string;
   acknowledged?: boolean;
+  degraded?: boolean;
   target?: PhoneWorkTarget;
 }
 
@@ -182,12 +184,15 @@ function recentTool(agent: Agent, events?: readonly ConvEvent[]) {
   return { at: result?.ts ?? call.ts, text: label + " " + call.name };
 }
 
-function composeNoticeDetail(body?: string, details?: string): { detail: string; fullText?: string } {
-  const lead = body?.trim() ?? "";
-  const extra = details?.trim() ?? "";
-  if (!extra || lead.includes(extra)) return { detail: lead || extra };
+function composeNoticeDetail(body?: string, details?: string, title?: string): { detail: string; fullText?: string; degraded?: boolean } {
+  const leadSanitized = body?.trim() ? sanitizeAssistantNoticePayload(body, { taskTitle: title }) : null;
+  const extraSanitized = details?.trim() ? stripRawToolCallJson(details) : null;
+  const lead = leadSanitized ? leadSanitized.text : "";
+  const extra = extraSanitized ? extraSanitized.text : "";
+  const degraded = Boolean(leadSanitized?.degraded && !extra);
+  if (!extra || lead.includes(extra)) return { detail: lead || extra, ...(degraded ? { degraded: true } : {}) };
   const fullText = lead ? `${lead}\n\n${extra}` : extra;
-  return { detail: lead || extra, fullText };
+  return { detail: lead || extra, fullText, ...(degraded ? { degraded: true } : {}) };
 }
 
 function stableShortHash(value: string): string {
@@ -288,9 +293,9 @@ export function workActivity(input: WorkInput, append: (row: WorkEntry) => void)
     const agent = n.agent ? agents.get(n.agent) : undefined;
     const current = agent && n.targetIdentity && noticeIdentity(agent) === n.targetIdentity ? agent : undefined;
     if (current) reported.add(current.key);
-    const status = n.verdict === "failed" ? "遇到错误" : n.kind === "blocked" || n.verdict === "decide" ?
+    const { detail, fullText, degraded } = composeNoticeDetail(n.body, n.details, current ? agentName(current) : n.title);
+    const status = degraded || n.verdict === "failed" ? "遇到错误" : n.kind === "blocked" || n.verdict === "decide" ?
       "等待处理" : n.verdict === "ok" ? "助理已确认" : n.kind === "reminder" ? "定时提醒" : "工作通知";
-    const { detail, fullText } = composeNoticeDetail(n.body, n.details);
     append({
       category: "work", id: "notice:" + (n.dedupKey || n.id), at: n.ts,
       title: current ? agentName(current) : n.title, status, detail,
@@ -299,6 +304,7 @@ export function workActivity(input: WorkInput, append: (row: WorkEntry) => void)
       ...(n.taskId ? { taskId: n.taskId } : {}),
       ...(n.incidentKey ? { incidentKey: n.incidentKey } : {}),
       ...(n.acknowledged || item.acknowledged ? { acknowledged: true } : {}),
+      ...(degraded ? { degraded: true } : {}),
       source: current ? location(ctx, current) : input.assistantName, target: workTarget(ctx, current),
     });
   }
@@ -306,14 +312,19 @@ export function workActivity(input: WorkInput, append: (row: WorkEntry) => void)
     const status = workStatus(agent);
     if (!status || agent.restoredQuiet || reported.has(agent.key)) continue;
     const tool = recentTool(agent, input.tools?.(agent));
-    const processes = agent.status === "working" ? agent.runtime?.processes?.map(p => p.name)
-      .filter(name => name !== agent.harness && safeName(name)) : undefined;
-    const process = processes?.length ? "进程 " + Array.from(new Set(processes)).slice(0, 3).join("、") : undefined;
+    const hasProcesses = Boolean(agent.status === "working" && agent.runtime?.processes?.some((p) => p.name !== agent.harness && safeName(p.name)));
     append({
       category: "work", id: JSON.stringify(["state", agent.key, agent.sessionKey, agent.programPid, agent.sessionClearedAt]),
       at: Math.max(agent.statusSince || agent.updatedAt, tool?.at ?? 0),
       title: agentName(agent), source: location(ctx, agent), status,
-      detail: labels(agent.harness, tool?.text || process), target: workTarget(ctx, agent),
+      detail: humanizeAgentRuntimeDetail({
+        errored: agent.errored,
+        status: agent.status,
+        subagentsWorking: agent.subagentsWorking,
+        toolText: tool?.text,
+        hasProcesses,
+      }),
+      target: workTarget(ctx, agent),
     });
   }
   for (const visit of input.visits ?? []) {

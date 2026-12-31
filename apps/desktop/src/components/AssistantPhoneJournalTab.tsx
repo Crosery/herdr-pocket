@@ -1,5 +1,31 @@
+/**
+ * Companion Phone OS "动态" Tab — rebuilt with 3-gate purified `PhoneFeedCardV2` card stream:
+ * - Zero raw `{"tool_calls":...` JSON, zero raw harness/process strings.
+ * - Time-grouped sticky sections (`今天` / `昨天` / `更早`) with actor avatars & semantic chips.
+ * - Horizontal filter pills (`全部` / `需处理` / `进展` / `伙伴` / `订阅` / `我的`).
+ * - Merges decrypted partner events, work alerts/progress, calendar briefings, and subscriptions.
+ */
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ArrowUpRight, CheckCircle2, ExternalLink, ListPlus, Newspaper, RefreshCw, Rss } from "lucide-react";
+import {
+  Activity,
+  ArrowLeft,
+  ArrowUpRight,
+  CheckCircle2,
+  ExternalLink,
+  ListPlus,
+  RefreshCw,
+  Rss,
+} from "lucide-react";
+import {
+  filterPhoneFeedCards,
+  groupPhoneFeedByTime,
+  projectPartnerEventToFeedCard,
+  projectSubscriptionToFeedCard,
+  projectWorkEntryToFeedCard,
+  stripRawToolCallJson,
+  type PhoneFeedCardV2,
+  type PhoneFeedFilterId,
+} from "@herdr-pocket/protocol";
 import {
   activityOwner,
   isWorkEntryImported,
@@ -11,12 +37,12 @@ import {
   type Visit,
   type WorkEntry,
 } from "../../../../packages/protocol/src/phoneWorkActivity.ts";
-import { ackAssistantIncident, assistantStore } from "../lib/assistant";
+import { ackAssistantIncident, assistantStore, useTeaHouseEnabled } from "../lib/assistant";
 import { assistantPhoneStore } from "../lib/assistantPhoneState";
 import { assistantSourcesStore, refreshAssistantSource } from "../lib/assistantSourcesStore";
 import { classifyLinkUrl, openChatOrDocUrl } from "../lib/inAppLinkRouter";
 import { briefKey } from "../lib/phoneInbox";
-import { openPhone } from "../lib/phoneNavigation";
+import { openPartnerPage, openPhone } from "../lib/phoneNavigation";
 import { agentSpace, liveStore, settingsStore } from "../lib/store";
 import {
   createTaskCardDurable,
@@ -24,45 +50,55 @@ import {
   importUpstreamItemToBoard,
   taskBoardStore,
   type UpstreamFeed,
-  type UpstreamFeedItem,
 } from "../lib/taskBoardStore";
+import { resolveTeaAvatarSrc, teaHouseStore } from "../lib/teaHouse";
 import { canUseChatUi } from "../shell/agentInfo";
 import { openAgentTab, setSelectedSpace, setWorkbenchMode } from "../shell/shellStore";
+import { PhoneFeedCard } from "./PhoneFeedCard";
 import { PocketButton, PocketIconButton } from "./PocketUI";
 import "../styles/phone-sources.css";
+import "../styles/phone-feed-cards.css";
 
 type Source = { id: string; name: string; enabled: boolean; linkedFeedId?: string; lastError?: string };
 
 /** A source can be disabled while cached entries remain on the device. Do
  * not promote those entries or manufacture dates for untimed items. */
 export function journalFeed(sources: readonly Source[], feeds: readonly UpstreamFeed[]) {
-  const linked = new Map(feeds.filter(feed => feed.enabled).map(feed => [feed.id, feed]));
-  const channels = sources.filter(s => s.enabled).map(source => ({
-    source,
-    items: source.linkedFeedId
-      ? (linked.get(source.linkedFeedId)?.items ?? []).filter(item => item.feedId === source.linkedFeedId)
-      : [],
-  }));
-  const news = channels.flatMap(({ source, items }) => items.map(item => ({ source, item })))
+  const linked = new Map(feeds.filter((feed) => feed.enabled).map((feed) => [feed.id, feed]));
+  const channels = sources
+    .filter((s) => s.enabled)
+    .map((source) => ({
+      source,
+      items: source.linkedFeedId
+        ? (linked.get(source.linkedFeedId)?.items ?? []).filter(
+            (item) => item.feedId === source.linkedFeedId,
+          )
+        : [],
+    }));
+  const news = channels
+    .flatMap(({ source, items }) => items.map((item) => ({ source, item })))
     .sort((a, b) => (b.item.publishedAt ?? 0) - (a.item.publishedAt ?? 0));
   return { channels, news };
 }
 
 export function usePhoneBriefs(assistantId: string): ReturnType<typeof journalFeed>["news"] {
-  const sources = assistantSourcesStore.use(s => assistantId === "main" ? s.sources : null);
-  const feeds = taskBoardStore.use(s => assistantId === "main" ? s.feeds : null);
-  return useMemo(() => sources && feeds ? journalFeed(sources, feeds).news : [], [sources, feeds]);
+  const sources = assistantSourcesStore.use((s) => (assistantId === "main" ? s.sources : null));
+  const feeds = taskBoardStore.use((s) => (assistantId === "main" ? s.feeds : null));
+  return useMemo(() => (sources && feeds ? journalFeed(sources, feeds).news : []), [sources, feeds]);
 }
 
-export function PhoneBriefDetail({ brief, onBack }: {
+export function PhoneBriefDetail({
+  brief,
+  onBack,
+}: {
   brief: ReturnType<typeof journalFeed>["news"][number];
   onBack: () => void;
 }) {
-  // The object retained by a route can outlive an account switch, unsubscribe or feed refresh.
-  const assistantId = assistantPhoneStore.use(s => s.activeAssistantId);
+  const assistantId = assistantPhoneStore.use((s) => s.activeAssistantId);
   const key = briefKey(brief);
-  const current = usePhoneBriefs(assistantId).find(entry => briefKey(entry) === key);
+  const current = usePhoneBriefs(assistantId).find((entry) => briefKey(entry) === key);
   const item = current?.item;
+  const cleanSummary = item?.summary ? stripRawToolCallJson(item.summary).text : "";
   return (
     <section className="ap-page rd-panel phone-brief" data-testid="phone-brief-detail">
       <div className="ap-page-head">
@@ -78,33 +114,17 @@ export function PhoneBriefDetail({ brief, onBack }: {
             {item.publishedAt != null && Number.isFinite(item.publishedAt) && (
               <time>{new Date(item.publishedAt).toLocaleString()}</time>
             )}
-            {item.summary && <p>{item.summary}</p>}
+            {cleanSummary && <p>{cleanSummary}</p>}
           </article>
-        ) : <p className="ap-note">这条订阅已不可用</p>}
+        ) : (
+          <p className="ap-note">这条订阅已不可用</p>
+        )}
       </div>
     </section>
   );
 }
 
-export type PhoneJournalFilter = "all" | "work" | "subscriptions" | "mine";
-
-export interface DesktopJournalEntry {
-  id: string;
-  at?: number;
-  category: "work" | "subscriptions" | "mine";
-  title: string;
-  status: string;
-  source: string;
-  detail: string;
-  fullText?: string;
-  url?: string;
-  noticeId?: string;
-  taskId?: string;
-  incidentKey?: string;
-  acknowledged?: boolean;
-  target?: PhoneWorkTarget;
-  feedItem?: { feedId: string; item: UpstreamFeedItem };
-}
+export type PhoneJournalFilter = PhoneFeedFilterId;
 
 interface SavedJournalPosition {
   filter: PhoneJournalFilter;
@@ -139,16 +159,20 @@ export function safeJournalOriginalUrl(raw?: string): URL | null {
   }
 }
 
-const JOURNAL_FILTERS: ReadonlyArray<readonly [PhoneJournalFilter, string]> = [
+const FEED_FILTERS: ReadonlyArray<readonly [PhoneFeedFilterId, string]> = [
   ["all", "全部"],
-  ["work", "工作与通知"],
+  ["alerts", "需处理"],
+  ["progress", "进展"],
+  ["partners", "伙伴"],
   ["subscriptions", "订阅"],
-  ["mine", "我的操作"],
+  ["mine", "我的"],
 ];
 
-const JOURNAL_EMPTY: Record<PhoneJournalFilter, string> = {
+const FEED_EMPTY: Record<PhoneFeedFilterId, string> = {
   all: "还没有新的动态",
-  work: "暂无工作进展或通知",
+  alerts: "暂无需要你处理的事项",
+  progress: "暂无工作进展或简报",
+  partners: "暂无伙伴加密动态",
   subscriptions: "暂无订阅更新",
   mine: "还没有操作记录",
 };
@@ -157,6 +181,7 @@ export interface AssistantPhoneJournalTabProps {
   assistantId?: string;
   assistantName?: string;
   assistantGeneration?: string | number;
+  assistantAvatarSrc?: string;
   visits?: readonly Visit[];
   onOpenSources?: () => void;
   onOpenAgent?: (target: PhoneWorkTarget) => boolean | void;
@@ -167,30 +192,34 @@ export function AssistantPhoneJournalTab({
   assistantId: assistantIdProp,
   assistantName: assistantNameProp,
   assistantGeneration,
+  assistantAvatarSrc,
   visits,
   onOpenSources,
   onOpenAgent,
   onOpenUrl,
 }: AssistantPhoneJournalTabProps = {}) {
-  const storeAssistantId = assistantPhoneStore.use(s => s.activeAssistantId);
-  const storeAssistantName = assistantPhoneStore.use(
-    s => s.assistants.find(a => a.id === (assistantIdProp ?? s.activeAssistantId))?.name,
+  const storeAssistantId = assistantPhoneStore.use((s) => s.activeAssistantId);
+  const storeAssistant = assistantPhoneStore.use((s) =>
+    s.assistants.find((a) => a.id === (assistantIdProp ?? s.activeAssistantId)),
   );
   const assistantId = assistantIdProp ?? storeAssistantId;
-  const assistantName = assistantNameProp ?? storeAssistantName ?? "助理";
+  const assistantName = assistantNameProp ?? storeAssistant?.name ?? "小羊";
+  const avatarSrc = assistantAvatarSrc ?? storeAssistant?.avatarSrc;
   const isMain = assistantId === "main";
 
-  const server = settingsStore.use(s => s.server);
-  const deviceId = settingsStore.use(s => s.deviceId);
-  const link = liveStore.use(s => s.link);
-  const hasSnapshot = liveStore.use(s => s.hasSnapshot);
-  const devices = liveStore.use(s => s.devices);
-  const agents = liveStore.use(s => s.agents);
+  const server = settingsStore.use((s) => s.server);
+  const deviceId = settingsStore.use((s) => s.deviceId);
+  const link = liveStore.use((s) => s.link);
+  const hasSnapshot = liveStore.use((s) => s.hasSnapshot);
+  const devices = liveStore.use((s) => s.devices);
+  const agents = liveStore.use((s) => s.agents);
   const self = deviceId ? (devices[deviceId] ?? null) : null;
-  const items = assistantStore.use(s => (isMain ? s.items : []));
-  const sources = assistantSourcesStore.use(s => (isMain ? s.sources : []));
-  const feeds = taskBoardStore.use(s => (isMain ? s.feeds : []));
-  const tasks = taskBoardStore.use(s => (isMain ? s.tasks : []));
+  const items = assistantStore.use((s) => (isMain ? s.items : []));
+  const sources = assistantSourcesStore.use((s) => (isMain ? s.sources : []));
+  const feeds = taskBoardStore.use((s) => (isMain ? s.feeds : []));
+  const tasks = taskBoardStore.use((s) => (isMain ? s.tasks : []));
+  const teaEnabled = useTeaHouseEnabled();
+  const tea = teaHouseStore.use((s) => s);
 
   syncJournalViewerScope(server, deviceId);
   const scopeKey = JSON.stringify([server ?? "", deviceId ?? "", assistantId, assistantGeneration ?? ""]);
@@ -200,6 +229,7 @@ export function AssistantPhoneJournalTab({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ text: string; isError?: boolean } | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [retryingSourceId, setRetryingSourceId] = useState<string | null>(null);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const scopeRef = useRef(scopeKey);
@@ -220,44 +250,69 @@ export function AssistantPhoneJournalTab({
   );
   const owner = isMain ? activityOwner(context) : null;
 
-  const entries = useMemo<DesktopJournalEntry[]>(() => {
+  const cards = useMemo<PhoneFeedCardV2[]>(() => {
     if (!isMain) return [];
-    const byId = new Map<string, DesktopJournalEntry>();
-    const addWork = (row: WorkEntry) => {
-      const prev = byId.get(row.id);
-      if (!prev || (prev.at ?? 0) <= row.at) byId.set(row.id, { ...row });
+    const byId = new Map<string, PhoneFeedCardV2>();
+    const addCard = (card: PhoneFeedCardV2) => {
+      const prev = byId.get(card.id);
+      if (!prev || (prev.at ?? 0) <= (card.at ?? 0)) byId.set(card.id, card);
     };
+
     if (owner) {
-      workActivity({ context, assistantName, items, visits }, addWork);
+      workActivity({ context, assistantName, items, visits }, (row: WorkEntry) => {
+        addCard(projectWorkEntryToFeedCard(row, assistantName, avatarSrc));
+      });
     }
+
+    // Fuse locally decrypted partner events (zero server plaintext visibility)
+    if (teaEnabled && tea.ready && !tea.vaultLocked) {
+      for (const room of tea.rooms) {
+        const lastMsg = tea.messagesByRoom[room.id]?.at(-1);
+        if (!lastMsg || !lastMsg.verified || lastMsg.decryptError) continue;
+        addCard(
+          projectPartnerEventToFeedCard({
+            id: `${room.id}:${lastMsg.msgId}`,
+            roomId: room.id,
+            peerName: lastMsg.senderDisplayName || room.title,
+            avatarSrc: resolveTeaAvatarSrc(lastMsg.senderAvatarId),
+            title: room.title,
+            summary: lastMsg.text,
+            at: lastMsg.createdAt,
+            isGroup: room.kind === "group",
+          }),
+        );
+      }
+    }
+
     const { news } = journalFeed(sources, feeds);
     for (const brief of news) {
       const key = "brief:" + briefKey(brief);
-      byId.set(key, {
-        id: key,
-        at: brief.item.publishedAt,
-        category: "subscriptions",
-        title: brief.item.title,
-        status: "订阅",
-        source: brief.source.name,
-        detail: brief.item.summary || brief.source.name,
-        fullText: brief.item.summary || undefined,
-        url: brief.item.url,
-        taskId: brief.item.importedTaskId,
-        feedItem: { feedId: brief.item.feedId, item: brief.item },
-      });
+      addCard(
+        projectSubscriptionToFeedCard({
+          id: key,
+          feedId: brief.item.feedId,
+          itemId: brief.item.id,
+          sourceName: brief.source.name,
+          title: brief.item.title,
+          summary: brief.item.summary,
+          url: brief.item.url,
+          publishedAt: brief.item.publishedAt,
+          importedTaskId: brief.item.importedTaskId,
+        }),
+      );
     }
+
     return [...byId.values()].sort((a, b) =>
       a.at === b.at ? a.id.localeCompare(b.id) : a.at == null ? 1 : b.at == null ? -1 : b.at - a.at,
     );
-  }, [isMain, owner, context, assistantName, items, visits, sources, feeds]);
+  }, [isMain, owner, context, assistantName, avatarSrc, items, visits, teaEnabled, tea, sources, feeds]);
 
   const sourceErrors = useMemo(() => {
     if (!isMain) return [];
-    const feedById = new Map(feeds.map(f => [f.id, f]));
+    const feedById = new Map(feeds.map((f) => [f.id, f]));
     return sources
-      .filter(src => src.enabled)
-      .map(src => {
+      .filter((src) => src.enabled)
+      .map((src) => {
         const feed = src.linkedFeedId ? feedById.get(src.linkedFeedId) : undefined;
         const err = src.lastError || feed?.lastError;
         return err ? { id: src.id, name: src.name, error: err } : null;
@@ -265,13 +320,13 @@ export function AssistantPhoneJournalTab({
       .filter((x): x is { id: string; name: string; error: string } => Boolean(x));
   }, [isMain, sources, feeds]);
 
-  // Preserve the chosen category during sync, but never present it as the empty feed.
-  const hasEntries = entries.length > 0;
-  const filtered = useMemo(
-    () => (filter === "all" ? entries : entries.filter(e => e.category === filter)),
-    [entries, filter],
+  const alertCount = useMemo(
+    () => cards.filter((c) => c.kind === "work_alert" && !c.acknowledged).length,
+    [cards],
   );
-  const selected = selectedId ? entries.find(e => e.id === selectedId) ?? null : null;
+  const filtered = useMemo(() => filterPhoneFeedCards(cards, filter), [cards, filter]);
+  const sections = useMemo(() => groupPhoneFeedByTime(filtered), [filtered]);
+  const selected = selectedId ? cards.find((c) => c.id === selectedId) ?? null : null;
 
   const persistPosition = (patch?: Partial<SavedJournalPosition>) => {
     const prev = journalPositions.get(scopeKey);
@@ -291,8 +346,9 @@ export function AssistantPhoneJournalTab({
     if (saved) {
       el.scrollTop = saved.scrollTop;
       if (saved.lastSelectedId) {
-        const rowBtn = Array.from(el.querySelectorAll<HTMLButtonElement>("button[data-entry-id]"))
-          .find(b => b.dataset.entryId === saved.lastSelectedId);
+        const rowBtn = Array.from(el.querySelectorAll<HTMLButtonElement>("button[data-entry-id]")).find(
+          (b) => b.dataset.entryId === saved.lastSelectedId,
+        );
         rowBtn?.focus?.({ preventScroll: true });
       }
     }
@@ -324,40 +380,35 @@ export function AssistantPhoneJournalTab({
     else openPhone("sources");
   };
 
-  const handleSelectRow = (entry: DesktopJournalEntry) => {
-    persistPosition({ lastSelectedId: entry.id });
+  const handleSelectCard = (card: PhoneFeedCardV2) => {
+    persistPosition({ lastSelectedId: card.id });
     setFeedback(null);
-    setSelectedId(entry.id);
+    setSelectedId(card.id);
   };
 
-  const handleBackToList = () => {
-    setFeedback(null);
-    setSelectedId(null);
+  const isCardSaved = (card: PhoneFeedCardV2): boolean => {
+    if (card.taskId) return true;
+    return isWorkEntryImported(card, undefined, tasks);
   };
 
-  const isEntrySaved = (entry: DesktopJournalEntry): boolean => {
-    if (entry.feedItem) return Boolean(entry.feedItem.item.importedTaskId);
-    return isWorkEntryImported(entry, undefined, tasks);
-  };
-
-  const handleConvertToTask = async (entry: DesktopJournalEntry) => {
-    if (busyAction || isEntrySaved(entry)) return;
-    setBusyAction("task");
+  const handleConvertToTask = async (card: PhoneFeedCardV2) => {
+    if (busyAction || isCardSaved(card)) return;
+    setBusyAction(`task:${card.id}`);
     setFeedback(null);
     try {
-      if (entry.feedItem) {
-        const created = importUpstreamItemToBoard(entry.feedItem.feedId, entry.feedItem.item.id);
+      if (card.feedItemRef) {
+        const created = importUpstreamItemToBoard(card.feedItemRef.feedId, card.feedItemRef.itemId);
         setFeedback(created ? { text: "已加入日历任务" } : { text: "订阅条目已变更，未能转为任务", isError: true });
         return;
       }
       const res = await createTaskCardDurable({
-        title: (entry.title || entry.detail || "动态待办").slice(0, 120),
-        notes: (entry.fullText || entry.detail || "").slice(0, 4000) || undefined,
+        title: (card.title || card.summary || "动态待办").slice(0, 120),
+        notes: (card.fullText || card.summary || "").slice(0, 4000) || undefined,
         dateKey: formatDateKey(),
         priority: "p1",
         executor: "human",
         source: "assistant",
-        sourceRef: workEntryTaskRef(entry),
+        sourceRef: workEntryTaskRef(card),
       });
       if (res.outcome === "synced" || res.outcome === "local_pending") {
         setFeedback({ text: res.outcome === "synced" ? "已加入日历任务" : "已保存到本地待办，待连线同步" });
@@ -371,10 +422,10 @@ export function AssistantPhoneJournalTab({
     }
   };
 
-  const handleAckNotice = async (entry: DesktopJournalEntry) => {
-    const key = entry.incidentKey || entry.noticeId;
-    if (!key || busyAction || entry.acknowledged) return;
-    setBusyAction("ack");
+  const handleAckNotice = async (card: PhoneFeedCardV2) => {
+    const key = card.incidentKey || card.noticeId;
+    if (!key || busyAction || card.acknowledged) return;
+    setBusyAction(`ack:${card.id}`);
     setFeedback(null);
     try {
       const res = await ackAssistantIncident(key, "app");
@@ -404,7 +455,7 @@ export function AssistantPhoneJournalTab({
       if (onOpenAgent(target) === false) setFeedback({ text: "原会话已变更或不可用", isError: true });
       return;
     }
-    const agent = (live.agents[target.deviceId] ?? []).find(a => a.key === target.id);
+    const agent = (live.agents[target.deviceId] ?? []).find((a) => a.key === target.id);
     if (!agent) {
       setFeedback({ text: "原会话已变更或不可用", isError: true });
       return;
@@ -413,6 +464,18 @@ export function AssistantPhoneJournalTab({
     const sp = agentSpace(agent);
     if (agent.deviceId && sp) setSelectedSpace(`${agent.deviceId}\u0000${sp}`);
     openAgentTab(agent.key, canUseChatUi(agent) ? "chat" : "term");
+  };
+
+  const handleRefreshAll = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      const enabled = sources.filter((s) => s.enabled);
+      await Promise.allSettled(enabled.map((s) => refreshAssistantSource(s.id)));
+      setFeedback({ text: "动态已刷新" });
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   const handleRetrySource = async (sourceId: string) => {
@@ -430,17 +493,29 @@ export function AssistantPhoneJournalTab({
 
   if (selectedId) {
     const originalUrl = selected ? safeJournalOriginalUrl(selected.url) : null;
-    const savedTask = selected ? isEntrySaved(selected) : false;
-    const canConvert = Boolean(selected && isMain && (selected.feedItem || selected.category === "work"));
+    const savedTask = selected ? isCardSaved(selected) : false;
+    const canConvert = Boolean(selected && isMain && selected.canConvertToTask);
     const canAck = Boolean(selected && isMain && selected.noticeId && !selected.acknowledged);
     return (
       <section className="ap-page rd-panel phone-brief" data-testid="phone-journal-detail">
         <div className="ap-page-head">
-          <PocketIconButton size="sm" aria-label="返回动态" data-testid="phone-journal-detail-back" onClick={handleBackToList}>
+          <PocketIconButton
+            size="sm"
+            aria-label="返回动态"
+            data-testid="phone-journal-detail-back"
+            onClick={() => {
+              setFeedback(null);
+              setSelectedId(null);
+            }}
+          >
             <ArrowLeft size={16} />
           </PocketIconButton>
-          <strong className="truncate">{selected?.source || "动态详情"}</strong>
-          {selected?.status && <small>{selected.status}</small>}
+          <strong className="truncate">{selected?.actor.name || "动态详情"}</strong>
+          {selected?.statusChip.label ? (
+            <span className={`pfc-chip is-${selected.statusChip.tone}`}>
+              {selected.statusChip.label}
+            </span>
+          ) : null}
         </div>
         <div className="ap-page-scroll">
           {selected ? (
@@ -449,13 +524,20 @@ export function AssistantPhoneJournalTab({
               {selected.at != null && Number.isFinite(selected.at) && (
                 <time>{new Date(selected.at).toLocaleString()}</time>
               )}
-              <p data-testid="phone-journal-fulltext">{selected.fullText || selected.detail}</p>
+              <p data-testid="phone-journal-fulltext">{selected.fullText || selected.summary}</p>
               {feedback && (
-                <div role={feedback.isError ? "alert" : "status"} className="ap-note" data-testid="phone-journal-feedback">
+                <div
+                  role={feedback.isError ? "alert" : "status"}
+                  className="ap-note"
+                  data-testid="phone-journal-feedback"
+                >
                   {feedback.text}
                 </div>
               )}
-              <div className="phone-journal-actions" style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10 }}>
+              <div
+                className="phone-journal-actions"
+                style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10 }}
+              >
                 {originalUrl && (
                   <PocketButton
                     size="sm"
@@ -463,7 +545,7 @@ export function AssistantPhoneJournalTab({
                     className="phone-brief-open"
                     data-testid="phone-journal-original"
                     title={originalUrl.href}
-                    onClick={event => {
+                    onClick={(event) => {
                       if (onOpenUrl) onOpenUrl(originalUrl.href, selected.title);
                       else openChatOrDocUrl(originalUrl.href, { title: selected.title, event });
                     }}
@@ -478,11 +560,11 @@ export function AssistantPhoneJournalTab({
                     size="sm"
                     variant="soft"
                     data-testid="phone-journal-to-task"
-                    disabled={savedTask || busyAction === "task"}
+                    disabled={savedTask || busyAction === `task:${selected.id}`}
                     onClick={() => void handleConvertToTask(selected)}
                   >
                     <ListPlus size={14} aria-hidden="true" />
-                    {savedTask ? "已转任务" : busyAction === "task" ? "正在保存…" : "转为任务"}
+                    {savedTask ? "已转任务" : busyAction === `task:${selected.id}` ? "正在保存…" : "转为任务"}
                   </PocketButton>
                 )}
                 {canAck && (
@@ -490,11 +572,11 @@ export function AssistantPhoneJournalTab({
                     size="sm"
                     variant="ghost"
                     data-testid="phone-journal-ack-notice"
-                    disabled={busyAction === "ack"}
+                    disabled={busyAction === `ack:${selected.id}`}
                     onClick={() => void handleAckNotice(selected)}
                   >
                     <CheckCircle2 size={14} aria-hidden="true" />
-                    {busyAction === "ack" ? "确认中…" : "确认已读"}
+                    {busyAction === `ack:${selected.id}` ? "确认中…" : "确认已读"}
                   </PocketButton>
                 )}
                 {selected.target && (
@@ -508,6 +590,16 @@ export function AssistantPhoneJournalTab({
                     打开原会话
                   </PocketButton>
                 )}
+                {selected.partnerRoomId && (
+                  <PocketButton
+                    size="sm"
+                    variant="soft"
+                    onClick={() => openPartnerPage({ kind: "room", id: selected.partnerRoomId!, from: "partners" })}
+                  >
+                    <ArrowUpRight size={14} aria-hidden="true" />
+                    进入伙伴对话
+                  </PocketButton>
+                )}
               </div>
             </article>
           ) : (
@@ -518,33 +610,52 @@ export function AssistantPhoneJournalTab({
     );
   }
 
+  let runningIdx = 0;
+
   return (
-    <section className="ap-page rd-panel rd-journal" data-testid="phone-journal-tab">
-      {isMain && hasEntries && (
-        <div className="ap-page-head ap-journal-head" style={{ flexDirection: "column", alignItems: "stretch" }}>
-          <nav className="ap-journal-filters" aria-label="筛选动态">
-            <strong>动态</strong>
-            {JOURNAL_FILTERS.map(([id, label]) => (
+    <section className="ap-page rd-panel rd-journal pfc-feed-page" data-testid="phone-journal-tab">
+      <header className="pfc-topbar">
+        <div className="pfc-topbar-row">
+          <h2 className="pfc-topbar-title">动态</h2>
+          {isMain ? (
+            <PocketIconButton
+              size="sm"
+              aria-label="刷新动态"
+              tooltip="刷新动态"
+              disabled={refreshing}
+              data-testid="phone-journal-refresh-btn"
+              onClick={() => void handleRefreshAll()}
+            >
+              <RefreshCw size={14} />
+            </PocketIconButton>
+          ) : null}
+        </div>
+        {isMain ? (
+          <nav className="pfc-filters" aria-label="筛选动态">
+            {FEED_FILTERS.map(([id, label]) => (
               <PocketButton
                 key={id}
                 size="sm"
                 variant="ghost"
+                className="pfc-filter-pill"
                 aria-pressed={filter === id}
-                aria-label={id === "all" && !filtered.length ? "查看全部动态" : undefined}
                 data-testid={`phone-journal-filter-${id}`}
-                style={{ flexShrink: 0, whiteSpace: "nowrap" }}
                 onClick={() => {
                   setFilter(id);
                   persistPosition({ filter: id, scrollTop: 0, lastSelectedId: null });
                 }}
               >
-                {label}
+                <span>{label}</span>
+                {id === "alerts" && alertCount > 0 ? (
+                  <span className="pfc-filter-badge mono">{alertCount}</span>
+                ) : null}
               </PocketButton>
             ))}
           </nav>
-        </div>
-      )}
-      <div className="ap-page-scroll" ref={listScrollRef} data-testid="phone-journal-list">
+        ) : null}
+      </header>
+
+      <div className="pfc-scroll" ref={listScrollRef} data-testid="phone-journal-list">
         {feedback && (
           <div role={feedback.isError ? "alert" : "status"} className="ap-note" data-testid="phone-journal-feedback">
             {feedback.text}
@@ -552,9 +663,11 @@ export function AssistantPhoneJournalTab({
         )}
         {isMain && sourceErrors.length > 0 && (
           <div className="rd-wire" data-testid="phone-journal-errors" role="alert">
-            {sourceErrors.map(src => (
+            {sourceErrors.map((src) => (
               <div key={src.id} className="phone-feed-line">
-                <span className="truncate">{src.name} 同步异常：{src.error}</span>
+                <span className="truncate">
+                  {src.name} 同步异常：{src.error}
+                </span>
                 <PocketButton
                   size="sm"
                   variant="ghost"
@@ -573,52 +686,46 @@ export function AssistantPhoneJournalTab({
             </PocketButton>
           </div>
         )}
+
         {!isMain ? (
           <div className="ap-empty" data-testid="phone-journal-empty">
+            <Activity size={26} strokeWidth={1.6} aria-hidden="true" />
             <strong>{assistantName}的动态</strong>
-            <p>这里只显示这位助理自己的动态。</p>
+            <p>这里只显示这位助理自己的动态进展。</p>
           </div>
-        ) : filtered.length === 0 ? (
+        ) : sections.length === 0 ? (
           <div className="ap-empty" data-testid="phone-journal-empty">
-            <Newspaper size={28} strokeWidth={1.5} aria-hidden="true" />
-            <strong>{JOURNAL_EMPTY[hasEntries ? filter : "all"]}</strong>
-            {!hasEntries && !sourceErrors.length && <p>工作进展、通知和订阅更新都在这里。</p>}
+            <Activity size={26} strokeWidth={1.6} aria-hidden="true" />
+            <strong>{FEED_EMPTY[filter]}</strong>
+            {filter === "all" && !sourceErrors.length && (
+              <p>工作进展、重要提醒、伙伴加密动态和订阅更新都会整理到这里。</p>
+            )}
           </div>
         ) : (
-          <ul className="ap-thread-list" aria-label="动态列表">
-            {filtered.map((entry, idx) => {
-              const saved = isEntrySaved(entry);
-              return (
-                <li key={entry.id}>
-                  <PocketButton
-                    variant="ghost"
-                    className="ap-row"
-                    data-testid={`phone-journal-row-${idx}`}
-                    data-entry-id={entry.id}
-                    onClick={() => handleSelectRow(entry)}
-                  >
-                    <span className="ap-row-main">
-                      <span className="ap-row-top">
-                        <strong className="ap-row-title truncate">{entry.title}</strong>
-                        {entry.at != null && Number.isFinite(entry.at) && (
-                          <time className="ap-row-time mono">
-                            {new Date(entry.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-                          </time>
-                        )}
-                      </span>
-                      <span className="ap-row-snippet truncate">{entry.detail}</span>
-                      <span className="ap-row-foot">
-                        <span className="ap-status-chip truncate">
-                          {entry.status}{entry.source ? ` · ${entry.source}` : ""}
-                        </span>
-                        {saved && <span className="ap-status-chip">已转任务</span>}
-                      </span>
-                    </span>
-                  </PocketButton>
-                </li>
-              );
-            })}
-          </ul>
+          sections.map((section) => (
+            <div key={section.bucket} className="pfc-section" data-testid={`phone-feed-section-${section.bucket}`}>
+              <div className="pfc-section-head">{section.label}</div>
+              {section.cards.map((card) => {
+                const idx = runningIdx++;
+                return (
+                  <PhoneFeedCard
+                    key={card.id}
+                    card={card}
+                    index={idx}
+                    savedTask={isCardSaved(card)}
+                    busyAction={busyAction}
+                    onSelect={handleSelectCard}
+                    onConvertToTask={isMain ? (c) => void handleConvertToTask(c) : undefined}
+                    onAckNotice={isMain ? (c) => void handleAckNotice(c) : undefined}
+                    onOpenAgent={card.target ? (c) => handleOpenAgent(c.target!) : undefined}
+                    onOpenPartnerRoom={(roomId) =>
+                      openPartnerPage({ kind: "room", id: roomId, from: "partners" })
+                    }
+                  />
+                );
+              })}
+            </div>
+          ))
         )}
       </div>
     </section>

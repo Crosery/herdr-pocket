@@ -328,6 +328,21 @@ export function useMainDraftBoundary(): string {
   return JSON.stringify([scope, epoch]);
 }
 
+/** Prefills the primary assistant composer draft cleanly without sending automatically. */
+export function prefillMainAssistantDraft(nextText: string): boolean {
+  observeSession();
+  const scope = scopeOf(settingsStore.get());
+  if (!scope) return false;
+  const cur = readBundle(scope);
+  commitBundle(scope, {
+    text: nextText,
+    attachments: cur.attachments,
+    editSeq: cur.editSeq + 1,
+    retryClientMessageId: null,
+  });
+  return true;
+}
+
 export function useAssistantDraft(direct: { initialDraft: string } | undefined, epoch: number): [string, Dispatch<SetStateAction<string>>] {
   observeSession();
   const [scope] = useState(() => direct ? null : scopeOf(settingsStore.get()));

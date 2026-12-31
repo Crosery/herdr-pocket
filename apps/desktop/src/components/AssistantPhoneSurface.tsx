@@ -3,7 +3,7 @@ import { lazy, Suspense, memo, useCallback, useEffect, useMemo, useRef, useLayou
 import { assistantStore, useTeaHouseEnabled } from "../lib/assistant";
 import { DEFAULT_ASSISTANT_AVATAR_ID } from "../lib/assistantAvatarStore";
 import { usePhoneIdentities } from "./usePhoneIdentities";
-import { PhoneTeamPane } from "./phoneTeamPane";
+import { PhoneTeamHubPane } from "./PhoneTeamHubPane";
 import { usePhoneTeam } from "../lib/phoneTeamClient";
 import { assetUrl } from "../lib/bridge";
 import { isMockServer } from "../lib/mock";
@@ -68,9 +68,11 @@ import { consumePendingTeaOpenRoom, ensureTeaHouseStarted, getTotalTeaUnread, te
 import { AssistantPartyRail } from "./AssistantPartyRail";
 import { briefKey as keyForBrief, mergePhoneInbox, threadAccount } from "../lib/phoneInbox";
 import { AssistantPhoneJournalTab, PhoneBriefDetail, usePhoneBriefs } from "./AssistantPhoneJournalTab";
-import { AssistantPhoneMemoTab } from "./AssistantPhoneMemoTab";
+import { AssistantPhoneMemoryTab } from "./AssistantPhoneMemoryTab";
 import { AssistantPhonePartnerTab } from "./AssistantPhonePartnerTab";
+import { AssistantPhoneSettingsTab } from "./AssistantPhoneSettingsTab";
 import { PhoneDirectorySwitch, PhoneNavigationBar, PhonePartnerStart } from "./PhoneNavigationBar";
+import "../styles/phone-os-hardware.css";
 import {
   AssistantPhoneAccountRoster,
   AssistantPhoneImageLightbox,
@@ -98,12 +100,14 @@ export interface AssistantPhoneSurfaceProps {
   layout: AssistantPhoneLayout;
   onDismiss?: () => void;
   onOpenAdvancedMemories?: (ctx?: { assistantId?: string; assistantName?: string; memoId?: string }) => void;
+  onOpenAdvancedConfig?: () => void;
 }
 
 export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
   layout,
   onDismiss,
   onOpenAdvancedMemories,
+  onOpenAdvancedConfig,
 }: AssistantPhoneSurfaceProps) {
   const toast = useToast();
   const phone = assistantPhoneStore.use((s) => s);
@@ -151,8 +155,8 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
   const detail = Boolean(page || briefKey || teamRoom || phone.activeThreadId || sourceSetup);
   const { shell: shellRef, attach, remember, depart } = usePhoneMotion({
     key: JSON.stringify([route, page?.kind, detail, switching, phone.lightboxImage != null]),
-    depth: switching || phone.lightboxImage ? 3 : route === "dress" ? 2 : Number(detail),
-    index: ["messages", "contacts", "memo", "journal", "sources"].indexOf(route === "partners" ? "contacts" : route),
+    depth: switching || phone.lightboxImage ? 3 : route === "dress" || route === "sources" ? 2 : Number(detail),
+    index: ["messages", "contacts", "journal", "memo", "settings"].indexOf(route === "partners" ? "contacts" : route),
   }, phone.open);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const memoBackHandlerRef = useRef<(() => boolean) | null>(null);
@@ -161,8 +165,12 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
   }, []);
   const handlePhoneBack = useCallback(() => {
     if (route === "memo" && memoBackHandlerRef.current?.()) return;
+    if (route === "sources" && !navigation.command) {
+      openPhone("settings");
+      return;
+    }
     backInPhone();
-  }, [route]);
+  }, [route, navigation.command]);
   const threadScrollRef = useRef<HTMLDivElement | null>(null);
   const wasOpenRef = useRef(phone.open);
   const focusWasInsideRef = useRef(false);
@@ -174,25 +182,14 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
   // Opt-in visual QA preview injection (no fake data in production).
   useEffect(() => {
     if (typeof window === "undefined") return;
-    if (window.__ATMAMIS_PHONE_PREVIEW__) {
-      applyAssistantPhonePreviewSeed(window.__ATMAMIS_PHONE_PREVIEW__);
-    }
-    window.__atmamisApplyPhonePreview = (seed) => {
-      if (seed) applyAssistantPhonePreviewSeed(seed);
-      else clearAssistantPhonePreviewSeed();
-    };
-    return () => {
-      delete window.__atmamisApplyPhonePreview;
-    };
+    if (window.__ATMAMIS_PHONE_PREVIEW__) applyAssistantPhonePreviewSeed(window.__ATMAMIS_PHONE_PREVIEW__);
+    window.__atmamisApplyPhonePreview = (seed) => (seed ? applyAssistantPhonePreviewSeed(seed) : clearAssistantPhonePreviewSeed());
+    return () => { delete window.__atmamisApplyPhonePreview; };
   }, []);
-
-  // Hydrate real isolated social-phone state from Relay whenever connected.
   useEffect(() => {
     if (!server || isMockServer(server) || phone.previewActive) return;
     void loadSocialPhoneState();
   }, [server, deviceId, phone.previewActive, phone.open, phone.activeAssistantId]);
-
-  // Restore focus to pull-tab only when user manually closes from inside the phone.
   useEffect(() => {
     if (!phone.open) return;
     const trackFocus = () => {
@@ -500,15 +497,12 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
       void sendSocialPhoneReplyRemote(activeThread.id, draft)
         .then((res) => {
           const session = settingsStore.get();
-          if (session.server !== server || session.deviceId !== deviceId || assistantPhoneStore.get().previewActive)
-            return;
+          if (session.server !== server || session.deviceId !== deviceId || assistantPhoneStore.get().previewActive) return;
           if (res.ok && res.deliveryState === "sent") {
-            if (assistantPhoneStore.get().draftsByKey[activeThreadIsoKey] === original)
-              updateAssistantPhoneDraft(activeThreadIsoKey, "");
+            if (assistantPhoneStore.get().draftsByKey[activeThreadIsoKey] === original) updateAssistantPhoneDraft(activeThreadIsoKey, "");
             toast("已发出消息");
           } else if (res.deliveryState === "unverified") {
-            if (assistantPhoneStore.get().draftsByKey[activeThreadIsoKey] === original)
-              updateAssistantPhoneDraft(activeThreadIsoKey, "");
+            if (assistantPhoneStore.get().draftsByKey[activeThreadIsoKey] === original) updateAssistantPhoneDraft(activeThreadIsoKey, "");
             toast("发送超时，请稍后核对原渠道", true);
           } else {
             toast(`发送失败：${res.error || "渠道暂不可达"}`, true);
@@ -519,17 +513,7 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
     }
     if (!sendOwnerTakeoverMessage(activeThread.id, draft, { isolationKey: activeThreadIsoKey })) return;
     toast("已发出消息");
-  }, [
-    activeThread,
-    activeThreadIsoKey,
-    phone.draftsByKey,
-    canAct,
-    markBusy,
-    reply,
-    toast,
-    server,
-    deviceId,
-  ]);
+  }, [activeThread, activeThreadIsoKey, phone.draftsByKey, canAct, markBusy, reply, toast, server, deviceId]);
 
   const activeThreadAccount = activeThread ? threadAccount(activeThread, accounts) ?? null : null;
 
@@ -583,12 +567,16 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
             online={onlineCount}
             accounts={accounts.length}
             skinName={standard ? "原生默认" : effectiveSkin.name}
+            e2eeReady={teaEnabled && tea.ready && !tea.vaultLocked}
             onClose={closePhone}
             avatar={activeCompanionAvatarSrc}
-            onMemo={route === "memo" || sourceSetup || phone.lightboxImage ? undefined : () => openPhone("memo")}
-            onDress={route === "dress" || sourceSetup || phone.lightboxImage ? undefined : () => openPhone("dress")}
+            onIslandClick={
+              liveActivity?.threadId
+                ? () => { openPhone("messages"); openAssistantPhoneThread(liveActivity.threadId!); }
+                : alert && partnerUnread ? () => openPhone("partners") : undefined
+            }
             onBack={handlePhoneBack}
-            canReturn={!sourceSetup && !phone.lightboxImage && !(route === "memo" && memoEditing) && (Boolean(teamRoom) || route === "dress" || route === "memo" || Boolean(command && !page && !activeThread && !activeBrief))}
+            canReturn={!sourceSetup && !phone.lightboxImage && !(route === "memo" && memoEditing) && (Boolean(teamRoom) || route === "dress" || route === "sources" || Boolean(command && !page && !activeThread && !activeBrief))}
           />
         )}
         {!showSwitcher && phone.lightboxImage && (
@@ -598,24 +586,37 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
           {!page && !teamRoom && (route === "contacts" || route === "partners") &&
             <PhoneDirectorySwitch partners={route === "partners"} />}
           {teamRoom || route === "contacts" ? (
-            <PhoneTeamPane team={team} roomId={teamRoom} onOpenRoom={openInternalRoom} onBack={backInPhone} />
+            <PhoneTeamHubPane team={team} roomId={teamRoom} onOpenRoom={openInternalRoom} onBack={backInPhone} />
           ) : partnerOpen ? (
             <AssistantPhonePartnerTab />
           ) : route === "partners" ? (
             <PhonePartnerStart main={currentAssistant.id === "main"} />
           ) : route === "memo" ? (
-            <AssistantPhoneMemoTab
+            <AssistantPhoneMemoryTab
               key={`${currentAssistant.id}:${currentAssistant.generationUid ?? ""}`}
               assistantId={currentAssistant.id}
               assistantName={currentAssistant.name}
               generationUid={currentAssistant.generationUid}
               onRegisterBackHandler={handleRegisterMemoBack}
               onOpenAdvancedMemories={onOpenAdvancedMemories}
-              onModeChange={(kind) => setMemoEditing(kind === "edit")}
               onEditingModeChange={setMemoEditing}
             />
           ) : route === "journal" ? (
-            <AssistantPhoneJournalTab assistantId={currentAssistant.id} assistantName={currentAssistant.name} assistantGeneration={generation} />
+            <AssistantPhoneJournalTab
+              assistantId={currentAssistant.id}
+              assistantName={currentAssistant.name}
+              assistantGeneration={generation}
+              assistantAvatarSrc={activeCompanionAvatarSrc}
+            />
+          ) : route === "settings" ? (
+            <AssistantPhoneSettingsTab
+              assistant={currentAssistant}
+              avatarSrc={activeCompanionAvatarSrc}
+              skinName={standard ? "原生默认" : effectiveSkin.name}
+              onlineAccounts={onlineCount}
+              totalAccounts={accounts.length}
+              onOpenAdvancedConfig={onOpenAdvancedConfig}
+            />
           ) : route === "sources" ? (
             <AssistantPhoneAccountRoster
               key={JSON.stringify([workspace, currentAssistant.id, generation])}
@@ -702,7 +703,7 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
             </div>
           )}
         </div>
-        {!showSwitcher && !phone.lightboxImage && !sourceSetup && !page && !teamRoom && !activeThread && !activeBrief && route !== "dress" && route !== "memo" && (
+        {!showSwitcher && !phone.lightboxImage && !sourceSetup && !page && !teamRoom && !activeThread && !activeBrief && route !== "dress" && route !== "sources" && !memoEditing && (
           <PhoneNavigationBar route={route} unread={totalUnread + partnerUnread + team.unread} partners />
         )}
         <div className="ap-home-bar" aria-hidden="true">

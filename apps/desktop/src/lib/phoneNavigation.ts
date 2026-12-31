@@ -6,7 +6,7 @@ import {
   setAssistantPhoneOpen,
 } from "./assistantPhoneState";
 
-export type PhoneTab = "messages" | "contacts" | "partners" | "memo" | "journal" | "sources";
+export type PhoneTab = "messages" | "contacts" | "partners" | "memo" | "journal" | "sources" | "settings";
 export type PhoneRoute = PhoneTab | "dress";
 export type InboxFilter = "all" | "team" | "partners" | "social" | "updates";
 export type SourceFocus = "accounts" | "subscriptions";
@@ -116,7 +116,7 @@ const destination = (route: PhoneTab | SourceFocus): PhoneNavigation =>
 export function openPhone(route: PhoneRoute | SourceFocus, assistantId = assistantPhoneStore.get().activeAssistantId) {
   showAssistantPhone(assistantId);
   if (route === "sources") return present(destination(route), { activeAccountId: assistantPhoneStore.get().activeAccountId });
-  if (route !== "dress" && route !== "memo") return present(destination(route));
+  if (route !== "dress") return present(destination(route));
   const { command, dressing, ...view } = phoneNavigationStore.get();
   if (view.route === route) return;
   present({

@@ -1,0 +1,145 @@
+/* Calm, non-blocking 3-step progressive first-entry guide card on the assistant stage */
+.afrg-card {
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  z-index: 28;
+  width: min(336px, calc(100% - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--primary) 26%, var(--divider));
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(18px) saturate(155%);
+  -webkit-backdrop-filter: blur(18px) saturate(155%);
+  box-shadow:
+    0 16px 36px -14px rgba(24, 18, 28, 0.16),
+    0 2px 8px rgba(24, 18, 28, 0.06);
+  animation: afrg-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+:root[data-theme="dark"] .afrg-card {
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  box-shadow:
+    0 18px 42px -10px rgba(0, 0, 0, 0.6),
+    0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+@keyframes afrg-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.afrg-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.afrg-step-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.afrg-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.afrg-dot {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--divider);
+  cursor: pointer;
+  transition: width 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms ease;
+}
+
+.afrg-dot.is-active {
+  width: 18px;
+  background: var(--primary);
+}
+
+.afrg-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.afrg-title {
+  font-size: calc(14px * var(--ts, 1));
+  font-weight: 660;
+  color: var(--ink);
+  line-height: 1.35;
+}
+
+.afrg-desc {
+  margin: 0;
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.afrg-prompts {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.pk-btn.afrg-prompt-chip {
+  justify-content: flex-start;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 560;
+  text-align: left;
+  min-width: 0;
+}
+
+.afrg-preview-row {
+  margin-top: 2px;
+  display: flex;
+}
+
+.afrg-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--divider);
+}
+
+.afrg-nav-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .afrg-card {
+    animation: none !important;
+  }
+}

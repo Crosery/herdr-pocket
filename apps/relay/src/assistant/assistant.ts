@@ -46,6 +46,7 @@ import {
   parseClientMessageId,
   resolveTaskExecutor,
   sanitizeAssistantBusyLabel,
+  sanitizeAssistantNoticePayload,
   sanitizeAssistantOrigin,
   sanitizeDecisionBackendConfig,
   stripRedundantChannelPrefix,
@@ -9758,7 +9759,31 @@ export class Assistant {
         return;
       }
       const latestTitleShort = clip(currentCheck.latest.title, 28);
-      const rawReply = noEmoji(r.text).trim();
+      const rawReplyUnfiltered = noEmoji(r.text).trim();
+      const sanitizedReply = sanitizeAssistantNoticePayload(rawReplyUnfiltered, { taskTitle: latestTitleShort });
+      const rawReply = sanitizedReply.degraded ? "" : sanitizedReply.text;
+      if (sanitizedReply.degraded && sanitizedReply.strippedToolCall) {
+        await this.emit(
+          {
+            kind: "reminder",
+            taskId: currentCheck.latest.id,
+            verdict: "failed",
+            triageTier: 1,
+            title: `日历任务 · ${latestTitleShort}`,
+            body: sanitizedReply.text,
+          },
+          {
+            scopeKey: `task:${currentCheck.latest.id}`,
+            stateFingerprint: `degraded:${fence.dueAt}:${hashWakeContent(sanitizedReply.text)}`,
+          },
+        );
+        this.appendCalendarTaskResult(fence, sanitizedReply.text, {
+          persistExecutionResult: true,
+          traceMeta: { lastRunStatus: "failed", lastAttemptAt: this.now(), recoverable: true },
+        });
+        calSpan.end("error");
+        return;
+      }
       const capFailure = detectScheduledCapabilityFailure({ task: currentCheck.latest, replyText: rawReply, tracker: runTracker });
       if (capFailure) {
         await handleScheduledFailure(currentCheck.latest, new Error(capFailure), false);
