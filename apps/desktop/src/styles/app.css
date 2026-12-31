@@ -11571,8 +11571,11 @@ html[data-app-focused="false"] .ext-detail-stage,
   padding-right: 0;
   transition: padding-right 380ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-.is-centered-dot .v3-asst-body.is-centered:not(.is-exclusive)[data-rail="card"]:not([data-rail-float="1"]) .asst-stage-lower {
+.is-centered-dot .v3-asst-body.is-centered:not(.is-exclusive)[data-rail="card"] .asst-stage-lower {
   padding-right: 292px;
+}
+.is-centered-dot .v3-asst-body.is-centered:not(.is-exclusive)[data-rail="card"][data-rail-float="1"] .asst-stage-lower {
+  padding-right: 0;
 }
 .is-centered-dot .v3-asst-body.is-centered:not(.is-exclusive)[data-rail="bot-side"] .asst-stage-lower {
   padding-right: 424px;
