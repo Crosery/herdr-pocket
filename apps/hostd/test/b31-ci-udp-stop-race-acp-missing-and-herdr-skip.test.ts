@@ -331,33 +331,24 @@ describe("B31-4: SessionRpcReader eliminates high-latency (>8s) conflict storms 
     assert.equal(textOf(res4), "rev-5");
   });
 
-  test("retries once cleanly when a revoked SessionRevisionMissing recovers for the same owner, and fails closed on session switch", async () => {
+  test("revoked SessionRevisionMissing preserves conflict without unbinding, and genuine session switch fails closed", async () => {
     let ag = makeSessionAgent("rec-1", "codex:rec-1");
-    let attempts = 0;
+    let missingCalls = 0;
     const reader = new SessionRpcReader({
       target: async () => ({ agent: ag, owner: sessionOwner(ag), key: ag.sessionKey! }),
       current: () => ag,
       revision: () => 1,
       read: async () => {
-        attempts += 1;
-        if (attempts === 1) {
-          // Simulates negative-cache proof revoked by concurrent recovery (`current() === false`).
-          throw new SessionRevisionMissing(404, () => false);
-        }
-        return {
-          events: [{ id: "ev-recovered", kind: "assistant_message", ts: 2, text: "recovered-ok" } as ConvEvent],
-          more: false,
-          nextBefore: null,
-        };
+        // Simulates negative-cache proof revoked by concurrent recovery (`current() === false`).
+        throw new SessionRevisionMissing(404, () => false);
       },
       observe: () => {},
       project: (e) => [e],
-      missing: () => {},
+      missing: () => { missingCalls += 1; },
     });
 
-    const page = await reader.events({ agent: ag.key, limit: 80 });
-    assert.equal(attempts, 2);
-    assert.equal(page.events[0]?.id, "ev-recovered");
+    await assert.rejects(reader.events({ agent: ag.key, limit: 80 }), { code: "conflict" });
+    assert.equal(missingCalls, 0, "revoked negative reply must never unbind the recovered session");
 
     // Genuine owner/session switch MUST still fail closed with conflict!
     let releaseRead!: () => void;

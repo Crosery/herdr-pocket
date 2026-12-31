@@ -224,14 +224,18 @@ export function clearAcpCooldownKeys(
   }
 }
 
-/** Single-candidate execution has no fallback alternative — recording a 5-minute cooldown is pure self-DOS. */
+/**
+ * Explicit upstream rate limits still enter cooldown (bypassable via `clearCooldown: true`),
+ * while single-candidate `model_unavailable` / probe failures with no fallback never self-DOS.
+ */
 export function shouldRecordAcpCooldown(
   candidateCount: number,
   reason: AcpFailureReason,
   noCooldownReasons: ReadonlySet<AcpFailureReason>,
 ): boolean {
-  if (candidateCount <= 1) return false;
-  return !noCooldownReasons.has(reason);
+  if (noCooldownReasons.has(reason)) return false;
+  if (candidateCount <= 1 && reason !== "rate_limit") return false;
+  return true;
 }
 
 /** Sanitized metadata-only failure payload for `host.ts` `acp.prompt.failed` observability (zero prompts or secrets). */
