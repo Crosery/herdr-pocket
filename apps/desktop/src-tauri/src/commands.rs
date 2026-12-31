@@ -20,8 +20,8 @@ pub const MAX_DEEP_LINK_URL_BYTES: usize = 4096;
 
 static PENDING_OPEN_URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Validates that `raw` is a syntactically well-formed, control-character-free `herdrpocket://`
-/// or `herdr://` deep-link URL within `MAX_DEEP_LINK_URL_BYTES`.
+/// Validates that `raw` is a syntactically well-formed, control-character-free `atmamis://`,
+/// `herdrpocket://`, or `herdr://` deep-link URL within `MAX_DEEP_LINK_URL_BYTES`.
 pub fn is_allowed_deep_link_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -31,9 +31,13 @@ pub fn is_allowed_deep_link_url(raw: &str) -> bool {
         return false;
     }
     let lower_prefix_ok = trimmed
-        .get(..14)
-        .map(|p| p.eq_ignore_ascii_case("herdrpocket://"))
+        .get(..10)
+        .map(|p| p.eq_ignore_ascii_case("atmamis://"))
         .unwrap_or(false)
+        || trimmed
+            .get(..14)
+            .map(|p| p.eq_ignore_ascii_case("herdrpocket://"))
+            .unwrap_or(false)
         || trimmed
             .get(..8)
             .map(|p| p.eq_ignore_ascii_case("herdr://"))
@@ -42,7 +46,7 @@ pub fn is_allowed_deep_link_url(raw: &str) -> bool {
         return false;
     }
     match url::Url::parse(trimmed) {
-        Ok(parsed) => matches!(parsed.scheme(), "herdrpocket" | "herdr"),
+        Ok(parsed) => matches!(parsed.scheme(), "atmamis" | "herdrpocket" | "herdr"),
         Err(_) => false,
     }
 }

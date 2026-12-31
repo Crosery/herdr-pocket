@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Blocks, ChevronLeft, ChevronRight, FlaskConical, Gauge, GraduationCap, Link2, LogOut, Mic, QrCode, RefreshCw, ScrollText, Sliders, Sparkles } from "lucide-react";
+import { Blocks, ChevronLeft, ChevronRight, Cloud, FlaskConical, Gauge, GraduationCap, Link2, LogOut, Mic, QrCode, RefreshCw, ScrollText, Sliders, Sparkles } from "lucide-react";
 import type { PortalDisplayMode } from "@herdr-pocket/protocol";
-import { ACTION_CHAIN_PLUGIN_ID, PROTOCOL_VERSION, resolveActionChainPluginState } from "@herdr-pocket/protocol";
+import { ACTION_CHAIN_PLUGIN_ID, isSameOfficialRelayServer, PROTOCOL_VERSION, readOfficialRelayUrl, resolveActionChainPluginState } from "@herdr-pocket/protocol";
 import { assistantStore } from "../lib/assistant";
 import { H5InstallAppCard } from "../components/H5InstallAppCard";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
@@ -241,6 +241,8 @@ export function MobileSettingsTab({
 
   const dotColor = link === "online" ? "var(--mint-text)" : link === "connecting" ? "var(--mp-lavender)" : "var(--mp-error)";
   const serverMode = classifyServerMode(server);
+  const officialRelayUrl = readOfficialRelayUrl();
+  const canSwitchToOfficialHk = Boolean(officialRelayUrl && !isSameOfficialRelayServer(server, officialRelayUrl));
   const scaleLabel = SCALES.find(sc => sc.value === textScale)?.label ?? Math.round(textScale * 100) + "%";
   const portalLabel = PORTAL_MODES.find((m) => m.value === portalDisplayMode)?.label ?? "默认收起";
 
@@ -273,6 +275,12 @@ export function MobileSettingsTab({
           </div>
         </div>
         <div className="row wrap" style={{ gap: 8 }}>
+          {canSwitchToOfficialHk ? (
+            <PocketButton size="sm" variant="primary" data-testid="h5-switch-official-hk-btn" onClick={onConnectRelay}>
+              <Cloud size={14} />
+              切用官方香港服务器
+            </PocketButton>
+          ) : null}
           <PocketButton size="sm" variant="soft" onClick={onPairPhone}>
             <QrCode size={14} />
             配对其他设备

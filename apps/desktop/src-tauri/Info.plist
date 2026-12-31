@@ -27,6 +27,7 @@
       <key>CFBundleURLSchemes</key>
       <array>
         <string>herdrpocket</string>
+        <string>atmamis</string>
       </array>
     </dict>
   </array>

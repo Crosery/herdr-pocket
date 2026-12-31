@@ -1,8 +1,10 @@
 /**
  * Mobile official server primary entry with collapsible "Advanced" self-hosted section.
  *
- * Shown only when `EXPO_PUBLIC_OFFICIAL_RELAY_URL` injects a valid non-placeholder URL:
- * - Official server login appears first with a fixed, read-only address.
+ * Shown only when `EXPO_PUBLIC_OFFICIAL_RELAY_URL` / `OFFICIAL_RELAY_URL` injects a valid
+ * non-placeholder URL:
+ * - Official Hong Kong server login appears first with a fixed, read-only address and prominent
+ *   GitHub / Google sign-in buttons.
  * - Self-hosted pairing (QR scan / invite link / pair code) lives under a collapsible "高级" section.
  * - Uses Pocket palette tokens (`usePalette`), vector icons, and zero emojis.
  */
@@ -10,6 +12,7 @@ import { useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
+import { OFFICIAL_RELAY_DISPLAY_NAME, OFFICIAL_RELAY_REGION_BADGE } from "@herdr-pocket/protocol";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
 
@@ -50,16 +53,26 @@ export function MobileOfficialServerEntry({
             <MaterialCommunityIcons name="cloud-outline" size={18} color={p.accentText} />
           </View>
           <View style={styles.headerText}>
-            <Text numberOfLines={1} style={[styles.title, { color: p.ink }]}>
-              官方服务器登录
-            </Text>
+            <View style={styles.titleRow}>
+              <Text numberOfLines={1} style={[styles.title, { color: p.ink }]}>
+                {OFFICIAL_RELAY_DISPLAY_NAME}
+              </Text>
+              <View
+                testID="mobile-official-region-badge"
+                style={[styles.regionBadge, { backgroundColor: p.accentContainer, borderColor: p.accentBorder }]}
+              >
+                <Text style={[styles.regionBadgeText, { color: p.accentText }]}>
+                  {OFFICIAL_RELAY_REGION_BADGE}
+                </Text>
+              </View>
+            </View>
             <Text testID="mobile-official-fixed-address" numberOfLines={1} style={[styles.addressMono, { color: p.muted }]}>
               {officialRelayUrl}
             </Text>
           </View>
         </View>
         <Text style={[styles.subtitle, { color: p.muted }]}>
-          使用官方账号一键登录并接入设备，端到端加密密钥仅保留在本机。
+          优先推荐使用香港高速节点，通过 GitHub 或 Google 一键登录接入；端到端加密密钥仅保留在本机。
         </Text>
         {officialCard}
       </View>
@@ -77,7 +90,7 @@ export function MobileOfficialServerEntry({
         <Pressable
           testID="mobile-self-hosted-advanced-toggle"
           accessibilityRole="button"
-          accessibilityLabel="高级：使用自托管服务器"
+          accessibilityLabel="高级：使用自建服务器"
           accessibilityState={{ expanded: advancedOpen }}
           onPress={() => setAdvancedOpen((prev) => !prev)}
           style={({ pressed }) => [
@@ -96,7 +109,7 @@ export function MobileOfficialServerEntry({
           />
           <Text style={[styles.advancedTitle, { color: p.ink }]}>高级</Text>
           <Text numberOfLines={1} style={[styles.advancedHint, { color: p.muted }]}>
-            使用自托管服务器
+            使用自建服务器 / 配对码
           </Text>
         </Pressable>
         {advancedOpen ? (
@@ -136,11 +149,28 @@ const styles = StyleSheet.create({
   headerText: {
     flex: 1,
     minWidth: 0,
-    gap: 2,
+    gap: 3,
+  },
+  titleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
   },
   title: {
     fontFamily: fonts.bodyBold,
-    fontSize: 15.5,
+    fontSize: 15,
+    flexShrink: 1,
+  },
+  regionBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+  },
+  regionBadgeText: {
+    fontFamily: fonts.bodySemi,
+    fontSize: 10.5,
   },
   addressMono: {
     fontFamily: fonts.mono,

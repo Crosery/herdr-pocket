@@ -782,7 +782,7 @@ async fn hostd_local_pair_code() -> Result<LocalPairCode, CmdError> {
         );
         return Err(CmdError::new(
             "not_logged_in",
-            "本机 hostd.json 缺少服务器地址或令牌，请先运行 herdr-pocket up",
+            "本机 hostd.json 缺少服务器地址或令牌，请先运行 atma up（兼容 hrp up）",
         ));
     };
     let server = net::safe_server(&server);
@@ -814,7 +814,7 @@ async fn hostd_local_pair_code() -> Result<LocalPairCode, CmdError> {
         if status == 401 || code == Some("unauthorized") {
             return Err(CmdError::new(
                 "unauthorized",
-                "这台电脑的 Atmamis 登录已失效：在终端运行 herdr-pocket up 重新登录，或在下面手动连接",
+                "这台电脑的 Atmamis 登录已失效：在终端运行 atma up（兼容 hrp up）重新登录，或在下面手动连接",
             ));
         }
         return Err(CmdError::new(

@@ -129,6 +129,7 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
   probeDebounceMs = DEFAULT_PROBE_DEBOUNCE_MS,
 }: MobileOfficialServerCardProps) {
   const p = usePalette();
+  const activeAppServer = useSettings((s) => s.server);
   const normalizedServer = useMemo(() => normalizeOfficialServerUrl(serverUrl), [serverUrl]);
 
   const [providers, setProviders] = useState<MobileAuthProvidersSummary | null>(null);
@@ -136,6 +137,7 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
   const [probeNonce, setProbeNonce] = useState(0);
   const [session, setSession] = useState<StoredOfficialAuthSession | null>(null);
   const [deviceConnected, setDeviceConnected] = useState(false);
+  const [switchingDevice, setSwitchingDevice] = useState(false);
   const [startingProvider, setStartingProvider] = useState<MobileOAuthProvider | null>(null);
   const [pendingAttempt, setPendingAttempt] = useState<PendingOAuthLoginAttempt | null>(null);
   const [signingOut, setSigningOut] = useState(false);
@@ -350,6 +352,28 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
     if (aliveRef.current) setPairCodeCopied(true);
   }, [pairCode]);
 
+  const handleActivateSessionDevice = useCallback(async () => {
+    if (!session || switchingDevice || signingOut) return;
+    setSwitchingDevice(true);
+    setErrorText(null);
+    try {
+      const enrolled = await enrollOAuthDevice(session.serverUrl, session.sessionToken, deviceName?.trim() || defaultDeviceName(), { fetchImpl });
+      await (onActivateDevice ?? defaultActivateEnrolledDevice)(enrolled, session.serverUrl);
+      if (!aliveRef.current) return;
+      setDeviceConnected(true);
+      onSignedIn?.(session, enrolled);
+    } catch (err) {
+      if (!aliveRef.current) return;
+      setErrorText(
+        isUnsupportedBridgeStatus(err)
+          ? "当前服务器暂不支持一键签发移动设备凭证，请使用配对码连接"
+          : redactOfficialAuthText(err instanceof Error ? err.message : "切换官方服务器失败，请重试"),
+      );
+    } finally {
+      if (aliveRef.current) setSwitchingDevice(false);
+    }
+  }, [deviceName, fetchImpl, onActivateDevice, onSignedIn, session, signingOut, switchingDevice]);
+
   if (!normalizedServer) return null;
   const hasEnabledProvider = Boolean(providers?.github.enabled || providers?.google.enabled);
   if (!session && !hasEnabledProvider) {
@@ -392,6 +416,10 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
   const accountSub = session?.account?.primaryEmail || (session ? `租户 ${session.tenantId.slice(0, 12)}` : "");
   const avatarUrl = session?.account?.avatarUrl;
   const hostLabel = (session?.serverUrl ?? normalizedServer).replace(/^https?:\/\//i, "");
+  const normalizedActiveAppServer = useMemo(() => normalizeOfficialServerUrl(activeAppServer), [activeAppServer]);
+  const alreadyOnSessionServer = Boolean(session && normalizedActiveAppServer === session.serverUrl);
+  const canSwitchToSessionServer = Boolean(session && !deviceConnected && !alreadyOnSessionServer);
+  const switchingFromOtherServer = Boolean(normalizedActiveAppServer && !alreadyOnSessionServer);
 
   const innerContent = (
     <View style={{ gap: compact ? space.sm : space.md }}>
@@ -456,6 +484,32 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
           ) : null}
 
           <View style={styles.signedInActions}>
+            {canSwitchToSessionServer ? (
+              <Pressable
+                testID="official-oauth-switch-server-btn"
+                accessibilityRole="button"
+                accessibilityLabel={switchingFromOtherServer ? "一键切用官方香港服务器" : "用此账号连接本机"}
+                disabled={switchingDevice || signingOut}
+                onPress={() => void handleActivateSessionDevice()}
+                style={({ pressed }) => [
+                  styles.secondaryActionBtn,
+                  {
+                    backgroundColor: pressed ? p.surface3 : p.accentContainer,
+                    borderColor: p.primary,
+                    opacity: switchingDevice || signingOut ? 0.55 : 1,
+                  },
+                ]}
+              >
+                {switchingDevice ? (
+                  <PocketSpinner size={14} color={p.accentText} />
+                ) : (
+                  <MaterialCommunityIcons name="cloud-check-outline" size={15} color={p.accentText} />
+                )}
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText }}>
+                  {switchingDevice ? "正在切换…" : switchingFromOtherServer ? "一键切用官方香港服务器" : "用此账号连接本机"}
+                </Text>
+              </Pressable>
+            ) : null}
             {!compact ? (
               <Pressable testID="official-oauth-mint-code-btn" accessibilityRole="button" accessibilityLabel="生成电脑配对码" disabled={mintingCode || signingOut} onPress={() => void handleMintPairCode()} style={({ pressed }) => [styles.secondaryActionBtn, { backgroundColor: pressed ? p.surface3 : p.surface2, borderColor: p.divider, opacity: mintingCode || signingOut ? 0.55 : 1 }]}>
                 {mintingCode ? <PocketSpinner size={14} color={p.accentText} /> : <MaterialCommunityIcons name="laptop" size={15} color={p.accentText} />}

@@ -130,7 +130,7 @@ function ConnectionForm({reopen}:{reopen?:()=>void}) {
         </Pressable>
       </View>
       <Text style={{ color: p.muted, fontSize: 13, lineHeight: 18.5 }}>
-        扫另一台设备或电脑 <Text style={{ fontFamily: fonts.mono, color: p.ink, fontSize: 12.5 }}>hrp pair</Text> 二维码，或粘贴邀请链接即可连上。
+        扫另一台设备或电脑 <Text style={{ fontFamily: fonts.mono, color: p.ink, fontSize: 12.5 }}>atma pair</Text> 二维码，或粘贴邀请链接即可连上。
       </Text>
       <PocketButton size={compact ? "md" : "lg"} icon="qrcode-scan" onPress={() => mobileRouter.push("/scan")}>
         扫码配对

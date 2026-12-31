@@ -284,6 +284,8 @@ jobs:
       - name: Build the APK
         working-directory: apps/mobile/android
         env:
+          OFFICIAL_RELAY_URL: ${{ vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || vars.EXPO_PUBLIC_OFFICIAL_RELAY_URL || secrets.EXPO_PUBLIC_OFFICIAL_RELAY_URL || '' }}
+          EXPO_PUBLIC_OFFICIAL_RELAY_URL: ${{ vars.EXPO_PUBLIC_OFFICIAL_RELAY_URL || secrets.EXPO_PUBLIC_OFFICIAL_RELAY_URL || vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || '' }}
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -411,15 +413,18 @@ jobs:
           cd ios && pod install
       - name: Archive unsigned IPA
         working-directory: apps/mobile/ios
+        env:
+          OFFICIAL_RELAY_URL: ${{ vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || vars.EXPO_PUBLIC_OFFICIAL_RELAY_URL || secrets.EXPO_PUBLIC_OFFICIAL_RELAY_URL || '' }}
+          EXPO_PUBLIC_OFFICIAL_RELAY_URL: ${{ vars.EXPO_PUBLIC_OFFICIAL_RELAY_URL || secrets.EXPO_PUBLIC_OFFICIAL_RELAY_URL || vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || '' }}
         run: |
           workspace=$(find . -maxdepth 1 -name "*.xcworkspace" -print | sort | head -n 1)
           test -n "$workspace"
           scheme=$(basename "$workspace" .xcworkspace)
           xcodebuild archive -workspace "$workspace" -scheme "$scheme" -configuration Release \
-            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/HerdrPocket.xcarchive" \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Atmamis.xcarchive" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" -quiet
           mkdir -p "$RUNNER_TEMP/ipa/Payload" "$GITHUB_WORKSPACE/dist"
-          app_src=$(find "$RUNNER_TEMP/HerdrPocket.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
+          app_src=$(find "$RUNNER_TEMP/Atmamis.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
           test -n "$app_src"
           echo "IOS_ARCHIVE_APP_PATH=$app_src" >> "$GITHUB_ENV"
           app_dst="$RUNNER_TEMP/ipa/Payload/$(basename "$app_src")"
@@ -515,6 +520,9 @@ jobs:
         working-directory: apps/desktop
         env:
           NODE_OPTIONS: "--max-old-space-size=6144"
+          OFFICIAL_RELAY_URL: ${{ vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || vars.VITE_OFFICIAL_RELAY_URL || secrets.VITE_OFFICIAL_RELAY_URL || vars.VITE_POCKET_OFFICIAL_RELAY_URL || secrets.VITE_POCKET_OFFICIAL_RELAY_URL || '' }}
+          VITE_OFFICIAL_RELAY_URL: ${{ vars.VITE_OFFICIAL_RELAY_URL || secrets.VITE_OFFICIAL_RELAY_URL || vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || '' }}
+          VITE_POCKET_OFFICIAL_RELAY_URL: ${{ vars.VITE_POCKET_OFFICIAL_RELAY_URL || secrets.VITE_POCKET_OFFICIAL_RELAY_URL || vars.VITE_OFFICIAL_RELAY_URL || secrets.VITE_OFFICIAL_RELAY_URL || vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || '' }}
         run: |
           pnpm install --frozen-lockfile
           pnpm build:harmony
@@ -645,6 +653,9 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
           NODE_OPTIONS: "--max-old-space-size=6144"
+          OFFICIAL_RELAY_URL: ${{ vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || vars.VITE_OFFICIAL_RELAY_URL || secrets.VITE_OFFICIAL_RELAY_URL || vars.VITE_POCKET_OFFICIAL_RELAY_URL || secrets.VITE_POCKET_OFFICIAL_RELAY_URL || '' }}
+          VITE_OFFICIAL_RELAY_URL: ${{ vars.VITE_OFFICIAL_RELAY_URL || secrets.VITE_OFFICIAL_RELAY_URL || vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || '' }}
+          VITE_POCKET_OFFICIAL_RELAY_URL: ${{ vars.VITE_POCKET_OFFICIAL_RELAY_URL || secrets.VITE_POCKET_OFFICIAL_RELAY_URL || vars.VITE_OFFICIAL_RELAY_URL || secrets.VITE_OFFICIAL_RELAY_URL || vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || '' }}
           APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && '-' || '' }}
         run: |
           bundles="${{ matrix.bundles }}"

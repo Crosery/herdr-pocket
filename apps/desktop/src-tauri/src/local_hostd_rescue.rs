@@ -152,7 +152,7 @@ pub(crate) fn render_launchd_plist(
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Managed by Herdr Pocket local updater self-heal. -->
+<!-- Managed by Atmamis local updater self-heal. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>{label}</string>
@@ -284,7 +284,7 @@ pub(crate) fn render_systemd_unit(
     };
     let esc_env = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
-        "# Managed by Herdr Pocket local updater self-heal.\n[Unit]\nDescription=Herdr Pocket host\nAfter=network-online.target\n\n[Service]\nExecStart={} --no-warnings {} run\nEnvironment=\"HOME={}\"\nEnvironment=\"PATH={}\"\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+        "# Managed by Atmamis local updater self-heal.\n[Unit]\nDescription=Atmamis host\nAfter=network-online.target\n\n[Service]\nExecStart={} --no-warnings {} run\nEnvironment=\"HOME={}\"\nEnvironment=\"PATH={}\"\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
         quote_arg(node_path),
         quote_arg(cli_path),
         esc_env(&home.to_string_lossy()),

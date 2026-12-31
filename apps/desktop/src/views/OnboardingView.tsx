@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
 import { ArrowLeft, ArrowRight, Check, Circle, FolderInput, Laptop, Link2, Sparkles, X } from "lucide-react";
+import { readOfficialRelayUrl } from "@herdr-pocket/protocol";
 import { PocketButton, useToast } from "../components/PocketUI";
 import { WorkspaceImportModal } from "../components/WorkspaceImportModal";
 import { openWorkspaceImportModal } from "../lib/workspaceImportClient";
 import { ProductBrandAvatar } from "../components/ProductBrandAvatar";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { ConnectRelayPanel, RELAY_EXPLAINER } from "../components/ConnectRelayPanel";
+import { OfficialServerLoginCard } from "../components/OfficialServerLoginCard";
 import { PairPhonePanel } from "../components/PairPhoneModal";
 import { LocalHostDeps, missingRequiredDeps } from "../components/LocalHostDeps";
 import { VoiceInputSetup } from "../components/VoiceInput";
@@ -81,6 +83,8 @@ export function OnboardingView({
   const [phoneName, setPhoneName] = useState<string | null>(null);
 
   const connected = Boolean(server && !isMockServer(server));
+  const officialRelayUrl = readOfficialRelayUrl();
+  const hasOfficialRelay = Boolean(officialRelayUrl);
   const idx = ORDER.indexOf(step);
 
   const recheck = async () => {
@@ -145,9 +149,24 @@ export function OnboardingView({
     case "welcome":
       body = (
         <div className="wf-welcome">
+          {hasOfficialRelay ? (
+            <div className="stack" style={{ gap: 10, marginBottom: 14 }} data-testid="onboarding-official-hk-first">
+              <OfficialServerLoginCard
+                fixedServer={officialRelayUrl}
+                defaultExpanded
+                autoConnectOnSignIn
+                onConnected={() => go("phone")}
+              />
+            </div>
+          ) : null}
           <div className="wf-tasks">
-            <PocketButton variant="primary" size="lg" onClick={() => { setDirectRelay(true); go("relay"); }}>
-              <Link2 size={17} />连接已有服务器
+            <PocketButton
+              variant={hasOfficialRelay ? "soft" : "primary"}
+              size="lg"
+              data-testid="onboarding-connect-relay-btn"
+              onClick={() => { setDirectRelay(true); go("relay"); }}
+            >
+              <Link2 size={17} />{hasOfficialRelay ? "使用自建服务器 / 配对码" : "连接已有服务器"}
             </PocketButton>
             {isTauri() && <PocketButton variant="soft" size="lg" onClick={() => { setDirectRelay(false); go("local"); }}>
               <Laptop size={17} />接入这台电脑

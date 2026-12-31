@@ -98,6 +98,9 @@ jobs:
       - name: Build iOS archive from source
         if: inputs.mode == 'build-from-source'
         working-directory: build-src
+        env:
+          OFFICIAL_RELAY_URL: ${{ vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || vars.EXPO_PUBLIC_OFFICIAL_RELAY_URL || secrets.EXPO_PUBLIC_OFFICIAL_RELAY_URL || '' }}
+          EXPO_PUBLIC_OFFICIAL_RELAY_URL: ${{ vars.EXPO_PUBLIC_OFFICIAL_RELAY_URL || secrets.EXPO_PUBLIC_OFFICIAL_RELAY_URL || vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || '' }}
         run: |
           version="${{ steps.target.outputs.version }}"
           if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then

@@ -11,6 +11,7 @@ import { Row, RowDivider as Divider, Toggle, type RowIcon as IconName } from "..
 import { ConfigSnackbar } from "../../components/configParts";
 import { PocketDialog, PocketProgress, PocketSheet, PocketSpinner } from "../../components/pocket";
 import { ExperimentalSettingsScreen } from "../../components/experimental/ExperimentalSettingsScreen";
+import { MobileOfficialServerSwitchCard } from "../../components/MobileOfficialServerSwitchCard";
 import { HostToolsSheet } from "../../components/HostToolsSheet";
 import { MobileQuotasModal, useMobileMultiHostQuotas } from "../../components/MobileQuotasModal";
 import { StatusIndicatorSkinPickerSheet, StatusIndicatorSkinPreviewStrip } from "../../components/StatusIndicatorGlyph";
@@ -206,6 +207,7 @@ function ClassicSettingsScreen() {
           </View>
           <MaterialCommunityIcons name="chevron-right" size={20} color={p.faint} />
         </Pressable>
+        <MobileOfficialServerSwitchCard />
 
         <SectionHeader title="外观" />
         <Card style={{ paddingVertical: space.xs }}>

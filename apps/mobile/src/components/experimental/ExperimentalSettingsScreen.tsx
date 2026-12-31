@@ -21,6 +21,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { HostMetricsSheet } from "../HostMetricsSheet";
 import { HostToolsSheet } from "../HostToolsSheet";
+import { MobileOfficialServerSwitchCard } from "../MobileOfficialServerSwitchCard";
 import { CompanionPickerSheet } from "../MobileLivingCompanion";
 import { MobilePortalModal } from "../MobilePortalModal";
 import { PocketButton, PocketDialog, PocketSegmented, PocketSheet, PocketSpinner } from "../pocket";
@@ -501,6 +502,7 @@ function ExperimentalHostsSheetBody({
         <PocketButton size="sm" grow icon="qrcode-scan" onPress={() => { onClose(); router.push("/scan"); }}>扫码加电脑</PocketButton>
         <PocketButton size="sm" grow variant="soft" icon="qrcode" onPress={() => { onClose(); router.push("/pair-new"); }}>邀请设备</PocketButton>
       </View>
+      <MobileOfficialServerSwitchCard onSwitched={onClose} />
       {hosts.map((h) => <Row key={h.id} icon="laptop" title={h.name} sub={`${h.online ? "在线" : "离线"}${direct[h.id] ? " · 直连" : ""}`} onPress={() => onSelectHost(h)} />)}
     </View>
   );

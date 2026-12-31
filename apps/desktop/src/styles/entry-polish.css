@@ -167,3 +167,68 @@
     font-size: calc(12.5px * var(--ts, 1));
   }
 }
+
+/* Official HK server OAuth buttons & already-bound quick-switch bar */
+.official-oauth-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 8px;
+  width: 100%;
+}
+
+.official-oauth-btn {
+  flex: 1 1 168px;
+  min-height: 40px;
+  justify-content: center;
+  font-weight: 700;
+}
+
+.official-oauth-btn-google {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--divider);
+}
+
+.official-oauth-btn-google:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.official-quick-switch-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  border: 1px solid var(--line-pink);
+}
+
+.official-quick-switch-title {
+  font-weight: 700;
+  font-size: calc(13px * var(--ts, 1));
+  color: var(--ink);
+}
+
+:root[data-theme="dark"] .official-oauth-btn-google {
+  background: #232a36;
+  color: #f8fafc;
+  border-color: rgba(148, 163, 184, 0.42);
+}
+
+:root[data-theme="dark"] .official-oauth-btn-google:hover:not(:disabled) {
+  background: #2d3646;
+}
+
+:root[data-theme="dark"] .official-quick-switch-strip {
+  background: rgba(236, 72, 153, 0.14);
+  border-color: rgba(244, 114, 182, 0.36);
+}
+
+@media (max-width: 420px) {
+  .official-oauth-btn {
+    flex: 1 1 100%;
+  }
+}

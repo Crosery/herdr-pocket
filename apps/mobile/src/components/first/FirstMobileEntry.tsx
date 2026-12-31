@@ -10,6 +10,7 @@ import { useSettings } from "../../lib/store";
 import { sendToAssistant, useAssistant } from "../../lib/assistant";
 import { patchOnboardingLifecycle, useAssistantConfig } from "../../lib/assistantConfig";
 import { completePairing, defaultDeviceName } from "../../lib/session";
+import { getMobileOfficialRelayUrl } from "../../lib/mobileOfficialRelay";
 import { usePalette } from "../../theme/theme";
 import { MobileOfficialServerCard } from "../MobileOfficialServerCard";
 import { PocketButton, PocketInput } from "../pocket";
@@ -39,7 +40,8 @@ function ConnectInline({session}:{session:FirstConversation}) {
   const [busy,setBusy]=useState(false);
   const latch=useRef(false);
   const parsedInvite=parsePairInput(invitation);
-  const oauthServerUrl=parsedInvite?.server ?? (serverAddr.trim() || lastServer || "");
+  const officialRelayUrl=getMobileOfficialRelayUrl();
+  const oauthServerUrl=parsedInvite?.server ?? (serverAddr.trim() || officialRelayUrl || lastServer || "");
   const accept=async()=>{
     if(latch.current || useSettings.getState().server) return;
     const pair=parsePairInput(invitation);

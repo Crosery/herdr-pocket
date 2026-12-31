@@ -6,8 +6,8 @@
  *   1-tap switch back to Classic UI, progressive disclosure on notifications & voice, zero native OS controls, zero emojis.
  */
 import { useEffect, useState } from "react";
-import { Bell, Blocks, ChevronLeft, ChevronRight, Globe, Info, Laptop, Link2, LogOut, Mic, Monitor, Palette, QrCode, Sliders, Sparkles, Users, Wifi } from "lucide-react";
-import { PROTOCOL_VERSION, getOfficialAssistantPluginMeta } from "@herdr-pocket/protocol";
+import { Bell, Blocks, ChevronLeft, ChevronRight, Cloud, Globe, Info, Laptop, Link2, LogOut, Mic, Monitor, Palette, QrCode, Sliders, Sparkles, Users, Wifi } from "lucide-react";
+import { PROTOCOL_VERSION, getOfficialAssistantPluginMeta, isSameOfficialRelayServer, readOfficialRelayUrl } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketIconButton, PocketModal, PocketSwitch, fs } from "../components/PocketUI";
 import { ActiveAgentIconThemeRow, ActiveThemeRow } from "../components/ThemeStorePanel";
 import { VoiceInputSetup } from "../components/VoiceInput";
@@ -105,6 +105,8 @@ export function ExperimentalSettingsWeb({
   });
   const layoutCopy = resolveMobileUiLayoutCopy(mobileUiV3);
   const serverMode = classifyServerMode(server);
+  const officialRelayUrl = readOfficialRelayUrl();
+  const canSwitchToOfficialHk = Boolean(officialRelayUrl && !isSameOfficialRelayServer(server, officialRelayUrl));
   const activeThemeLabel = getThemePack(themeState.activeId, themeState)?.nameZh ?? "极简纯白";
   const scaleLabel = SCALES.find((sc) => Math.abs(textScale - sc.value) < 0.04)?.label ?? "标准";
   const resolvedPlugins = resolveAssistantPlugins(assistantSettings.plugins);
@@ -320,7 +322,10 @@ export function ExperimentalSettingsWeb({
       {/* Modal: 已配对电脑 */}
       <PocketModal open={sub === "hosts"} onOpenChange={(o) => !o && openSub(null)} title="已配对电脑" subtitle={`${onlineHostsCount}/${hosts.length} 台在线`} width={400}>
         <div className="stack" style={{ gap: 10 }}>
-          <div className="row" style={{ gap: 8 }}>
+          <div className="row wrap" style={{ gap: 8 }}>
+            {canSwitchToOfficialHk ? (
+              <PocketButton size="sm" variant="primary" data-testid="h5-switch-official-hk-btn" onClick={() => { openSub(null); onConnectRelay(); }}><Cloud size={14} />切用官方香港服务器</PocketButton>
+            ) : null}
             <PocketButton size="sm" variant="soft" onClick={() => { openSub(null); onPairPhone(); }}><QrCode size={14} />配对设备</PocketButton>
             <PocketButton size="sm" variant="ghost" onClick={() => { openSub(null); onConnectRelay(); }}><Link2 size={14} />切换服务器</PocketButton>
           </div>

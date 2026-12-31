@@ -25,7 +25,7 @@ import { OfficialServerLoginCard } from "./OfficialServerLoginCard";
 import { logger } from "../lib/log";
 import "../styles/entry-polish.css";
 
-export const RELAY_EXPLAINER = "扫码或输入配对码即可连接当前中继，也可展开服务器账号登录。";
+export const RELAY_EXPLAINER = "推荐使用 Atmamis 官方服务器（香港高速节点）通过 GitHub 或 Google 一键登录，也可展开使用自建服务器。";
 export const RELAY_DEPLOY_DOCS = `https://github.com/${RELEASE_REPO}/tree/main/docs/deploy`;
 
 /**
@@ -273,7 +273,7 @@ export function ConnectRelayPanel({
           <div className="grow">
             <div className="choice-title">用这台电脑的登录一键连接</div>
             <div className="faint wrap-anywhere">
-              这台电脑已登录 hrp（{local?.deviceName || "本机"} · {local?.server}）
+              这台电脑已登录 atma（{local?.deviceName || "本机"} · {local?.server}）
             </div>
           </div>
           <PocketButton variant="primary" disabled={busy !== null} onClick={() => void connectLocal()}>
@@ -403,6 +403,7 @@ export function ConnectRelayPanel({
           <OfficialServerLoginCard
             fixedServer={officialRelayUrl}
             defaultExpanded
+            autoConnectOnSignIn
             deviceName={name}
             disabled={busy !== null}
             onConnecting={active => setBusy(active ? "official" : null)}
@@ -419,7 +420,7 @@ export function ConnectRelayPanel({
               {advancedOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
               <span className="choice-title">高级</span>
               <span className="faint" style={{ fontSize: "calc(12px * var(--ts, 1))", marginLeft: 4 }}>
-                使用自托管服务器
+                使用自建服务器 / 配对码
               </span>
             </button>
             {advancedOpen ? (

@@ -234,10 +234,16 @@ jobs:
         run: pnpm build
         env:
           NODE_OPTIONS: "--max-old-space-size=6144"
+          OFFICIAL_RELAY_URL: ${{ vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || vars.VITE_OFFICIAL_RELAY_URL || secrets.VITE_OFFICIAL_RELAY_URL || vars.VITE_POCKET_OFFICIAL_RELAY_URL || secrets.VITE_POCKET_OFFICIAL_RELAY_URL || '' }}
+          VITE_OFFICIAL_RELAY_URL: ${{ vars.VITE_OFFICIAL_RELAY_URL || secrets.VITE_OFFICIAL_RELAY_URL || vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || '' }}
+          VITE_POCKET_OFFICIAL_RELAY_URL: ${{ vars.VITE_POCKET_OFFICIAL_RELAY_URL || secrets.VITE_POCKET_OFFICIAL_RELAY_URL || vars.VITE_OFFICIAL_RELAY_URL || secrets.VITE_OFFICIAL_RELAY_URL || vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || '' }}
       - if: matrix.shard == 'unit-1'
         run: pnpm build:harmony
         env:
           NODE_OPTIONS: "--max-old-space-size=6144"
+          OFFICIAL_RELAY_URL: ${{ vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || vars.VITE_OFFICIAL_RELAY_URL || secrets.VITE_OFFICIAL_RELAY_URL || vars.VITE_POCKET_OFFICIAL_RELAY_URL || secrets.VITE_POCKET_OFFICIAL_RELAY_URL || '' }}
+          VITE_OFFICIAL_RELAY_URL: ${{ vars.VITE_OFFICIAL_RELAY_URL || secrets.VITE_OFFICIAL_RELAY_URL || vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || '' }}
+          VITE_POCKET_OFFICIAL_RELAY_URL: ${{ vars.VITE_POCKET_OFFICIAL_RELAY_URL || secrets.VITE_POCKET_OFFICIAL_RELAY_URL || vars.VITE_OFFICIAL_RELAY_URL || secrets.VITE_OFFICIAL_RELAY_URL || vars.OFFICIAL_RELAY_URL || secrets.OFFICIAL_RELAY_URL || '' }}
 
   desktop-rust:
     name: Desktop Rust tests

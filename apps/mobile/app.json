@@ -12,6 +12,7 @@
       "bundleIdentifier": "dev.crosery.herdrpocket",
       "supportsTablet": false,
       "infoPlist": {
+        "CFBundleDisplayName": "Atmamis",
         "CFBundleDevelopmentRegion": "zh-Hans",
         "ITSAppUsesNonExemptEncryption": false,
         "LSApplicationQueriesSchemes": [
@@ -52,6 +53,9 @@
           "data": [
             {
               "scheme": "herdrpocket"
+            },
+            {
+              "scheme": "atmamis"
             }
           ],
           "category": [
@@ -102,7 +106,8 @@
       ],
       "./plugins/withCleartext",
       "./plugins/withAndroidBuild",
-      "./plugins/withIosOnnxRuntime"
+      "./plugins/withIosOnnxRuntime",
+      "./plugins/withAtmamisBrand"
     ],
     "experiments": {
       "typedRoutes": true

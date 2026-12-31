@@ -5,6 +5,15 @@ import { isPairCode, readOfficialRelayUrl, type PairResponse } from "@herdr-pock
 export const officialProviders = ["github", "google"] as const;
 export type OfficialProvider = typeof officialProviders[number];
 export const appAuthReturn = "herdrpocket://auth/callback";
+export const acceptedAppAuthReturns = [
+  appAuthReturn,
+  "atmamis://auth/callback",
+  "herdr-pocket://auth/callback",
+] as const;
+
+function isAcceptedAppAuthReturn(uri: string): boolean {
+  return (acceptedAppAuthReturns as readonly string[]).includes(uri);
+}
 
 const consentEndpoints = {
   github: "https://github.com/login/oauth/authorize",
@@ -101,8 +110,13 @@ function validateStart(data: Record<string, unknown>, server: string, provider: 
 }
 
 function parseReturn(raw: string, attempt: Attempt, now: number) {
-  if (!raw.startsWith(attempt.callback + "#") || now >= attempt.expiresAt) throw new Error();
-  const fields = new URLSearchParams(raw.slice(attempt.callback.length + 1));
+  if (now >= attempt.expiresAt) throw new Error();
+  const allowedPrefixes = isAcceptedAppAuthReturn(attempt.callback)
+    ? acceptedAppAuthReturns
+    : ([attempt.callback] as readonly string[]);
+  const matchedPrefix = allowedPrefixes.find(prefix => raw.startsWith(prefix + "#"));
+  if (!matchedPrefix) throw new Error();
+  const fields = new URLSearchParams(raw.slice(matchedPrefix.length + 1));
   const token = single(fields, "sessionToken");
   const expiresAt = Number(single(fields, "expiresAt"));
   if (single(fields, "provider") !== attempt.provider || single(fields, "state") !== attempt.state ||
@@ -252,7 +266,7 @@ export class OfficialServerAuth {
     this.#show({ phase: "starting", server, provider });
     try {
       const target = this.#window = prepare();
-      if (target.callback !== appAuthReturn &&
+      if (!isAcceptedAppAuthReturn(target.callback) &&
           (typeof window === "undefined" || target.callback !== browserReturnUrl())) throw new Error();
       const result = await this.#json(task, server + "/v1/auth/oauth/" + provider + "/start", "POST", undefined, { clientRedirectUri: target.callback });
       if (task !== this.#request) return;
@@ -370,7 +384,7 @@ export class OfficialServerAuth {
 export const officialServerAuth = new OfficialServerAuth();
 
 export function handleOfficialOpenUrl(raw: string): boolean {
-  if (!/^herdrpocket:\/\/auth\/callback(?:[?#]|$)/i.test(raw)) return false;
+  if (!/^(?:herdrpocket|herdr-pocket|atmamis):\/\/auth\/callback(?:[?#]|$)/i.test(raw)) return false;
   void officialServerAuth.receive(raw);
   return true;
 }
