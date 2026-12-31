@@ -45,7 +45,7 @@ export const PhoneTeamHubPane = memo(function PhoneTeamHubPane({
         <div className="pth-roster-card" data-testid="phone-team-roster-card">
           <BotTeamRosterSection onManageTeam={() => openBotActivityPanel("overview")} />
         </div>
-        {team.rooms.length > 0 ? (
+        {team.rooms.length > 0 || team.contacts.length > 0 ? (
           <div className="pth-internal-rooms" data-testid="phone-team-rooms-card">
             <PhoneTeamPane
               team={team}

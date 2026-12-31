@@ -96,7 +96,8 @@ export async function checkStage(t, verify) {
       if (!await page.evalJson('!!document.querySelector(".ap-screen")')) {
         await click("assistant-phone-ear");
       }
-      await click("assistant-phone-tab-sources");
+      await click("assistant-phone-tab-settings");
+      await click("phone-settings-sources-row");
       await wait("phone-source-hub");
       await click("phone-add-"+type);
       const form=type==="connection"?"social-account-inline-form":"assistant-add-source-inline";
@@ -114,8 +115,7 @@ export async function checkStage(t, verify) {
 
 export async function checkPhoneSources(t,verify) {
   await checkStage(t,async ({page,click,wait,open})=>{
-    await click("assistant-abilities-btn");
-    await wait("assistant-abilities-space");
+    await wait("assistant-threads-trigger");
     await verify({page,click,wait,open});
   });
 }

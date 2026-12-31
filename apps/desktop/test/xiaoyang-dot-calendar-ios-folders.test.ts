@@ -426,10 +426,11 @@ describe("Track B Desktop: ChatGPT/Dot Stage, iOS Space Folders, Calendar Schedu
     assert.match(sidebar, /v3-space-dragout-zone/);
     assert.match(sidebar, /v3-space-folder-grid/);
 
-    // 2. Centered stage has zero permanent right-hand .v3-asst-rail, uses PocketModal sheets, includes Calendar Source & Web Search config
+    // 2. Centered stage has zero permanent right-hand .v3-asst-rail, uses PocketModal sheets & minimal topbar controls
     assert.doesNotMatch(stage, /className="v3-asst-rail"/);
-    assert.match(stage, /assistant-websearch-config-toggle/);
-    assert.match(stage, /网络搜索与网页阅读/);
+    assert.match(stage, /<PocketModal\b/);
+    assert.match(stage, /TopbarBrowserButton/);
+    assert.match(stage, /TopbarDevicesButton/);
 
     // 3. Grok Orbital + ChatGPT Dot thinking animation & centered mascot welcome
     assert.match(asstView, /AssistantThinkingOrb/);

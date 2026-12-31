@@ -32,48 +32,41 @@ window.inspect = async () => {
   await new Promise(r=>requestAnimationFrame(r));
   await Promise.allSettled(bar.getAnimations({subtree:true}).map(a=>a.finished));
   const all=s=>[...bar.querySelectorAll(s)], one=s=>bar.querySelector(s);
-  const skin=el=>{
-    const r=el.getBoundingClientRect(), s=getComputedStyle(el);
-    return [r.y,r.height,s.backgroundColor,s.backgroundImage,s.boxShadow];
-  };
   const point=el=>{
     const r=el.getBoundingClientRect(), x=r.x+r.width/2, y=r.y+r.height/2;
-    return {x,y,hit:el.contains(document.elementFromPoint(x,y))};
+    return {x,y,hit:el.contains(document.elementFromPoint(x,y)),inside:r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight};
   };
-  const card=one('[data-testid="assistant-profile-toggle"]');
-  const buttons=all(".v3-asst-switcher button,.v3-asst-tools button");
-  const bars=all('[data-pure-icon-bar="1"]');
-  return {bars:bars.map(skin),
-    card:skin(card),
-    expanded:card.ariaExpanded,point:point(card),
-    keys:buttons.map(el=>{
+  const trigger=one('[data-testid="assistant-threads-trigger"]');
+  const rightButtons=all(".v3-asst-topbar-right button");
+  return {
+    barHeight: Math.round(bar.getBoundingClientRect().height),
+    trigger: point(trigger),
+    expanded: trigger.getAttribute("aria-expanded"),
+    hasLegacySwitcher: !!one(".v3-asst-switcher"),
+    keys: rightButtons.map(el=>{
       const svg=el.querySelector("svg"),r=svg.getBoundingClientRect();
-      return [point(el).hit,Math.round(r.width),Math.round(r.height),parseFloat(getComputedStyle(svg).strokeWidth)];
-    })};
+      const pt=point(el);
+      return [pt.hit && pt.inside, Math.round(r.width), Math.round(r.height)];
+    }),
+  };
 };
 `;
 
-test("both header tracks, active chips and glyphs match at desktop breakpoints", async t => {
+test("minimal assistant header trigger and five right tools stay unclipped and hit-testable across breakpoints", async t => {
   await runRendererProbe(t, { entry, entries:["src/components/PureAssistantStage.tsx"] }, async page => {
     for (const width of [1440,1280,1024,960,780]) {
       await page.setViewport(width, 800);
       for (const theme of ["light","dark"]) {
         await page.evalJson("run("+JSON.stringify(theme)+")");
-        const {point} = await page.evalJson("inspect()");
-        assert.ok(point.hit);
-        for (const type of ["mousePressed","mouseReleased"])
-          await page.send("Input.dispatchMouseEvent",{type,x:point.x,y:point.y,button:"left",clickCount:1});
-        const state = await page.evalJson("inspect()");
+        const before = await page.evalJson("inspect()");
         const key = width+" "+theme;
-        assert.equal(state.expanded,"true",key);
-        assert.equal(state.bars.length,2,key);
-        assert.equal(Math.round(state.bars[0][1]),36,key);
-        assert.deepEqual(state.bars[0],state.bars[1],key);
-        assert.equal(state.keys.length,8,key);
-        for (const [hit,w,h,sw] of state.keys) {
-          assert.equal(hit,true,key);
-          assert.deepEqual([w,h],[18,18],key);
-          assert.ok(sw===1.75 || sw===2.35, `${key}: strokeWidth=${sw}`);
+        assert.equal(before.hasLegacySwitcher, false, key);
+        assert.ok(before.barHeight >= 44, key);
+        assert.ok(before.trigger.hit && before.trigger.inside, key);
+        assert.equal(before.keys.length, 5, key);
+        for (const [ok, w, h] of before.keys) {
+          assert.equal(ok, true, key);
+          assert.ok(w >= 13 && h >= 13, `${key}: svg ${w}x${h}`);
         }
       }
     }

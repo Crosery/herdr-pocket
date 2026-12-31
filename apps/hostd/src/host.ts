@@ -7390,7 +7390,7 @@ export class Host {
       checkPeerText(p.text);
       const a = this.resolve(p.target?.agent);
       if (!this.matchesWakeRecipient(p.target, a)) throw new RpcFailure("conflict", "目标会话已变化");
-      this.sessionRestorer.preferExplicitInput(a);
+      this.sessionRestorer.preferExplicitInput(a); this.transientAutoResume.noteUserSend(a.key, p.text);
       const wake = a.dormant || this.waking.has(a.key) ? await this.wakeDormantAgent(a) : undefined;
       await this.enqueueSerializedTask(a, "operator message", async () => {
         const live = this.resolve(a.key);
@@ -7426,7 +7426,7 @@ export class Host {
         // actually receive `hrp agents reply` without blind receipt polling.
         if ((this.sendQueues.get(a.key)?.length ?? 0) < PEER_QUEUE_LIMIT) {
           try {
-            this.sessionRestorer.preferExplicitInput(a);
+            this.sessionRestorer.preferExplicitInput(a); this.transientAutoResume.noteUserSend(a.key, p.text);
             if (a.dormant || this.waking.has(a.key)) wake = await this.wakeDormantAgent(a);
             await this.enqueueSerializedTask(a, "peer reply", async () => {
               const checkTarget = () => {
@@ -7492,7 +7492,7 @@ export class Host {
       if (!sender || sender.dormant || !isKnownAgentHarness(sender.harness) || sender.isShell || sender.exitedToShell || !matchesPeerInstance(p.from, peerRef(sender))) throw new RpcFailure("forbidden", "unknown sending instance");
       this.checkPeerTell(p.text, sender.key, a.key);
       if ((this.sendQueues.get(a.key)?.length ?? 0) >= PEER_QUEUE_LIMIT) throw new RpcFailure("conflict", "peer queue full");
-      this.sessionRestorer.preferExplicitInput(a);
+      this.sessionRestorer.preferExplicitInput(a); this.transientAutoResume.noteUserSend(a.key, p.text);
       if (a.dormant || this.waking.has(a.key)) {
         wake = await this.wakeDormantAgent(a);
         validate();

@@ -422,8 +422,11 @@ async function openPhonePartners(browser: HeadlessCdpSession): Promise<void> {
     })()`,
     "phone ear available after first-run modals close",
   );
-  assert.deepEqual(await browser.eval(`[...document.querySelectorAll('.v3-asst-switcher button')].map(b => b.getAttribute("aria-label"))`),
-    ["对话", "备忘录", "能力"], "the enabled partner surface must not add a fourth desktop tab");
+  assert.deepEqual(
+    await browser.eval(`[document.querySelectorAll('[data-testid="assistant-threads-trigger"]').length, document.querySelectorAll('.v3-asst-switcher, [data-testid="assistant-teahouse-btn"]').length]`),
+    [1, 0],
+    "the enabled partner surface must not add a fourth desktop tab",
+  );
   await clickPhoneControl(browser, "assistant-phone-ear");
   await browser.waitUntil(`document.querySelector('[data-testid="assistant-phone-shell"] [data-testid="assistant-phone-tab-messages"][aria-current="page"]') !== null`,
     "the phone opens in messages before a partner selection");
@@ -609,6 +612,11 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${setupDev.token}` },
       body: JSON.stringify({ teaHouseEnabled: true }),
+    });
+    await fetch(`${relayUrl}/v1/lifecycle/onboarding`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", authorization: `Bearer ${setupDev.token}` },
+      body: JSON.stringify({ status: "completed", lastStep: "ready" }),
     });
 
     // Seed Scenario 1: Empty-shell cloud vault from "我的 Mac 2" (0 peers, 0 rooms, 0 messages)

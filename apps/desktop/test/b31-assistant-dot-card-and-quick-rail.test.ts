@@ -303,23 +303,17 @@ test("real browser: always-on Dot card (zero truncation) + left quick rail acros
         const cardR = card?.getBoundingClientRect();
         return {
           cardVisible: Boolean(card && cardR.width > 0),
-          cardActiveAssistant: card?.dataset.activeAssistant ?? null,
-          nameText: nameEl?.textContent?.trim() ?? '',
-          nameTruncated: Boolean(nameEl && nameEl.scrollWidth > nameEl.clientWidth + 1),
-          statusText: statusEl?.textContent?.trim() ?? '',
-          statusTruncated: Boolean(statusEl && statusEl.scrollWidth > statusEl.clientWidth + 1),
           railVisible: Boolean(rail && railR.width > 0),
           railDensity: rail?.dataset.density ?? null,
           railBelowEar: Boolean(railR && earR && railR.top >= earR.bottom - 1 && Math.abs(railR.left - earR.left) <= 6),
           railInsideViewport: Boolean(railR && railR.bottom <= innerHeight + 1),
           railOverlapsProse: Boolean(railR && ((proseR && proseR.width > 0 && railR.right > proseR.left + 1) || (composerR && composerR.width > 0 && railR.right > composerR.left + 1))),
+          activeBotName: activePane?.querySelector('.cb-hero-title, .cb-title strong, [data-testid="assistant-stage-profile"] .asst-stage-caption')?.textContent?.trim() ?? '',
           clipped,
           occluded,
         };
       })()`);
-      assert.equal(res.cardVisible, true, `${label}: Dot card must be visible by default`);
-      assert.equal(res.nameTruncated, false, `${label}: Dot card name "${res.nameText}" must NOT truncate`);
-      assert.equal(res.statusTruncated, false, `${label}: Dot card status "${res.statusText}" must NOT truncate`);
+      assert.equal(res.cardVisible, false, `${label}: legacy right Dot card must stay removed`);
       assert.equal(res.railVisible, true, `${label}: left quick rail must be visible`);
       assert.equal(res.railBelowEar, true, `${label}: left quick rail must sit cleanly below phone ear`);
       assert.equal(res.railInsideViewport, true, `${label}: left quick rail must not overflow viewport`);
@@ -338,13 +332,11 @@ test("real browser: always-on Dot card (zero truncation) + left quick rail acros
         await seedRoster(0);
         const solo = await auditStage(`${w}x${h}-${theme}-solo`);
         assert.equal(solo.railDensity, "solo");
-        assert.equal(solo.nameText, "小羊");
 
         await seedRoster(2);
         const compact = await auditStage(`${w}x${h}-${theme}-compact`);
         assert.equal(compact.railDensity, "compact");
-        // Verify bot-1 ("测试") no longer shows stale "上次回复失败"!
-        const bot1Status = await page.evalJson(`document.querySelector('[data-testid="bot-team-item-bot-1"]')?.innerText || ''`);
+        const bot1Status = await page.evalJson(`document.querySelector('[data-testid="quick-rail-item-bot-1"]')?.getAttribute('title') || ''`);
         assert.equal(bot1Status.includes("上次回复失败"), false, `recovered bot-1 must NOT show stale failure: ${bot1Status}`);
 
         await seedRoster(9);
@@ -362,21 +354,20 @@ test("real browser: always-on Dot card (zero truncation) + left quick rail acros
     await click("quick-rail-item-bot-1");
     await wait("collab-unified-stage-head");
     const afterBot1 = await auditStage("switch-bot-1");
-    assert.equal(afterBot1.cardActiveAssistant, "bot-1");
-    assert.equal(afterBot1.nameText, "测试");
+    assert.ok(afterBot1.activeBotName.includes("测试"), `expected 测试, got ${afterBot1.activeBotName}`);
     const indYBot1 = await page.evalJson(`Number(document.querySelector('[data-testid="quick-rail-active-indicator"]')?.dataset.indicatorY ?? -1)`);
     assert.ok(indYBot1 > indYMain, `spring indicator must move downward from ${indYMain} to ${indYBot1}`);
 
     // Scroll to 8th specialist (bot-8) and switch
     await page.evalJson(`document.querySelector('[data-testid="quick-rail-item-bot-8"]')?.scrollIntoView({ block: "center", behavior: "instant" })`);
     await click("quick-rail-item-bot-8");
-    await page.waitFor(`document.querySelector('#assistant-profile')?.dataset.activeAssistant === "bot-8"`);
+    await page.waitFor(`(document.querySelector('.assistant-pane-root:not([inert]) .cb-title strong, .assistant-pane-root:not([inert]) .cb-hero-title')?.textContent || '').includes("巡检")`);
     const afterBot8 = await auditStage("switch-bot-8");
-    assert.equal(afterBot8.nameText, "巡检");
+    assert.ok(afterBot8.activeBotName.includes("巡检"));
 
     // Keyboard Alt+1 returns cleanly to main assistant
     await page.evalJson(`window.dispatchEvent(new KeyboardEvent("keydown", { key: "1", code: "Digit1", altKey: true, bubbles: true, cancelable: true }))`);
-    await page.waitFor(`document.querySelector('#assistant-profile')?.dataset.activeAssistant === "main"`);
+    await page.waitFor(`Boolean(document.querySelector('[data-conversation="main"]:not([inert])'))`);
 
     // Hover bot-3 (genuine unresolved error) -> portal hover nameplate card appears strictly inside viewport with retry button
     const bot3Pos = await page.evalJson(`(() => {
@@ -399,12 +390,6 @@ test("real browser: always-on Dot card (zero truncation) + left quick rail acros
     assert.equal(hoverAudit.inside, true, "portal hover card must stay inside viewport");
     assert.equal(hoverAudit.hasRetry, true, "error assistant hover card must expose 1-click retry");
     assert.ok(hoverAudit.text.includes("设计"));
-
-    // Reversible Dot card close & reopen
-    await click("dot-card-close-btn");
-    await page.waitFor('!document.querySelector("#assistant-profile")');
-    await click("assistant-profile-toggle");
-    await wait("assistant-dot-companion-card");
 
     // Phone dock opens -> left quick rail yields cleanly (zero overlap); closes -> rail returns
     await click("assistant-phone-ear");

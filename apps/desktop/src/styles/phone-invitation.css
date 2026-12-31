@@ -7,13 +7,13 @@
   background: var(--radio-base);
 }
 .ap-screen > .phone-invitation.pk-dialog[data-contained] .pk-dialog-head {
-  padding: 10px 12px;
+  padding: 7px 12px;
   background: transparent;
   border-color: var(--ap-line);
   align-items: center;
 }
 .ap-screen .phone-invitation .pk-contained-body {
-  padding: 6px 12px 10px;
+  padding: 4px 12px 8px;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -55,21 +55,21 @@
 .phone-invite-person strong { font-size: calc(15.5px * var(--ts, 1)); display: block; font-weight: 680; }
 .phone-invite-person span { color: var(--invite-muted); font-size: calc(11.5px * var(--ts, 1)); overflow-wrap: anywhere; }
 .phone-invitation .ppb-stage.is-compact {
-  padding: 6px 8px 5px;
-  gap: 4px;
+  padding: 4px 8px 4px;
+  gap: 3px;
 }
 .phone-invitation .ppb-stage.is-compact .ppb-canvas {
-  height: 76px;
+  height: 62px;
 }
 .phone-invitation .ppb-stage.is-compact .ppb-phone {
-  width: 50px;
-  height: 72px;
+  width: 44px;
+  height: 58px;
 }
 .phone-invite-square {
   position: relative;
   display: grid;
   place-items: center;
-  width: min(142px, 100%);
+  width: min(124px, 100%);
   aspect-ratio: 1;
   border-radius: 15px;
   color: var(--invite-muted);

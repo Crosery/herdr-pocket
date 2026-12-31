@@ -17,6 +17,7 @@ export const ASSISTANT_STAGE_GUIDE_TOTAL_STEPS = 3;
 export interface AssistantStageGuideState {
   scopeKey: string;
   open: boolean;
+  replayed: boolean;
   step: AssistantStageGuideStep;
   status: AssistantStageGuideStatus;
 }
@@ -52,6 +53,7 @@ function buildState(scopeKey: string): AssistantStageGuideState {
   return {
     scopeKey,
     open: status === "unseen",
+    replayed: false,
     step: 0,
     status,
   };
@@ -72,7 +74,7 @@ function syncScope(): AssistantStageGuideState {
 
 export function goToAssistantGuideStep(step: AssistantStageGuideStep): void {
   const cur = syncScope();
-  assistantStageGuideStore.set({ ...cur, open: true, step });
+  assistantStageGuideStore.set({ ...cur, open: true, replayed: true, step });
 }
 
 export function nextAssistantGuideStep(): void {
@@ -84,6 +86,7 @@ export function nextAssistantGuideStep(): void {
   assistantStageGuideStore.set({
     ...cur,
     open: true,
+    replayed: true,
     step: (cur.step + 1) as AssistantStageGuideStep,
   });
 }
@@ -94,6 +97,7 @@ export function prevAssistantGuideStep(): void {
   assistantStageGuideStore.set({
     ...cur,
     open: true,
+    replayed: true,
     step: (cur.step - 1) as AssistantStageGuideStep,
   });
 }
@@ -101,24 +105,24 @@ export function prevAssistantGuideStep(): void {
 export function skipAssistantStageGuide(): void {
   const cur = syncScope();
   writeGuideStatus(cur.scopeKey, "skipped");
-  assistantStageGuideStore.set({ ...cur, open: false, status: "skipped" });
+  assistantStageGuideStore.set({ ...cur, open: false, replayed: false, status: "skipped" });
 }
 
 export function completeAssistantStageGuide(): void {
   const cur = syncScope();
   writeGuideStatus(cur.scopeKey, "done");
-  assistantStageGuideStore.set({ ...cur, open: false, status: "done" });
+  assistantStageGuideStore.set({ ...cur, open: false, replayed: false, status: "done" });
 }
 
 export function replayAssistantStageGuide(): void {
   const cur = syncScope();
-  assistantStageGuideStore.set({ ...cur, open: true, step: 0 });
+  assistantStageGuideStore.set({ ...cur, open: true, replayed: true, step: 0 });
 }
 
 export function resetAssistantStageGuideForTest(): void {
   const scopeKey = resolveGuideScope();
   writeGuideStatus(scopeKey, "unseen");
-  assistantStageGuideStore.set({ scopeKey, open: true, step: 0, status: "unseen" });
+  assistantStageGuideStore.set({ scopeKey, open: true, replayed: false, step: 0, status: "unseen" });
 }
 
 settingsStore.subscribe(() => {

@@ -29,6 +29,7 @@ import {
   skipAssistantStageGuide,
   type AssistantStageGuideStep,
 } from "../lib/assistantStageGuide";
+import { assistantStore } from "../lib/assistant";
 import { prefillMainAssistantDraft } from "../lib/assistantDraftSession";
 import { PocketButton, PocketIconButton, useToast } from "./PocketUI";
 import "../styles/assistant-first-run-guide.css";
@@ -47,18 +48,24 @@ const STARTER_PROMPTS = [
 ] as const;
 
 export interface AssistantFirstRunGuideProps {
+  narrow?: boolean;
   onPreviewThreads?: () => void;
   onPreviewPhone?: () => void;
 }
 
 export const AssistantFirstRunGuide = memo(function AssistantFirstRunGuide({
+  narrow = false,
   onPreviewThreads,
   onPreviewPhone,
 }: AssistantFirstRunGuideProps) {
   const toast = useToast();
   const guide = assistantStageGuideStore.use((s) => s);
+  const hasConversationTurns = assistantStore.use((s) =>
+    s.items.some((it) => it.role === "user" || it.role === "assistant"),
+  );
 
   if (!guide.open) return null;
+  if (!guide.replayed && (hasConversationTurns || narrow)) return null;
 
   const step = guide.step;
 

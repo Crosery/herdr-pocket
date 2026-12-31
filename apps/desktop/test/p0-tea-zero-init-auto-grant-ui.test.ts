@@ -353,8 +353,11 @@ async function openPartnerStage(browser: HeadlessCdpSession): Promise<void> {
     })()`,
     "phone ear available after first-run modals close",
   );
-  assert.deepEqual(await browser.eval(`[...document.querySelectorAll('.v3-asst-switcher button')].map(b => b.getAttribute("aria-label"))`),
-    ["对话", "备忘录", "能力"], "the enabled partner surface must not add a fourth desktop tab");
+  assert.deepEqual(
+    await browser.eval(`[document.querySelectorAll('[data-testid="assistant-threads-trigger"]').length, document.querySelectorAll('.v3-asst-switcher, [data-testid="assistant-teahouse-btn"]').length]`),
+    [1, 0],
+    "the enabled partner surface must not add a fourth desktop tab",
+  );
   await clickPhoneControl(browser, "assistant-phone-ear");
   await browser.waitUntil(`document.querySelector('[data-testid="assistant-phone-shell"] [data-testid="assistant-phone-tab-messages"][aria-current="page"]') !== null`,
     "the phone opens in messages before a partner selection");
@@ -523,6 +526,11 @@ describe("P0 Zero-Init Auto-Grant Real Chrome UI Acceptance (Light + Dark)", () 
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${primaryMac.token}` },
       body: JSON.stringify({ teaHouseEnabled: true }),
+    });
+    await fetch(`${relayUrl}/v1/lifecycle/onboarding`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", authorization: `Bearer ${primaryMac.token}` },
+      body: JSON.stringify({ status: "completed", lastStep: "ready" }),
     });
 
     // Seed primary Mac with a real friend (Bob) + E2EE message

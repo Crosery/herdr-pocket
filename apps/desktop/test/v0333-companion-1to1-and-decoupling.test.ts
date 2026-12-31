@@ -53,7 +53,7 @@ describe("v0.3.33 companion 1:1 avatar picker, silky drawer decoupling, settings
     assert.equal(assistantAvatarStore.get().avatarId, "xiaoyang-color");
   });
 
-  it("keeps both source forms on the phone, tools on the stage and the profile shortcuts reachable", async t => {
+  it("keeps both source forms on the phone and exposes minimal topbar environment popovers without right-drawer clutter", async t => {
     await checkPhoneSources(t, async ({page,click,wait,open}) => {
       for (const type of ["subscription","connection"]) {
         await open(type);
@@ -62,15 +62,12 @@ describe("v0.3.33 companion 1:1 avatar picker, silky drawer decoupling, settings
         await wait("phone-source-hub");
         await click("assistant-phone-collapse-btn");
         await page.waitFor('!document.querySelector(".ap-screen")');
-        await wait("assistant-abilities-space");
       }
-      await click("assistant-tools-open-btn");
-      await wait("assistant-tools-panel");
-      assert.equal(await page.evalJson('!!document.querySelector(".v3-dot-drawer [data-testid=assistant-tools-panel]")'),true);
-      await click("assistant-chat-btn");
-      await page.waitFor('!document.querySelector(".v3-dot-drawer")');
-      if (!await page.evalJson('!!document.querySelector("#assistant-profile")')) await click("assistant-profile-toggle");
-      for (const id of ["dot-edit-profile-btn","dot-browser-row","dot-plugins-row","dot-device-summary"]) await wait(id);
+      assert.equal(await page.evalJson('!!document.querySelector("#assistant-profile,.v3-dot-drawer")'), false);
+      await click("topbar-browser-btn");
+      await wait("topbar-browser-popover");
+      await click("topbar-devices-btn");
+      await wait("topbar-devices-popover");
       assert.equal(await page.evalJson('!!document.querySelector(".pk-modal,.pk-dialog")'),false);
     });
     const appCss = readFileSync(resolve(DESKTOP_SRC, "styles/app.css"), "utf8");

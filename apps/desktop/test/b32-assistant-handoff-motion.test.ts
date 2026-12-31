@@ -417,35 +417,10 @@ test("real browser Desktop: zero outer/composer/rail/toolbar drift, staged two-s
           `${w}x${h}-${theme}: top 58px portrait moved between main and specialist: before=${JSON.stringify(before.portrait)} after=${JSON.stringify(afterBot1.portrait)}`,
         );
 
-        // Collapse & reopen right Dot card: top portrait MUST stay strictly <= 1px locked (zero horizontal jump!)
-        await click("dot-card-close-btn");
-        await page.waitFor('!document.querySelector("#assistant-profile")');
-        await page.evalJson("Promise.allSettled(document.getAnimations().filter(a => Number.isFinite(a.effect?.getComputedTiming().endTime)).map(a => a.finished))");
-        await page.evalJson("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
-        const afterCardClosed = await measureAnchors();
-        assert.ok(
-          afterCardClosed.portrait &&
-          Math.abs(afterCardClosed.portrait.left - afterBot1.portrait.left) <= 1 &&
-          Math.abs(afterCardClosed.portrait.top - afterBot1.portrait.top) <= 1 &&
-          Math.abs(afterCardClosed.portrait.width - afterBot1.portrait.width) <= 1 &&
-          Math.abs(afterCardClosed.portrait.height - afterBot1.portrait.height) <= 1,
-          `${w}x${h}-${theme}: top portrait moved when closing right Dot card: open=${JSON.stringify(afterBot1.portrait)} closed=${JSON.stringify(afterCardClosed.portrait)}`,
-        );
-        await click("assistant-profile-toggle");
-        await wait("assistant-dot-companion-card");
-        await page.evalJson("Promise.allSettled(document.getAnimations().filter(a => Number.isFinite(a.effect?.getComputedTiming().endTime)).map(a => a.finished))");
-        await page.evalJson("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
-        const afterCardReopened = await measureAnchors();
-        assert.ok(
-          afterCardReopened.portrait &&
-          Math.abs(afterCardReopened.portrait.left - afterBot1.portrait.left) <= 1 &&
-          Math.abs(afterCardReopened.portrait.top - afterBot1.portrait.top) <= 1,
-          `${w}x${h}-${theme}: top portrait moved when reopening right Dot card: open=${JSON.stringify(afterBot1.portrait)} reopened=${JSON.stringify(afterCardReopened.portrait)}`,
-        );
-
-        // Specialist -> Specialist ("测试" -> "研发") keeps portrait, toolbar & composer 100% stationary (zero loading blink!)
+        // Legacy right Dot card is retired; verify zero right card and Specialist -> Specialist ("测试" -> "研发") keeps portrait, toolbar & composer 100% stationary
+        assert.equal(await page.evalJson('Boolean(document.querySelector("#assistant-profile"))'), false);
         await click("quick-rail-item-bot-2");
-        await page.waitFor(`document.querySelector('#assistant-profile')?.dataset.activeAssistant === "bot-2" && !document.querySelector('.assistant-pane-root:not([inert])[data-handoff-phase]')`);
+        await page.waitFor(`(document.querySelector('.assistant-pane-root:not([inert]) .cb-title strong')?.textContent || '').trim() === "研发" && !document.querySelector('.assistant-pane-root:not([inert])[data-handoff-phase]')`);
         const afterBot2 = await measureAnchors();
         assert.ok(
           afterBot2.portrait &&
@@ -488,14 +463,12 @@ test("real browser Desktop: zero outer/composer/rail/toolbar drift, staged two-s
         }
         await new Promise((r) => setTimeout(r, 22));
       }
-      await page.waitFor(`document.querySelector('#assistant-profile')?.dataset.activeAssistant === "bot-1" && !document.querySelector('.assistant-pane-root:not([inert])[data-handoff-phase]')`);
+      await page.waitFor(`(document.querySelector('.assistant-pane-root:not([inert]) .cb-title strong')?.textContent || '').trim() === "测试" && !document.querySelector('.assistant-pane-root:not([inert])[data-handoff-phase]')`);
       await page.evalJson("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
 
       const integrity = await page.evalJson(`(() => {
         const pane = document.querySelector('.assistant-pane-root:not([inert])');
-        const dotCard = document.querySelector('#assistant-profile');
         const stageName = pane?.querySelector('.cb-title strong')?.textContent?.trim() ?? '';
-        const dotName = dotCard?.querySelector('[data-testid="dot-edit-profile-btn"] strong')?.textContent?.trim() ?? '';
         const chatText = pane?.querySelector('.asst-chat-column')?.innerText ?? '';
         const placeholder = pane?.querySelector('.asst-composer-wrap textarea')?.getAttribute('placeholder') ?? '';
         const clipped = [];
@@ -519,10 +492,9 @@ test("real browser Desktop: zero outer/composer/rail/toolbar drift, staged two-s
             occluded.push({ btn: btn.dataset.testid || btn.getAttribute('aria-label'), hit: hit?.className || hit?.tagName });
           }
         }
-        return { stageName, dotName, chatMatchesBot1: chatText.includes('测试助理已复核全部 7 项回归用例'), placeholderMatches: placeholder.includes('测试'), clipped, occluded };
+        return { stageName, chatMatchesBot1: chatText.includes('测试助理已复核全部 7 项回归用例'), placeholderMatches: placeholder.includes('测试'), clipped, occluded };
       })()`);
       assert.equal(integrity.stageName, "测试", `${theme}: rapid 5-click must settle stage name to final target`);
-      assert.equal(integrity.dotName, "测试", `${theme}: rapid 5-click must keep Dot card name synced`);
       assert.equal(integrity.chatMatchesBot1, true, `${theme}: rapid 5-click must match final target chat history`);
       assert.equal(integrity.placeholderMatches, true, `${theme}: composer placeholder must sync to final target`);
       assert.deepEqual(integrity.clipped, [], `${theme}: zero clipped controls after rapid 5-click`);

@@ -656,16 +656,9 @@ describe("Wave 2 Module #1: Tea Circle v2 Real Headless Chrome Light+Dark & Wide
           `[${theme}] switch to Assistant stage`,
         );
 
-        // 2. Open right companion card -> click 茶话会 row
         await browser.waitUntil<boolean>(
-          `(() => {
-            const card = document.getElementById("assistant-profile");
-            if (card && card.getClientRects().length > 0) return true;
-            const toggle = document.querySelector('[data-testid="assistant-profile-toggle"]');
-            if (toggle instanceof HTMLElement) { toggle.click(); }
-            return false;
-          })()`,
-          `[${theme}] open #assistant-profile companion card`,
+          `Boolean(document.querySelector('[data-testid="assistant-phone-ear"]')?.getClientRects().length)`,
+          `[${theme}] assistant stage & companion phone ear ready`,
         );
 
         const session = browser;

@@ -112,18 +112,20 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
       const harness = formatAcpHarnessLabel(cfg.acp?.harness || "claude");
       return cfg.acp?.model ? `电脑智能体 · ${harness} · ${cfg.acp.model}` : `电脑智能体 · ${harness}`;
     }
-    return cfg.models[0] ? `API 模型 · ${cfg.models[0].model}` : "尚未选择回复模型";
+    return cfg.models?.[0] ? `API 模型 · ${cfg.models[0].model}` : "尚未选择回复模型";
   }, [cfg]);
 
   const modelsSummary = useMemo(() => {
     if (!cfg) return "接口服务商、密钥与主备队列";
-    if (cfg.providers.length === 0 && cfg.models.length === 0) return "添加接口服务商与可用模型";
-    return `${cfg.providers.length} 个服务商 · ${cfg.models.length} 个模型在用`;
+    const providersCount = cfg.providers?.length ?? 0;
+    const modelsCount = cfg.models?.length ?? 0;
+    if (providersCount === 0 && modelsCount === 0) return "添加接口服务商与可用模型";
+    return `${providersCount} 个服务商 · ${modelsCount} 个模型在用`;
   }, [cfg]);
 
   const voiceSummary = useMemo(() => {
     if (!cfg) return "助理名称、实时语音与说话风格";
-    const voiceState = cfg.voice.provider ? `语音已开启` : "语音未开启";
+    const voiceState = cfg.voice?.provider ? `语音已开启` : "语音未开启";
     return `${cfg.name || "小羊"} · ${voiceState} · 说话风格`;
   }, [cfg]);
 

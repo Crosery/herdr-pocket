@@ -782,7 +782,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
 
           <AssistantQuickRail hidden={quickRailHidden} />
 
-          <AssistantFirstRunGuide
+          <AssistantFirstRunGuide narrow={Number.isFinite(bodyWidth) && bodyWidth < 560}
             onPreviewThreads={() => setThreadsOpen(true)}
             onPreviewPhone={() => openPhone("messages")}
           />

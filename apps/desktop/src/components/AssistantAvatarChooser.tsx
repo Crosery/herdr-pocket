@@ -502,7 +502,7 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
         aria-controls={onToggleProfile ? "assistant-profile" : undefined}
         aria-haspopup={onToggleProfile ? undefined : "listbox"}
         aria-label={onToggleProfile ? profileAction : `${displayName} · 更换头像与昵称`}
-        data-testid={onToggleProfile ? "assistant-stage-profile" : "assistant-avatar-trigger"}
+        data-testid={variant === "stage" || onToggleProfile ? "assistant-stage-profile" : "assistant-avatar-trigger"}
         title={onToggleProfile ? profileAction : `${displayName}${driverLabel ? ` · ${driverLabel}` : ""} · ${moodMeta.label}`}
         onClick={handleToggle}
       >
@@ -574,8 +574,8 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
               })
             : null}
         </span>
-        {onToggleProfile && (
-          <span className="asst-stage-caption"><span className="truncate">{displayName}</span><ChevronRight size={14} aria-hidden="true" /></span>
+        {(variant === "stage" || onToggleProfile) && (
+          <span className="asst-stage-caption"><span className="truncate">{displayName}</span>{onToggleProfile ? <ChevronRight size={14} aria-hidden="true" /> : null}</span>
         )}
       </button>
 

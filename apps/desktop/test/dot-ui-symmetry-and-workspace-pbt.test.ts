@@ -238,11 +238,10 @@ test("assistant copy and comments have no reference brands or implementation rou
   }
 });
 
-test("opening an avatar chooser reserves space, and centered modals cleanly close via onOpenChange", () => {
+test("opening an avatar chooser reserves space, and centered memories modal cleanly closes via onOpenChange", () => {
   assert.match(css, /\.v3-dot-card-head \.asst-avatar-reel-pop\.is-companion-picker\s*\{[^}]*position:\s*relative/);
   assert.match(css, /\.v3-dot-card-head \.asst-companion-card-ring\s*\{[^}]*aspect-ratio:\s*1/);
   assert.match(stage, /<PocketModal[\s\S]*open=\{modalView === "memories"\}[\s\S]*onOpenChange=/);
-  assert.match(stage, /<PocketModal[\s\S]*open=\{modalView === "config"\}[\s\S]*onOpenChange=/);
 });
 
 test("device checks share in-flight and completed reads across profile toggles, re-probe on reconnect or explicit refresh", async () => {

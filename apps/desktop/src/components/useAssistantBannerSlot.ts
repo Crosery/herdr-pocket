@@ -48,12 +48,19 @@ export function useAssistantBannerSlot(
       // The direct-room alert is at toolbar height, next to the phone key.
       // While a room loads, the toolbar is also the only reliable anchor.
       shell.dataset.stageBanner = lane ? "chat" : "panel";
-      const besideEar = !lane || lane.parentElement?.dataset.conversation === "direct";
+      const originTop = (lane ?? stage).getBoundingClientRect().top;
+      const earRect = ear?.getBoundingClientRect();
+      const bannerTop = originTop - (lane ? 44 : 0) + 4;
+      const bannerBottom = bannerTop + 36;
+      const besideEar =
+        !lane ||
+        lane.parentElement?.dataset.conversation === "direct" ||
+        Boolean(earRect && bannerBottom > earRect.top && bannerTop < earRect.bottom);
       const start = ear && besideEar ? ear.offsetLeft + ear.offsetWidth : phoneWidth;
       const right = exclusive ? 0 : resolveStageRailReservedPx(stage.clientWidth, rail);
       shell.style.setProperty("--asst-banner-start", (exclusive ? 0 : start) + "px");
       shell.style.setProperty("--asst-banner-end", right + "px");
-      shell.style.setProperty("--asst-banner-origin", (lane ?? stage).getBoundingClientRect().top + "px");
+      shell.style.setProperty("--asst-banner-origin", originTop + "px");
     });
     return () => {
       stop();

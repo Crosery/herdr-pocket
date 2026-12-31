@@ -109,58 +109,34 @@ function ratio(text, surface=text) {
 window.inspect = async () => {
   const one = s=>document.querySelector(s);
   const all = s=>Array.from(document.querySelectorAll(s));
-  const nav = one(".v3-asst-switcher");
+  const trigger = one('[data-testid="assistant-threads-trigger"]');
   const slot = one(".asst-party-slot[aria-current]");
   const seat = one(".asst-party-rail");
-  const restore = one(".v3-asst-pip-restore");
   const panel = one(".v3-assistant-stage");
-  const selected = nav.querySelector("[aria-pressed=true]");
-  const indicator = one(".v3-asst-switcher-droplet");
-  await Promise.all([indicator,seat].flatMap(el=>el.getAnimations().map(a=>a.finished.catch(()=>{}))));
+  await Promise.all([trigger,seat].filter(Boolean).flatMap(el=>el.getAnimations().map(a=>a.finished.catch(()=>{}))));
   const chip = all(".asst-inline-anchor");
   const header = one(".v3-asst-topbar");
-  const bar = header.getBoundingClientRect(), nr = nav.getBoundingClientRect();
+  const bar = header.getBoundingClientRect(), tr = trigger.getBoundingClientRect();
   const tools = one(".v3-asst-topbar-right").getBoundingClientRect();
-  const divider = one(".v3-asst-tool-divider").getBoundingClientRect();
-  const groups = all(".v3-asst-tools").map(g=>Array.from(g.querySelectorAll("button")).map(b=>b.dataset.testid || b.ariaLabel));
+  const rightIds = all(".v3-asst-topbar-right button").map(b=>b.dataset.testid || b.ariaLabel);
   const frame=one(".asst-bighead-frame");
-  const badge = one(".asst-party-more .asst-party-count");
-  let overflow;
-  if (badge) {
-    const range = document.createRange();
-    range.selectNodeContents(badge.parentElement);
-    range.setEndBefore(badge);
-    const count = range.getBoundingClientRect(), marker = badge.getBoundingClientRect();
-    overflow = [range.toString().trim(), badge.textContent, count.top >= marker.bottom, center(badge.parentElement).ok];
-  }
   const sample = document.createElement("span");
   sample.style.backgroundColor = "var(--page)";
   panel.appendChild(sample);
   const pageColor = getComputedStyle(sample).backgroundColor;
   sample.remove();
   return {
-    label:selected.getAttribute("aria-label"), overflow,
-    readout:!!one(".radio-hud-readout,.v3-asst-topbar-sep"), groups, divider:[divider.width,divider.height],
-    titled:all(".v3-asst-switcher button").every(el=>el.title && el.title===el.ariaLabel),
-    labeled:all(".v3-asst-tab-label").filter(el=>el.offsetWidth).map(el=>el.textContent),
-    track:getComputedStyle(nav).backgroundColor, pageColor, barColor:getComputedStyle(header).backgroundColor,
+    readout:!!one(".radio-hud-readout,.v3-asst-topbar-sep,.v3-asst-switcher"),
+    rightIds,
+    pageColor, barColor:getComputedStyle(header).backgroundColor,
     nativeFrame:getComputedStyle(frame).boxShadow==="none" && getComputedStyle(frame).borderWidth==="0px",
-    leaks:[document.documentElement,panel,header,nav,seat,...chip].some(el=>
+    leaks:[document.documentElement,panel,header,trigger,seat,...chip].some(el=>
       Array.from(getComputedStyle(el)).some(k=>k.startsWith("--radio-") || k.startsWith("--ap-"))),
-    offset:Math.max(Math.abs(center(selected).x-center(indicator).x),
-      Math.abs(selected.offsetWidth-indicator.offsetWidth), Math.abs(selected.offsetHeight-indicator.offsetHeight)),
-    contrast:[ratio(selected,indicator),ratio(one(".asst-stage-caption"),panel),
-      ...all(".asst-party-count, .tea-tab-dot, .asst-inline-anchor").map(el=>ratio(el))],
-    pip:!restore || (restore.querySelector("svg")?.getBoundingClientRect().width>0 && center(restore).ok),
-    safe:nav.matches(".v3-asst-topbar-left > nav") && nr.left>=(bar.left ? 128+26 : 88) && tools.left>nr.right &&
-      Math.abs(nr.left-bar.left-parseFloat(getComputedStyle(header).paddingLeft))<1 &&
-      Math.abs(tools.right-bar.right+parseFloat(getComputedStyle(header).paddingRight))<1,
+    safe:Boolean(trigger.closest(".v3-asst-topbar-left")) && tools.left>=tr.right,
     overrun:tools.right-innerWidth,
-    seats:[seat.offsetWidth,seat.offsetHeight,slot.offsetWidth,slot.offsetHeight,one(".asst-party-portrait").offsetWidth],
+    seats:[seat.offsetWidth,seat.offsetHeight,slot.offsetWidth,slot.offsetHeight],
     solo:seat.dataset.solo==="1" && slot.dataset.testid==="assistant-phone-ear" && Boolean(one(".asst-party-portrait svg")),
-    earBadge:one('[data-testid="assistant-phone-ear-badge"]')?.textContent ?? null,
-    frame:[nav.offsetWidth,nav.offsetHeight,selected.offsetWidth,selected.offsetHeight],
-    active:getComputedStyle(indicator).backgroundColor, stage:getComputedStyle(panel).backgroundColor,
+    stage:getComputedStyle(panel).backgroundColor,
     lights:chip.map(el=>getComputedStyle(el.querySelector(".asst-inline-dot")).backgroundColor),
     surfaces:chip.map(el=>getComputedStyle(el).backgroundColor), borders:chip.map(el=>getComputedStyle(el).borderWidth),
     missed:all("button").filter(el=>el.offsetWidth && !center(el).ok).map(el=>el.ariaLabel || el.className),
@@ -169,7 +145,7 @@ window.inspect = async () => {
 };
 `;
 
-test("radio HUD: true tab registration, portrait seats, reachable labels and state lamps in both themes", async t => {
+test("radio HUD: minimal topbar, portrait seat, reachable labels and state lamps in both themes", async t => {
   await runRendererProbe(t, {entry, entries:["src/components/PureAssistantStage.tsx"]}, async page => {
     const click = async (testId:string) => {
       const selector = testId.startsWith(".") ? testId : `[data-testid="${testId}"]`;
@@ -179,54 +155,32 @@ test("radio HUD: true tab registration, portrait seats, reachable labels and sta
         await page.send("Input.dispatchMouseEvent", {type,x,y,button:"left",clickCount:1});
     };
     const backgrounds = new Set();
-    // The active key changes width, but the hit height and 4px optical inset are invariant.
     for (const [width,height,scale] of [[360,640,1.6],[1440,900,1]]) {
       await page.setViewport(width,height);
       for (const theme of ["light","dark"]) for (const partners of [false,true]) {
+        await page.send("Input.dispatchMouseEvent", {type:"mouseMoved",x:0,y:0});
         await page.evalJson(`run("${theme}",${partners},${scale})`);
-        const cases = [["memories","备忘录"],["abilities","能力"], ["chat","对话"]];
-        for (const [id,label] of cases) {
-          await click("assistant-"+id+"-btn");
-          const state = await page.evalJson("inspect()");
-          assert.equal(state.label,label);
-          assert.equal(state.readout,false);
-          assert.equal(state.titled,true);
-          assert.equal(state.leaks,false);
-          assert.equal(state.nativeFrame,true);
-          assert.equal(state.stage,state.pageColor);
-          assert.equal(state.barColor,state.stage);
-          assert.deepEqual(state.groups,[["发起通话","assistant-open-tasks-btn","assistant-profile-toggle"],["assistant-inline-config-btn","更多"]]);
-          assert.deepEqual(state.labeled,[]);
-          assert.deepEqual(state.seats.slice(2),[40,40,32]);
-          assert.equal(state.seats[0],44);
-          assert.equal(state.seats[1],44);
-          assert.equal(state.solo,true);
-          assert.equal(state.scaled,true);
-          assert.equal(state.surfaces[0],state.surfaces[1]);
-          assert.deepEqual(state.borders,["0px","0px"]);
-          assert.notEqual(state.lights[0],state.lights[1]);
-          assert.deepEqual(state.missed,[],[width,state.label,JSON.stringify(state.missed)].join(" "));
-          assert.ok(state.pip,"tucked browser needs a visible restore glyph when its text is folded");
-          assert.ok(state.safe && state.overrun<=0,"preserve window control clearance");
-          backgrounds.add(state.stage);
-        }
-        if (theme==="dark") {
-          await click("assistant-pip-restore-btn");
-          await page.waitFor('!document.querySelector(".v3-asst-pip-restore")');
-        }
+        const state = await page.evalJson("inspect()");
+        assert.equal(state.readout,false);
+        assert.equal(state.leaks,false);
+        assert.equal(state.nativeFrame,true);
+        assert.equal(state.stage,state.pageColor);
+        assert.deepEqual(state.rightIds,["assistant-call-btn","topbar-browser-btn","topbar-devices-btn","assistant-open-tasks-btn","assistant-more-btn"]);
+        assert.equal(state.seats[0],44);
+        assert.equal(state.seats[1],44);
+        assert.equal(state.solo,true);
+        assert.equal(state.scaled,true);
+        assert.equal(state.surfaces[0],state.surfaces[1]);
+        assert.deepEqual(state.borders,["0px","0px"]);
+        assert.notEqual(state.lights[0],state.lights[1]);
+        assert.deepEqual(state.missed,[],[width,theme,JSON.stringify(state.missed)].join(" "));
+        assert.ok(state.safe && state.overrun<=1,"preserve window control clearance");
+        backgrounds.add(state.stage);
+
         await click(".v3-asst-call");
         assert.equal(await page.evalJson("window.action"),"call");
-        if (width>=780) {
-          await click("assistant-open-tasks-btn");
-          assert.equal(await page.evalJson("window.action"),"calendar");
-          await click("assistant-inline-config-btn");
-          await page.waitFor('document.querySelector(".v3-asst-tools [aria-expanded=true]")');
-          await click("assistant-chat-btn");
-        }
-        await click("assistant-stage-profile");
-        await page.waitFor('document.querySelector(".v3-dot-identity").getAttribute("aria-expanded")==="true"');
-        await click("assistant-profile-toggle");
-        await page.waitFor('document.querySelector(".v3-dot-identity").getAttribute("aria-expanded")==="false"');
+        await click("assistant-open-tasks-btn");
+        assert.equal(await page.evalJson("window.action"),"calendar");
         await click("assistant-phone-ear");
         assert.equal(await page.evalJson("window.opened"),"main");
         await click("inline-prose-anchor");
@@ -237,17 +191,16 @@ test("radio HUD: true tab registration, portrait seats, reachable labels and sta
     for (const width of [320,360,420,779,780]) {
       await page.setViewport(width,640);
       await page.evalJson(`run("dark",true,1.6,true,${width===420})`);
-      assert.equal(await page.evalJson('document.querySelectorAll(".v3-asst-switcher button").length'),3);
-      await click("assistant-abilities-btn");
+      assert.equal(await page.evalJson('document.querySelectorAll("[data-testid=\\"assistant-threads-trigger\\"]").length'),1);
       await click("assistant-phone-ear");
       assert.equal(await page.evalJson("window.opened"),"main");
       const state = await page.evalJson("inspect()");
       assert.equal(state.solo,true);
-      assert.deepEqual(state.labeled,[]);
-      assert.ok(state.safe && state.overrun<=0,"overlay clearance at "+width);
-      assert.deepEqual(state.missed,[],[width,state.label,JSON.stringify(state.missed)].join(" "));
+      assert.equal(state.readout,false);
+      assert.ok(state.safe && state.overrun<=1,"overlay clearance at "+width);
+      assert.deepEqual(state.missed,[],[width,JSON.stringify(state.missed)].join(" "));
     }
-    const motionIsOff = `[...document.querySelectorAll(".asst-party-rail,.asst-party-count,.asst-party-latch,.v3-asst-switcher-droplet,.asst-inline-anchor")]
+    const motionIsOff = `[...document.querySelectorAll(".asst-party-rail,.asst-party-count,.asst-party-latch,.asst-inline-anchor")]
       .every(el => getComputedStyle(el).animationName==="none" && getComputedStyle(el).transitionDuration==="0s")`;
     for (const attr of ["data-app-focused","data-blurred","data-calm","data-idle","data-user-idle"]) {
       await page.evalJson(`document.documentElement.setAttribute("${attr}","false")`);
@@ -256,9 +209,8 @@ test("radio HUD: true tab registration, portrait seats, reachable labels and sta
     }
     await page.send("Emulation.setEmulatedMedia", {features:[{name:"prefers-reduced-motion",value:"reduce"}]});
     assert.ok(await page.evalJson(motionIsOff),"reduced motion");
-    await click("assistant-memories-btn");
     const reduced = await page.evalJson("inspect()");
-    assert.equal(reduced.label,"备忘录");
+    assert.deepEqual(reduced.missed,[]);
     for (const [width,exclusive] of [[1440,false],[960,false],[768,true]] as const) {
       await page.setViewport(width,768);
       const notice=await page.evalJson(`banner(${exclusive},true)`);

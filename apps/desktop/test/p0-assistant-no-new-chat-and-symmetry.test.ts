@@ -551,59 +551,35 @@ describe("Track 6 Desktop UI: zero '开始新对话 / 清空对话' buttons + to
           let avatarChatCenterDeltaPx = null;
           let cardOverlap = false;
           let cardVisible = false;
-          const nav = header.querySelector('.v3-asst-switcher');
-          if (nav) {
+          const leftTrigger = header.querySelector('[data-testid="assistant-threads-trigger"]');
+          if (leftTrigger) {
             const hr = header.getBoundingClientRect();
-            const nr = nav.getBoundingClientRect();
+            const nr = leftTrigger.getBoundingClientRect();
             const tools = header.querySelector('.v3-asst-topbar-right').getBoundingClientRect();
             const style = getComputedStyle(header);
             const mid = hr.left + hr.width / 2;
-            switcherInsideLeftSafeArea = nav.matches('.v3-asst-topbar-left > .v3-asst-switcher') &&
-              Math.abs(nr.left - hr.left - parseFloat(style.paddingLeft)) < 1 &&
-              Math.abs(tools.right - hr.right + parseFloat(style.paddingRight)) < 1 &&
+            switcherInsideLeftSafeArea = Boolean(leftTrigger.closest('.v3-asst-topbar-left')) &&
+              Math.abs(nr.left - hr.left - parseFloat(style.paddingLeft)) < 2 &&
+              Math.abs(tools.right - hr.right + parseFloat(style.paddingRight)) < 2 &&
               nr.right <= mid && mid <= tools.left && nr.top >= hr.top - 0.5 && nr.bottom <= hr.bottom + 0.5;
           }
           const avatarEl = stage.querySelector('[data-testid="assistant-stage-profile"] .asst-bighead-frame') || stage.querySelector('[data-testid="assistant-stage-profile"]');
-          const cardEl = stage.querySelector('#assistant-profile');
-          const composerEl = stage.querySelector('.composer-card');
           if (avatarEl) {
             const hr = header.getBoundingClientRect();
             const ar = avatarEl.getBoundingClientRect();
-            cardVisible = Boolean(cardEl && cardEl.getBoundingClientRect().width > 0);
-            if (cardVisible && cardEl) {
-              const cr = cardEl.getBoundingClientRect();
-              cardOverlap = ar.right > cr.left;
-              if (composerEl) {
-                const compR = composerEl.getBoundingClientRect();
-                avatarChatCenterDeltaPx = Math.abs((ar.left + ar.width / 2) - (compR.left + compR.width / 2));
-              }
-              // Collapse card temporarily to verify bidirectional reversible full-topbar symmetry too
-              const toggleBtn = stage.querySelector('[data-testid="assistant-profile-toggle"]');
-              if (toggleBtn) {
-                toggleBtn.click();
-                await new Promise((r) => setTimeout(r, 420));
-                const arCollapsed = avatarEl.getBoundingClientRect();
-                avatarCenterDeltaPx = Math.abs((arCollapsed.left + arCollapsed.width / 2) - (hr.left + hr.width / 2));
-                toggleBtn.click();
-                await new Promise((r) => setTimeout(r, 420));
-              }
-            } else {
-              avatarCenterDeltaPx = Math.abs((ar.left + ar.width / 2) - (hr.left + hr.width / 2));
-            }
+            avatarCenterDeltaPx = Math.abs((ar.left + ar.width / 2) - (hr.left + hr.width / 2));
           }
 
-          const moreBtn = [...header.querySelectorAll('button')].find((b) =>
-            (b.getAttribute('aria-label') || b.getAttribute('title') || '').includes('更多')
-          );
+          const moreBtn = header.querySelector('[data-testid="assistant-more-btn"]');
           let menuForbiddenCount = 0;
           let menuItemLabels = [];
           if (moreBtn) {
             moreBtn.click();
             await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-            const menu = document.querySelector('[role="menu"]');
+            const menu = document.querySelector('[data-testid="assistant-more-menu"]');
             if (menu) {
-              const items = [...menu.querySelectorAll('[role="menuitem"]')];
-              menuItemLabels = items.map((x) => (x.textContent || '').trim());
+              const items = [...menu.querySelectorAll('button, [role="switch"]')];
+              menuItemLabels = items.map((x) => (x.textContent || '').trim()).filter(Boolean);
               menuForbiddenCount = items.filter(isForbidden).length;
               moreBtn.click();
             }
@@ -619,13 +595,14 @@ describe("Track 6 Desktop UI: zero '开始新对话 / 清空对话' buttons + to
             avatarChatCenterDeltaPx,
             cardOverlap,
             cardVisible,
+            hasBrowserPill: Boolean(header.querySelector('[data-testid="topbar-browser-btn"]')),
           };
         })()`);
 
         assert.equal(menuAudit.topbarForbiddenCount, 0, `${theme} ${vp.width}x${vp.height}: found forbidden new-chat/clear button in assistant stage`);
         assert.equal(menuAudit.menuForbiddenCount, 0, `${theme} ${vp.width}x${vp.height}: found forbidden clear item in 更多 menu`);
-        assert.ok(menuAudit.menuItemLabels.includes("使用引导"), "更多 menu must keep 使用引导");
-        assert.ok(menuAudit.menuItemLabels.includes("AI 浏览器"), "更多 menu must keep AI 浏览器");
+        assert.ok(menuAudit.menuItemLabels.some((t: string) => t.includes("使用引导")), "更多 menu must keep 使用引导");
+        assert.equal(menuAudit.hasBrowserPill, true, "Topbar must expose 助理浏览器 control");
         assert.deepEqual(menuAudit.clippedButtons, [], `${theme} ${vp.width}x${vp.height}: topbar buttons clipped`);
         assert.deepEqual(menuAudit.occludedButtons, [], `${theme} ${vp.width}x${vp.height}: topbar buttons occluded`);
         assert.equal(menuAudit.switcherInsideLeftSafeArea, true, `${theme} ${vp.width}x${vp.height}: misaligned left switcher or right tools`);

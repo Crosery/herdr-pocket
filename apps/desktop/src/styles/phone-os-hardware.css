@@ -205,9 +205,9 @@
 
 .v3-assistant-stage.is-centered-dot .v3-asst-body > .asst-party-rail.is-phone-os-ear .pk-btn.asst-party-slot {
   width: 42px;
-  height: 54px;
-  padding: 3px;
-  border-radius: 12px;
+  height: 42px;
+  padding: 2px;
+  border-radius: 11px;
   border: 1px solid color-mix(in srgb, var(--divider) 95%, transparent);
   background: color-mix(in srgb, var(--surface) 88%, transparent) !important;
   box-shadow: 0 8px 20px -8px rgba(24, 18, 28, 0.2) !important;
@@ -226,22 +226,22 @@
 }
 
 .ap-ear-mini-screen {
-  width: 34px;
-  height: 46px;
-  border-radius: 9px;
+  width: 30px;
+  height: 36px;
+  border-radius: 8px;
   background: var(--surface-2);
   border: 1px solid color-mix(in srgb, var(--divider) 85%, transparent);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: space-between;
-  padding: 4px 2px 3px;
+  padding: 3px 2px 2px;
   box-sizing: border-box;
 }
 
 .ap-ear-mini-island {
-  width: 14px;
-  height: 3px;
+  width: 12px;
+  height: 2.5px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--ink) 55%, transparent);
 }

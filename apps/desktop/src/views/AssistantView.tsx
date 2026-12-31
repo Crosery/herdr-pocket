@@ -1813,7 +1813,7 @@ function AssistantConversation({
         </div>
       ) : null}
 
-      {direct ? (fullStage && direct.stagePortrait ? direct.stagePortrait(presence) : null) : onToggleProfile ? (
+      {direct ? (fullStage && direct.stagePortrait ? direct.stagePortrait(presence) : null) : (onToggleProfile || (fullStage && !compactPhone)) ? (
         <AssistantAvatarChooser variant="stage" assistantName={assistantName} busy={busy} mood={liveMood}
           expression={liveExpression} onToggleProfile={onToggleProfile} profileOpen={profileOpen} />
       ) : fullStage ? (

@@ -399,9 +399,8 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
       };
       await cdp.waitFor(`document.querySelector('${byId("assistant-phone-ear")}')`);
       await auditDomClean(`${theme}/stage`);
-      assert.deepEqual(await cdp.evalJson(`[...document.querySelectorAll('.v3-asst-switcher button')].map(b => [b.ariaLabel, b.title])`),
-        ["对话", "备忘录", "能力"].map(label => [label, label]));
-      assert.equal(await cdp.evalJson(`document.querySelectorAll('[data-testid="assistant-teahouse-btn"]').length`), 0);
+      assert.equal(await cdp.evalJson(`document.querySelectorAll('[data-testid="assistant-threads-trigger"]').length`), 1);
+      assert.equal(await cdp.evalJson(`document.querySelectorAll('[data-testid="assistant-teahouse-btn"], .v3-asst-switcher').length`), 0);
       await click("assistant-phone-ear");
       await cdp.waitFor(`document.querySelector('${shell} ${byId("assistant-phone-tab-messages")}[aria-current="page"]')`);
       await click("assistant-phone-tab-partners", "伙伴");
@@ -410,31 +409,13 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
       assert.ok(phoneSnap.text.includes("伙伴"), `${theme}/stage: phone must show 伙伴`);
       assert.equal(await cdp.evalJson(`document.querySelector('[data-testid="assistant-phone-tab-partners"][aria-current="page"]')?.innerText.trim()`), "伙伴");
       await capture("partners");
-      await click("assistant-phone-collapse-btn");
-      await cdp.waitFor(`!document.querySelector('${shell}') && document.querySelector('${byId("assistant-phone-ear")}')`);
 
-      await click("assistant-abilities-btn");
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-abilities-space\"]'))");
-      const abSnap = await auditDomClean(`${theme}/abilities`);
-      assert.ok(abSnap.text.includes("连接"), `${theme}/abilities: abilities drawer must show 连接`);
-
-      await click("assistant-plugins-open-btn");
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-plugins-space\"]'))");
-      const plSnap = await auditDomClean(`${theme}/assistant-plugins`);
-      assert.ok(plSnap.text.includes("前往扩展市场"), `${theme}/assistant-plugins: footer must show concise 前往扩展市场`);
-      assert.equal(plSnap.text.includes("共 15 个官方标准插件"), false, `${theme}/assistant-plugins: tutorial banner must be deleted`);
-
-      await click("assistant-drawer-back-btn");
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-tools-open-btn\"]'))");
-      await click("assistant-tools-open-btn");
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-tools-panel\"]'))");
-      await auditDomClean(`${theme}/tools`);
-
-      await click("assistant-drawer-back-btn");
-      await click("assistant-phone-ear");
-      await click("assistant-phone-tab-sources");
+      await click("assistant-phone-tab-settings");
+      await cdp.waitFor(`document.querySelector('${shell} ${byId("phone-settings-tab")}')`);
+      await auditDomClean(`${theme}/phone-settings`);
+      await click("phone-settings-sources-row");
       const hub = `${shell} ${byId("phone-source-hub")}`;
-      await cdp.waitFor(`document.querySelector('${hub}') && document.querySelector('${shell} ${byId("assistant-phone-tab-sources")}[aria-current="page"]')`);
+      await cdp.waitFor(`document.querySelector('${hub}')`);
       const sources = await auditDomClean(`${theme}/phone-sources`);
       assert.ok(sources.text.includes("连接"), `${theme}/sources: phone must show 连接`);
       await click("phone-add-connection");
@@ -446,20 +427,22 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
       await click("phone-source-setup-back");
       await cdp.waitFor(`document.querySelector('${hub}') && !document.querySelector('${byId("assistant-connector-space")}')`);
       await click("assistant-phone-collapse-btn");
-      await cdp.waitFor(`!document.querySelector('${shell}') && document.querySelector('${byId("assistant-abilities-space")}')`);
+      await cdp.waitFor(`!document.querySelector('${shell}') && document.querySelector('${byId("assistant-phone-ear")}')`);
 
-      // Verify profile card stays clean and both source forms fit inside the phone screen.
-      await click("assistant-profile-toggle");
-      const profile = byId("assistant-dot-companion-card");
-      await cdp.waitFor(`document.querySelector('${profile}[data-motion="open"]')`);
-      await locate("dot-browser-row");
+      // Verify topbar browser popover stays clean and both source forms fit inside the phone screen.
+      await click("topbar-browser-btn");
+      await cdp.waitFor(`document.querySelector('${byId("topbar-browser-popover")}')`);
       await capture("profile");
+      await click("topbar-browser-btn");
+      await cdp.waitFor(`!document.querySelector('${byId("topbar-browser-popover")}')`);
       for (const [add, form] of [
         ["phone-add-subscription", "assistant-add-source-inline"],
         ["phone-add-connection", "social-account-inline-form"],
       ]) {
         await click("assistant-phone-ear");
-        await click("assistant-phone-tab-sources");
+        await click("assistant-phone-tab-settings");
+        await cdp.waitFor(`document.querySelector('${shell} ${byId("phone-settings-tab")}')`);
+        await click("phone-settings-sources-row");
         await cdp.waitFor(`document.querySelector('${hub}:not([hidden])')`);
         await click(add);
         if (form === "social-account-inline-form") {

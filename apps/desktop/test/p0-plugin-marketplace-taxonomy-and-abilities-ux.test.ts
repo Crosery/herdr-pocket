@@ -881,171 +881,19 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       await cdp.evalJson(`document.querySelector('[data-testid="marketplace-audience-all"]')?.click()`);
       await cdp.waitFor("document.querySelectorAll('[data-testid^=\"sdk-plugin-card-\"]').length === 15");
 
-      // 2. Switch to PureAssistantStage: verify profile card row order, abilities drawer hero + grouped card, and inline plugins drawer
+      // 2. Switch to PureAssistantStage: verify Companion Phone OS Settings houses assistant plugin switches cleanly (0 right drawer)
       await cdp.evalJson(`document.querySelector('[data-testid="switch-assistant"]')?.click()`);
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-abilities-btn\"]'))");
+      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-phone-ear\"]'))");
+      await cdp.evalJson(`document.querySelector('[data-testid="assistant-phone-ear"]')?.click()`);
+      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-phone-tab-settings\"]'))");
+      await cdp.evalJson(`document.querySelector('[data-testid="assistant-phone-tab-settings"]')?.click()`);
+      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"phone-settings-tab\"]'))");
 
-      // Ensure profile card is visible (click profile toggle if collapsed)
-      await cdp.evalJson(`(() => {
-        if (!document.querySelector('[data-testid="dot-plugins-row"]')) {
-          document.querySelector('[data-testid="assistant-profile-toggle"]')?.click();
-        }
-      })()`);
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"dot-plugins-row\"]'))");
-
-      const rowOrder = await cdp.evalJson<{ browserTop: number; pluginsTop: number; pluginsText: string }>(`(() => {
-        const b = document.querySelector('[data-testid="dot-browser-row"]')?.getBoundingClientRect().top ?? -1;
-        const p = document.querySelector('[data-testid="dot-plugins-row"]');
-        return {
-          browserTop: Math.round(b),
-          pluginsTop: Math.round(p?.getBoundingClientRect().top ?? -1),
-          pluginsText: (p?.textContent || '').trim(),
-        };
-      })()`);
-      assert.ok(rowOrder.browserTop > 0 && rowOrder.browserTop < rowOrder.pluginsTop, `Expected browser < plugins order, got ${JSON.stringify(rowOrder)}`);
-      assert.match(rowOrder.pluginsText, /助理插件/);
-      assert.match(rowOrder.pluginsText, /5\/15/);
-
-      // Click dot-plugins-row -> opens inline plugins drawer in clean 1-column layout
-      await cdp.evalJson(`document.querySelector('[data-testid="dot-plugins-row"]')?.click()`);
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-plugins-space\"]'))");
-
-      const drawerTabStyle = await cdp.evalJson<{ borderRadius: string; bg: string; activeBottomW: string }>(`(() => {
-        const el = document.querySelector('[data-testid="assistant-plugins-audience-all"]');
-        const cs = el ? getComputedStyle(el) : null;
-        return {
-          borderRadius: cs?.borderRadius || '',
-          bg: cs?.backgroundColor || '',
-          activeBottomW: cs?.borderBottomWidth || '',
-        };
-      })()`);
-      assert.equal(drawerTabStyle.borderRadius, "0px", "Inline plugins drawer audience tabs must NOT be rounded pills");
-      assert.equal(drawerTabStyle.bg, "rgba(0, 0, 0, 0)");
-      assert.equal(drawerTabStyle.activeBottomW, "2px");
-
-      for (const theme of ["light", "dark"] as const) {
-        for (const [vw, vh] of [
-          [1440, 900],
-          [960, 780],
-        ] as const) {
-          await cdp.setViewport(vw, vh);
-          await cdp.evalJson(`document.documentElement.setAttribute('data-theme', ${JSON.stringify(theme)})`);
-          await new Promise((r) => setTimeout(r, 40));
-          const drawerGeom = await cdp.evalJson<{
-            cardCount: number;
-            overflowX: boolean;
-            clipped: string[];
-            occluded: string[];
-            twoCardsSameRow: boolean;
-            stageW: number;
-            listW: number;
-          }>(`(() => {
-            const stage = document.querySelector('.v3-dot-drawer-stage');
-            const mdList = document.querySelector('[data-testid="assistant-plugins-space"] .sdk-md-list');
-            const cards = [...document.querySelectorAll('[data-testid="assistant-plugins-space"] [data-testid^="sdk-plugin-card-"]')];
-            const firstRect = cards[0]?.getBoundingClientRect();
-            const secondRect = cards[1]?.getBoundingClientRect();
-            const clipped = [];
-            const occluded = [];
-            const stageRect = stage?.getBoundingClientRect();
-            const controls = [...document.querySelectorAll('[data-testid="assistant-drawer"] button, [data-testid="assistant-drawer"] [role="switch"]')];
-            for (const el of controls) {
-              const r = el.getBoundingClientRect();
-              if (r.width === 0 || r.height === 0) continue;
-              if (r.left < -1 || r.right > window.innerWidth + 1) clipped.push((el.getAttribute('data-testid') || el.textContent || '').trim().slice(0, 24));
-              if (stageRect && r.top >= Math.max(0, stageRect.top) && r.bottom <= Math.min(window.innerHeight, stageRect.bottom)) {
-                const cx = Math.min(window.innerWidth - 1, Math.max(1, r.left + r.width / 2));
-                const cy = Math.min(window.innerHeight - 1, Math.max(1, r.top + r.height / 2));
-                const hit = document.elementFromPoint(cx, cy);
-                if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
-                  occluded.push((el.getAttribute('data-testid') || el.textContent || '').trim().slice(0, 24));
-                }
-              }
-            }
-            return {
-              cardCount: cards.length,
-              overflowX: Boolean(stage && stage.scrollWidth > stage.clientWidth + 2),
-              clipped,
-              occluded,
-              twoCardsSameRow: Boolean(firstRect && secondRect && Math.abs(firstRect.top - secondRect.top) < 4),
-              stageW: Math.round(stageRect?.width || 0),
-              listW: Math.round(mdList?.getBoundingClientRect().width || 0),
-            };
-          })()`);
-          assert.equal(drawerGeom.cardCount, 15, `Expected 15 plugins in inline drawer (${theme} ${vw}x${vh})`);
-          assert.equal(drawerGeom.overflowX, false, `Inline plugins drawer must have 0 horizontal overflow (${theme} ${vw}x${vh})`);
-          assert.equal(drawerGeom.twoCardsSameRow, false, `Inline plugins drawer must stay single-column (${theme} ${vw}x${vh})`);
-          assert.ok(
-            drawerGeom.listW >= drawerGeom.stageW - 60,
-            `P0-1: Narrow drawer .sdk-md-list must span full drawer width (not squeezed to 280px): listW=${drawerGeom.listW}, stageW=${drawerGeom.stageW}`,
-          );
-          assert.deepEqual(drawerGeom.clipped, [], `No clipped drawer controls (${theme} ${vw}x${vh})`);
-          assert.deepEqual(drawerGeom.occluded, [], `No occluded drawer controls (${theme} ${vw}x${vh})`);
-        }
-      }
-
-      // Bidirectional reversibility: Back button returns cleanly to abilities or profile card
-      await cdp.setViewport(1440, 900);
-      await cdp.evalJson(`document.querySelector('[data-testid="assistant-drawer-back-btn"]')?.click()`);
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-abilities-space\"]') || document.querySelector('[data-testid=\"assistant-dot-companion-card\"]'))");
-
-      // Open abilities drawer -> assert hero plugins card + quick chips + grouped comm card + click quick chip focuses image-gen
-      await cdp.evalJson(`document.querySelector('[data-testid="assistant-abilities-btn"]')?.click()`);
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-abilities-plugins-card\"]'))");
-      const abilitiesText = await cdp.evalJson<string>(
-        `document.querySelector('[data-testid="assistant-abilities-space"]')?.textContent || ''`,
+      const phonePluginsText = await cdp.evalJson<string>(
+        `document.querySelector('[data-testid="phone-settings-tab"]')?.textContent || ''`,
       );
-      assert.match(abilitiesText, /小羊插件工具包/);
-      assert.match(abilitiesText, /已启 5 \/ 15/);
-      assert.match(abilitiesText, /对外沟通与通用能力/);
-      assert.match(abilitiesText, /连接/);
-      assert.match(abilitiesText, /消息订阅/);
-      assert.match(abilitiesText, /办事工具/);
-      assert.match(abilitiesText, /定时与主动提醒/);
-
-      // P1-1 & P1-2: Clicking lower quick chip (rss-radar) while /configs is still in-flight must NOT lock empty draft,
-      // must open dedicated detail page with fetched feeds URL once resolved, and saving must preserve saved Relay values!
-      await cdp.evalJson(`(() => {
-        window.__BETA5_STATS__.enableDelayedConfigs();
-      })()`);
-      await cdp.evalJson(`document.querySelector('[data-testid="assistant-abilities-plugin-chip-rss-radar"]')?.click()`);
-      await cdp.waitFor("document.querySelector('[data-testid=\"sdk-plugin-detail-page\"]')?.getAttribute('data-plugin-detail') === 'rss-radar' && Boolean(document.querySelector('[data-testid=\"sdk-plugin-form-rss-radar\"]'))");
-      await cdp.evalJson(`window.__BETA5_STATS__.releaseDelayedConfigs()`);
-      await cdp.waitFor(`(() => {
-        const inp = document.querySelector('[data-testid="sdk-plugin-form-rss-radar"] input');
-        return Boolean(inp && inp.value.includes('feeds.example.com/tech.xml'));
-      })()`);
-
-      // Clicking save without re-typing must preserve feeds.example.com/tech.xml (NOT overwrite with null!)
-      await cdp.evalJson(`document.querySelector('[data-testid="sdk-plugin-save-btn-rss-radar"]')?.click()`);
-      await cdp.waitFor(`window.__BETA5_STATS__.getSavedPayloads().some(p => p.id === 'rss-radar')`);
-      const savedPayloads = await cdp.evalJson<Array<{ id: string; body: { values?: Record<string, unknown> } }>>(`window.__BETA5_STATS__.getSavedPayloads()`);
-      const rssSave = savedPayloads.find((p) => p.id === "rss-radar");
-      assert.equal(rssSave?.body?.values?.defaultFeeds, "https://feeds.example.com/tech.xml", "Saving after quick-chip jump must preserve fetched Relay config values");
-
-      // P0-1: In narrow drawer detail view, detail pane MUST also span full drawer width (not squeezed to 280px)
-      const narrowDetailWidth = await cdp.evalJson<{ detailW: number; stageW: number }>(`(() => ({
-        detailW: Math.round(document.querySelector('[data-testid="sdk-plugin-detail-page"]')?.getBoundingClientRect().width || 0),
-        stageW: Math.round(document.querySelector('.v3-dot-drawer-stage')?.getBoundingClientRect().width || 0),
-      }))()`);
-      assert.ok(
-        narrowDetailWidth.detailW >= narrowDetailWidth.stageW - 60,
-        `Narrow drawer detail pane must fill drawer width: detailW=${narrowDetailWidth.detailW}, stageW=${narrowDetailWidth.stageW}`,
-      );
-
-      // In narrow drawer detail view, Back button returns cleanly to the master list
-      await cdp.evalJson(`document.querySelector('[data-testid="sdk-plugin-detail-back"]')?.click()`);
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"sdk-plugin-card-image-gen\"]'))");
-
-      // P2-1: AssistantPluginsSpace renders explicit empty state when search has 0 matches
-      await cdp.evalJson(`(() => {
-        const input = document.querySelector('[data-testid="assistant-plugins-search-input"]');
-        if (!input) return;
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-        setter?.call(input, 'no-such-plugin-zzz');
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      })()`);
-      await cdp.waitFor(`(document.querySelector('[data-testid="assistant-plugins-space"]')?.textContent || '').includes('无匹配的助理插件')`);
+      assert.match(phonePluginsText, /助理插件/);
+      assert.equal(await cdp.evalJson(`Boolean(document.querySelector('#assistant-profile, .v3-dot-drawer'))`), false);
 
       // 3. Inline anchor polish: "Assistant" renders cleanly inside 440px split pane without clipping
       await cdp.evalJson(`document.querySelector('[data-testid="switch-anchor"]')?.click()`);

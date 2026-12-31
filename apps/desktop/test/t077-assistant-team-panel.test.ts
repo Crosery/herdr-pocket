@@ -2,12 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { checkStage } from "./_phoneSourceRuntime.mjs";
 
-const card = "#assistant-profile";
-const trigger = "assistant-profile-toggle";
-const device = "dot-device-summary";
 const team = "bot-team-roster";
 
-test("opening the team shows only work; utilities are reversible and source actions stay inside the phone", async t => {
+test("opening the team inside the companion phone shows work cleanly; topbar popovers are reversible and source actions stay inside the phone", async t => {
   await checkStage(t,async ({page,click,wait})=>{
     await page.evalJson(`(async()=>{
       const {assistantStore} = await import("/src/lib/assistant.ts");
@@ -28,19 +25,9 @@ test("opening the team shows only work; utilities are reversible and source acti
     ]`),[1,0]);
     for (const [width,height] of [[1480,981],[1280,720],[390,844]]) {
       await page.setViewport(width,height);
-      await wait(trigger);
       for(const theme of ["light","dark"]) {
         await page.evalJson(`document.documentElement.dataset.theme="${theme}"`);
-        if (!await page.evalJson(`!!document.querySelector("${card}")`)) await click(trigger);
-        await wait(team);
-        const report=await page.evalJson(`(()=>{
-          const panel=document.querySelector("${card}");
-          const slots=[...panel.querySelectorAll(".rc-console button")];
-          return {identity:!!panel.querySelector(".rc-lead, .rc-portrait"),
-            controls:slots.length};
-        })()`);
-        assert.equal(report.identity,false);
-        assert.ok(report.controls>0);
+        assert.equal(await page.evalJson('!!document.querySelector("#assistant-profile,.v3-dot-drawer")'),false);
         if(width>390) {
           const edges=await page.evalJson(`[ ".composer-card", ".asst-chat-column", ".asst-prose-body" ].map(selector=>{
             const r=document.querySelector('[data-conversation="main"] '+selector).getBoundingClientRect();
@@ -52,18 +39,20 @@ test("opening the team shows only work; utilities are reversible and source acti
             assert.ok(row.every((x:number,i:number)=>Math.abs(x-composer[i])<=1), JSON.stringify(edges));
           }
         }
-        await wait(device);
-        await click(device);
-        await page.waitFor('!!document.querySelector(".v3-dot-device-details[open]")');
-        await click(device);
-        await click("dot-card-close-btn");
-        await page.waitFor(`!document.querySelector("${card}")`);
+        await click("topbar-devices-btn");
+        await wait("topbar-devices-popover");
+        await click("topbar-devices-btn");
+        await page.waitFor('!document.querySelector("[data-testid=topbar-devices-popover]")');
         await wait("assistant-phone-ear");
       }
     }
     await page.setViewport(1480,981);
     await click("assistant-phone-ear");
-    await click("assistant-phone-tab-sources");
+    await click("assistant-phone-tab-partners");
+    await click("assistant-phone-tab-contacts");
+    await wait(team);
+    await click("assistant-phone-tab-settings");
+    await click("phone-settings-sources-row");
     await wait("assistant-phone-subscriptions");
     assert.equal(await page.evalJson(`!!document.querySelector(".ap-shell [data-testid=assistant-phone-subscriptions]") &&
         !document.querySelector(".v3-dot-drawer")`),true);

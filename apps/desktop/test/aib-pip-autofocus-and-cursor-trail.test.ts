@@ -873,7 +873,7 @@ describe("3. Real Headless Chrome rendering: persistent virtual cursor + live <c
       } catch {
         // ignore
       }
-      rmSync(userDataDir, { recursive: true, force: true });
+      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
     });
 
     // Wait for Chrome DevTools JSON endpoint
