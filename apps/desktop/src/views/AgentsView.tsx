@@ -5621,6 +5621,19 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const handleTimelineOpenFile = useCallback((target: string) => {
     openAgentFileTarget(agentRef.current, target);
   }, []);
+  const handleTimelineSendPrompt = useCallback((promptText: string) => {
+    const cur = agentRef.current;
+    const clean = promptText.trim();
+    if (!cur || !clean) return;
+    void rpcCall(cur.deviceId, "terminal.send", {
+      agent: cur.key,
+      text: clean,
+      enter: true,
+      ...(!cur.isShell ? { requireAgent: true } : {}),
+    }).catch((err: unknown) => {
+      toast(err instanceof Error ? err.message : "发送提示失败", true);
+    });
+  }, [toast]);
   const handleTimelineSwitchToTerminal = useCallback(() => {
     selectModeRef.current("term");
   }, []);
@@ -6299,6 +6312,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       onSwitchToTerminal={handleTimelineSwitchToTerminal}
                       onDismissCommandPanel={agent.subscreen && !activeSub && !agent.interaction ? handleTimelineDismissCommandPanel : undefined}
                       onRewindToMessage={!agent.isShell && !activeSub ? handleRewindToMessage : undefined}
+                      onSendPrompt={!activeSub ? handleTimelineSendPrompt : undefined}
                     />
                   ) : seg.kind === "receipt" ? (
                     <div key={seg.sendKey} data-send-key={seg.sendKey} data-chat-pos={seg.row.pos} data-turn-row-id={seg.row.id} className="bubble-row user">

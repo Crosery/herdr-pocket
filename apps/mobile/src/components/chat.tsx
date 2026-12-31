@@ -1,5 +1,5 @@
 import { canShowPendingResponse } from "../../../../packages/protocol/src/traceStage.ts";
-import { PeerMessageRow } from "./PeerMessageRow";
+import { PeerMessageRow } from "./PeerMessageRow"; import { MobileDeliverableCard } from "./MobileDeliverableCard"; import { resolveMobileDeliverableBaseUrl } from "../lib/mobileDeliverableWidget";
 import { MobileChatEmptyNotice } from "./MobileChatEmptyNotice";
 import { resolveMobileChatEmptyNotice, resolveMobileConnectionNote } from "../lib/mobileChatEmptyNotice";
 import { sameChatViewAgentFields, resolvePlatformTextSelectable } from "../lib/mobileRenderStability";
@@ -24,7 +24,7 @@ import {
   isAskQuestionResultOutput,
   isQuestionToolName,
   mobileTraceActionIconName,
-  parseAskQuestionInput,
+  parseAskQuestionInput, parseChatDeliverableEvent,
   summarizeAskQuestionAnswer,
   resolveUserMessageCopyText,
   unwrapPastedContent,
@@ -1962,6 +1962,10 @@ const ChatEndRowView = memo(function ChatEndRowView({ item }: { item: EndRow }) 
   );
 });
 
+const MobileDeliverableRow = memo(function MobileDeliverableRow({ item }: { item: Extract<Row, { type: "system" }> }) {
+  const ctx = useContext(SubCtx); const deliv = parseChatDeliverableEvent({ kind: "system", text: item.text });
+  return deliv ? <MobileDeliverableCard item={deliv} directHttpBaseUrl={resolveMobileDeliverableBaseUrl(ctx?.deviceId ? relayLinkMod.getDirectEndpoint(ctx.deviceId) : null)} onOpenPath={(p) => ctx?.onOpenFile?.(toParsedFileTarget(p))} /> : <FoldChip resetKey={item.id} label={item.summary} icon="information-outline" body={item.text} a11y={`系统提醒：${item.summary}`} />;
+});
 const renderRow: ListRenderItem<ListRow> = ({ item }) => {
   switch (item.type) {
     case "end":
@@ -2029,7 +2033,7 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
     case "model_switch":
       return <ModelSwitchBanner label={item.label} ts={item.ts} />;
     case "system":
-      return <FoldChip resetKey={item.id} label={item.summary} icon="information-outline" body={item.text} a11y={`系统提醒：${item.summary}`} />;
+      return <MobileDeliverableRow item={item} />;
   }
 };
 

@@ -115,7 +115,7 @@ function rowTs(row: ChatRow): number {
     case "command_result":
     case "compact_notice":
     case "session_reset":
-    case "model_switch":
+    case "model_switch": case "deliverable":
     case "tool":
       return row.ts;
     case "activity_group":

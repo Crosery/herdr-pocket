@@ -7,6 +7,7 @@ import {
   parsePeerProtocolEnvelope, parseSlashCommandTag, parseStructuredUserBlock, resolveHcSenderAgentKey,
   resolveUserMessageCopyText, resolveUserVisibleToolPromotions, sanitizeAntigravityUserMessageText, splitFiles, summarizeAskQuestionInput,
   summarizeUserVisibleMessageToolInput, unwrapPastedContent,
+  CHAT_DELIVERABLE_EVENT_SUBTYPE, parseChatDeliverableEvent, type ChatDeliverableItem,
   type ChatDisplayMode, type ConvEvent, type PromotedToolMessageMeta,
 } from "@herdr-pocket/protocol";
 
@@ -75,6 +76,7 @@ export type ChatRow =
   | { kind: "compact_notice"; id: string; summary: string; text: string; ts: number; pos?: string }
   | { kind: "session_reset"; id: string; summary: string; command?: string; ts: number; pos?: string }
   | { kind: "model_switch"; id: string; label: string; model?: string; thinking?: string; ts: number; pos?: string }
+  | { kind: "deliverable"; id: string; item: ChatDeliverableItem; ts: number; pos?: string }
   | { kind: "tool"; id: string; ts: number; pos?: string; step: ToolStep }
   | {
       kind: "activity_group";
@@ -2112,6 +2114,10 @@ function foldConvEventsInternal(
       }
       case "system": {
         if (!e.text.trim()) break;
+        if (e.subtype === CHAT_DELIVERABLE_EVENT_SUBTYPE) {
+          const item = parseChatDeliverableEvent(e);
+          if (item) { clearPriorStreaming(); finalizeOpenSteps(); flushPending(); rows.push({ kind: "deliverable", id: e.id, item, ts: e.ts, pos: e.pos }); break; }
+        }
         const parsedOut = parseLocalCommandOutputTag(e.text);
         const cleanBody = (parsedOut?.body ?? e.text).trim();
         if (!cleanBody || isDismissedCommandOutput(cleanBody)) break;

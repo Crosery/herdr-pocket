@@ -50,11 +50,12 @@ import { HostMetricsSampler } from "./hostMetrics.ts";
 import { AssistantServiceManager, AssistantWorkspaceError, handleAssistantServiceRpc } from "./assistantWorkspace.ts";
 import { assertHcTargetAcceptsInput, formatOperatorTargetGuardError } from "./hcTargetGuard.ts";
 import { PeerTimeline, peerEnvelope, peerReplyEnvelope } from "./peerTimeline.ts";
+import { DeliverablesRegistry, type DeliverableControlRequest } from "./deliverablesRegistry.ts";
 import { createHostDirectP2pStack, type HostDirectP2pStack } from "./udpDirect.ts";
 import { ReplacedRecoveryTracker, detachPreviousRelaySocket, type ReplacedEventInfo } from "./replacedRecovery.ts";
 import { mkdirSync, statSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { WebSocket } from "ws";
 import {
   privateRpcPayload, safePrivateRpcError, FILES_LIMITS, HOST_WS_CLOSE_REPLACED_CODE, SILENT_USAGE_SAMPLE_LIMIT,
@@ -839,6 +840,7 @@ export class Host {
   /** Set once the user explicitly deletes `~` so empty/bare-shell default `~` stays suppressed. */
   private dismissedDefaultHomeSpace = false;
   private peerTimeline = new PeerTimeline(); private peerProjectionRev = 0;
+  private deliverables = new DeliverablesRegistry({ excludeRoots: [dirname(clientConfigPath()), stateDir()] });
   private peerInbox = new PeerInbox();
   private modelHandoffs = new ModelHandoffs();
   private sessionBindings = new SessionBindings(MAX_CONCURRENT_PTYS, { onChange: (entries) => { if (!process.env.NODE_TEST_CONTEXT) { try { savePersistedLaunches(join(stateDir(), "hrp-launches.json"), entries); } catch {} } } });
@@ -1298,7 +1300,7 @@ export class Host {
       onOpen: (peer) => { this.note("info", "direct", `direct peer open ${this.who(peer.deviceId)} (${peer.tag})`); this.stopTelemetry?.notifyActivity(); },
       onFrame: (peer, f) => this.onDirectFrame(peer, f),
       onClose: (peer) => { this.note("info", "direct", `direct peer closed ${this.who(peer.deviceId)} (${peer.tag})`); this.stopStreams((id) => id.startsWith(peer.tag)); this.stopTelemetry?.notifyActivity(); },
-      onHttpRequest: async (req, res) => (await this.chunkedPut.handleHttpRequest(req, res)) || (await this.portal.tickets.handleHttpRequest(req, res)),
+      onHttpRequest: async (req, res) => (await this.chunkedPut.handleHttpRequest(req, res)) || (await this.portal.tickets.handleHttpRequest(req, res)) || (await this.deliverables.handleHttpRequest(req, res)),
       log: (m) => this.log(m), localBootstrapPath: opts.directBootstrapPath ?? null,
       extraEndpoints: () => this.directP2p.getExtraEndpoints(),
       udpOffer: (d, t, k, e) => this.directP2p.issueUdpOffer(d, t, k, e),
@@ -1580,7 +1582,7 @@ export class Host {
   }
 
   async start(): Promise<void> {
-    await this.peerTimeline.load(join(stateDir(), "peer-timeline.json")); this.peerProjectionRev += 1;
+    await this.peerTimeline.load(join(stateDir(), "peer-timeline.json")); if (!process.env.NODE_TEST_CONTEXT) await this.deliverables.load(join(stateDir(), "deliverables-registry.json")); this.peerProjectionRev += 1;
     if (!process.env.NODE_TEST_CONTEXT) {
       const savedLaunches = loadPersistedLaunches(join(stateDir(), "hrp-launches.json"));
       if (savedLaunches.length > 0) this.sessionBindings.hydrateLaunches(savedLaunches);
@@ -3705,6 +3707,11 @@ export class Host {
     checkPeerText(text);
   }
 
+  async deliverControl(req: DeliverableControlRequest & { hint?: SelfHint }) {
+    const res = await this.deliverables.handleControl(req, async () => { const self = await this.locateSelf(req.hint ?? {}, true, false); return { sessionKey: self.sessionKey || self.key, cwd: self.cwd }; });
+    if (res.item) { this.peerProjectionRev += 1; this.sessionReads.invalidateProjections(res.sessionKey); }
+    return res;
+  }
   /** These entry points are exposed on the private daemon control socket, never the wire RPC map. */
   async peerControl(req: {
     action: string;
@@ -5348,7 +5355,7 @@ export class Host {
 
   private async readSessionPage(key: string, limit: number, before?: string, opts?: { bypassCache?: boolean; clientTimeoutMs?: number }): Promise<EventsPageResult> {
     const page = await this.uniflo.events(key, limit, before, opts);
-    return scopedSessionPage(page, e => this.uniflo.belongsToSession(key, e.session));
+    return this.deliverables.mergeIntoPage(key, scopedSessionPage(page, e => this.uniflo.belongsToSession(key, e.session)), { before });
   }
 
   private dropMissingSession({ key, owner, agent }: SessionTarget): void {

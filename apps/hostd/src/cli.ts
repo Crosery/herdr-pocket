@@ -144,6 +144,7 @@ import {
 } from "./peers.ts";
 import { MAX_SPLIT_PANES, ONE_PANE, SPATIAL_ERROR_CODES, SpatialControlError, THREAD_READ_MIN_BYTES, THREAD_READ_RESULT_MAX_BYTES, encodeThreadPointer, isThreadPointer, parseGridSpec, type SpatialTabLayout, type ThreadReadResult } from "./spatialLayout.ts";
 import { itemGovernanceCommand } from "./cliItemGovernance.ts";
+import { deliverCommand } from "./cliDeliver.ts";
 import { brandHelpPayload, formatBrandedFailText, formatBrandedGuideLines, formatCliCommand, formatCliGuide, formatCliList, resolveCliBrand, writeBrandedLines } from "./cliBrand.ts";
 
 const activeBrand = () => resolveCliBrand();
@@ -285,6 +286,7 @@ const COMMAND_CATALOG: readonly CommandMeta[] = [
   },
   { id: "tasks", group: "manage", usage: "hrp tasks [list|add|batch]", kind: "write", summary: "查看、创建或批量导入日历任务（alias: hrp task；直连 /v1/host/tasks，秒级同步到桌面/手机日历）", extra: "list add batch --date --time --priority --goal --notes --wake --file", verb: "tasks", targetKind: "relay-tasks", defaultScope: "host-tasks", example: "hrp tasks add '<title>' --date 2026-12-15 --time 09:30-10:30 --priority p0" },
   { id: "item", group: "manage", usage: "hrp item <audit|verdict|merge> <item-id>", kind: "write", summary: "跨引擎确定性治理审计、服务端验票与快进合入锁", extra: "audit verdict issue verify merge --status --evidence --source --json --ai", verb: "item", targetKind: "governance-item", defaultScope: "local-repo", example: "hrp item audit TICK-1 --json" },
+  { id: "deliver", group: "manage", usage: "hrp deliver <file|photo|card|list> ...", kind: "write", summary: "向当前对话交付文件卡、图片卡或沙箱交互微组件（轻量元数据，不污染模型上下文）", extra: "file photo card list --title --caption --html-file --stdin --height --no-prompt --session --json --ai", verb: "deliver", targetKind: "chat-deliverable", defaultScope: "current-session", example: "hrp deliver file ./report.pdf --title '验收报告'" },
   {
     id: "agents",
     group: "manage",
@@ -483,6 +485,8 @@ async function main(): Promise<void> {
       return tasksCommand(rest, leadingFlags);
     case "item":
       return itemGovernanceCommand(rest, leadingFlags);
+    case "deliver":
+      return deliverCommand(rest, leadingFlags, (req) => control({ op: "deliver", hint: selfHintFromEnv(), ...req }) as Promise<any>);
     case "peers": {
       const { flags, rest: args } = extractOutputFlags(rest, leadingFlags);
       const ctx = resolveOutputContext(flags);
@@ -716,6 +720,7 @@ async function helpCommand(argv: string[], leadingFlags: OutputModeFlags): Promi
   }
   if (topic === "tasks" || topic === "task") { printTasksHelp(ctx); return; }
   if (topic === "item") return itemGovernanceCommand(["help"], flags);
+  if (topic === "deliver") return deliverCommand(["help"], flags, async () => ({ ok: false }));
   if (topic === "logs") { printLogsHelp(ctx); return; }
   if (topic === "plugin" || topic === "plugins") { printPluginHelp(ctx); return; }
   if (topic === "skill") { printSkillHelp(ctx); return; }
@@ -1099,6 +1104,8 @@ async function runDaemon(argv: string[]): Promise<void> {
             };
           } else if (req.op === "peer") {
             res = { ok: true, result: await host.peerControl(req) };
+          } else if (req.op === "deliver") {
+            res = { ok: true, result: await host.deliverControl(req) };
           } else if (req.op === "call") {
             res = { ok: true, result: await host.call(req.to, req.method, req.params) };
           } else if (req.op === "exit") {

@@ -1,4 +1,5 @@
 import { PeerMessageRow } from "./PeerMessageRow";
+import { ChatDeliverableList } from "./ChatDeliverableList";
 import { MobileAttachmentChipWeb } from "../mobile/MobileAttachmentChipWeb";
 import { subscribeSecondTick } from "../lib/energyClock";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
@@ -2101,6 +2102,7 @@ export const UserRowItem = memo(function UserRowItem({
   isWorking?: boolean;
   onOpenFile?: (target: string) => void;
   onRewindToMessage?: (eventId: string) => void;
+  onSendPrompt?: (promptText: string) => void;
 }) {
   const [showInjected, setShowInjected] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -2716,6 +2718,7 @@ interface ChatTimelineRowsProps {
   onSwitchToTerminal?: () => void;
   onDismissCommandPanel?: () => void;
   onRewindToMessage?: (eventId: string) => void;
+  onSendPrompt?: (promptText: string) => void;
 }
 
 function sameTimelineProps(prev: ChatTimelineRowsProps, next: ChatTimelineRowsProps): boolean {
@@ -2762,6 +2765,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
   onSwitchToTerminal,
   onDismissCommandPanel,
   onRewindToMessage,
+  onSendPrompt,
 }: ChatTimelineRowsProps) {
   const subsByCall = useMemo(() => {
     const m = new Map<string, SubSession>();
@@ -2952,6 +2956,18 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                   {row.ts > 0 ? <span className="chat-model-switch-time">{clockStr(row.ts)}</span> : null}
                 </span>
               </div>
+            );
+          case "deliverable":
+            return (
+              <ChatDeliverableList
+                key={entry.key}
+                items={[row.item]}
+                deviceId={deviceId}
+                agentKey={agentKey}
+                cwd={cwd}
+                onOpenFile={onOpenFile ? (target) => onOpenFile(target) : undefined}
+                onSendPrompt={onSendPrompt ? (text) => onSendPrompt(text) : undefined}
+              />
             );
           case "turn_end":
             return null;
