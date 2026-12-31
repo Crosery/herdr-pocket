@@ -998,18 +998,17 @@ export function reconcileMobilePendingSends(
       continue;
     }
 
-    const isSlash = isMobileSlashText(x.text);
+    const hasAtt = pendingHasAttachments(x);
+    const isSlash = !hasAtt && isMobileSlashText(x.text);
+    const parsedSlash = isSlash ? classifySlashAction(x.text, agent.harness, { hasAttachments: false }) : null;
+    const isControlSlash = Boolean(parsedSlash && !parsedSlash.expectsAssistantReply);
     const since = x.state === "sent" ? sinceSent : x.ts;
     const ttlMs =
-      x.state === "sent" && isSlash
-        ? SLASH_SENT_TTL_MS
-        : x.state === "uncertain" && isSlash
-          ? SLASH_UNCERTAIN_TTL_MS
-          : TTL_BY_STATE[x.state];
-    if (now - since > ttlMs) {
-      markDrop(x.id);
-      continue;
-    }
+      x.state === "sent" && isControlSlash ? SLASH_SENT_TTL_MS
+        : x.state === "uncertain" && isControlSlash ? SLASH_UNCERTAIN_TTL_MS
+          : x.state === "sent" && agent.status === "working" ? TTL_BY_STATE.queued
+            : TTL_BY_STATE[x.state];
+    if (now - since > ttlMs) { markDrop(x.id); continue; }
 
     // Collapse accidental duplicate optimistic copies (double-tap / in-flight retry race) while
     // NEVER letting a distinct user send (queued, server-watermarked, >DUP_UNMATCHED_WINDOW_MS apart,

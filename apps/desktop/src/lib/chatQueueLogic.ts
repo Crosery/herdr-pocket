@@ -13,6 +13,7 @@ import {
 } from "@herdr-pocket/protocol";
 import type { ChatRow } from "./chatFold";
 import { composeTextWithAttachments, stripAttachmentPlaceholders } from "./chatImages";
+import { getCachedStringSet, shouldExpireOutgoingSend } from "./chatSendStability";
 
 export interface OutgoingSendLike {
   id: string;
@@ -41,7 +42,7 @@ export interface OutgoingSendLike {
   sessionKey?: string;
   /** Delivery mode chosen at send time (`"steer"` = mid-turn soft steer without interrupting the active turn). */
   delivery?: "auto" | "steer" | "interrupt";
-  ts: number;
+  ts: number; sentAt?: number;
   state: "sending" | "sent" | "queued_terminal" | "failed";
 }
 
@@ -99,8 +100,6 @@ export function isAgentTurnBusy(
 const ECHO_PRE_SLACK_MS = 5_000;
 const LEGACY_DUP_CLAIM_WINDOW_MS = 15_000;
 const SLASH_PRE_SLACK_MS = 10_000;
-const SENT_TTL_MS = 3 * 60_000;
-const SLASH_SENT_TTL_MS = 8_000;
 const AWAIT_REPLY_MS = 60_000;
 const DRAIN_COOLDOWN_MS = 3500;
 
@@ -598,7 +597,7 @@ function findRowIdxByEventId(rows: readonly ChatRow[], targetId: string | undefi
 
 function findLastDesktopBaselineIdx(rows: readonly ChatRow[], baselineIds: readonly string[]): number {
   if (!baselineIds.length) return -1;
-  const set = new Set(baselineIds);
+  const set = getCachedStringSet(baselineIds);
   for (let i = rows.length - 1; i >= 0; i -= 1) {
     const r = rows[i]!;
     if (set.has(r.id)) return i;
@@ -640,16 +639,11 @@ function attachmentOnlyCanMatchRow(row: Extract<ChatRow, { kind: "user" }>, send
 }
 
 function resolveBaselineSet(send: OutgoingSendLike): ReadonlySet<string> | null {
-  if (send.baselineRowIds === undefined && send.seenUserRowIds === undefined) {
-    return null;
-  }
-  const merged = new Set<string>();
-  if (send.baselineRowIds) {
-    for (const id of send.baselineRowIds) merged.add(id);
-  }
-  if (send.seenUserRowIds) {
-    for (const id of send.seenUserRowIds) merged.add(id);
-  }
+  if (send.baselineRowIds === undefined && send.seenUserRowIds === undefined) return null;
+  if (send.baselineRowIds !== undefined && !send.seenUserRowIds?.length) return getCachedStringSet(send.baselineRowIds);
+  if (send.baselineRowIds === undefined && send.seenUserRowIds !== undefined) return getCachedStringSet(send.seenUserRowIds);
+  const merged = new Set<string>(send.baselineRowIds);
+  if (send.seenUserRowIds) for (const id of send.seenUserRowIds) merged.add(id);
   return merged;
 }
 
@@ -743,6 +737,8 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
     : typeof hostClockOffsetMs === "number" && Number.isFinite(hostClockOffsetMs)
       ? hostClockOffsetMs
       : 0;
+
+  const busyNow = busyOverride ?? isAgentTurnBusy(agentStatus, rows, { now });
 
   for (const send of sends) {
     if (send.state === "failed") {
@@ -860,8 +856,7 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
       continue;
     }
 
-    const ttlMs = isSlash ? SLASH_SENT_TTL_MS : SENT_TTL_MS;
-    if ((send.state === "sent" || send.state === "queued_terminal") && now - send.ts > ttlMs) {
+    if (shouldExpireOutgoingSend(send, { agentStatus, busyNow, now })) {
       expiredIds.push(send.id);
       continue;
     }
@@ -875,7 +870,6 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
     (best, cur) => (!best || cur.ts > best.ts ? cur : best),
     undefined,
   );
-  const busyNow = busyOverride ?? isAgentTurnBusy(agentStatus, rows, { now });
   if (
     lastSend &&
     lastSend.state !== "queued_terminal" &&

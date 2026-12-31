@@ -12,6 +12,8 @@ const MAX_STORED_DRAFTS = 200;
 /** Hard in-memory upper bound on cached drafts and dirty-key markers so 7x24h sessions never leak. */
 export const MAX_COMPOSER_DRAFTS = 256;
 const LOCAL_STORAGE_MAX_CHARS = 3_500_000;
+/** Debounce window for mirroring drafts to `localStorage` so keystrokes & Enter stay <1ms off disk IPC. */
+export const COMPOSER_DRAFT_PERSIST_DEBOUNCE_MS = 180;
 
 interface StoredTextDraft {
   text: string;
@@ -29,6 +31,9 @@ const attachmentsCache = new Map<string, { items: StagedAttachment[]; updatedAt:
 const dirtyKeys = new Set<string>();
 const listeners = new Set<() => void>();
 let loadedFromStorage = false;
+let localPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let localPersistDirty = false;
+let lifecycleFlushInstalled = false;
 
 function markDirtyKey(agentKey: string): void {
   dirtyKeys.delete(agentKey);
@@ -142,6 +147,11 @@ function buildSerializedDrafts(includeAttachments: boolean): Record<string, Stor
 }
 
 function persistLocalStorage(): void {
+  if (localPersistTimer !== null) {
+    clearTimeout(localPersistTimer);
+    localPersistTimer = null;
+  }
+  localPersistDirty = false;
   try {
     if (typeof localStorage === "undefined") return;
     const full = buildSerializedDrafts(true);
@@ -166,6 +176,46 @@ function persistLocalStorage(): void {
     } catch {
       /* quota/private mode */
     }
+  }
+}
+
+function installDraftLifecycleFlush(): void {
+  if (lifecycleFlushInstalled) return;
+  lifecycleFlushInstalled = true;
+  if (typeof window !== "undefined") {
+    const flush = () => {
+      if (localPersistDirty) persistLocalStorage();
+    };
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("beforeunload", flush);
+  }
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden" && localPersistDirty) {
+        persistLocalStorage();
+      }
+    });
+  }
+}
+
+/** Schedules an asynchronous debounced `localStorage` mirror so typing & Enter never block the main thread. */
+function scheduleLocalStoragePersist(): void {
+  installDraftLifecycleFlush();
+  localPersistDirty = true;
+  if (localPersistTimer !== null) clearTimeout(localPersistTimer);
+  localPersistTimer = setTimeout(() => {
+    localPersistTimer = null;
+    if (localPersistDirty) persistLocalStorage();
+  }, COMPOSER_DRAFT_PERSIST_DEBOUNCE_MS);
+  if (typeof (localPersistTimer as { unref?: () => void }).unref === "function") {
+    (localPersistTimer as { unref: () => void }).unref();
+  }
+}
+
+/** Flushes any pending debounced `localStorage` draft write immediately (e.g. before reload/test assertion). */
+export function flushComposerDraftsPersist(): void {
+  if (localPersistDirty || localPersistTimer !== null) {
+    persistLocalStorage();
   }
 }
 
@@ -244,7 +294,7 @@ export function setComposerDraftText(agentKey: string, text: string): void {
     textCache.set(agentKey, { text, updatedAt: Date.now() });
     enforceInMemoryDraftCaps();
   }
-  persistLocalStorage();
+  scheduleLocalStoragePersist();
   scheduleWorkspacePersist();
 }
 
@@ -274,7 +324,7 @@ export function setComposerDraftAttachments(agentKey: string, attachments: Stage
     attachmentsCache.set(agentKey, { items: [...attachments], updatedAt: Date.now() });
     enforceInMemoryDraftCaps();
   }
-  persistLocalStorage();
+  scheduleLocalStoragePersist();
   scheduleWorkspacePersist();
 }
 
@@ -287,7 +337,7 @@ export function clearComposerDraft(agentKey: string, opts: { revoke?: boolean } 
   if (opts.revoke && prev?.items.length) {
     for (const item of prev.items) revokeAttachment(item);
   }
-  persistLocalStorage();
+  scheduleLocalStoragePersist();
   scheduleWorkspacePersist();
 }
 
@@ -299,12 +349,17 @@ export function clearAllComposerDrafts(): void {
   textCache.clear();
   attachmentsCache.clear();
   dirtyKeys.clear();
-  persistLocalStorage();
+  scheduleLocalStoragePersist();
   scheduleWorkspacePersist();
   notifyDraftListeners();
 }
 
 export function resetComposerDraftsForTest(): void {
+  if (localPersistTimer !== null) {
+    clearTimeout(localPersistTimer);
+    localPersistTimer = null;
+  }
+  localPersistDirty = false;
   textCache.clear();
   for (const prev of attachmentsCache.values()) {
     for (const item of prev.items) revokeAttachment(item);

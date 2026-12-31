@@ -20,6 +20,7 @@ import { buildTurnQuickReplies } from "../lib/turnQuickReplies";
 import { ScheduledResendController, detectRateLimitResetHint, type RateLimitResetHint, type ScheduledResendEntry } from "../lib/scheduledResend";
 import { hasMultipleTurns } from "../lib/chatTurnGeometry";
 import { advanceChatThread, seedChatThread, advanceSendKeys, segmentThread, type ChatThread, type SendKeys, type ThreadSegment } from "../lib/chatThreadLedger";
+import { captureFoldedBaselineSnapshot, hasActiveOutgoingTickerNeed, stabilizeReconcileResult } from "../lib/chatSendStability";
 import { isSpacerIntersectingViewport } from "../lib/chatWindow";
 import { useChatWindow } from "../lib/useChatWindow";
 import { POCKET_SELECT_SUBAGENT_EVENT, setSwarmMessageSignals, setSwarmSubsSnapshot, type PocketSelectSubagentDetail } from "../components/harnesses/swarmSubsStore";
@@ -958,7 +959,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const setText = useCallback((next: string | ((prev: string) => string)) => {
     setTextState((prev) => {
       const resolved = typeof next === "function" ? next(prev) : next;
-      setComposerDraftText(draftKeyRef.current, resolved);
+      if (resolved !== prev) setComposerDraftText(draftKeyRef.current, resolved);
       return resolved;
     });
   }, []);
@@ -1276,11 +1277,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const activeSub = subTrail[subTrail.length - 1] ?? null;
   const isPlainShellChat = Boolean(agent.isShell && !agent.sessionKey && !activeSub);
 
+  const nowTickRef = useRef(nowTick);
+  nowTickRef.current = nowTick;
+  const activeOutgoingTickNeeded = hasActiveOutgoingTickerNeed(outgoing, sending);
   useEffect(() => {
-    if (activeMode !== "chat" || !visible || (outgoing.length === 0 && !sending)) return;
-    setNowTick(Date.now());
+    if (activeMode !== "chat" || !visible || !activeOutgoingTickNeeded) return;
+    const now = Date.now();
+    if (now - nowTickRef.current >= 500) setNowTick(now);
     return subscribeSecondTick((ts) => setNowTick(ts));
-  }, [activeMode, outgoing.length, sending, visible]);
+  }, [activeMode, activeOutgoingTickNeeded, visible]);
 
   const sessionStreamPaused = !chatVisited || streamHibernated;
   const [sessionEnded, setSessionEnded] = useState(false);
@@ -1613,7 +1618,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         clearBoundaryTsRef.current = 0;
       }
       const preserveOutgoing =
-        sameAgent && !exitedToShell && program !== "shell" && Boolean(transition.nextOwner.sessionKey);
+        sameAgent && !exitedToShell && program !== "shell";
       resetSessionViewState({
         clearAgentTransientState: sameAgent,
         preserveOutgoing,
@@ -2634,10 +2639,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return () => window.clearInterval(intervalId);
   }, [agent.deviceId, agent.isShell, agent.key, usageRequests, commitUsageReport, visible]);
   const hostClockOffsetMs = hostClockOffsetMsRef.current;
-  const convReconciled = useMemo(
-    () => reconcileOutgoingGated(outgoing, foldedRows, agent.status, outgoingNowTick, isTurnBusy, hostClockOffsetMs),
-    [agent.status, foldedRows, hostClockOffsetMs, isTurnBusy, outgoing, outgoingNowTick],
-  );
+  const prevConvReconciledRef = useRef<ReturnType<typeof reconcileOutgoingGated<OutgoingSend>> | null>(null);
+  const convReconciled = useMemo(() => {
+    const next = reconcileOutgoingGated(outgoing, foldedRows, agent.status, outgoingNowTick, isTurnBusy, hostClockOffsetMs);
+    const stable = stabilizeReconcileResult(prevConvReconciledRef.current, next);
+    prevConvReconciledRef.current = stable;
+    return stable;
+  }, [agent.status, foldedRows, hostClockOffsetMs, isTurnBusy, outgoing, outgoingNowTick]);
   const reconciled = useMemo(() => {
     if (!isPlainShellChat || !shellChat) return convReconciled;
     const matchedIds: string[] = [];
@@ -3950,11 +3958,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (coldEmpty) {
       return { harness: agent.harness, ...(pinnedTarget ? { target: pinnedTarget } : {}) };
     }
+    const { seenUserRowIds, baselineRowIds } = captureFoldedBaselineSnapshot(foldedRows);
     return {
       harness: agent.harness,
       ...(pinnedTarget ? { target: pinnedTarget } : {}),
-      seenUserRowIds: foldedRows.filter((r) => r.kind === "user").map((r) => r.id),
-      baselineRowIds: foldedRows.map((r) => r.id),
+      seenUserRowIds,
+      baselineRowIds,
     };
   };
 

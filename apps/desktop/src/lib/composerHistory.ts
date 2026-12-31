@@ -9,6 +9,8 @@ export const MAX_HISTORY_AGENTS = 128;
 export const MAX_HISTORY_ENTRY_CHARS = 16_000;
 
 const IME_PROCESS_KEY_CODE = 229;
+/** Debounce localStorage history writes so pressing Enter never blocks a frame on multi-MB JSON serialization. */
+export const COMPOSER_HISTORY_PERSIST_DEBOUNCE_MS = 180;
 
 export interface ComposerHistoryRecord {
   text: string;
@@ -61,6 +63,9 @@ interface PersistedHistoryPayload {
 
 let hydrated = false;
 const historyByAgent = new Map<string, ComposerHistoryRecord[]>();
+let historyPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let historyPersistDirty = false;
+let historyFlushListenersInstalled = false;
 
 function getStorageSafe(): Storage | null {
   try {
@@ -114,7 +119,12 @@ function hydrateIfNeeded(): void {
   }
 }
 
-function persistHistory(): void {
+function persistHistoryNow(): void {
+  if (historyPersistTimer !== null) {
+    clearTimeout(historyPersistTimer);
+    historyPersistTimer = null;
+  }
+  historyPersistDirty = false;
   const storage = getStorageSafe();
   if (!storage) return;
   try {
@@ -128,6 +138,39 @@ function persistHistory(): void {
   } catch {
     // Ignore quota or private-browsing storage errors.
   }
+}
+
+function installHistoryFlushListeners(): void {
+  if (historyFlushListenersInstalled || typeof window === "undefined") return;
+  historyFlushListenersInstalled = true;
+  const flush = () => {
+    if (historyPersistDirty) persistHistoryNow();
+  };
+  window.addEventListener("pagehide", flush);
+  window.addEventListener("beforeunload", flush);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flush();
+    });
+  }
+}
+
+function schedulePersistHistory(): void {
+  historyPersistDirty = true;
+  installHistoryFlushListeners();
+  if (historyPersistTimer !== null) clearTimeout(historyPersistTimer);
+  historyPersistTimer = setTimeout(() => {
+    historyPersistTimer = null;
+    if (historyPersistDirty) persistHistoryNow();
+  }, COMPOSER_HISTORY_PERSIST_DEBOUNCE_MS);
+  if (typeof (historyPersistTimer as { unref?: () => void }).unref === "function") {
+    (historyPersistTimer as { unref: () => void }).unref();
+  }
+}
+
+/** Synchronously flushes any debounced composer history write to `localStorage`. */
+export function flushComposerHistoryPersist(): void {
+  if (historyPersistDirty) persistHistoryNow();
 }
 
 /**
@@ -155,7 +198,7 @@ export function recordComposerHistory(agentKey: string, text: string, nowMs = Da
     if (oldestKey === undefined) break;
     historyByAgent.delete(oldestKey);
   }
-  persistHistory();
+  schedulePersistHistory();
 }
 
 /** Returns persisted prompt records for `agentKey` in chronological (oldest -> newest) order. */
@@ -172,6 +215,14 @@ export function readComposerHistory(agentKey: string): string[] {
 
 /** Resets in-memory history cache (and optionally storage) for isolated deterministic tests. */
 export function resetComposerHistoryForTest(clearStorage = true): void {
+  if (!clearStorage && historyPersistDirty) {
+    // Simulate clean app unload/reload before clearing in-memory cache.
+    persistHistoryNow();
+  } else if (historyPersistTimer !== null) {
+    clearTimeout(historyPersistTimer);
+    historyPersistTimer = null;
+    historyPersistDirty = false;
+  }
   historyByAgent.clear();
   hydrated = false;
   if (clearStorage) {

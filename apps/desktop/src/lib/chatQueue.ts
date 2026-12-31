@@ -211,7 +211,7 @@ interface SerializedOutgoingSend {
   uploadedPaths?: string[]; attachmentPlaceholders?: Array<string | undefined>; deliveredText?: string;
   hostTs?: number; baselineEventId?: string; baselinePos?: number; sessionKey?: string;
   harness?: string; requireAgent?: boolean; target?: AgentDeliveryTargetFence; delivery?: DeliveryMode;
-  attachedCount: number; attachedNames: string[]; ts: number; state: OutgoingSend["state"]; error?: string;
+  attachedCount: number; attachedNames: string[]; ts: number; sentAt?: number; state: OutgoingSend["state"]; error?: string;
 }
 
 interface SerializedChatQueueState {
@@ -797,6 +797,7 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
       files: send.attachments.length,
       waiting: Boolean(sendRes?.waiting),
     });
+    const sentAt = Date.now();
     updateOutgoing(send.agentKey, (list) =>
       list.map((x) =>
         x.id === send.id
@@ -804,6 +805,7 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
               ...x,
               ...watermarkPatch,
               state: nextState,
+              sentAt,
               ...(uploadedPaths?.length ? { uploadedPaths } : {}),
               deliveredText: body,
               error: undefined,
@@ -1038,7 +1040,7 @@ export async function retryFailedSend(sendId: string, agentKey: string): Promise
   cancelledSendIds.delete(sendId);
   const refreshedBaseline = resolveBaselineSendOptions({ key: agentKey, harness: target.harness, sessionKey: target.sessionKey }, undefined);
   const refreshed: OutgoingSend = {
-    ...target, ts: Date.now(), state: "sending", error: undefined, hostTs: undefined, baselineEventId: undefined, baselinePos: undefined,
+    ...target, ts: Date.now(), sentAt: undefined, state: "sending", error: undefined, hostTs: undefined, baselineEventId: undefined, baselinePos: undefined,
     target: expectedFence,
     ...(refreshedBaseline?.baselineRowIds !== undefined ? { baselineRowIds: refreshedBaseline.baselineRowIds } : {}),
     ...(refreshedBaseline?.seenUserRowIds?.length ? { seenUserRowIds: refreshedBaseline.seenUserRowIds } : {}),
@@ -1271,7 +1273,7 @@ export async function injectTerminalQueuedNow(
             ...item,
             state: "sent" as const,
             delivery: "steer" as const,
-            ts: now,
+            ts: now, sentAt: now,
             error: undefined,
             ...(item.baselineRowIds === undefined && resolvedOpts?.baselineRowIds !== undefined
               ? { baselineRowIds: resolvedOpts.baselineRowIds }
