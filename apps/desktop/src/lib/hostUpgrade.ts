@@ -10,6 +10,10 @@ import { logger } from "./log";
 import { native, type LocalHostdUpgradeResult } from "./native";
 import { suspendHostPortalWatcher } from "./portalClient";
 import { rpcCall } from "./relay";
+import {
+  extractFailedNonHostdTargets, formatHostdUpgradeErrorDetail, isLegacyUnsupervisedHostdRejection,
+  isSnapshotLegacyUnsupervisedHostd, localNativeUpgradeRunningMessage, retryFailedNonHostdAfterLocalRescue,
+} from "./hostUpgradeRecovery";
 import { createStore, liveStore } from "./store";
 
 export type HostUpgradePhase = "starting" | "running" | "restarting" | "done" | "failed" | "deferred";
@@ -46,6 +50,7 @@ const DONE_BANNER_LINGER_MS = 8_000;
 export const LEGACY_PORTAL_CLOSE_SETTLE_MS = 350;
 const LEGACY_BUSY_ERROR_RE = /当前有活跃任务或操控会话|误判为繁忙/;
 
+export { isLegacyUnsupervisedHostdRejection };
 export function isLegacyBusyRejection(raw: string | undefined): boolean {
   return Boolean(raw && LEGACY_BUSY_ERROR_RE.test(raw));
 }
@@ -81,12 +86,7 @@ export function bareVersion(raw: string | undefined): string {
 }
 
 export function formatHostdUpgradeError(raw: string, fromVersion?: string): string {
-  const clean = raw.trim();
-  if (/当前有活跃任务或操控会话/.test(clean)) {
-    const ver = bareVersion(fromVersion);
-    return `旧版后台${ver ? `（v${ver}）` : ""}会将其他设备的预览流、空闲浏览器空间或等待确认的智能体误判为繁忙；可点击下方重试或本机直连升级，或在该电脑终端运行 atma update（兼容 hrp update）升级至最新版后彻底修复`;
-  }
-  return clean || "升级失败";
+  return formatHostdUpgradeErrorDetail(raw, fromVersion);
 }
 
 export function isHostUpgradeActive(entry: HostUpgradeEntry | undefined | null): boolean {
@@ -375,11 +375,10 @@ export async function runLocalNativeHostdUpgrade(
   hostId: string,
   hostName: string,
   opts: {
-    fromVersion?: string;
-    targetVersion?: string;
-    tools?: HostTools;
+    fromVersion?: string; targetVersion?: string; tools?: HostTools;
     onToast?: (text: string, isError?: boolean) => void;
     runLocalCli?: LegacyHostdRecoveryDeps["runLocalCli"];
+    reason?: "busy" | "unsupervised";
   } = {},
 ): Promise<{ ok: boolean; message: string }> {
   if (opts.onToast) toastCallbacks.set(hostId, opts.onToast);
@@ -414,7 +413,7 @@ export async function runLocalNativeHostdUpgrade(
     guarded: false,
     fromVersion,
     targetVersion,
-    message: "正在通过本机 CLI 直接升级后台服务（绕过旧版繁忙限制）…",
+    message: localNativeUpgradeRunningMessage(opts.reason),
     startedAt: now,
     updatedAt: now,
     sawOffline: false,
@@ -538,6 +537,7 @@ export async function tryRecoverLegacyHostdUpgrade(
     tools?: HostTools;
     onToast?: (text: string, isError?: boolean) => void;
     holdPortalWhileRunning?: boolean;
+    reason?: "busy" | "unsupervised";
   } = {},
 ): Promise<LegacyHostdRecoveryResult> {
   const isLocal = opts.isLocalHost ?? defaultIsLocalHostTarget(hostId);
@@ -548,6 +548,7 @@ export async function tryRecoverLegacyHostdUpgrade(
       tools: opts.tools,
       onToast: opts.onToast,
       runLocalCli: opts.runLocalCli,
+      reason: opts.reason,
     });
     return { mode: "local_cli", ...res };
   }
@@ -638,6 +639,14 @@ export async function startHostdUpgrade(
     );
     if (signal.aborted || hostUpgradeStore.get().byHost[hostId] !== start) return;
     let recoveredLegacy = false;
+    const isLocal = opts.isLocalHost ?? defaultIsLocalHostTarget(hostId);
+    if (isSnapshotLegacyUnsupervisedHostd(snap) && isLocal) {
+      await runLocalNativeHostdUpgrade(hostId, hostName, {
+        fromVersion, targetVersion, tools: opts.tools, onToast: opts.onToast,
+        runLocalCli: opts.runLocalCli, reason: "unsupervised",
+      });
+      return;
+    }
     if (isSnapshotLegacyBusyHostd(snap)) {
       const recovered = await tryRecoverLegacyHostdUpgrade(hostId, hostName, {
         fromVersion,
@@ -895,25 +904,23 @@ async function trackUpdate(
   const current = hostUpgradeStore.get().byHost[hostId];
   if (trackedHosts.get(hostId) === controller) trackedHosts.delete(hostId);
 
-  // Automatic legacy busy fallback for explicit manual/fleet updates (e.g. "一键更新" on v0.3.32)
+  // Automatic legacy busy / [本机] unsupervised fallback for explicit manual/fleet updates
+  const legacyBusy = isLegacyBusyRejection(outcome.message) || isSnapshotLegacyBusyHostd(outcome.snapshot);
+  const legacyUnsupervised = isLegacyUnsupervisedHostdRejection(outcome.message) || isSnapshotLegacyUnsupervisedHostd(outcome.snapshot);
+  const isLocal = opts.isLocalHost ?? defaultIsLocalHostTarget(hostId);
   if (
     !controller.signal.aborted &&
     trackHost &&
     mode !== "automatic" &&
     (outcome.status === "failed" || outcome.status === "deferred") &&
-    isLegacyBusyRejection(outcome.message)
+    (legacyBusy || (legacyUnsupervised && isLocal))
   ) {
     const recovered = await tryRecoverLegacyHostdUpgrade(hostId, hostName, {
-      fromVersion: fromVersion || current?.fromVersion,
-      targetVersion: targetVersion || current?.targetVersion,
-      tools: entry.tools ?? undefined,
-      onToast: mode !== "fleet" ? toastCallbacks.get(hostId) : undefined,
-      rpc: (opts.rpc as typeof rpcCall | undefined) ?? rpcCall,
-      runLocalCli: opts.runLocalCli,
-      suspendPortal: opts.suspendPortal,
-      isLocalHost: opts.isLocalHost,
-      sleep: opts.sleep,
-      holdPortalWhileRunning: true,
+      fromVersion: fromVersion || current?.fromVersion, targetVersion: targetVersion || current?.targetVersion,
+      tools: entry.tools ?? undefined, onToast: mode !== "fleet" ? toastCallbacks.get(hostId) : undefined,
+      rpc: (opts.rpc as typeof rpcCall | undefined) ?? rpcCall, runLocalCli: opts.runLocalCli,
+      suspendPortal: opts.suspendPortal, isLocalHost: opts.isLocalHost, sleep: opts.sleep,
+      holdPortalWhileRunning: true, reason: legacyUnsupervised && !legacyBusy ? "unsupervised" : "busy",
     });
     if (recovered.mode === "local_cli") {
       if (recovered.ok && mode === "fleet") {
@@ -921,29 +928,23 @@ async function trackUpdate(
         // instead of releasing wave 2 while still `restarting`.
         const sleepFn = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
         const settled = await waitForHostUpgradeSettlement(hostId, controller.signal, sleepFn);
-        const settledAfter = nextHostInventorySeq();
         if (settled?.phase === "done") {
-          return {
-            hostId,
-            status: "completed",
-            message: settled.message,
-            settledSeq: settledAfter,
-          };
+          const failedOther = extractFailedNonHostdTargets(outcome.snapshot, targets);
+          const followUp = await retryFailedNonHostdAfterLocalRescue({
+            hostId, failedTargets: failedOther, hostdMessage: settled.message, hostdTargetVersion: settled.targetVersion,
+            rpc: opts.rpc ?? rpcCall, signal: controller.signal, now: opts.now, sleep: opts.sleep,
+            onProgress: (snap, restarting) => publishFleetEvent(() => opts.onProgress?.(hostId, snap, restarting)),
+          });
+          return { hostId, status: followUp.status, message: followUp.message, settledSeq: nextHostInventorySeq() };
         }
         return {
           hostId,
           status: settled?.phase === "failed" ? "failed" : "deferred",
           message: settled?.message || "本机 CLI 已触发重启，等待重连验证超时",
-          settledSeq: settledAfter,
+          settledSeq: nextHostInventorySeq(),
         };
       }
-      const settledAfter = nextHostInventorySeq();
-      return {
-        hostId,
-        status: recovered.ok ? "completed" : "failed",
-        message: recovered.message,
-        settledSeq: settledAfter,
-      };
+      return { hostId, status: recovered.ok ? "completed" : "failed", message: recovered.message, settledSeq: nextHostInventorySeq() };
     }
     const releaseRemotePortal = recovered.releasePortal;
     try {
@@ -1342,11 +1343,9 @@ export interface SuiteHostOutcome {
 export async function executeSuiteHostUpdate(
   plan: SuiteHostPlan,
   deps: {
-    rpc?: typeof rpcCall;
-    runHostd?: typeof startHostdUpgrade;
-    pollIntervalMs?: number;
-    maxPollAttempts?: number;
-    sleep?: (ms: number) => Promise<void>;
+    rpc?: typeof rpcCall; runHostd?: typeof startHostdUpgrade;
+    pollIntervalMs?: number; maxPollAttempts?: number; sleep?: (ms: number) => Promise<void>;
+    isLocalHost?: boolean; runLocalCli?: LegacyHostdRecoveryDeps["runLocalCli"];
   } = {},
 ): Promise<SuiteHostOutcome> {
   const call = deps.rpc ?? rpcCall;
@@ -1406,11 +1405,8 @@ export async function executeSuiteHostUpdate(
   if (includesHostd) {
     try {
       await runHostd(plan.hostId, plan.hostName, {
-        fromVersion: plan.fromVersion,
-        targetVersion: plan.targetVersion,
-        tools: plan.tools,
-        force: true,
-        onToast: plan.onToast,
+        fromVersion: plan.fromVersion, targetVersion: plan.targetVersion, tools: plan.tools, force: true,
+        onToast: plan.onToast, rpc: deps.rpc, isLocalHost: deps.isLocalHost, runLocalCli: deps.runLocalCli,
       });
       const state = hostUpgradeStore.get().byHost[plan.hostId];
       if (state?.phase === "failed") {

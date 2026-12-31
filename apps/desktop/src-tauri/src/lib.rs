@@ -24,6 +24,7 @@ mod fonts;
 pub mod freeze_watchdog;
 pub mod linux_env;
 mod local_btw;
+mod local_hostd_rescue;
 pub mod local_media;
 mod local_models;
 pub mod local_session_events;
@@ -237,7 +238,7 @@ fn config_str(cfg: &serde_json::Value, keys: &[&str]) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn is_program(path: &Path) -> bool {
+pub(crate) fn is_program(path: &Path) -> bool {
     match fs::metadata(path) {
         Ok(meta) if meta.is_file() => {
             #[cfg(unix)]
@@ -438,59 +439,16 @@ fn parse_node_version_dir_semver(name: &str) -> (u64, u64, u64) {
 }
 
 fn find_managed_local_hostd_cli_in_home(home: &std::path::Path) -> Option<PathBuf> {
-    #[cfg(not(windows))]
-    {
-        for rel in [
-            ".local/share/herdr-pocket/current/apps/hostd/bin/herdr-pocket",
-            ".local/share/herdr-pocket/current/apps/hostd/bin/hrp",
-        ] {
-            let candidate = home.join(rel);
-            if is_program(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        let bases: Vec<PathBuf> = [
-            std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
-            Some(home.join("AppData/Local")),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        for base in bases {
-            for rel in [
-                "Programs/herdr-pocket/current/apps/hostd/bin/herdr-pocket.cmd",
-                "Programs/herdr-pocket/current/apps/hostd/bin/herdr-pocket.exe",
-                "Programs/herdr-pocket/current/apps/hostd/bin/hrp.cmd",
-                "herdr-pocket/current/apps/hostd/bin/herdr-pocket.cmd",
-                "herdr-pocket/current/apps/hostd/bin/herdr-pocket.exe",
-            ] {
-                let candidate = base.join(rel);
-                if is_program(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
+    local_hostd_rescue::find_managed_local_hostd_cli_in_home(home)
 }
 
 fn find_local_hostd_cli_path() -> Option<PathBuf> {
-    // Always prioritize the managed installation over PATH so a developer symlink in
-    // `~/.local/bin/hrp` pointing at a Git checkout never shadows a real managed daemon install.
-    if let Some(home) = home_dir() {
-        if let Some(managed) = find_managed_local_hostd_cli_in_home(&home) {
-            return Some(managed);
-        }
-    }
-    find_program_path("herdr-pocket").or_else(|| find_program_path("hrp"))
+    local_hostd_rescue::find_local_hostd_cli_path()
 }
 
 /// Detects when a resolved CLI binary lives inside a Git working tree (unmanaged source checkout)
 /// so one-click local upgrades never clobber a developer's source directory.
-fn is_unmanaged_source_checkout_binary(bin: &std::path::Path) -> bool {
+pub(crate) fn is_unmanaged_source_checkout_binary(bin: &std::path::Path) -> bool {
     let resolved = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
     let mut cur = resolved.parent();
     while let Some(dir) = cur {
@@ -502,7 +460,7 @@ fn is_unmanaged_source_checkout_binary(bin: &std::path::Path) -> bool {
     false
 }
 
-fn build_local_hostd_upgrade_path_env(bin: &std::path::Path) -> Option<std::ffi::OsString> {
+pub(crate) fn build_local_hostd_upgrade_path_env(bin: &std::path::Path) -> Option<std::ffi::OsString> {
     let mut path_entries: Vec<PathBuf> = Vec::new();
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut push_unique = |p: PathBuf| {
@@ -666,6 +624,12 @@ fn run_local_hostd_upgrade_with_bin(
     if let Some(joined) = build_local_hostd_upgrade_path_env(bin) {
         cmd.env("PATH", joined);
     }
+    #[cfg(unix)]
+    if std::env::var_os("HOME").map(|v| v.is_empty()).unwrap_or(true) {
+        if let Some(home) = home_dir() {
+            cmd.env("HOME", home);
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -735,12 +699,28 @@ fn run_local_hostd_upgrade_blocking(
 ) -> Result<LocalHostdUpgradeResult, String> {
     let args = build_local_hostd_upgrade_args(channel.as_deref(), target_version.as_deref())?;
     let bin = find_local_hostd_cli_path()
-        .ok_or_else(|| "未在本机找到 herdr-pocket / hrp 命令行，请先完成本机后台安装".to_string())?;
-    run_local_hostd_upgrade_with_bin(
+        .ok_or_else(|| "未在本机找到 herdr-pocket / hrp / atma 命令行，请先完成本机后台安装".to_string())?;
+    let mut res = run_local_hostd_upgrade_with_bin(
         &bin,
         &args,
         Duration::from_secs(LOCAL_HOSTD_UPGRADE_TIMEOUT_SECS),
-    )
+    )?;
+    if res.ok {
+        match local_hostd_rescue::heal_managed_service_after_upgrade(&bin, &res.stdout, &res.stderr) {
+            local_hostd_rescue::ServiceHealOutcome::RepairedAndRestarted(msg) => {
+                res.message = msg;
+            }
+            local_hostd_rescue::ServiceHealOutcome::Failed(warn_msg) => {
+                logging::warn(
+                    "update.local_hostd",
+                    "post-upgrade service supervision heal failed",
+                    json!({ "reason": warn_msg }),
+                );
+            }
+            local_hostd_rescue::ServiceHealOutcome::Skipped(_) => {}
+        }
+    }
+    Ok(res)
 }
 
 /// Runs the local `herdr-pocket update` CLI directly on this machine (whitelisted binary + strict

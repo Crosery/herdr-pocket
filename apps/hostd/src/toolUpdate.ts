@@ -102,11 +102,16 @@ const bareVer = (raw: string | undefined): string => {
 };
 
 async function defaultRunCmd(cmd: string, args: string[], timeoutMs: number): Promise<ExecResult> {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (process.platform !== "win32") {
+    if (!env.HOME) env.HOME = homedir();
+    if (!env.PATH) env.PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+  }
   return new Promise((resolve, reject) => {
     execFile(
       cmd,
       args,
-      { timeout: timeoutMs, encoding: "utf8", windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      { timeout: timeoutMs, encoding: "utf8", windowsHide: true, maxBuffer: 4 * 1024 * 1024, env },
       (err, stdout, stderr) => {
         if (!err) {
           resolve({ code: 0, stdout: stdout ?? "", stderr: stderr ?? "" });

@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { chmod, mkdtemp, rm } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { compareVersions, isReleaseEligibleForChannel, type ToolUpdateItemResult } from "@herdr-pocket/protocol";
@@ -24,6 +24,7 @@ import { releasesUrl, UNIFLO_CHECK_MS, UPSTREAM_REQUEST_MS } from "./upstream.ts
 
 const VERSION_TIMEOUT_MS = 6_000;
 const INSTALL_TIMEOUT_MS = 60_000;
+const DIAGNOSTIC_SNIPPET_MAX_CHARS = 160;
 const UNIFLO_RELEASES = "https://github.com/Crosery/uniflo/releases";
 const BUNDLE_EXECUTABLE = "Contents/MacOS/herdr-core";
 const HERDR_BUNDLE = "Herdr Core.app";
@@ -42,11 +43,74 @@ export function secureUrl(url: string): string {
   if (u.protocol !== "https:" || u.username || u.password) throw new Error("只支持 HTTPS 更新源");
   return u.href;
 }
-export async function downloadVerified(deps: ToolUpdateDeps, url: string, file: string, digest: string) {
+export function hcReleaseBaseUrls(env: NodeJS.ProcessEnv = process.env): string[] {
+  const rawList = [
+    releasesUrl(env),
+    ...(env.HERDR_RELEASES_FALLBACK_URLS ?? "")
+      .split(/[\s,]+/)
+      .map((s) => s.trim().replace(/\/+$/, ""))
+      .filter(Boolean),
+  ];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawList) {
+    const validated = secureUrl(raw).replace(/\/+$/, "");
+    if (!seen.has(validated)) {
+      seen.add(validated);
+      out.push(validated);
+    }
+  }
+  return out;
+}
+export function sanitizeInstallerDiagnostics(stderr?: string, stdout?: string, home?: string): string {
+  const raw = (stderr && stderr.trim() ? stderr : stdout) ?? "";
+  if (!raw.trim()) return "";
+  let cleaned = raw
+    .replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, " ");
+  if (home && home.length >= 3) {
+    cleaned = cleaned.split(home).join("~");
+  }
+  cleaned = cleaned
+    .replace(/\/(?:Users|home)\/[^/\s:"']+/g, "~")
+    .replace(/[A-Za-z]:\\Users\\[^\\\s:"']+/g, "~")
+    .replace(/(https?:\/\/)[^/\s@]+@/gi, "$1***@")
+    .replace(/\b(Bearer\s+)\S+/gi, "$1***")
+    .replace(/\b((?:token|secret|password|apikey|api_key|authorization)\s*[:=]\s*)\S+/gi, "$1***");
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  if (lines.length === 0) return "";
+  const errorLine = [...lines]
+    .reverse()
+    .find((line) => /error|fail|denied|unset|codesign|ditto|lock|permission|not found|invalid|corrupt|quarantine|cannot|unable/i.test(line));
+  const picked = errorLine ?? lines[lines.length - 1]!;
+  return picked.length > DIAGNOSTIC_SNIPPET_MAX_CHARS
+    ? `${picked.slice(0, DIAGNOSTIC_SNIPPET_MAX_CHARS - 1)}…`
+    : picked;
+}
+export async function downloadVerified(
+  deps: ToolUpdateDeps,
+  urlOrMirrors: string | readonly string[],
+  file: string,
+  digest: string,
+) {
   if (!/^[a-f0-9]{64}$/i.test(digest)) throw new Error("更新包缺少 SHA-256 校验");
   const download = deps.download ?? (await import("./computerUseRuntime.ts")).downloadWithResilience;
+  const inputUrls = typeof urlOrMirrors === "string" ? [urlOrMirrors] : [...urlOrMirrors];
+  const mirrors: string[] = [];
+  const seen = new Set<string>();
+  for (const candidate of inputUrls) {
+    for (const expanded of sourcesFor(secureUrl(candidate))) {
+      if (expanded.startsWith("https://") && !seen.has(expanded)) {
+        seen.add(expanded);
+        mirrors.push(expanded);
+      }
+    }
+  }
   await download({
-    mirrors: sourcesFor(secureUrl(url)).filter((u) => u.startsWith("https://")),
+    mirrors,
     destPath: file,
     expectedSha256: digest,
     requireChecksum: true,
@@ -274,7 +338,8 @@ export async function stageTool({ deps, id, bin, run, fetchText, canCommit }: Op
     proof = identity(bin);
   const installed = await binaryVersion(run, bin, id);
   let fromVersion = installed;
-  let version: string, url: string, digest: string, member: string;
+  let version: string, digest: string, member: string;
+  let downloadUrls: string[] = [];
   let record: { file: string; source: string; target: string } | undefined;
   let bundle: { current: string; entry: string } | undefined;
   if (id === "hc") {
@@ -295,15 +360,49 @@ export async function stageTool({ deps, id, bin, run, fetchText, canCommit }: Op
     fromVersion = installedVersion(hello?.version);
     if (!Number.isSafeInteger(hello?.generation) || !isValidReleaseVersion(fromVersion))
       throw new Error("无法确认 hc 运行版本和协议代次");
-    const manifest = JSON.parse(
-      await fetchText(secureUrl(`${releasesUrl(env)}/core/latest.json`), UPSTREAM_REQUEST_MS),
-    );
+    const releaseBases = hcReleaseBaseUrls(env);
+    let manifest: { generation?: unknown; version?: unknown; targets?: Record<string, { url?: string; sha256?: string; mirrors?: unknown }> } | undefined;
+    let selectedBase = releaseBases[0]!;
+    let lastManifestErr: unknown;
+    for (const base of releaseBases) {
+      try {
+        manifest = JSON.parse(await fetchText(secureUrl(`${base}/core/latest.json`), UPSTREAM_REQUEST_MS));
+        selectedBase = base;
+        break;
+      } catch (err) {
+        lastManifestErr = err;
+        deps.log?.(`tool update hc: manifest source failed (${base}), trying fallback`);
+      }
+    }
+    if (!manifest) throw lastManifestErr ?? new Error("无法读取 hc 更新清单");
     if (manifest?.generation !== hello!.generation) throw new Error("hc 协议代次不匹配");
-    version = manifest?.version;
+    version = typeof manifest?.version === "string" ? manifest.version : "";
     const item = manifest?.targets?.[`${platform === "darwin" ? "macos" : platform}-${cpu}`];
     if (!item?.url) throw new Error("hc 缺少对应平台的更新包");
-    digest = item.sha256;
-    url = secureUrl(item.url);
+    digest = item.sha256 ?? "";
+    const primaryUrl = secureUrl(item.url);
+    const extraMirrors: string[] = [];
+    if (Array.isArray(item.mirrors)) {
+      for (const m of item.mirrors) {
+        if (typeof m === "string" && m.trim()) {
+          try {
+            extraMirrors.push(secureUrl(m.trim()));
+          } catch {
+            // Ignore a malformed or non-HTTPS secondary mirror instead of aborting primary download.
+          }
+        }
+      }
+    }
+    for (const altBase of releaseBases) {
+      if (altBase !== selectedBase && primaryUrl.startsWith(`${selectedBase}/`)) {
+        try {
+          extraMirrors.push(secureUrl(`${altBase}${primaryUrl.slice(selectedBase.length)}`));
+        } catch {
+          // Ignore malformed derived mirror.
+        }
+      }
+    }
+    downloadUrls = [primaryUrl, ...extraMirrors];
     member = bundle ? join(HERDR_BUNDLE, BUNDLE_EXECUTABLE) : "herdr-core";
   } else {
     const check = checkUnifloStandaloneInstall({ bin, env, home, platform, arch });
@@ -332,7 +431,7 @@ export async function stageTool({ deps, id, bin, run, fetchText, canCommit }: Op
     const archive = prefix + (platform === "win32" ? ".zip" : ".tar.gz");
     const base = `${(env.UNIFLO_RELEASE_BASE_URL || UNIFLO_RELEASES).replace(/\/+$/, "")}/download/v${version}`;
     digest = sumFor(await fetchText(secureUrl(`${base}/SHA256SUMS`), UPSTREAM_REQUEST_MS), archive) ?? "";
-    url = secureUrl(`${base}/${archive}`);
+    downloadUrls = [secureUrl(`${base}/${archive}`)];
     member = `${prefix}/${basename(dest)}`;
     record = { file, source, target };
   }
@@ -350,10 +449,14 @@ export async function stageTool({ deps, id, bin, run, fetchText, canCommit }: Op
       message: staged ? `${id} ${installed} 已暂存，下次启动生效` : `${id} 已是最新 ${fromVersion}`,
     };
   }
-  const workspace = await mkdtemp(join(bundle ? dirname(bundle.current) : dirname(dest), ".pocket-stage-"));
+  const workspace = bundle
+    ? await mkdtemp(join(dirname(dirname(bundle.current)), ".pocket-hc-stage-")).catch(() =>
+        mkdtemp(join(tmpdir(), "pocket-hc-stage-")),
+      )
+    : await mkdtemp(join(dirname(dest), ".pocket-stage-"));
   try {
     const file = join(workspace, platform === "win32" ? "tool.zip" : "tool.tar.gz");
-    await downloadVerified(deps, url, file, digest);
+    await downloadVerified(deps, downloadUrls, file, digest);
     const destDir = join(workspace, "out");
     if (platform === "win32") {
       const { mkdir } = await import("node:fs/promises");
@@ -374,8 +477,21 @@ export async function stageTool({ deps, id, bin, run, fetchText, canCommit }: Op
       // A pinned caller path alone cannot detect another installer moving either entry point.
       if (identity(bundle.entry) !== proof || identity(active) !== proof)
         throw new Error("hc 安装入口已变化，取消替换");
-      const result = await run(staged, ["--hc-install-bundle", staged, bundle.entry], INSTALL_TIMEOUT_MS);
-      if (result.code !== 0) throw new Error(`hc 整包安装失败（退出码 ${result.code ?? "未知"}）`);
+      let result = await run(staged, ["--hc-install-bundle", staged, bundle.entry], INSTALL_TIMEOUT_MS);
+      if (result.code !== 0) {
+        // Best-effort clear macOS quarantine xattr on the staged bundle and retry once if state is untouched.
+        await run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", join(destDir, HERDR_BUNDLE)], VERSION_TIMEOUT_MS).catch(
+          () => undefined,
+        );
+        if (canCommit() && identity(bundle.entry) === proof && identity(active) === proof) {
+          result = await run(staged, ["--hc-install-bundle", staged, bundle.entry], INSTALL_TIMEOUT_MS);
+        }
+      }
+      if (result.code !== 0) {
+        const detail = sanitizeInstallerDiagnostics(result.stderr, result.stdout, home);
+        deps.log?.(`tool update hc: bundle install failed (code=${result.code ?? "unknown"}${detail ? `, detail=${detail}` : ""})`);
+        throw new Error(`hc 整包安装失败（退出码 ${result.code ?? "未知"}${detail ? `：${detail}` : ""}）`);
+      }
       // The installer switches current. The caller may hold an absolute path into the old release.
       const installedPath = realpathSync(bundle.entry);
       const receipt = identity(installedPath);

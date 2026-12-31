@@ -26,6 +26,9 @@ import {
 import { CONTROL_SOCKET, SERVICE_SOCKET } from "./config.ts";
 import { control } from "./winservice.ts";
 
+const HOST_LAUNCHD_LABELS = [...new Set([SERVICES.hostLaunchd, SERVICES.legacyHostLaunchd])] as const;
+const HOST_SYSTEMD_UNITS = [...new Set([SERVICES.hostSystemd, SERVICES.legacyHostSystemd])] as const;
+
 // Use the existing tools.update RPC flush allowance. A full health budget covers the Windows
 // supervisor's 60-second backoff plus a relay reconnect, within the viewer's three-minute watcher.
 const RPC_FLUSH_MS = 450;
@@ -68,7 +71,13 @@ export const FAILED_WATCHDOG_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 
 function entrypoints(cli: string): string[] {
   const bin = posix.join(posix.dirname(posix.dirname(cli)), "bin");
-  return [cli, posix.join(bin, "atma"), posix.join(bin, "herdr-pocket"), posix.join(bin, "hrp")];
+  return [
+    cli,
+    posix.join(bin, "atma"),
+    posix.join(bin, "atmamis"),
+    posix.join(bin, "herdr-pocket"),
+    posix.join(bin, "hrp"),
+  ];
 }
 
 // The watcher runs from a real path, while launchd/systemd may preserve the installer’s alias.
@@ -160,25 +169,33 @@ export async function supervised(root: string, pid: number): Promise<boolean> {
       return typeof status?.cli === "string" && serviceIsOwner("win32", status, cli, pid);
     }
     if (process.platform === "darwin") {
-      for (const svc of [SERVICES.hostLaunchd, SERVICES.legacyHostLaunchd]) {
+      for (const svc of HOST_LAUNCHD_LABELS) {
         const file = join(homedir(), "Library", "LaunchAgents", `${svc}.plist`);
         if (!existsSync(file) || !configuredEntry(file, cli)) continue;
-        const { stdout } = await run("launchctl", ["print", `gui/${process.getuid!()}/${svc}`], opts);
-        if (serviceIsOwner("darwin", stdout, cli, pid)) return true;
+        try {
+          const { stdout } = await run("launchctl", ["print", `gui/${process.getuid!()}/${svc}`], opts);
+          if (serviceIsOwner("darwin", stdout, cli, pid)) return true;
+        } catch {
+          // Try next known LaunchAgent label.
+        }
       }
       return false;
     }
     if (process.platform === "linux") {
-      const unitDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd", "user");
-      for (const svc of [SERVICES.hostSystemd, SERVICES.legacyHostSystemd]) {
-        const file = join(unitDir, svc);
+      const base = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd", "user");
+      for (const unit of HOST_SYSTEMD_UNITS) {
+        const file = join(base, unit);
         if (!existsSync(file) || !configuredEntry(file, cli)) continue;
-        const { stdout } = await run(
-          "systemctl",
-          ["--user", "show", svc, "--property=MainPID,ActiveState,Restart,ExecStart"],
-          opts,
-        );
-        if (serviceIsOwner("linux", stdout, cli, pid)) return true;
+        try {
+          const { stdout } = await run(
+            "systemctl",
+            ["--user", "show", unit, "--property=MainPID,ActiveState,Restart,ExecStart"],
+            opts,
+          );
+          if (serviceIsOwner("linux", stdout, cli, pid)) return true;
+        } catch {
+          // Try next known systemd user unit.
+        }
       }
       return false;
     }
@@ -195,11 +212,18 @@ export class HostBusyError extends Error {}
 /** Confirm both the physical release and the OS manager's live child before any changes. */
 export async function preflightHost(root: string, opts?: { allowBusy?: boolean }): Promise<RuntimeHealth> {
   const current = linkTarget(root, "current");
-  if (
-    !current ||
-    realpathSync(join(root, "current")) !== realpathSync(APP_ROOT) ||
-    !(await supervised(root, process.pid))
-  ) {
+  const matchesCurrent = !!current && realpathSync(join(root, "current")) === realpathSync(APP_ROOT);
+  let isSupervised = matchesCurrent && (await supervised(root, process.pid));
+  if (matchesCurrent && !isSupervised) {
+    const mod = await import("./hostdServiceHeal.ts").catch(() => null);
+    const healed = mod
+      ? await mod.trySelfHealHostdService(root, process.pid).catch(() => ({ repaired: false }))
+      : { repaired: false };
+    if (healed.repaired) {
+      isSupervised = await supervised(root, process.pid);
+    }
+  }
+  if (!isSupervised) {
     throw new Error("未确认 hostd 由当前安装目录的守护服务托管，已保留原版本，请在该电脑手动更新");
   }
   const state = await probe();
@@ -456,13 +480,18 @@ interface WatchDeps {
 async function restartManaged(root: string, startOnly: boolean): Promise<void> {
   const opts = { timeout: RESTART_TIMEOUT_MS, windowsHide: true };
   if (process.platform === "darwin") {
+    const activeLabel =
+      HOST_LAUNCHD_LABELS.find((svc) => existsSync(join(homedir(), "Library", "LaunchAgents", `${svc}.plist`))) ??
+      SERVICES.hostLaunchd;
     await run(
       "launchctl",
-      ["kickstart", ...(startOnly ? [] : ["-k"]), `gui/${process.getuid!()}/${SERVICES.hostLaunchd}`],
+      ["kickstart", ...(startOnly ? [] : ["-k"]), `gui/${process.getuid!()}/${activeLabel}`],
       opts,
     );
   } else if (process.platform === "linux") {
-    await run("systemctl", ["--user", startOnly ? "start" : "restart", SERVICES.hostSystemd], opts);
+    const unitBase = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd", "user");
+    const activeUnit = HOST_SYSTEMD_UNITS.find((u) => existsSync(join(unitBase, u))) ?? SERVICES.hostSystemd;
+    await run("systemctl", ["--user", startOnly ? "start" : "restart", activeUnit], opts);
   } else if (process.platform === "win32") {
     // The existing supervisor follows current. Use the watchdog's known-good CLI to control it.
     if (!fileMentions(join(root, "bin", "hostd-start.js"), join(root, "current", "apps", "hostd", "src", "cli.ts"))) {
