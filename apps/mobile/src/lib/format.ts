@@ -82,10 +82,14 @@ export function stripActionRequiredPrefix(raw: string | null | undefined): strin
 }
 
 export function agentTitle(a: Agent): string {
-  const title = sessionPreview(unwrapEnvelopeTitle(a.title));
+  const previewOpts = {
+    completed: !a.errored && (a.status === "done" || (a.status === "idle" && Boolean(a.lastTurnDone))),
+    errored: Boolean(a.errored),
+  };
+  const title = sessionPreview(unwrapEnvelopeTitle(a.title), previewOpts);
   const cleanTitle = stripActionRequiredPrefix(title);
   if (cleanTitle) return cleanTitle;
-  const preview = sessionPreview(unwrapEnvelopeTitle(a.preview));
+  const preview = sessionPreview(unwrapEnvelopeTitle(a.preview), previewOpts);
   const cleanPreview = stripActionRequiredPrefix(preview);
   if (cleanPreview) return cleanPreview;
   return basename(a.cwd) || title || preview || a.localId;

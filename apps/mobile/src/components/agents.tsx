@@ -110,18 +110,18 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
   const p = usePalette();
   const textScale = useSettings((s) => s.textScale);
   const scale = Number.isFinite(textScale) && textScale > 0 ? Math.min(1.6, Math.max(0.85, textScale)) : 1;
+  const effStatus = effectiveAgentStatus(agent);
+  const completed = isAgentCompleted(agent, !offline);
+  const unreadDone = isAgentUnreadDone(agent, !offline);
   const disambiguated = buildSessionDisambiguatorParts(agent, {
     includeSpace: !plainTitle,
     deviceName,
-    preview: sessionPreview(agent.preview),
+    preview: sessionPreview(agent.preview, { completed, errored: Boolean(agent.errored) }),
   });
   const sub =
     disambiguated.length > 0
       ? disambiguated.join(" · ")
       : harnessLook(agent.harness, agent.isShell).label;
-  const effStatus = effectiveAgentStatus(agent);
-  const completed = isAgentCompleted(agent, !offline);
-  const unreadDone = isAgentUnreadDone(agent, !offline);
   const statusKey = resolveMobileAgentStatusKey(agent, !offline);
   const title = agentTitle(agent);
   const rawStatusText = agentStatusLabel(agent);

@@ -4,18 +4,72 @@
  */
 import type { Agent, AssistantItem, NeedsYouItem } from "../index.ts";
 
-export function sessionPreview(raw?: string | null): string {
-  const text = raw?.trim() ?? "";
-  // Preview buffers can end in the middle of a key, or contain a prefixed/nested error.
-  // Never show a transport dump, even when it is too short to parse as JSON.
-  if (!/\{\s*(?:\\?["']|$)|^\s*\[\s*"/.test(text)) return text;
+export interface SessionPreviewOptions {
+  readonly errored?: boolean;
+  readonly completed?: boolean;
+}
+
+const RAW_JSON_START_RE = /^\s*(?:\{\s*(?:\\?["']|$)|\[\s*(?:\{|"))/;
+const ERROR_PREFIX_JSON_RE =
+  /^\s*(?:失败|错误|报错|异常|请求失败|调用失败|error|failed|exception|http\s*[45]\d\d)\s*[:：\-—]?\s*(?:\{\s*(?:\\?["']|$)|\[\s*\{)/i;
+const JSON_ERROR_FIELD_RE = /\\?"(?:error|err|fault|exception|status_?code)\\?"\s*:/i;
+const JSON_ERROR_TYPE_RE = /\\?"type\\?"\s*:\s*\\?"[^"\\]*error[^"\\]*\\?"/i;
+const JSON_ERROR_STATUS_RE = /\\?"(?:status|code)\\?"\s*:\s*(?:4\d\d|5\d\d)\b/i;
+
+function extractReadableJsonSummary(parsed: unknown): string {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "";
+  const rec = parsed as Record<string, unknown>;
+  for (const key of ["summary", "title", "text", "reply", "answer", "message", "content"]) {
+    const val = rec[key];
+    if (typeof val === "string") {
+      const clean = val.trim();
+      if (clean && !RAW_JSON_START_RE.test(clean)) return clean;
+    }
+  }
+  return "";
+}
+
+function classifyTransportErrorJson(text: string): string | null {
   if (/rate[_ -]?limit|too many requests|\b429\b/i.test(text)) return "请求过于频繁，请稍后再试";
   if (/quota|insufficient[_ -]?(?:balance|credits)|额度不足/i.test(text)) return "可用额度不足，请检查账户";
   if (/unauthori[sz]ed|authentication|invalid[_ -]?(?:api[_ -]?)?key|\b401\b/i.test(text)) return "登录已失效，请重新连接";
   if (/forbidden|permission[_ -]?denied|\b403\b/i.test(text)) return "没有操作权限，请检查授权";
   if (/timed?[_ -]?out|network|ECONN|连接失败|超时/i.test(text)) return "连接失败，请检查网络后重试";
   if (/unavailable|overloaded|\b50[0234]\b/i.test(text)) return "服务暂时不可用，请稍后重试";
-  return "会话遇到问题，请打开查看详情";
+  return null;
+}
+
+export function sessionPreview(raw?: string | null, opts?: SessionPreviewOptions): string {
+  const text = raw?.trim() ?? "";
+  if (!text) return "";
+  // Preview buffers can end in the middle of a key, or contain a prefixed/nested error.
+  // Never rewrite normal prose mentioning JSON/code snippets into a fake error alarm.
+  const isRawJsonDump = RAW_JSON_START_RE.test(text);
+  const isPrefixedErrorJson = !isRawJsonDump && ERROR_PREFIX_JSON_RE.test(text);
+  if (!isRawJsonDump && !isPrefixedErrorJson) return text;
+
+  const isHealthyCompleted = Boolean(opts?.completed && !opts?.errored);
+  if (isRawJsonDump) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      const hasErrorShape =
+        JSON_ERROR_FIELD_RE.test(text) ||
+        JSON_ERROR_TYPE_RE.test(text) ||
+        JSON_ERROR_STATUS_RE.test(text);
+      if (!hasErrorShape && !opts?.errored) {
+        const classified = !isHealthyCompleted ? classifyTransportErrorJson(text) : null;
+        if (classified) return classified;
+        return extractReadableJsonSummary(parsed);
+      }
+    } catch {
+      // Truncated or escaped JSON fragment — fall through to classification below.
+    }
+  }
+
+  // Healthy completed sessions must never surface fabricated transport-error fallback copy.
+  if (isHealthyCompleted) return "";
+
+  return classifyTransportErrorJson(text) ?? "会话遇到问题，请打开查看详情";
 }
 
 export function matchingNotice(items: readonly AssistantItem[], row: NeedsYouItem) {

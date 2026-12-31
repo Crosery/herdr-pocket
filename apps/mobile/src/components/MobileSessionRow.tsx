@@ -192,7 +192,7 @@ export const MobileSessionRow = memo(function MobileSessionRow({
   const needsAttention = statusKey === "blocked" || statusKey === "error";
 
   const spaceName = showSpaceName ? agentSpace(agent) : null;
-  const previewText = sessionPreview(agent.preview) || "";
+  const previewText = sessionPreview(agent.preview, { completed, errored: Boolean(agent.errored) }) || "";
   const semanticTail =
     statusKey === "error"
       ? "出错了"
@@ -210,7 +210,7 @@ export const MobileSessionRow = memo(function MobileSessionRow({
   const originPrefix = [...spaceDisambig, hostName].filter(Boolean).join(" · ");
   const trailingScopeParts = needsAttention && showSpaceName ? [spaceName] : spaceDisambig;
   const statusTrailingParts =
-    distinctPreview && distinctPreview !== agent.preview?.trim()
+    needsAttention && distinctPreview && distinctPreview !== agent.preview?.trim()
       ? [distinctPreview, hostName, ...trailingScopeParts]
       : [hostName, ...trailingScopeParts, distinctPreview];
   const statusTrailingOrigin = statusTrailingParts.filter(Boolean).join(" · ");

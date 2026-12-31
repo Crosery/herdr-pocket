@@ -17,11 +17,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, test, type TestContext } from "node:test";
+import type { Agent, ConvEvent } from "@herdr-pocket/protocol";
 import { AcpAssistantRunner, type AcpRunnerDeps } from "../src/acpAssistantRunner.ts";
 import { ACP_MISSING_SESSION_TTL_MS, AcpMissingSessionTracker } from "../src/acpRecovery.ts";
+import { sessionOwner } from "../src/sessionReadPolicy.ts";
+import { SESSION_READ_HEAD_MAX_JOIN_AGE_MS, SessionRpcReader } from "../src/sessionRpc.ts";
 import { detectExternalPackageManagerForBinary, shouldSkipHerdrAutoUpdate } from "../src/stageTool.ts";
 import { ToolUpdateManager } from "../src/toolUpdate.ts";
 import { createHostDirectP2pStack, UdpDirectServer } from "../src/udpDirect.ts";
+import { SessionRevisionMissing } from "../src/unifloEventsResilience.ts";
 
 function countActiveUdpHandles(): number {
   const proc = process as unknown as { _getActiveHandles?: () => unknown[] };
@@ -182,7 +186,8 @@ describe("B31-3: ToolUpdateManager skips package-manager-owned herdr automatical
   test("detectExternalPackageManagerForBinary identifies Homebrew/Nix/Cargo/Scoop and ignores standalone bins", () => {
     assert.equal(detectExternalPackageManagerForBinary("/opt/homebrew/bin/herdr"), "Homebrew");
     assert.equal(detectExternalPackageManagerForBinary("/usr/local/Cellar/herdr/0.6.2/bin/herdr"), "Homebrew");
-    assert.equal(detectExternalPackageManagerForBinary(["", "home", "linuxbrew", ".linuxbrew", "bin", "herdr"].join("/")), "Homebrew");
+    const linuxbrewBin = ["", "home", "linuxbrew", ".linuxbrew", "bin", "herdr"].join("/");
+    assert.equal(detectExternalPackageManagerForBinary(linuxbrewBin), "Homebrew");
     assert.equal(detectExternalPackageManagerForBinary("/nix/store/abc-herdr/bin/herdr"), "Nix");
     assert.equal(detectExternalPackageManagerForBinary("C:\\Users\\demo\\scoop\\shims\\herdr.exe"), "Scoop");
     assert.equal(detectExternalPackageManagerForBinary("/mock/bin/herdr"), null);
@@ -242,5 +247,136 @@ describe("B31-3: ToolUpdateManager skips package-manager-owned herdr automatical
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe("B31-4: SessionRpcReader eliminates high-latency (>8s) conflict storms while preserving owner/wedge safety", () => {
+  function makeSessionAgent(id: string, sessionKey: string): Agent {
+    return {
+      key: `host-b31/hc:${id}`,
+      deviceId: "host-b31",
+      source: "hc",
+      localId: id,
+      name: id,
+      harness: "codex",
+      status: "working",
+      cwd: "/workspace/demo",
+      programPid: 7001,
+      sessionKey,
+      updatedAt: 1_700_000_000_000,
+      isShell: false,
+    } as Agent;
+  }
+
+  test("hands off revision advances seamlessly even when prior read queued past maxJoinAgeMs (15s+ high latency) and across 5 rapid revisions", async () => {
+    let clock = 1_000;
+    let rev = 1;
+    const ag = makeSessionAgent("slow-1", "codex:slow-1");
+    const owner = sessionOwner(ag);
+    const gates: Array<() => void> = [];
+    let readIdx = 0;
+
+    const reader = new SessionRpcReader(
+      {
+        target: async () => ({ agent: ag, owner, key: ag.sessionKey! }),
+        current: () => ag,
+        revision: () => rev,
+        read: async () => {
+          const myIdx = ++readIdx;
+          if (myIdx < 5) {
+            await new Promise<void>((r) => { gates.push(r); });
+          }
+          return {
+            events: [{ id: `ev-r${myIdx}`, kind: "assistant_message", ts: clock, text: `rev-${myIdx}` } as ConvEvent],
+            more: false,
+            nextBefore: null,
+          };
+        },
+        observe: () => {},
+        project: (e) => [e],
+        missing: () => {},
+      },
+      { maxJoinAgeMs: SESSION_READ_HEAD_MAX_JOIN_AGE_MS, now: () => clock },
+    );
+
+    // Viewer 1 starts at t=1s (rev=1), then stalls for 15s (> 8s maxJoinAgeMs) while 4 revisions advance.
+    const v1 = reader.events({ agent: ag.key, limit: 80 });
+    await Promise.resolve();
+    clock += 15_000; // past maxJoinAgeMs!
+    rev = 2;
+    const v2 = reader.events({ agent: ag.key, limit: 80 });
+    await Promise.resolve();
+    clock += 1_000;
+    rev = 3;
+    const v3 = reader.events({ agent: ag.key, limit: 80 });
+    await Promise.resolve();
+    clock += 1_000;
+    rev = 4;
+    const v4 = reader.events({ agent: ag.key, limit: 80 });
+    await Promise.resolve();
+    clock += 1_000;
+    rev = 5;
+    const v5 = reader.events({ agent: ag.key, limit: 80 });
+
+    // Release earlier queued reads after the latest rev=5 read resolves.
+    const res5 = await v5;
+    while (gates.length > 0) gates.shift()!();
+    const [res1, res2, res3, res4] = await Promise.all([v1, v2, v3, v4]);
+
+    const textOf = (p: { events: ConvEvent[] }) => (p.events[0] && "text" in p.events[0] ? p.events[0].text : undefined);
+    assert.equal(textOf(res5), "rev-5");
+    assert.equal(textOf(res1), "rev-5", "15s+ queued viewer must receive latest rev-5 page without conflict storm");
+    assert.equal(textOf(res2), "rev-5");
+    assert.equal(textOf(res3), "rev-5");
+    assert.equal(textOf(res4), "rev-5");
+  });
+
+  test("retries once cleanly when a revoked SessionRevisionMissing recovers for the same owner, and fails closed on session switch", async () => {
+    let ag = makeSessionAgent("rec-1", "codex:rec-1");
+    let attempts = 0;
+    const reader = new SessionRpcReader({
+      target: async () => ({ agent: ag, owner: sessionOwner(ag), key: ag.sessionKey! }),
+      current: () => ag,
+      revision: () => 1,
+      read: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          // Simulates negative-cache proof revoked by concurrent recovery (`current() === false`).
+          throw new SessionRevisionMissing(404, () => false);
+        }
+        return {
+          events: [{ id: "ev-recovered", kind: "assistant_message", ts: 2, text: "recovered-ok" } as ConvEvent],
+          more: false,
+          nextBefore: null,
+        };
+      },
+      observe: () => {},
+      project: (e) => [e],
+      missing: () => {},
+    });
+
+    const page = await reader.events({ agent: ag.key, limit: 80 });
+    assert.equal(attempts, 2);
+    assert.equal(page.events[0]?.id, "ev-recovered");
+
+    // Genuine owner/session switch MUST still fail closed with conflict!
+    let releaseRead!: () => void;
+    const switchReader = new SessionRpcReader({
+      target: async () => ({ agent: ag, owner: sessionOwner(ag), key: ag.sessionKey! }),
+      current: () => ag,
+      revision: () => 1,
+      read: async () => {
+        await new Promise<void>((r) => { releaseRead = r; });
+        return { events: [], more: false, nextBefore: null };
+      },
+      observe: () => {},
+      project: (e) => [e],
+      missing: () => {},
+    });
+    const pending = switchReader.events({ agent: ag.key, limit: 80 });
+    await Promise.resolve();
+    ag = makeSessionAgent("rec-1", "codex:switched-session");
+    releaseRead();
+    await assert.rejects(pending, { code: "conflict" });
   });
 });
