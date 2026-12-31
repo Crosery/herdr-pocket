@@ -262,6 +262,44 @@ test("H5 session rows never splice spurious error copy onto completed or working
     assert.equal(subtitle.includes("会话遇到问题"), false, `subtitle leaked error on done preview=${preview}`);
   }
 
+  // Repro #144 P1 #2: completed JSON previews containing network/timeout/rate-limit keywords
+  // must NEVER display any synthesized transport-error copy on H5/HarmonyOS.
+  const doneNetworkJson = makeAgent({
+    status: "done",
+    errored: false,
+    preview: '{"summary": "fixed network timeout retry"}',
+  });
+  const netMeta = buildWebSessionRowMeta(doneNetworkJson, {
+    online: true,
+    hostName: "Mac",
+    inNeedsYouSection: false,
+  });
+  assert.equal(netMeta.statusWord, "已完成");
+  assert.equal(netMeta.plainSub.includes("连接失败"), false);
+  assert.equal(netMeta.plainSub.includes("服务暂时不可用"), false);
+  assert.equal(netMeta.plainSub.includes("请求过于频繁"), false);
+  const netSub = buildSessionRowSubtitle(doneNetworkJson, {
+    showSpace: true,
+    hostName: "Mac",
+    statusWord: "已完成",
+    includePreview: true,
+  });
+  assert.equal(netSub.includes("连接失败"), false);
+  assert.equal(netSub.includes("会话遇到问题"), false);
+
+  const doneTruncated429 = makeAgent({
+    status: "done",
+    errored: false,
+    preview: '{"note": "verified 429 rate_limit backoff',
+  });
+  const rlMeta = buildWebSessionRowMeta(doneTruncated429, {
+    online: true,
+    hostName: "Mac",
+    inNeedsYouSection: false,
+  });
+  assert.equal(rlMeta.plainSub.includes("请求过于频繁"), false);
+  assert.equal(rlMeta.plainSub.includes("会话遇到问题"), false);
+
   // Genuine errored session keeps clear error semantics
   const errAgent = makeAgent({
     status: "idle",

@@ -10,7 +10,7 @@
  *   title-first rows, cross-host attribution on pending items, and 1.6× font-scale yield.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { ArrowUp, Check, ChevronDown, ChevronRight, Clock, Folder, Laptop, Monitor, Plus, Search, Settings, X } from "lucide-react";
+import { AlertTriangle, ArrowUp, Check, ChevronDown, ChevronRight, Clock, Folder, Laptop, Monitor, Plus, Search, Settings, X } from "lucide-react";
 import type { Agent, Device } from "@herdr-pocket/protocol";
 import { VendorAvatar } from "../components/MascotAndVendor";
 import { EmptyState, PocketBadge, PocketButton, PocketIconButton, PocketInput, fs, useToast } from "../components/PocketUI";
@@ -28,7 +28,7 @@ import {
 import { openPortalSurface } from "../lib/portalClient";
 import { loadProjectBotOverview, openProjectBotDrawer, projectBotStore } from "../lib/projectBotClient";
 import { agentSpace, agentTitle, allAgents, liveStore, relTime, settingsStore, updateSettings } from "../lib/store";
-import { canUseChatUi } from "../shell/agentInfo";
+import { canUseChatUi, readAgentErrorMeta } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
 import { CreateAgentModal } from "../views/AgentsView";
 import { MobileProjectPickerModal } from "./MobileProjectPickerModal";
@@ -313,15 +313,8 @@ export function ExperimentalSessionsHubWeb({
             : meta.statusKey === "done"
               ? " is-done"
               : "";
-    const glyphKind: StatusIndicatorKind = !online
-      ? "offline"
-      : isError || isBlocked
-        ? "blocked"
-        : isWorking
-          ? "working"
-          : meta.statusKey === "done"
-            ? "done"
-            : "idle";
+    const errMeta = readAgentErrorMeta(agent);
+    const glyphKind: StatusIndicatorKind = !online ? "offline" : isError ? "error" : isBlocked ? "blocked" : isWorking ? "working" : meta.statusKey === "done" ? "done" : "idle";
     return (
       <button
         key={agent.key}
@@ -339,6 +332,9 @@ export function ExperimentalSessionsHubWeb({
           <span className="between" style={{ gap: 8 }}>
             <span className="mp-v3-task-title truncate">{sessionPreview(agentTitle(agent))}</span>
             <span className="row" style={{ gap: 6, flexShrink: 0, alignItems: "center" }}>
+              {online && errMeta.subagentsFailed > 0 ? (
+                <span className="v3-swarm-failed-chip" data-testid="mp-exp-row-swarm-failed" title={errMeta.warningNote || `${errMeta.subagentsFailed} 个子代理失败`}><AlertTriangle size={9.5} aria-hidden="true" /><span className="mono num">{errMeta.subagentsFailed} 失败</span></span>
+              ) : null}
               <span data-testid="mp-exp-row-status-glyph" style={{ display: "inline-flex", alignItems: "center" }}>
                 <StatusIndicatorGlyph kind={glyphKind} size="sm" compact decorative />
               </span>

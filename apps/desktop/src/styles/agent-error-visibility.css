@@ -122,9 +122,19 @@
 }
 
 .term-err-banner-detail {
-  flex: 1;
+  flex: 0 1 auto;
+  max-width: min(460px, 44%);
   min-width: 0;
   opacity: 0.92;
+}
+
+/* Reserve top-right clearance when a floating AI Browser PiP is docked in the workspace */
+.v3-main.has-floating-aib-pip .term-err-banner {
+  padding-right: clamp(320px, 38%, 392px);
+}
+
+.v3-main.has-floating-aib-pip .term-err-banner-detail {
+  max-width: 100%;
 }
 
 .term-err-banner-actions {
