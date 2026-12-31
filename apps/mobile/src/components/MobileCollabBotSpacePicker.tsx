@@ -21,7 +21,7 @@ import {
   type SpaceInfo,
 } from "@herdr-pocket/protocol";
 import { agentSpace } from "../lib/format";
-import { updateMobileProjectBot } from "../lib/mobileProjectBotClient";
+import * as mobileProjectBotClient from "../lib/mobileProjectBotClient";
 import { useLive } from "../lib/store";
 import { fonts, type Palette } from "../theme/tokens";
 
@@ -434,7 +434,7 @@ export const MobileCollabBotSpaceEditorCard = memo(function MobileCollabBotSpace
     setSaving(true);
     setError(null);
     try {
-      await updateMobileProjectBot(bot.projectId, { linkedSpaces: draft });
+      await mobileProjectBotClient.updateMobileProjectBot(bot.projectId, { linkedSpaces: draft });
       onSaved?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存关联空间失败");

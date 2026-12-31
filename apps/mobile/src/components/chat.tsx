@@ -1,6 +1,6 @@
 import { canShowPendingResponse } from "../../../../packages/protocol/src/traceStage.ts";
 import { PeerMessageRow } from "./PeerMessageRow";
-import { MobileSystemDeliverableView } from "./MobileDeliverableCard";
+import { MobileSystemDeliverableView } from "./MobileSystemDeliverableView";
 import { MobileChatEmptyNotice } from "./MobileChatEmptyNotice";
 import { resolveMobileChatEmptyNotice, resolveMobileConnectionNote } from "../lib/mobileChatEmptyNotice";
 import { sameChatViewAgentFields, resolvePlatformTextSelectable } from "../lib/mobileRenderStability";

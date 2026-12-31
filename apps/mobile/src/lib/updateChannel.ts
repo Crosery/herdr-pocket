@@ -212,7 +212,19 @@ export function resolveInstalledMobileVersion(sources: {
     ) {
       return expoVer;
     }
-    // Fallback: decode monotonic prerelease slot (1..98) encoded in buildNumber (e.g. 304630.287.1 -> 0.3.46-beta.30).
+    // When Expo config explicitly declares the exact same non-prerelease major.minor.patch, trust it
+    // (Apple ITMS-90060 only strips CFBundleShortVersionString, never expoConfig.version).
+    if (
+      nativeParsed &&
+      expoParsed &&
+      !isPrereleaseVersion(expoVer) &&
+      nativeParsed.major === expoParsed.major &&
+      nativeParsed.minor === expoParsed.minor &&
+      nativeParsed.patch === expoParsed.patch
+    ) {
+      return nativeVer;
+    }
+    // Fallback when expoConfig is unavailable: decode monotonic prerelease slot (1..98) encoded in buildNumber.
     if (nativeParsed && sources.buildNumber !== undefined && sources.buildNumber !== null) {
       const head = String(sources.buildNumber).trim().split(".")[0] ?? "";
       const code = /^\d+$/.test(head) ? Number.parseInt(head, 10) : NaN;

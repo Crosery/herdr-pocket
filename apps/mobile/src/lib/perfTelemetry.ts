@@ -135,11 +135,12 @@ export function makeMobileLagTracker(opts: {
     }
   };
 
-  const resume = (): void => {
+  const resume = (fromBackground = false): void => {
     if (stopped || !isActive() || timer !== null) return;
     wasInactive = false;
-    resumedAtMono = monoNow();
-    prevMono = resumedAtMono;
+    const now = monoNow();
+    if (fromBackground) resumedAtMono = now;
+    prevMono = now;
     prevWall = wallNow();
     timer = setInterval(() => {
       tickNow();
@@ -152,12 +153,12 @@ export function makeMobileLagTracker(opts: {
     typeof appStateApi?.addEventListener === "function"
       ? appStateApi.addEventListener("change", (next) => {
           notifyMobileAppStateTransitionForPerf();
-          if (next === "active" && isActive()) resume();
+          if (next === "active" && isActive()) resume(true);
           else pause();
         })
       : null;
 
-  if (isActive()) resume();
+  if (isActive()) resume(false);
 
   return {
     stop: () => {
