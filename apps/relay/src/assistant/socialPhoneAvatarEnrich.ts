@@ -126,7 +126,7 @@ export class SocialPhoneAvatarEnricher {
     const bindings = scenario.store.listBindings();
     for (const b of bindings) {
       if (b.status !== "active" || b.feishuAvatarUrl) continue;
-      const api = scenario.getApiClientForConnector(b.connectorId);
+      const api = scenario.getApiClientForConnector?.(b.connectorId) ?? null;
       if (!api || typeof api.getBotInfo !== "function") continue;
       this.runOnce(`bot:${b.bindingId}`, async () => {
         const info = await api.getBotInfo().catch(() => null);
@@ -150,7 +150,7 @@ export class SocialPhoneAvatarEnricher {
       const binding = scenario.store.getBinding(t.bindingId);
       const connectorId = t.connectorId || binding?.connectorId;
       if (!connectorId) continue;
-      const api = scenario.getApiClientForConnector(connectorId);
+      const api = scenario.getApiClientForConnector?.(connectorId) ?? null;
       if (!api) continue;
 
       const needsRoom = (t.chatType === "group" || t.chatType === "thread") && (!t.groupAvatarUrl || isGenericSocialPhoneTitle(t.title));

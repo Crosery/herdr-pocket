@@ -189,7 +189,7 @@ export async function settleFeishuApprovalCard(input: {
   const binding = scenario.store.getBinding(approval.bindingId);
   if (!binding || binding.status !== "active") return;
   if (approval.targetMessageId && scenario.isMessageRecalled(approval.bindingId, approval.roomId, approval.targetMessageId)) return;
-  const api = scenario.getApiClientForConnector(input.connectorId || binding.connectorId);
+  const api = scenario.getApiClientForConnector?.(input.connectorId || binding.connectorId) ?? null;
   if (!api) return;
   await settleFeishuApprovalProgressCard({ api, cardMessageId, assistantName: input.assistantName || binding.feishuName, outcome });
 }
