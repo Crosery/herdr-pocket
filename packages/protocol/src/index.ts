@@ -1566,7 +1566,7 @@ export interface RpcMethods {
   /** Conversation of the agent's matched Uniflo session, newest last. */
   "session.events": {
     /** `sub`: read a subagent session of this agent instead (from `session.children`). Optional `after*` fields carry a verified incremental delta watermark (older hosts ignore and return full page). */
-    params: { agent: string; sub?: string; limit?: number; before?: string; afterId?: string; afterSessionKey?: string; afterTailSig?: string; afterFirstId?: string; afterPrefixCount?: number; afterPrefixSig?: string; afterSlideCheckpoints?: Array<{ firstId: string; prefixCount: number; prefixSig: string }>; pendingPartialIds?: string[]; pendingPartialSigs?: Record<string, string> };
+    params: { agent: string; sub?: string; limit?: number; before?: string; clientTimeoutMs?: number; minVisibleTurns?: number; afterId?: string; afterSessionKey?: string; afterTailSig?: string; afterFirstId?: string; afterPrefixCount?: number; afterPrefixSig?: string; afterSlideCheckpoints?: Array<{ firstId: string; prefixCount: number; prefixSig: string }>; pendingPartialIds?: string[]; pendingPartialSigs?: Record<string, string> };
     /** `nextBefore`: pass as `before` to load the previous page (null when none). `delta`/`unchanged`: true when hostd returned only incremental updates after `afterId`. */
     result: { sessionKey: string | null; events: ConvEvent[]; more: boolean; nextBefore?: string | null; delta?: boolean; unchanged?: boolean };
   };

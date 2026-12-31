@@ -1,6 +1,7 @@
 import http from "node:http";
 import { parseLiveFrame, type LiveFrame, type LiveMessage } from "./unifloStream.ts";
 import { measureHostStage, queuedHostOperation, type QueueStage } from "./hostStages.ts";
+import { clampClientTimeoutMs } from "./unifloHistoryCoalesce.ts";
 import { defaultUnifloWorkerPool, type UnifloDecodePriority } from "./unifloJsonWorkerPool.ts";
 
 /** Captured at module load so unit tests overriding `globalThis.fetch` keep intercepting cleanly. */
@@ -83,16 +84,22 @@ export function resolveEffectiveUnifloTimeoutMs(
   path: string,
   priority: Priority,
   requestedTimeoutMs?: number,
+  clientTimeoutMs?: number,
 ): number | undefined {
+  let effective = requestedTimeoutMs;
   if (
     priority === "interactive" &&
     isLoopbackHttpBase(base) &&
     (requestedTimeoutMs === undefined || requestedTimeoutMs === DEFAULT_UNIFLO_GET_TIMEOUT_MS)
   ) {
-    if (isUnifloSessionEventsPath(path)) return UNIFLO_LOOPBACK_INTERACTIVE_EVENTS_TIMEOUT_MS;
-    if (isUnifloSessionChildrenPath(path)) return UNIFLO_LOOPBACK_INTERACTIVE_CHILDREN_TIMEOUT_MS;
+    if (isUnifloSessionEventsPath(path)) effective = UNIFLO_LOOPBACK_INTERACTIVE_EVENTS_TIMEOUT_MS;
+    else if (isUnifloSessionChildrenPath(path)) effective = UNIFLO_LOOPBACK_INTERACTIVE_CHILDREN_TIMEOUT_MS;
   }
-  return requestedTimeoutMs;
+  const boundedClient = clampClientTimeoutMs(clientTimeoutMs);
+  if (boundedClient !== undefined) {
+    return effective !== undefined ? Math.min(effective, boundedClient) : boundedClient;
+  }
+  return effective;
 }
 
 export function destroyLoopbackAgentSocketsForBase(agent: http.Agent, baseUrl: string): void {
@@ -124,6 +131,8 @@ interface RequestOptions {
   headers?: Record<string, string>;
   priority?: Priority;
   timeoutMs?: number;
+  /** Caller-imposed hard deadline (ms) that immediately aborts socket + semaphore wait on client timeout. */
+  clientTimeoutMs?: number;
   signal?: AbortSignal;
   /** Allows urgent foreground session-binding root refreshes to bypass the `/v1/usage` background queue. */
   bypassBackgroundLane?: boolean;
@@ -382,7 +391,7 @@ export function getUnifloJson(
   const effectiveOpts: RequestOptions = {
     ...opts,
     priority: effectivePriority,
-    timeoutMs: resolveEffectiveUnifloTimeoutMs(base, path, effectivePriority, opts.timeoutMs),
+    timeoutMs: resolveEffectiveUnifloTimeoutMs(base, path, effectivePriority, opts.timeoutMs, opts.clientTimeoutMs),
   };
   return withDeadline(effectiveOpts, async (deadline) => {
     const release = await effectiveSem.acquire(deadline.signal, semPriority);

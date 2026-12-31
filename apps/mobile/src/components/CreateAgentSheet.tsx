@@ -3,12 +3,12 @@
  * and `agent.create`; on success jumps to the new agent (which may take a moment to appear).
  */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ScrollView, View } from "react-native";
+import { Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { mobileRouter as router } from "../lib/routerReadiness";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQueries, useQuery } from "@tanstack/react-query";
-import type { Device } from "@herdr-pocket/protocol";
+import type { Device, RpcMethods } from "@herdr-pocket/protocol";
 import { call, type RelayError } from "../lib/relay";
 import { harnessLook } from "../lib/harness";
 import { showAppToast, useSettings } from "../lib/store";
@@ -16,7 +16,7 @@ import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
 import { HarnessAvatar } from "./ui";
 import { SpaceBadge } from "./agents";
-import { PocketButton, PocketChip, PocketSheet, PocketSpinner } from "./pocket";
+import { PocketButton, PocketChip, PocketSheet } from "./pocket";
 import { Input } from "./configParts";
 
 export interface CreateTarget {
@@ -28,7 +28,18 @@ export interface CreateTarget {
   folder?: string | null;
 }
 
+type SpacesListData = RpcMethods["spaces.list"]["result"];
+
 const NEW = "__new__";
+const DEFAULT_LAUNCHER = "shell";
+const SPACES_LIST_STALE_TIME_MS = 60_000;
+
+/** Module-scoped SWR cache so reopening CreateAgentSheet renders spaces/folders in 0ms without blocking. */
+const spacesListSwrCache = new Map<string, SpacesListData>();
+
+export function resetCreateSpaceSwrCacheForTest(): void {
+  spacesListSwrCache.clear();
+}
 
 function Chip({ on, label, onPress, lead, a11y, disabled }: { on: boolean; label: string; onPress: () => void; lead?: React.ReactNode; a11y?: string; disabled?: boolean }) {
   return <PocketChip on={on} label={label} onPress={onPress} lead={lead} a11y={a11y} disabled={disabled} maxWidth={180} />;
@@ -61,9 +72,13 @@ export function CreateAgentSheet({ visible, onDismiss, target, hosts }: { visibl
   const probes = useQueries({
     queries: order.map((id) => ({
       queryKey: ["spaces.list", id],
-      queryFn: () => call(id, "spaces.list", {}),
-      enabled: visible && auto,
-      staleTime: 5000,
+      queryFn: async () => {
+        const res = await call(id, "spaces.list", {});
+        spacesListSwrCache.set(id, res);
+        return res;
+      },
+      enabled: visible && auto && order.length > 1,
+      staleTime: SPACES_LIST_STALE_TIME_MS,
       retry: false,
     })),
   });
@@ -74,29 +89,47 @@ export function CreateAgentSheet({ visible, onDismiss, target, hosts }: { visibl
   const [folder, setFolder] = useState("");
   const [folderTouched, setFolderTouched] = useState(false);
   const initKeyRef = useRef<string>("");
-  const [launcher, setLauncher] = useState<string | null>(null);
+  const [launcher, setLauncher] = useState<string>(DEFAULT_LAUNCHER);
   const [task, setTask] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(Boolean(target.spaceName));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const cachedData = host ? spacesListSwrCache.get(host) : undefined;
   const q = useQuery({
     queryKey: ["spaces.list", host],
-    queryFn: () => call(host!, "spaces.list", {}),
+    queryFn: async () => {
+      const res = await call(host!, "spaces.list", {});
+      if (host) spacesListSwrCache.set(host, res);
+      return res;
+    },
     enabled: visible && !!host,
-    staleTime: 5000,
+    staleTime: SPACES_LIST_STALE_TIME_MS,
+    placeholderData: cachedData,
     retry: false,
   });
 
-  // Reset when the sheet opens.
+  const d = q.data ?? cachedData;
+
+  // Reset cleanly when the sheet opens — default to zero-friction new-space mode (shell launcher, advanced collapsed).
   useEffect(() => {
     if (!visible) {
       initKeyRef.current = "";
       return;
     }
-    setHost(pickHost());
+    const nextHost = pickHost();
+    const initialCache = nextHost ? spacesListSwrCache.get(nextHost) : undefined;
+    const matchedSpace = target.spaceName && initialCache
+      ? initialCache.spaces.find((s) => s.name === target.spaceName)
+      : undefined;
+    setHost(nextHost);
     setSettled(false);
-    setSpaceName("");
+    setSpaceId(matchedSpace ? matchedSpace.id : NEW);
+    setSpaceName(target.spaceName && !matchedSpace ? target.spaceName : "");
+    setFolder(matchedSpace?.folder ?? target.folder ?? "");
     setFolderTouched(false);
+    setLauncher(DEFAULT_LAUNCHER);
+    setAdvancedOpen(Boolean(target.spaceName));
     setTask("");
     setError(null);
     setBusy(false);
@@ -106,7 +139,7 @@ export function CreateAgentSheet({ visible, onDismiss, target, hosts }: { visibl
   // Settle on the first computer in `order` that can create, once every computer before it has answered;
   // if none can, the first online one, whose notice then says why.
   useEffect(() => {
-    if (!visible || !auto || settled) return;
+    if (!visible || !auto || settled || order.length <= 1) return;
     let best: string | null = null;
     for (let i = 0; i < order.length; i++) {
       const s = canCreateByOrder[i];
@@ -121,9 +154,8 @@ export function CreateAgentSheet({ visible, onDismiss, target, hosts }: { visibl
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible, auto, settled, canCreateByOrder]);
 
-  // Once spaces arrive for the active host: initialize space, folder, and launcher once per host switch.
+  // Once spaces arrive for the active host: hydrate space/folder/launcher without erasing user input.
   useEffect(() => {
-    const d = q.data;
     if (!d || !visible || !host) return;
     const initKey = `${host}:${target.spaceName ?? ""}`;
     if (initKeyRef.current === initKey) {
@@ -135,19 +167,22 @@ export function CreateAgentSheet({ visible, onDismiss, target, hosts }: { visibl
     }
     initKeyRef.current = initKey;
     const sp = target.spaceName ? d.spaces.find((s) => s.name === target.spaceName) : undefined;
-    setSpaceId(sp ? sp.id : NEW);
-    setFolder(sp?.folder ?? target.folder ?? "");
-    setFolderTouched(false);
-    // Asked for a space this computer does not list: offer a new one under the same name, not a blank form.
-    if (target.spaceName && !sp) setSpaceName(target.spaceName);
-    const preferred = d.launchers.find((x) => x.id === "shell")?.id ?? d.launchers[0]?.id ?? null;
-    setLauncher((l) => (l && d.launchers.some((x) => x.id === l) ? l : preferred));
+    if (sp) {
+      setSpaceId(sp.id);
+      if (!folderTouched) setFolder(sp.folder ?? target.folder ?? "");
+    } else if (target.spaceName) {
+      setSpaceId(NEW);
+      setSpaceName((prev) => prev || target.spaceName || "");
+    }
+    if (d.launchers.length > 0) {
+      const preferred = d.launchers.find((x) => x.id === DEFAULT_LAUNCHER)?.id ?? d.launchers[0]!.id;
+      setLauncher((l) => (l && d.launchers.some((x) => x.id === l) ? l : preferred));
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q.data, visible, host, target.spaceName]);
+  }, [d, visible, host, target.spaceName]);
 
-  const d = q.data;
   const orderedLaunchers = useMemo(
-    () => [...(d?.launchers ?? [])].sort((a, b) => Number(b.id === "shell") - Number(a.id === "shell")),
+    () => [...(d?.launchers ?? [{ id: DEFAULT_LAUNCHER, label: "终端", takesTask: false }])].sort((a, b) => Number(b.id === DEFAULT_LAUNCHER) - Number(a.id === DEFAULT_LAUNCHER)),
     [d?.launchers],
   );
   // A computer without the desktop herdr (Windows): no spaces, just a terminal in a folder.
@@ -176,9 +211,10 @@ export function CreateAgentSheet({ visible, onDismiss, target, hosts }: { visibl
     }
   };
   const missingSpace = !!d && !standalone && isNew && !!target.spaceName && !d.spaces.some((s) => s.name === target.spaceName) ? target.spaceName : null;
-  const launch = d?.launchers.find((l) => l.id === launcher);
+  const effectiveLauncher = launcher || DEFAULT_LAUNCHER;
+  const launch = orderedLaunchers.find((l) => l.id === effectiveLauncher);
   // Programs that can't take a task at start get it typed in once they're up, where the computer does that.
-  const takesTask = !!launch && launch.id !== "shell" && (launch.takesTask || !!d?.typesTask);
+  const takesTask = !!launch && launch.id !== DEFAULT_LAUNCHER && (launch.takesTask || !!d?.typesTask);
   const folders = useMemo(() => {
     const seen = new Set<string>();
     const out: string[] = [];
@@ -191,10 +227,13 @@ export function CreateAgentSheet({ visible, onDismiss, target, hosts }: { visibl
     }
     return out;
   }, [d?.folders, chosenSpace?.folder]);
-  const canSubmit = !!host && !!d?.canCreate && !!launcher && !busy;
+
+  // Zero-blocking SWR: primary create action stays clickable at 0ms unless the host explicitly refused (`canCreate === false`).
+  const canCreateResolved = d ? d.canCreate : true;
+  const canSubmit = !!host && canCreateResolved && !!effectiveLauncher && !busy;
 
   async function submit() {
-    if (!host || !launcher || !d) return;
+    if (!host || !effectiveLauncher || (d && !d.canCreate) || busy) return;
     setBusy(true);
     setError(null);
     try {
@@ -207,7 +246,7 @@ export function CreateAgentSheet({ visible, onDismiss, target, hosts }: { visibl
         {
           ...(standalone ? {} : isNew ? { spaceName: spaceName.trim() || undefined } : { space: spaceId }),
           folder: folder.trim() || undefined,
-          launcher,
+          launcher: effectiveLauncher,
           task: first,
         },
         typed ? 90_000 : undefined,
@@ -220,7 +259,7 @@ export function CreateAgentSheet({ visible, onDismiss, target, hosts }: { visibl
           duration: 4200,
         });
       }
-      router.push({ pathname: "/agent/[key]", params: { key: res.agent, tab: launcher === "shell" ? "terminal" : "chat", fresh: String(Date.now()) } });
+      router.push({ pathname: "/agent/[key]", params: { key: res.agent, tab: effectiveLauncher === DEFAULT_LAUNCHER ? "terminal" : "chat", fresh: String(Date.now()) } });
     } catch (e) {
       const err = e as RelayError;
       // It may well be open already: say so, so nobody taps again and gets two.
@@ -231,103 +270,99 @@ export function CreateAgentSheet({ visible, onDismiss, target, hosts }: { visibl
   }
 
   const hostName = hosts.find((h) => h.id === host)?.name;
-  // Until the computer answers, the title follows what was asked for, so it does not flip once spaces arrive.
-  const title = !d ? (target.spaceName ? `在「${target.spaceName}」新建` : "新建") : standalone ? "新建 agent" : isNew ? "新建空间" : `在「${chosenSpace?.name ?? "这个空间"}」新建`;
-  const what = standalone ? "开一个新终端" : !d ? (target.spaceName ? "开一个新标签" : "新建") : isNew ? "开一个新空间，并在里面启动程序" : "开一个新标签";
+  const title = standalone
+    ? "新建 agent"
+    : isNew
+      ? "新建空间"
+      : `在「${chosenSpace?.name ?? target.spaceName ?? "这个空间"}」新建`;
+  const what = standalone ? "开一个新终端" : isNew ? "新建空间并直接进入" : "开一个新标签";
   const sub = hostName ? `在 ${hostName} 上${what}` : undefined;
+  const advancedSummary = [
+    !standalone && !isNew && chosenSpace ? chosenSpace.name : null,
+    launch?.label ?? "终端",
+    takesTask && task.trim() ? "含初始任务" : null,
+  ].filter(Boolean).join(" · ");
+  const showAdvancedSection = advancedOpen || Boolean(target.spaceName) || standalone;
 
   const footer = (
     <>
       <Text style={{ color: p.faint, fontSize: 12, textAlign: "center" }}>
-        {busy && takesTask && task.trim() && !launch?.takesTask ? "等它启动好再把第一句话打进去，可能要半分钟到一分钟" : standalone ? "建好后，在电脑上用 hc attach 可以接手它" : "建好后，电脑上的 herdr 会自动切到这个空间"}
+        {busy && takesTask && task.trim() && !launch?.takesTask
+          ? "等它启动好再把第一句话打进去，可能要半分钟到一分钟"
+          : q.isLoading && !d
+            ? "后台同步中，现在即可直接创建"
+            : standalone
+              ? "建好后，在电脑上用 hc attach 可以接手它"
+              : "建好后，电脑上的 herdr 会自动切到这个空间"}
       </Text>
       <PocketButton size="lg" block icon="plus" disabled={!canSubmit} loading={busy} onPress={submit}>
-        {isNew ? (launcher === "shell" ? "新建空间并打开终端" : "新建空间并启动") : (launcher === "shell" ? "打开终端" : "新建 agent")}
+        {isNew ? (effectiveLauncher === DEFAULT_LAUNCHER ? "创建空间" : "创建空间并启动") : (effectiveLauncher === DEFAULT_LAUNCHER ? "打开终端" : "新建 agent")}
       </PocketButton>
     </>
   );
 
   return (
     <PocketSheet visible={visible} onDismiss={onDismiss} title={title} sub={sub} footer={footer}>
-      <Field title="电脑">
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
-          {hosts.map((h) => (
-            <Chip
-              key={h.id}
-              on={host === h.id}
-              disabled={!h.online}
-              onPress={() => {
-                setSettled(true);
-                setHost(h.id);
-              }}
-              label={h.online ? h.name : `${h.name}（离线）`}
-              a11y={`${h.name}，${h.online ? "在线" : "离线"}`}
-              lead={<View style={{ width: 8, height: 8, borderRadius: 4, marginLeft: 6, backgroundColor: h.online ? p.ink : p.faint }} />}
-            />
-          ))}
-        </View>
-      </Field>
+      {hosts.length > 1 ? (
+        <Field title="电脑">
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+            {hosts.map((h) => (
+              <Chip
+                key={h.id}
+                on={host === h.id}
+                disabled={!h.online}
+                onPress={() => {
+                  setSettled(true);
+                  setHost(h.id);
+                }}
+                label={h.online ? h.name : `${h.name}（离线）`}
+                a11y={`${h.name}，${h.online ? "在线" : "离线"}`}
+                lead={<View style={{ width: 8, height: 8, borderRadius: 4, marginLeft: 6, backgroundColor: h.online ? p.ink : p.faint }} />}
+              />
+            ))}
+          </View>
+        </Field>
+      ) : null}
 
       {!host ? (
         <Text style={{ color: p.muted }}>没有在线的电脑。</Text>
-      ) : q.isLoading ? (
-        <View style={{ alignItems: "center", gap: space.sm, marginVertical: space.xl }}>
-          <PocketSpinner size={28} />
-          <Text style={{ color: p.muted, fontSize: 13 }}>正在问这台电脑有哪些空间和程序…</Text>
-        </View>
-      ) : q.isError ? (
-        <View style={{ flexDirection: "row", gap: space.sm, alignItems: "center", backgroundColor: p.errorContainer, borderRadius: radius.md, padding: space.md }}>
-          <MaterialCommunityIcons name="alert-circle-outline" size={18} color={p.error} />
-          <Text style={{ flex: 1, minWidth: 0, color: p.error, fontSize: 13.5, lineHeight: 19 }}>{(q.error as Error).message}</Text>
-          <PocketButton size="sm" variant="ghost" onPress={() => void q.refetch()}>
-            再试
-          </PocketButton>
-        </View>
-      ) : d ? (
+      ) : (
         <>
-          {!d.canCreate ? (
+          {q.isError && !d ? (
+            <View style={{ flexDirection: "row", gap: space.sm, alignItems: "center", backgroundColor: p.errorContainer, borderRadius: radius.md, padding: space.md }}>
+              <MaterialCommunityIcons name="alert-circle-outline" size={18} color={p.error} />
+              <Text style={{ flex: 1, minWidth: 0, color: p.error, fontSize: 13.5, lineHeight: 19 }}>{(q.error as Error).message}</Text>
+              <PocketButton size="sm" variant="ghost" onPress={() => void q.refetch()}>
+                再试
+              </PocketButton>
+            </View>
+          ) : null}
+
+          {d && !d.canCreate ? (
             <View style={{ flexDirection: "row", gap: space.sm, alignItems: "center", backgroundColor: p.errorContainer, borderRadius: radius.md, padding: space.md }}>
               <MaterialCommunityIcons name="information-outline" size={18} color={p.error} />
               <Text style={{ flex: 1, minWidth: 0, color: p.error, fontSize: 13.5 }}>{d.reason ?? "这台电脑现在不能新建。"}</Text>
             </View>
           ) : null}
 
-          {standalone ? null : (
-            <Field title="空间">
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
-                <Chip
-                  on={isNew}
-                  onPress={() => {
-                    setSpaceId(NEW);
-                    setFolder("");
-                    setFolderTouched(false);
-                  }}
-                  label="新建空间"
-                  lead={<MaterialCommunityIcons name="plus" size={18} color={isNew ? p.accentText : p.ink} style={{ marginLeft: 4 }} />}
-                />
-                {d.spaces.map((s) => (
-                  <Chip
-                    key={s.id}
-                    on={spaceId === s.id}
-                    onPress={() => {
-                      setSpaceId(s.id);
-                      setFolder(s.folder ?? "");
-                      setFolderTouched(false);
-                    }}
-                    label={s.name}
-                    lead={<SpaceBadge name={s.name} size={26} />}
-                    a11y={`空间 ${s.name}`}
-                  />
-                ))}
-              </View>
-            </Field>
-          )}
-
           {missingSpace ? (
             <View style={{ flexDirection: "row", gap: space.sm, alignItems: "flex-start", backgroundColor: p.lavenderContainer, borderRadius: radius.md, padding: space.md }}>
               <MaterialCommunityIcons name="information-outline" size={18} color={p.dusk} style={{ marginTop: 1 }} />
-              <Text style={{ flex: 1, color: p.ink, fontSize: 13.5, lineHeight: 20 }}>{`这台电脑现在没有「${missingSpace}」这个空间，可能已经关了。会新建一个同名空间；也可以在上面挑一个现有的。`}</Text>
+              <Text style={{ flex: 1, color: p.ink, fontSize: 13.5, lineHeight: 20 }}>{`这台电脑现在没有「${missingSpace}」这个空间，可能已经关了。会新建一个同名空间；也可以在更多选项里挑一个现有的。`}</Text>
             </View>
+          ) : null}
+
+          {isNew ? (
+            <Field title="空间名字" hint="输个名字直接点创建，或选下方项目文件夹">
+              <Input
+                value={spaceName}
+                onChangeText={setSpaceName}
+                placeholder={folderBaseName(folder) || "例如 api、docs（不填自动用文件夹名）"}
+                returnKeyType="done"
+                onSubmitEditing={() => { if (canSubmit) void submit(); }}
+                accessibilityLabel="空间名字"
+              />
+            </Field>
           ) : null}
 
           <Field title="文件夹" hint={isNew || standalone ? "点常用项目自动填入空间名，不填默认 ~" : "不填就用这个空间的文件夹"}>
@@ -364,38 +399,99 @@ export function CreateAgentSheet({ visible, onDismiss, target, hosts }: { visibl
             />
           </Field>
 
-          {isNew ? (
-            <Field title="空间名字">
-              <Input value={spaceName} onChangeText={setSpaceName} placeholder={folderBaseName(folder) || "不填就用文件夹名"} accessibilityLabel="空间名字" />
-            </Field>
+          {!target.spaceName && !standalone ? (
+            <Pressable
+              testID="create-space-more-toggle"
+              accessibilityRole="button"
+              accessibilityState={{ expanded: advancedOpen }}
+              onPress={() => setAdvancedOpen((v) => !v)}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingHorizontal: space.md,
+                paddingVertical: space.sm,
+                borderRadius: radius.md,
+                backgroundColor: pressed ? p.surface3 : p.surface2,
+                borderWidth: 1,
+                borderColor: p.divider,
+              })}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+                <MaterialCommunityIcons
+                  name={advancedOpen ? "chevron-down" : "chevron-right"}
+                  size={18}
+                  color={p.accentText}
+                />
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.ink }}>更多选项</Text>
+              </View>
+              <Text numberOfLines={1} style={{ fontSize: 12, color: p.muted, maxWidth: 180 }}>
+                {advancedSummary}
+              </Text>
+            </Pressable>
           ) : null}
 
-          <Field title="程序">
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
-              {orderedLaunchers.map((l) => (
-                <Chip
-                  key={l.id}
-                  on={launcher === l.id}
-                  onPress={() => setLauncher(l.id)}
-                  label={l.label}
-                  lead={<HarnessAvatar harness={l.id === "shell" ? "sh" : l.id} isShell={l.id === "shell"} size={28} />}
-                  a11y={harnessLook(l.id, l.id === "shell").label}
-                />
-              ))}
-            </View>
-          </Field>
+          {showAdvancedSection ? (
+            <View testID="create-space-advanced-panel" style={{ gap: space.md }}>
+              {!standalone && (d?.spaces.length ?? 0) > 0 ? (
+                <Field title="目标空间">
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+                    <Chip
+                      on={isNew}
+                      onPress={() => {
+                        setSpaceId(NEW);
+                        setFolder("");
+                        setFolderTouched(false);
+                      }}
+                      label="新建空间"
+                      lead={<MaterialCommunityIcons name="plus" size={18} color={isNew ? p.accentText : p.ink} style={{ marginLeft: 4 }} />}
+                    />
+                    {d!.spaces.map((s) => (
+                      <Chip
+                        key={s.id}
+                        on={spaceId === s.id}
+                        onPress={() => {
+                          setSpaceId(s.id);
+                          setFolder(s.folder ?? "");
+                          setFolderTouched(false);
+                        }}
+                        label={s.name}
+                        lead={<SpaceBadge name={s.name} size={26} />}
+                        a11y={`空间 ${s.name}`}
+                      />
+                    ))}
+                  </View>
+                </Field>
+              ) : null}
 
-          {takesTask ? (
-            <Field title="第一句话" hint={launch?.takesTask ? "可选，启动后直接发给它" : "可选，等它启动好后由电脑打进去"}>
-              <Input
-                value={task}
-                onChangeText={setTask}
-                multiline
-                placeholder="比如：帮我看看这个项目的测试为什么挂了"
-                style={{ minHeight: 88, paddingVertical: space.sm, textAlignVertical: "top" }}
-                accessibilityLabel="第一句话"
-              />
-            </Field>
+              <Field title="启动程序">
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+                  {orderedLaunchers.map((l) => (
+                    <Chip
+                      key={l.id}
+                      on={effectiveLauncher === l.id}
+                      onPress={() => setLauncher(l.id)}
+                      label={l.label}
+                      lead={<HarnessAvatar harness={l.id === DEFAULT_LAUNCHER ? "sh" : l.id} isShell={l.id === DEFAULT_LAUNCHER} size={28} />}
+                      a11y={harnessLook(l.id, l.id === DEFAULT_LAUNCHER).label}
+                    />
+                  ))}
+                </View>
+              </Field>
+
+              {takesTask ? (
+                <Field title="第一句话" hint={launch?.takesTask ? "可选，启动后直接发给它" : "可选，等它启动好后由电脑打进去"}>
+                  <Input
+                    value={task}
+                    onChangeText={setTask}
+                    multiline
+                    placeholder="比如：帮我看看这个项目的测试为什么挂了"
+                    style={{ minHeight: 88, paddingVertical: space.sm, textAlignVertical: "top" }}
+                    accessibilityLabel="第一句话"
+                  />
+                </Field>
+              ) : null}
+            </View>
           ) : null}
 
           {error ? (
@@ -405,7 +501,7 @@ export function CreateAgentSheet({ visible, onDismiss, target, hosts }: { visibl
             </View>
           ) : null}
         </>
-      ) : null}
+      )}
     </PocketSheet>
   );
 }

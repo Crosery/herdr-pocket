@@ -1,4 +1,5 @@
 import { acpPromptExtras } from "./acpRecovery.ts";
+import { buildAcpPromptFailureEvent } from "./acpConfigReceipt.ts";
 import { isFoldedQuestion, LiveQuestions } from "./liveQuestion.ts";
 import { callSummary } from "./rpcSummary.ts";
 import { InlineQuotaRecovery, foregroundEventRole } from "./inlineQuotaRecovery.ts";
@@ -762,7 +763,7 @@ export class Host {
     target: (agent, sub) => this.sessionTarget(agent, sub),
     current: a => this.resolve(a.key),
     revision: key => this.uniflo.sessionRevision(key), isLive: () => this.uniflo.live, projectionRevision: () => this.peerProjectionRev,
-    read: (key, limit, before) => this.readSessionPage(key, limit, before),
+    read: (key, limit, before, opts) => this.readSessionPage(key, limit, before, opts),
     observe: (agent, events) => {
       this.runtimeDemand.add(binding(agent));
       const todo = this.todoFor(agent);
@@ -5352,7 +5353,7 @@ export class Host {
     return target;
   }
 
-  private async readSessionPage(key: string, limit: number, before?: string, opts?: { bypassCache?: boolean }): Promise<EventsPageResult> {
+  private async readSessionPage(key: string, limit: number, before?: string, opts?: { bypassCache?: boolean; clientTimeoutMs?: number }): Promise<EventsPageResult> {
     const page = await this.uniflo.events(key, limit, before, opts);
     return scopedSessionPage(page, e => this.uniflo.belongsToSession(key, e.session));
   }
@@ -8753,6 +8754,7 @@ export class Host {
         p?.permissionMode === "ask" ? "ask" : p?.permissionMode === "full" ? "full" : "auto";
       const resolvedCwd =
         typeof p?.cwd === "string" && p.cwd.trim() ? p.cwd.trim() : this.ensureAssistantHome();
+      const acpStartedAt = Date.now();
       const res = await this.acpRunner.runPromptWithFallback({
         sessionKey,
         prompt,
@@ -8808,6 +8810,7 @@ export class Host {
             }
           : {}),
       });
+      if (!res.ok) this.note("warn", "acp.prompt.failed", "ACP 提示词执行失败", buildAcpPromptFailureEvent({ harness, model: p?.model, effort: p?.effort, sessionKey, res, ms: Date.now() - acpStartedAt }));
       return {
         ok: res.ok,
         text: res.text,
@@ -8818,7 +8821,7 @@ export class Host {
         ...(res.sessionRotated ? { sessionRotated: true, ...(res.sessionRotationReason ? { sessionRotationReason: res.sessionRotationReason } : {}) } : {}),
         fallbackToModelMode: res.ok ? false : res.fallbackToModelMode,
         steps: res.steps,
-        ...(!res.ok ? { error: res.error, reason: res.reason, ...(res.permission ? { permission: res.permission } : {}) } : {}),
+        ...(!res.ok ? { error: res.error, reason: res.reason, ...(res.stage ? { stage: res.stage } : {}), ...(res.permission ? { permission: res.permission } : {}) } : {}),
       };
     },
     "acp.cancel": async (p) => {
