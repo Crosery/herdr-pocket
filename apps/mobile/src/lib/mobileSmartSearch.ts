@@ -1711,7 +1711,7 @@ const AGENT_STATUS_URGENCY: Record<AgentStatus, number> = {
 };
 
 function effectiveStatusForSearch(agent: Agent): AgentStatus {
-  if (agent.status === "blocked") return "blocked";
+  if (agent.errored || agent.status === "blocked") return "blocked";
   if (agent.status === "working" || (agent.subagentsWorking ?? 0) > 0) return "working";
   return agent.status;
 }

@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
 import { AcpAssistantRunner, type AcpHarnessConfig } from "../src/acpAssistantRunner.ts";
-import { buildAcpPromptFailureEvent, resolveConfigWriteReceipt } from "../src/acpConfigReceipt.ts";
+import { buildAcpPromptFailureEvent, resolveConfigWriteReceipt, shouldIgnoreStaleConfigPush } from "../src/acpConfigReceipt.ts";
 
 const DELAYED_PUSH_PEER_SCRIPT = `
 const fs = require("node:fs");
@@ -357,5 +357,15 @@ describe("B31-ACP: Delayed config_option_update causal confirmation & cooldown i
       expect: { kind: "effort", value: "high" },
     });
     assert.equal(emptyRespPush.effort, "high");
+
+    // P2 #3: delayed push carrying confirmed.previousModel is ignored within the guard window.
+    assert.equal(
+      shouldIgnoreStaleConfigPush(
+        [{ id: "model", currentValue: "gemini-old" }, { id: "thought_level", currentValue: "high" }],
+        { model: "gemini-helium", previousModel: "gemini-old", effort: "low", confirmedAtMs: 1_000 },
+        1_500,
+      ),
+      true,
+    );
   });
 });

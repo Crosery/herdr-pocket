@@ -165,12 +165,13 @@ export function shouldIgnoreStaleConfigPush(
   if (nowMs - confirmed.confirmedAtMs > ACP_STALE_CONFIG_PUSH_GUARD_MS) return false;
   const inModel = extractModelFromOptions(incomingOptions);
   const inEffort = extractEffortFromOptions(incomingOptions);
-  // Stale initial-default snapshot arriving after a confirmed switch away from the default model.
+  // Stale initial-default or previous-model snapshot arriving after a confirmed model switch.
   if (
     confirmed.model &&
-    confirmed.defaultModel &&
-    confirmed.model !== confirmed.defaultModel &&
-    inModel === confirmed.defaultModel
+    inModel &&
+    inModel !== confirmed.model &&
+    ((confirmed.defaultModel !== undefined && inModel === confirmed.defaultModel) ||
+      (confirmed.previousModel !== undefined && inModel === confirmed.previousModel))
   ) {
     return true;
   }

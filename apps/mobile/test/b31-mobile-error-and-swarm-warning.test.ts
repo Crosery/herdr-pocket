@@ -85,6 +85,9 @@ const { effectiveAgentStatus, agentStatusLabel, makePalette } = await import("..
 const LIGHT = makePalette(false);
 const { sameAgentRowFields, sameChatViewAgentFields, sameTerminalViewAgentFields } = await import("../src/lib/mobileRenderStability.ts");
 const { selectExperimentalSessionsHubSig } = await import("../src/lib/experimentalRenderSelectors.ts");
+const { partitionSessionsTriageCore } = await import("../src/lib/mobileProjectLocator.ts");
+const { matchesMobileAgentQuickFilter } = await import("../src/lib/mobileQuickSessions.ts");
+const { describeMobileAgentErrorTitle } = await import("../src/components/MobileAgentErrorBanner.tsx");
 const { MobileSessionRow } = await import("../src/components/MobileSessionRow.tsx");
 
 function makeAgent(overrides: Partial<Agent> = {}): Agent {
@@ -103,14 +106,29 @@ function makeAgent(overrides: Partial<Agent> = {}): Agent {
 }
 
 describe("B31-MobileErrorAndSwarmWarning: status precedence, render comparators, and MobileSessionRow rendering", () => {
-  test("errored agent always beats subagentsWorking in effectiveAgentStatus & agentStatusLabel", () => {
+  test("errored agent always beats working/subagentsWorking in triage, quick-filter, effectiveAgentStatus & error card titles", () => {
     const a = makeAgent({ status: "working", errored: true, subagentsWorking: 2, errorKind: "network" });
     assert.equal(effectiveAgentStatus(a), "blocked");
     assert.equal(agentStatusLabel(a), "出错了");
 
+    const triage = partitionSessionsTriageCore([a], () => true);
+    assert.equal(triage.needsYou.length, 1, "errored agent with working+subagentsWorking must land in needsYou");
+    assert.equal(triage.working.length, 0, "errored agent must never be bucketed into working");
+    assert.equal(matchesMobileAgentQuickFilter(a, true, "blocked"), true);
+    assert.equal(matchesMobileAgentQuickFilter(a, true, "working"), false);
+
+    assert.equal(describeMobileAgentErrorTitle({ errorKind: "network", statusNote: "err" }), "网络异常已暂停");
+    assert.equal(describeMobileAgentErrorTitle({ errorKind: "auth", statusNote: "err" }), "登录/鉴权失效");
+    assert.equal(describeMobileAgentErrorTitle({ errorKind: "provider", statusNote: "err" }), "模型服务异常");
+    assert.equal(describeMobileAgentErrorTitle({ statusNote: "Google AI Ultra 额度已耗尽" }), "额度已耗尽");
+    assert.equal(describeMobileAgentErrorTitle({ statusNote: "余额不足" }), "余额/积分不足");
+
     const healthyWithWarn = makeAgent({ status: "working", subagentsWorking: 2, subagentsFailed: 3, warningNote: "Swarm 有 3 个子成员失败" });
     assert.equal(effectiveAgentStatus(healthyWithWarn), "working");
     assert.equal(agentStatusLabel(healthyWithWarn), "工作中");
+    const warnTriage = partitionSessionsTriageCore([healthyWithWarn], () => true);
+    assert.equal(warnTriage.working.length, 1);
+    assert.equal(warnTriage.needsYou.length, 0);
   });
 
   test("render stability comparators & experimental signature react to errorKind, subagentsFailed, and warningNote", () => {

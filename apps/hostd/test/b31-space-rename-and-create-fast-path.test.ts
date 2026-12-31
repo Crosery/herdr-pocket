@@ -200,4 +200,99 @@ describe("B31-SpaceFastPath: space.rename, spaces.list & agent.create never stal
     assert.deepEqual(fastOk, { id: "sp1", name: "OK" });
     assert.equal(healthyMarked, true);
   });
+
+  test("P1 #2: doc-fallback rename/create invalidates warm lastSpacesSnapshot + docsJsonCache so slow ls never bounces old name", async (t: TestContext) => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-b31-swr-inval-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const docsPath = join(dir, "docs.json");
+    const sharedPath = join(dir, "shared.json");
+    writeFileSync(sharedPath, JSON.stringify({ "space.colors": {} }), "utf8");
+    let docVer = 1;
+    let docValue: Record<string, unknown> = {
+      spaces: [{ id: "sp1", name: "旧名字", folder: "/workspace/demo", tabs: [] }],
+    };
+    const flushDocs = () => writeFileSync(docsPath, JSON.stringify({ "herdr-app": { version: docVer, value: docValue } }), "utf8");
+    flushDocs();
+
+    const app = new HerdrApp("herdr-app", { sharedJsonPath: sharedPath, docsJsonPath: docsPath });
+    // 1. Warm live ls populates `lastSpacesSnapshot` with "旧名字".
+    app.ls = async () => ({ spaces: [{ id: "sp1", name: "旧名字", folder: "/workspace/demo", tabs: [] }] });
+    const initial = await app.spaces();
+    assert.equal(initial[0]?.name, "旧名字");
+
+    // 2. Rename via doc fallback (which also updates persisted docs.json).
+    await app.renameSpaceWhenWindowClosed(
+      { id: "sp1", name: "新名字" },
+      {
+        terminals: new Map(),
+        docGet: async () => ({ value: docValue, version: docVer }),
+        docSet: async (_k, nextVal, ver) => {
+          if (ver !== docVer) throw new Error(`doc.set conflict: version mismatch (got ${ver}, expected ${docVer})`);
+          docVer += 1;
+          docValue = nextVal as Record<string, unknown>;
+          flushDocs();
+          return docVer;
+        },
+      },
+    );
+
+    // 3. Now simulate slow `herdr-app ls` (>120ms): SWR MUST return fresh "新名字" from docs.json, NEVER stale "旧名字"!
+    app.ls = async () => new Promise(() => {});
+    const afterRename = await app.spaces();
+    assert.equal(afterRename[0]?.name, "新名字", "invalidateSpaces must clear lastSpacesSnapshot & docsJsonCache so slow ls never bounces old name");
+  });
+
+  test("P1 #3: concurrent doc-fallback agent.create + space.rename and double space.rename succeed via CAS retry without losing spaces", async () => {
+    let docVer = 10;
+    let storedDoc: Record<string, unknown> = {
+      spaces: [
+        { id: "sp1", name: "初始名", folder: "/workspace/one", tabs: [] },
+        { id: "sp2", name: "空间二", folder: "/workspace/two", tabs: [] },
+      ],
+    };
+    const app = new HerdrApp("herdr-app");
+    const hc = {
+      terminals: new Map<string, HcTerminal>(),
+      docGet: async () => ({ value: structuredClone(storedDoc), version: docVer }),
+      docSet: async (_name: string, nextVal: unknown, ver: number) => {
+        // Yield 1 microtask so concurrent callers read the same starting version and collide on attempt 0.
+        await Promise.resolve();
+        if (ver !== docVer) {
+          const err = new Error(`doc.set conflict: version mismatch (got ${ver}, expected ${docVer})`) as Error & { code?: string };
+          err.code = "conflict";
+          throw err;
+        }
+        docVer += 1;
+        storedDoc = structuredClone(nextVal) as Record<string, unknown>;
+        return docVer;
+      },
+      label: async () => {},
+    };
+
+    // Stale initialDoc captured before rename bumps v10 -> v11.
+    const staleInitial = { value: structuredClone(storedDoc), version: docVer };
+    const [created, renamed] = await Promise.all([
+      app.createInDocWhenWindowClosed(
+        { spaceName: "并发新建空间", folder: "/workspace/new", terminal: "t-new-concurrent", initialDoc: staleInitial },
+        hc,
+      ),
+      app.renameSpaceWhenWindowClosed({ id: "sp1", name: "并发改名" }, hc),
+    ]);
+    assert.ok(created.space.startsWith("sp"), "concurrent create must succeed with a space id");
+    assert.equal(renamed.name, "并发改名");
+    const spacesAfter1 = storedDoc.spaces as Array<{ id: string; name: string }>;
+    assert.equal(spacesAfter1.find((s) => s.id === "sp1")?.name, "并发改名");
+    assert.equal(spacesAfter1.find((s) => s.name === "并发新建空间")?.id, created.space, "newly created space must never be dropped on CAS conflict");
+
+    // Two simultaneous renames on different spaces must both commit cleanly via CAS retry!
+    const [r1, r2] = await Promise.all([
+      app.renameSpaceWhenWindowClosed({ id: "sp1", name: "一改" }, hc),
+      app.renameSpaceWhenWindowClosed({ id: "sp2", name: "二改" }, hc),
+    ]);
+    assert.equal(r1.name, "一改");
+    assert.equal(r2.name, "二改");
+    const spacesAfter2 = storedDoc.spaces as Array<{ id: string; name: string }>;
+    assert.equal(spacesAfter2.find((s) => s.id === "sp1")?.name, "一改");
+    assert.equal(spacesAfter2.find((s) => s.id === "sp2")?.name, "二改");
+  });
 });
