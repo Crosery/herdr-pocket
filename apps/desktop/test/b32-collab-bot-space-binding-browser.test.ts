@@ -219,6 +219,7 @@ function Harness() {
             roster: () => setMode("create"),
             stage: true,
             render: (direct) => h("div", { style: { display: "flex", flexDirection: "column", flex: 1, minWidth: 0 } },
+              direct.stagePortrait ? direct.stagePortrait("idle") : null,
               direct.header("idle"),
               direct.startHero ? direct.startHero("idle") : null,
             ),
@@ -325,6 +326,7 @@ test("Headless Chromium: create bot with multi-space binding, verify Light/Dark 
       "src/components/CollabBotConfigPanel.tsx",
       "src/components/CollabBotDirectStage.tsx",
       "src/components/CollabBotSpacePicker.tsx",
+      "src/mobile/MobileAppShell.tsx",
     ],
   }, async (page) => {
     const clickSel = async (selector: string) => {

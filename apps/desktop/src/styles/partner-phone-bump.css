@@ -607,6 +607,29 @@
   }
 }
 
+html[data-app-focused="false"] .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-glow-core,
+html[data-idle="true"] .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-glow-core,
+html[data-calm="true"] .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-glow-core,
+html[data-blurred="true"] .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-glow-core,
+html[data-user-idle="true"] .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-glow-core,
+html[data-app-focused="false"] .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-glow-bloom,
+html[data-idle="true"] .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-glow-bloom,
+html[data-calm="true"] .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-glow-bloom,
+html[data-blurred="true"] .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-glow-bloom,
+html[data-user-idle="true"] .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-glow-bloom,
+html[data-app-focused="false"] .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-screen-wash,
+html[data-idle="true"] .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-screen-wash,
+html[data-calm="true"] .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-screen-wash,
+html[data-blurred="true"] .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-screen-wash,
+html[data-user-idle="true"] .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-screen-wash,
+html[data-app-focused="false"] .partner-bump-stage[data-phase="card_transfer"] .partner-bump-transfer-pill,
+html[data-idle="true"] .partner-bump-stage[data-phase="card_transfer"] .partner-bump-transfer-pill,
+html[data-calm="true"] .partner-bump-stage[data-phase="card_transfer"] .partner-bump-transfer-pill,
+html[data-blurred="true"] .partner-bump-stage[data-phase="card_transfer"] .partner-bump-transfer-pill,
+html[data-user-idle="true"] .partner-bump-stage[data-phase="card_transfer"] .partner-bump-transfer-pill {
+  animation: none !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .partner-bump-phone,
   .partner-bump-glow-core,
