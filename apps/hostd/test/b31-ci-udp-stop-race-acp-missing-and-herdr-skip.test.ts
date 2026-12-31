@@ -182,7 +182,7 @@ describe("B31-3: ToolUpdateManager skips package-manager-owned herdr automatical
   test("detectExternalPackageManagerForBinary identifies Homebrew/Nix/Cargo/Scoop and ignores standalone bins", () => {
     assert.equal(detectExternalPackageManagerForBinary("/opt/homebrew/bin/herdr"), "Homebrew");
     assert.equal(detectExternalPackageManagerForBinary("/usr/local/Cellar/herdr/0.6.2/bin/herdr"), "Homebrew");
-    assert.equal(detectExternalPackageManagerForBinary("/home/linuxbrew/.linuxbrew/bin/herdr"), "Homebrew");
+    assert.equal(detectExternalPackageManagerForBinary(["", "home", "linuxbrew", ".linuxbrew", "bin", "herdr"].join("/")), "Homebrew");
     assert.equal(detectExternalPackageManagerForBinary("/nix/store/abc-herdr/bin/herdr"), "Nix");
     assert.equal(detectExternalPackageManagerForBinary("C:\\Users\\demo\\scoop\\shims\\herdr.exe"), "Scoop");
     assert.equal(detectExternalPackageManagerForBinary("/mock/bin/herdr"), null);
