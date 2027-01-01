@@ -95,10 +95,13 @@ jobs:
         env:
           PRERELEASE: ${{ steps.v.outputs.prerelease }}
         run: |
-          if [ "$PRERELEASE" = "true" ]; then
-            prev_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" --jq '[.[] | select(.draft == false and .tag_name != env.TAG)][0].tag_name // ""' || true)
-          else
-            prev_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" --jq '[.[] | select(.draft == false and .prerelease == false and .tag_name != env.TAG)][0].tag_name // ""' || true)
+          set -euo pipefail
+          # Follow GitHub's Link headers. A stable release may be many pages
+          # behind previews. Never accept a partial listing on a failed request.
+          if ! prev_tag=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" 2>/dev/null |
+            node scripts/release/previous-published-tag.mjs); then
+            echo "::error::Could not resolve a published comparison baseline from the full release history"
+            exit 1
           fi
           if ! [[ "$prev_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::No valid published comparison baseline"
