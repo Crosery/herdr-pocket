@@ -1,3 +1,5 @@
+import { stripKittyPlaceholders } from "./kittyPlaceholder.ts";
+
 export interface ShellChatTurn {
   id: string;
   prompt: string;
@@ -19,12 +21,13 @@ const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 const ANSI_ESC_RE = /\x1b[@-Z\\-_]/g;
 
 export function stripTermAnsi(raw: string): string {
-  return raw
+  // Strip ANSI first: a color change can separate the cell from its combining marks.
+  const text = raw
     .replace(ANSI_APC_RE, "")
     .replace(ANSI_OSC_RE, "")
     .replace(ANSI_CSI_RE, "")
-    .replace(ANSI_ESC_RE, "")
-    .replace(/\r+\n/g, "\n");
+    .replace(ANSI_ESC_RE, "");
+  return stripKittyPlaceholders(text).replace(/\r+\n/g, "\n");
 }
 
 function applyCarriageReturns(line: string): string {
