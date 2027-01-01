@@ -1580,11 +1580,11 @@ function groupToolsWithBarrier(
       }
       if (groupTs !== undefined && groupEndPos) break;
     }
-    if (tools.length === 0 && thoughts.length <= 1 && notes.length === 0) {
+    if (mode !== "compact" && tools.length === 0 && thoughts.length <= 1 && notes.length === 0) {
       out.push(...pending);
-    } else if (tools.length === 0 && (mode === "expanded" || (notes.length > 0 && thoughts.length === 0))) {
+    } else if (mode !== "compact" && tools.length === 0 && (mode === "expanded" || (notes.length > 0 && thoughts.length === 0))) {
       out.push(...pending);
-    } else if (tools.length === 1 && thoughts.length === 0 && notes.length === 0) {
+    } else if (mode !== "compact" && tools.length === 1 && thoughts.length === 0 && notes.length === 0) {
       out.push(tools[0]!);
     } else {
       out.push({

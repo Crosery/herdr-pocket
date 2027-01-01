@@ -773,6 +773,21 @@
 }
 
 /* ── Minimal grouped rail mode (`mode-t3`) ─────────────────────── */
+@keyframes ctv-t3-live-glow {
+  0%, 100% {
+    border-color: color-mix(in srgb, var(--ctv-phase-live) 46%, var(--divider));
+    box-shadow:
+      0 1px 2px rgba(24, 24, 27, 0.04),
+      0 0 0 1px color-mix(in srgb, var(--ctv-phase-live) 14%, transparent);
+  }
+  50% {
+    border-color: color-mix(in srgb, var(--primary) 42%, var(--ctv-phase-live));
+    box-shadow:
+      0 2px 10px -2px color-mix(in srgb, var(--primary) 16%, transparent),
+      0 0 0 1px color-mix(in srgb, var(--primary) 18%, transparent);
+  }
+}
+
 .ctv-t3-bar-wrap {
   display: flex;
   align-items: center;
@@ -783,10 +798,11 @@
 
 .ctv-t3-bar {
   appearance: none;
-  border: 1px solid color-mix(in srgb, var(--divider) 84%, transparent);
-  background: color-mix(in srgb, var(--surface-2) 68%, var(--surface));
-  border-radius: 9px;
-  padding: 6px 10px;
+  border: 1px solid color-mix(in srgb, var(--divider) 90%, transparent);
+  background: color-mix(in srgb, var(--surface) 92%, var(--surface-2));
+  border-radius: 11px;
+  padding: 7px 11px;
+  min-height: 36px;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -797,40 +813,76 @@
   text-align: left;
   cursor: pointer;
   color: var(--ctv-muted);
-  font-size: calc(12px * var(--ts, 1));
-  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.4;
+  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.04);
+  transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease, box-shadow 0.18s ease;
+}
+
+:root[data-theme="dark"] .ctv-t3-bar {
+  background: color-mix(in srgb, var(--surface) 88%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--divider) 96%, transparent);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
 }
 
 .ctv-t3-bar:hover {
-  border-color: color-mix(in srgb, var(--ink) 20%, var(--divider));
-  background: var(--surface-2);
+  border-color: color-mix(in srgb, var(--ink) 18%, var(--divider));
+  background: color-mix(in srgb, var(--surface-2) 72%, var(--surface));
   color: var(--ctv-ink);
+  box-shadow: 0 2px 6px -2px rgba(24, 24, 27, 0.08);
+}
+
+:root[data-theme="dark"] .ctv-t3-bar:hover {
+  border-color: color-mix(in srgb, var(--ink) 24%, var(--divider));
+  box-shadow: 0 2px 8px -2px rgba(0, 0, 0, 0.36);
+}
+
+.ctv-t3-bar:focus-visible,
+.ctv-t3-step-head:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 34%, transparent);
+}
+
+.ctv-t3-bar.is-open {
+  border-color: color-mix(in srgb, var(--primary) 26%, var(--divider));
+  background: color-mix(in srgb, var(--surface) 96%, var(--surface-2));
 }
 
 .ctv-t3-bar.is-live {
-  border-color: color-mix(in srgb, var(--ctv-phase-live) 30%, var(--divider));
+  border-color: color-mix(in srgb, var(--ctv-phase-live) 44%, var(--divider));
+  animation: ctv-t3-live-glow 2.8s ease-in-out infinite;
 }
 
 .ctv-t3-bar.is-error {
-  border-color: color-mix(in srgb, var(--blush-text) 34%, var(--divider));
+  border-color: color-mix(in srgb, var(--blush-text) 38%, var(--divider));
+  background: color-mix(in srgb, var(--blush-soft) 32%, var(--surface));
 }
 
 .ctv-t3-ic {
-  width: 15px;
-  height: 15px;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: none;
   color: var(--ctv-muted);
+  background: color-mix(in srgb, var(--surface-2) 86%, transparent);
+}
+
+.ctv-t3-ic[data-icon-kind="thinking"] {
+  color: var(--ctv-phase-live);
+  background: var(--ctv-phase-live-soft);
 }
 
 .ctv-t3-bar.is-live .ctv-t3-ic {
   color: var(--ctv-phase-live);
+  background: var(--ctv-phase-live-soft);
 }
 
 .ctv-t3-bar.is-error .ctv-t3-ic {
   color: var(--blush-text);
+  background: var(--blush-soft);
 }
 
 .ctv-t3-title {
@@ -838,7 +890,7 @@
   font-weight: 600;
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 44%;
+  max-width: 62%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -847,37 +899,40 @@
 .ctv-t3-count {
   font-size: calc(10.5px * var(--ts, 1));
   font-weight: 600;
-  padding: 1px 6px;
+  padding: 1.5px 7px;
   border-radius: 999px;
-  background: var(--surface);
-  border: 1px solid color-mix(in srgb, var(--divider) 85%, transparent);
+  background: color-mix(in srgb, var(--surface-2) 82%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--divider) 88%, transparent);
   color: var(--ctv-muted);
   flex: none;
+  line-height: 1.35;
 }
 
 .ctv-t3-pills {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   min-width: 0;
   overflow: hidden;
   flex: 1 1 auto;
 }
 
-.ctv-t3-file-pill {
+.ctv-t3-file-pill,
+.ctv-t3-cmd-chip {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   font-size: calc(10.5px * var(--ts, 1));
-  padding: 1px 6px;
+  padding: 1.5px 7px;
   border-radius: 6px;
-  background: var(--surface);
-  border: 1px solid color-mix(in srgb, var(--divider) 78%, transparent);
+  background: color-mix(in srgb, var(--surface-2) 70%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--divider) 80%, transparent);
   color: var(--ctv-muted);
-  max-width: 170px;
+  max-width: 176px;
   min-width: 0;
   overflow: hidden;
   flex: 0 1 auto;
+  line-height: 1.35;
 }
 
 .ctv-t3-diff-add {
@@ -903,7 +958,20 @@
 .ctv-t3-chev {
   color: var(--ctv-faint);
   flex: none;
-  transition: transform 0.16s ease;
+  transition: transform 0.16s ease, color 0.14s ease;
+}
+
+.ctv-t3-bar > .ctv-t3-chev {
+  margin-left: auto;
+}
+
+.ctv-t3-bar > .ctv-t3-elapsed + .ctv-t3-chev {
+  margin-left: 0;
+}
+
+.ctv-t3-bar:hover .ctv-t3-chev,
+.ctv-t3-chev.is-open {
+  color: var(--ctv-muted);
 }
 
 /* Compact/narrow panes (<= 580px, including 560/480/400/360/320/280/240px splits): wrap header cleanly
@@ -919,7 +987,7 @@
     flex: 1 1 100%;
     width: 100%;
     flex-wrap: wrap;
-    padding: 6px 8px;
+    padding: 7px 9px;
     column-gap: 6px;
     row-gap: 5px;
   }
@@ -937,7 +1005,8 @@
     gap: 4px;
   }
 
-  .ctv-t3-file-pill {
+  .ctv-t3-file-pill,
+  .ctv-t3-cmd-chip {
     max-width: 100%;
     flex: 0 1 auto;
   }
@@ -954,15 +1023,14 @@
 }
 
 .ctv-t3-cards {
-  margin-left: 10px;
-  padding-left: 12px;
-  padding-right: 4px;
-  border-left: 1.5px solid color-mix(in srgb, var(--divider) 86%, transparent);
+  margin: 4px 0 2px 12px;
+  padding: 2px 4px 2px 13px;
+  border-left: 1.5px solid color-mix(in srgb, var(--primary) 20%, var(--divider));
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
   min-height: 0;
-  max-height: 290px;
+  max-height: 320px;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -976,11 +1044,30 @@
 
 .ctv-t3-step-card {
   flex: none;
-  border: 1px solid color-mix(in srgb, var(--divider) 80%, transparent);
+  border: 1px solid color-mix(in srgb, var(--divider) 84%, transparent);
   background: var(--surface);
-  border-radius: 8px;
+  border-radius: 9px;
   overflow: hidden;
   min-width: 0;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.ctv-t3-step-card.is-thinking {
+  background: color-mix(in srgb, var(--ctv-phase-live-soft) 30%, var(--surface));
+  border-color: color-mix(in srgb, var(--ctv-phase-live) 20%, var(--divider));
+}
+
+.ctv-t3-step-card.is-error {
+  border-color: color-mix(in srgb, var(--blush-text) 34%, var(--divider));
+  background: color-mix(in srgb, var(--blush-soft) 28%, var(--surface));
+}
+
+.ctv-t3-step-card.is-running {
+  border-color: color-mix(in srgb, var(--ctv-phase-live) 38%, var(--divider));
+}
+
+.ctv-t3-step-card.is-open {
+  border-color: color-mix(in srgb, var(--primary) 26%, var(--divider));
 }
 
 .ctv-t3-step-head {
@@ -988,7 +1075,7 @@
   border: 0;
   background: transparent;
   width: 100%;
-  padding: 6px 9px;
+  padding: 6.5px 10px;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -1004,12 +1091,23 @@
   color: var(--ctv-ink);
 }
 
+.ctv-t3-step-head .ctv-ds-verb {
+  color: var(--ctv-ink);
+  font-weight: 560;
+}
+
+.ctv-t3-step-head .ctv-t3-chev {
+  margin-left: auto;
+}
+
 .ctv-t3-step-body {
-  padding: 0 10px 8px;
-  border-top: 1px solid color-mix(in srgb, var(--divider) 65%, transparent);
+  padding: 8px 11px 9px;
+  border-top: 1px solid color-mix(in srgb, var(--divider) 72%, transparent);
+  background: color-mix(in srgb, var(--surface-2) 38%, var(--surface));
   font-size: calc(12px * var(--ts, 1));
-  color: var(--ctv-muted);
+  color: var(--ctv-ink);
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* ── Linux WebKit2GTK Low-Frequency & Zero-Shimmer Budget (Issue #98) ── */
@@ -1018,7 +1116,8 @@ html[data-platform="linux-webkit"] .ctv-shimmer-decor {
 }
 
 html[data-platform="linux-webkit"] .ctv-shimmer-sweep,
-html[data-platform="linux-webkit"] .ctv-shimmer-hi {
+html[data-platform="linux-webkit"] .ctv-shimmer-hi,
+html[data-platform="linux-webkit"] .ctv-t3-bar.is-live {
   animation: none !important;
 }
 
@@ -1065,7 +1164,17 @@ html[data-app-focused="false"] .ctv-shimmer-sweep,
 .chat-pane-layer.is-hidden .is-shimmer,
 .v3-tab-layer.is-hidden .ctv-shimmer-sweep,
 .v3-tab-layer.is-hidden .ctv-shimmer-hi,
-.v3-tab-layer.is-hidden .is-shimmer {
+.v3-tab-layer.is-hidden .is-shimmer,
+:root[data-window-inactive="true"] .ctv-t3-bar.is-live,
+:root[data-app-focused="false"] .ctv-t3-bar.is-live,
+:root[data-window-hidden="1"] .ctv-t3-bar.is-live,
+:root[data-window-idle="1"] .ctv-t3-bar.is-live,
+:root[data-idle] .ctv-t3-bar.is-live,
+:root[data-calm] .ctv-t3-bar.is-live,
+:root[data-blurred] .ctv-t3-bar.is-live,
+:root[data-user-idle] .ctv-t3-bar.is-live,
+.chat-pane-layer.is-hidden .ctv-t3-bar.is-live,
+.v3-tab-layer.is-hidden .ctv-t3-bar.is-live {
   animation: none !important;
   opacity: 1 !important;
 }
@@ -1077,7 +1186,8 @@ html[data-app-focused="false"] .ctv-shimmer-sweep,
 
   .ctv-shimmer-sweep,
   .ctv-shimmer-hi,
-  .is-shimmer {
+  .is-shimmer,
+  .ctv-t3-bar.is-live {
     animation: none !important;
     opacity: 1 !important;
   }
@@ -1119,6 +1229,8 @@ html[data-app-focused="false"] .ctv-shimmer-sweep,
 .asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-bar.is-live,
 .asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-bar.is-error {
   border: 0;
+  animation: none;
+  box-shadow: none;
 }
 
 .asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-ic {

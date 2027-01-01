@@ -84,6 +84,8 @@ import { computeTurnTelemetry, fmtPctClean } from "../lib/turnTelemetry";
 import { copyToClipboard } from "../lib/bridge";
 import { extractImageTargets, extractVideoTargets, computeArrowStepAcrossTokens, findAdjacentAttachmentToken, findStagedAttachmentTokens, snapCollapsedCaretOutsideTokens, formatAttachmentPlaceholder, insertAttachmentPlaceholders, nextAttachmentPlaceholderIndex, parseOutgoingMessageSegments, removeAttachmentPlaceholder, splitComposerAttachmentTokens } from "../lib/chatImages";
 import { MAX_PAGINATED_EVENTS, createBufferedEventMerger, foldConvEvents, foldConvEventsIncremental, mergeConvEvents, reconcileSessionEventsBatch, resolveSessionTrackTransition, type BufferedEventMerger, type ChatRow, type IncrementalFoldCache, type SessionEventsBatchKind, type SessionOwner } from "../lib/chatFold";
+import { useCompactTraceStyle } from "../lib/compactTraceMode";
+import { resolveEffectiveChatFoldMode } from "../lib/compactTraceChips";
 import { ChatReadingSession, chatReadingOwner } from "../lib/chatReadingSession";
 import { CHAT_AUTO_FILL_BUFFER_PX, CHAT_AUTO_FILL_MAX_ROUNDS, CHAT_HISTORY_LOAD_EDGE_PX, CHAT_LAYOUT_GAP_SETTLE_DELAY_MS, CHAT_SMOOTH_SCROLL_SETTLE_MS, CHAT_USER_SCROLL_UP_SLOP_PX, CHAT_USER_WHEEL_UP_GRACE_MS, bufferedChatPosition, computeClampedBottomScrollTop, computeOverscrollPastBottomPx, computeSessionReplacePagination, createChatLayoutGapReporter, foregroundTailKeep, isPureProgrammaticScrollEcho, pressureTailPosition, reconcilePinnedChatScroll, rememberChatTailSizes, restoreReadingAnchor, shouldAutoFillOlderHistory, shouldPageHistory, type ReadingAnchor } from "../lib/chatLayoutTelemetry";
 import { startInlineSubagentStream } from "../lib/inlineSubagentStream";
@@ -761,7 +763,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     [hostSourcesKey],
   );
   const hostHasUniflo = !hostSources || hostSources.length === 0 || hostSources.includes("uniflo");
-  const chatDisplayMode = settingsStore.use((s) => s.chatDisplayMode);
+  const chatDisplayMode = resolveEffectiveChatFoldMode(settingsStore.use((s) => s.chatDisplayMode), useCompactTraceStyle());
   const [chatInitialLoading, setChatInitialLoading] = useState<boolean>(() => {
     const exited = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
     if (agent.isShell || exited || !agent.sessionKey) return false;

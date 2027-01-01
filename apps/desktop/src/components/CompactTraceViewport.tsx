@@ -25,6 +25,7 @@ import {
 import { usePersistentTraceOpen, type TraceCollapseSurface } from "../lib/traceCollapseState";
 import { resolveCompactStreamPresentation } from "../lib/assistantExecProgress";
 import { buildQuietAssistantLiveSummary, buildQuietAssistantSettledSummary } from "../lib/assistantTraceSummary";
+import { extractT3SupplementalCommandChips, resolveT3BarTitle } from "../lib/compactTraceChips";
 import { InlineEntryDetail, TraceActionIcon, TraceShimmerText } from "./compactTraceParts";
 
 export { TraceShimmerText };
@@ -388,6 +389,10 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
     () => (mode === "t3" ? extractT3FileDiffPills(row.tools) : []),
     [mode, row.tools],
   );
+  const t3CmdChips = useMemo(
+    () => (mode === "t3" ? extractT3SupplementalCommandChips(row.tools, t3FilePills) : []),
+    [mode, row.tools, t3FilePills],
+  );
 
   if (mode === "t3") {
     const activeAction = row.activeStep ? classifyTraceEntry({ kind: "tool", id: row.activeStep.id, step: row.activeStep, ts: row.activeStep.ts }) : null;
@@ -401,31 +406,43 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
         : elapsedSec >= 1
           ? formatCompactDuration(elapsedSec)
           : "";
-    const settledActions = quietSummary ? [] : row.tools.map((t) => classifyMinimalTraceAction(t.name, t.category));
     const lastToolEntry = [...classified].reverse().find((c) => c.kind === "tool");
     const lastT3Icon: TraceActionIconKind = activeAction?.iconKind ?? lastToolEntry?.iconKind ?? (row.thoughts.length > 0 ? "thinking" : "tool");
+    const activeLabel = activeAction ? (activeAction.summary ? `${activeAction.verb} · ${activeAction.summary}` : activeAction.verb) : dsHeader.leadText;
     const barTitle = quietLive
       ? quietLive.label
       : quietSettled
         ? quietSettled.lead
-        : groupActive
-          ? activeAction ? (activeAction.summary ? `${activeAction.verb} · ${activeAction.summary}` : activeAction.verb) : dsHeader.leadText
-          : row.tools.length > 0 ? buildMinimalSettledSummary(settledActions, { thoughtCount: row.thoughts.length, failedCount: row.failedCount }) : (row.headline || dsHeader.leadText);
+        : resolveT3BarTitle({
+            groupActive,
+            hasActiveStep: Boolean(activeAction),
+            activeLabel,
+            toolNamesAndCategories: row.tools,
+            thoughtCount: row.thoughts.length,
+            noteCount: row.notes.length,
+            failedCount: row.failedCount,
+            snippet: dsHeader.snippet,
+            headline: row.headline,
+            fallbackLead: dsHeader.leadText,
+          });
     const visibleFilePills = quietSettled ? quietSettled.filePills : quietLive ? [] : t3FilePills;
+    const visibleCmdChips = quietSummary ? [] : t3CmdChips;
     const showStepCount = !quietLive && (!quietSettled || row.tools.length > 0 || stepCount > 1);
+    const hasChips = visibleFilePills.length > 0 || visibleCmdChips.length > 0;
 
     return (
       <div
         data-chat-pos={row.pos}
         data-testid="compact-trace-root"
         data-trace-style="t3"
+        data-step-count={stepCount}
         data-quiet-summary={quietSummary ? "1" : undefined}
-        className={`ctv-root mode-t3${quietSummary ? " is-quiet-summary" : ""}${groupActive ? " is-live" : ""}${row.failedCount > 0 ? " is-error" : ""}`}
+        className={`ctv-root mode-t3${quietSummary ? " is-quiet-summary" : ""}${groupActive ? " is-live" : ""}${row.failedCount > 0 ? " is-error" : ""}${open ? " is-open" : ""}`}
       >
         <div className="ctv-t3-bar-wrap">
           <button
             type="button"
-            className={`ctv-t3-bar${groupActive ? " is-live" : ""}${row.failedCount > 0 ? " is-error" : ""}`}
+            className={`ctv-t3-bar${groupActive ? " is-live" : ""}${row.failedCount > 0 ? " is-error" : ""}${open ? " is-open" : ""}`}
             data-testid="compact-trace-t3-bar"
             aria-expanded={open}
             onKeyDown={openCtrl.onKeyDown}
@@ -438,18 +455,23 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
                 <TraceActionIcon kind={lastT3Icon} size={13} />
               )}
             </span>
-            <span className="ctv-t3-title" title={barTitle}>
+            <TraceShimmerText active={groupActive} className="ctv-t3-title" title={barTitle}>
               {barTitle}
-            </span>
+            </TraceShimmerText>
             {showStepCount ? <span className="ctv-t3-count mono num">{stepCount} 步</span> : null}
             {!open && row.failedCount > 0 ? <span className="ctv-ds-err-pill" data-testid="compact-trace-collapsed-error">{row.failedCount} 处异常</span> : null}
-            {visibleFilePills.length > 0 ? (
+            {hasChips ? (
               <span className="ctv-t3-pills">
                 {visibleFilePills.map((pill) => (
                   <span key={pill.fullPath} className="ctv-t3-file-pill mono" title={pill.fullPath}>
                     <span className="truncate">{pill.fileName}</span>
                     {pill.added > 0 ? <span className="ctv-t3-diff-add">+{pill.added}</span> : null}
                     {pill.removed > 0 ? <span className="ctv-t3-diff-del">-{pill.removed}</span> : null}
+                  </span>
+                ))}
+                {visibleCmdChips.map((chip) => (
+                  <span key={chip.key} className="ctv-t3-cmd-chip mono" title={chip.title}>
+                    <span className="truncate">{chip.label}</span>
                   </span>
                 ))}
               </span>
@@ -485,7 +507,8 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
               return (
                 <div
                   key={item.id}
-                  className={`ctv-t3-step-card${item.kind === "thinking" ? " t3-inline-think-block" : ""}`}
+                  data-trace-kind={item.kind}
+                  className={`ctv-t3-step-card${item.kind === "thinking" ? " t3-inline-think-block is-thinking" : ""}${item.isError ? " is-error" : ""}${isLiveThinking || item.running ? " is-running" : ""}${isItemOpen ? " is-open" : ""}`}
                   data-thinking-streaming={isLiveThinking ? "true" : undefined}
                 >
                   <button
@@ -504,6 +527,7 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
                         <span className="ctv-ds-summary">{displaySummary}</span>
                       </>
                     ) : null}
+                    {item.isError ? <span className="ctv-ds-err-pill" title="该步骤未成功">异常</span> : null}
                     <ChevronRight size={12} className={`ctv-t3-chev${isItemOpen ? " is-open" : ""}`} aria-hidden="true" />
                   </button>
                   {isItemOpen && rawEntry ? (
