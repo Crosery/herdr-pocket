@@ -1,10 +1,30 @@
 import { useEffect, useState, type ComponentType } from "react";
-import { AppWindow, Bell, Blocks, ChevronLeft, ChevronRight, Cpu, FlaskConical, Gauge, Info, Link2, Mic, RefreshCw, ScrollText, Settings2 } from "lucide-react";
+import {
+  AppWindow,
+  Bell,
+  Blocks,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Compass,
+  Cpu,
+  FlaskConical,
+  Gauge,
+  Info,
+  Link2,
+  Mic,
+  RefreshCw,
+  ScrollText,
+  Settings2,
+} from "lucide-react";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { PocketBadge } from "../components/PocketUI";
+import { SetupChecklistRestoreButton } from "../components/SetupChecklistPill";
 import { serverLabel } from "../components/Sidebar";
 import { VoiceInputSetup } from "../components/VoiceInput";
 import { isH5Web, isTauri } from "../lib/bridge";
+import { replayGuidedTour } from "../lib/guidedTour";
 import { setPageContext } from "../lib/pageTelemetry";
 import { liveStore, settingsStore } from "../lib/store";
 import { isDesktopUpdateBadgeVisible, updateStore } from "../lib/updates";
@@ -14,6 +34,12 @@ import { LogsPane } from "./settings/LogsPane";
 import { QuotasPane } from "./settings/QuotasPane";
 import { ExperimentalPane } from "./settings/ExperimentalPane";
 import { PaneTitle } from "./settings/rows";
+import {
+  partitionSettingsViewSections,
+  SETTINGS_ADVANCED_SECTION_IDS,
+  SETTINGS_BASIC_LABELS,
+} from "./settings/settingsGroups";
+import "../styles/onboarding-unified.css";
 
 export type SettingsSection =
   | "general"
@@ -30,14 +56,14 @@ export type SettingsSection =
   | "about";
 
 const SECTIONS: Array<{ id: SettingsSection; title: string; icon: ComponentType<{ size?: number }> }> = [
-  { id: "general", title: "通用", icon: Settings2 },
-  { id: "connection", title: "连接", icon: Link2 },
-  { id: "quotas", title: "订阅与额度", icon: Gauge },
+  { id: "general", title: SETTINGS_BASIC_LABELS.general, icon: Settings2 },
+  { id: "connection", title: SETTINGS_BASIC_LABELS.connection, icon: Link2 },
+  { id: "quotas", title: SETTINGS_BASIC_LABELS.quotas, icon: Gauge },
   { id: "voice", title: "语音唤醒与声纹", icon: Mic },
-  { id: "notifications", title: "通知", icon: Bell },
+  { id: "notifications", title: SETTINGS_BASIC_LABELS.notifications, icon: Bell },
   { id: "plugins", title: "插件中心", icon: Blocks },
   { id: "browser", title: "浏览器与文件", icon: AppWindow },
-  { id: "updates", title: "更新", icon: RefreshCw },
+  { id: "updates", title: SETTINGS_BASIC_LABELS.updates, icon: RefreshCw },
   { id: "performance", title: "性能与资源", icon: Cpu },
   { id: "logs", title: "日志与诊断", icon: ScrollText },
   { id: "experimental", title: "实验性功能", icon: FlaskConical },
@@ -47,8 +73,9 @@ const SECTIONS: Array<{ id: SettingsSection; title: string; icon: ComponentType<
 const DESKTOP_ONLY_SECTIONS: ReadonlySet<SettingsSection> = new Set(["voice", "browser", "performance"]);
 
 /**
- * Settings after Herdr's: a category list and one pane; changes apply at once and go to
- * config.json where the key lives there (docs/design/desktop-v2.md section 4).
+ * Settings with progressive disclosure: 5 clean Basic groups by default
+ * (`通用与外观`, `连接与设备`, `订阅与额度`, `通知`, `更新与关于`) plus a
+ * 1-click reversible `高级设置` drawer for power sections.
  */
 export function SettingsView({
   section,
@@ -65,8 +92,8 @@ export function SettingsView({
   onConnectRelay: () => void;
   onReopenGuide: () => void;
 }) {
-  // Narrow windows show the list first, then one pane with a way back.
   const [mobilePane, setMobilePane] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(() => SETTINGS_ADVANCED_SECTION_IDS.has(section));
   const updateReady = updateStore.use((s) => !isH5Web() && isDesktopUpdateBadgeVisible(s));
   const server = settingsStore.use((s) => s.server);
   const deviceName = settingsStore.use((s) => s.deviceName);
@@ -75,6 +102,13 @@ export function SettingsView({
 
   const visibleSections = isTauri() ? SECTIONS : SECTIONS.filter((s) => !DESKTOP_ONLY_SECTIONS.has(s.id));
   const activeSection: SettingsSection = visibleSections.some((s) => s.id === section) ? section : "general";
+  const { basic: basicSections, advanced: advancedSections } = partitionSettingsViewSections(visibleSections);
+
+  useEffect(() => {
+    if (SETTINGS_ADVANCED_SECTION_IDS.has(activeSection)) {
+      setAdvancedOpen(true);
+    }
+  }, [activeSection]);
 
   useEffect(() => {
     const l2 = mobileLayout && !mobilePane ? "settings:list" : `settings:${activeSection}`;
@@ -107,7 +141,12 @@ export function SettingsView({
       case "browser":
         return <BrowserPane />;
       case "updates":
-        return <UpdatesPane />;
+        return (
+          <>
+            <UpdatesPane />
+            <AboutPane onReopenGuide={onReopenGuide} />
+          </>
+        );
       case "performance":
         return <PerformancePane />;
       case "logs":
@@ -115,33 +154,80 @@ export function SettingsView({
       case "experimental":
         return <ExperimentalPane />;
       case "about":
-        return <AboutPane />;
+        return <AboutPane onReopenGuide={onReopenGuide} />;
     }
   })();
 
+  const renderNavItem = (s: { id: SettingsSection; title: string; icon: ComponentType<{ size?: number }> }) => {
+    const Icon = s.icon;
+    const on = s.id === activeSection;
+    return (
+      <button
+        key={s.id}
+        type="button"
+        data-testid={`settings-nav-item-${s.id}`}
+        className={`settings-nav-item${on && !mobileLayout ? " active" : ""}`}
+        aria-current={on ? "page" : undefined}
+        onClick={() => {
+          onSection(s.id);
+          setMobilePane(true);
+        }}
+      >
+        <Icon size={16} />
+        <span className="grow truncate">{s.title}</span>
+        {s.id === "updates" && updateReady ? <span className="update-dot" aria-label="有新版本" /> : null}
+        {mobileLayout ? <ChevronRight size={16} /> : null}
+      </button>
+    );
+  };
+
   const nav = (
-    <nav className="settings-nav" aria-label="设置分类">
+    <nav className="settings-nav" aria-label="设置分类" data-testid="settings-nav">
       <div className="settings-nav-title cute-font">设置</div>
-      {visibleSections.map((s) => {
-        const Icon = s.icon;
-        const on = s.id === activeSection;
-        return (
+      <div data-testid="settings-basic-group">{basicSections.map(renderNavItem)}</div>
+
+      {advancedSections.length > 0 ? (
+        <>
           <button
-            key={s.id}
-            className={`settings-nav-item${on && !mobileLayout ? " active" : ""}`}
-            aria-current={on ? "page" : undefined}
-            onClick={() => {
-              onSection(s.id);
-              setMobilePane(true);
-            }}
+            type="button"
+            className="settings-adv-toggle"
+            aria-expanded={advancedOpen}
+            aria-controls="settings-advanced-drawer"
+            data-testid="settings-advanced-toggle"
+            onClick={() => setAdvancedOpen((v) => !v)}
           >
-            <Icon size={16} />
-            <span className="grow truncate">{s.title}</span>
-            {s.id === "updates" && updateReady ? <span className="update-dot" aria-label="有新版本" /> : null}
-            {mobileLayout ? <ChevronRight size={16} /> : null}
+            <span>高级设置</span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              <span className="mono">{advancedSections.length}</span>
+              {advancedOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+            </span>
           </button>
-        );
-      })}
+          {advancedOpen ? (
+            <div
+              id="settings-advanced-drawer"
+              className="settings-adv-drawer"
+              data-testid="settings-advanced-drawer"
+            >
+              {advancedSections.map(renderNavItem)}
+            </div>
+          ) : null}
+        </>
+      ) : null}
+
+      <div style={{ marginTop: "auto", paddingTop: 12, display: "flex", flexDirection: "column", gap: 6 }}>
+        <button
+          type="button"
+          className="settings-nav-item"
+          data-testid="settings-replay-guide-btn"
+          onClick={() => void replayGuidedTour("workbench")}
+        >
+          <Compass size={15} />
+          <span className="grow truncate">重新看引导</span>
+        </button>
+        <div style={{ paddingInline: 4 }}>
+          <SetupChecklistRestoreButton />
+        </div>
+      </div>
     </nav>
   );
 
@@ -150,7 +236,7 @@ export function SettingsView({
       <div className="mobile-scroll settings-mobile">
         {mobilePane ? (
           <>
-            <button className="back-link" onClick={() => setMobilePane(false)}>
+            <button type="button" className="back-link" onClick={() => setMobilePane(false)}>
               <ChevronLeft size={16} />
               <span>设置</span>
             </button>

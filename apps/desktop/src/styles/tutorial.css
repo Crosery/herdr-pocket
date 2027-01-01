@@ -2,7 +2,7 @@
 .tour-layer {
   position: fixed;
   inset: 0;
-  z-index: 2050;
+  z-index: var(--z-tour, 3000);
   pointer-events: none;
   transition: opacity 0.15s ease;
 }
@@ -19,7 +19,7 @@ html[data-app-focused="false"] .tour-layer * {
 /* 4-panel dim scrim around the live spotlight hole so the real UI element inside the hole receives direct clicks. */
 .tour-scrim-pane {
   position: fixed;
-  z-index: 2050;
+  z-index: var(--z-tour, 3000);
   background: rgba(15, 11, 22, 0.56);
   pointer-events: auto !important;
 }
@@ -30,7 +30,7 @@ html[data-theme="dark"] .tour-scrim-pane {
 
 .tour-spotlight-ring {
   position: fixed;
-  z-index: 2060;
+  z-index: calc(var(--z-tour, 3000) + 10);
   border-radius: 12px;
   border: 2px solid var(--primary);
   box-shadow:
@@ -76,7 +76,7 @@ html[data-platform="linux-webkit"] .tour-spotlight-ring::after,
 
 .tour-card {
   position: fixed;
-  z-index: 2080;
+  z-index: calc(var(--z-tour, 3000) + 30);
   pointer-events: auto !important;
   display: flex;
   flex-direction: column;

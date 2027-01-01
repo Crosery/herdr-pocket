@@ -248,3 +248,52 @@ export function resolveQuotaAlertsDisclosure(input: {
 }): QuotaAlertsDisclosureState {
   return { showThresholdRow: input.alertsEnabled };
 }
+
+/**
+ * Progressive disclosure partition for SettingsView (5 Basic + collapsible Advanced drawer).
+ * Keeps the default surface focused on core user tasks while preserving 1-click access
+ * to every power setting.
+ */
+export const SETTINGS_BASIC_SECTION_ORDER = [
+  "general",
+  "connection",
+  "quotas",
+  "notifications",
+  "updates",
+] as const;
+
+export const SETTINGS_BASIC_LABELS: Record<(typeof SETTINGS_BASIC_SECTION_ORDER)[number], string> = {
+  general: "通用与外观",
+  connection: "连接与设备",
+  quotas: "订阅与额度",
+  notifications: "通知",
+  updates: "更新与关于",
+};
+
+export const SETTINGS_ADVANCED_SECTION_IDS: ReadonlySet<string> = new Set([
+  "voice",
+  "plugins",
+  "browser",
+  "performance",
+  "logs",
+  "experimental",
+  "about",
+]);
+
+export function partitionSettingsViewSections<T extends { id: string }>(
+  sections: readonly T[],
+): { basic: T[]; advanced: T[] } {
+  const basic: T[] = [];
+  const advanced: T[] = [];
+  const basicSet = new Set<string>(SETTINGS_BASIC_SECTION_ORDER);
+  for (const item of sections) {
+    if (basicSet.has(item.id)) basic.push(item);
+    else advanced.push(item);
+  }
+  basic.sort(
+    (a, b) =>
+      SETTINGS_BASIC_SECTION_ORDER.indexOf(a.id as (typeof SETTINGS_BASIC_SECTION_ORDER)[number]) -
+      SETTINGS_BASIC_SECTION_ORDER.indexOf(b.id as (typeof SETTINGS_BASIC_SECTION_ORDER)[number]),
+  );
+  return { basic, advanced };
+}

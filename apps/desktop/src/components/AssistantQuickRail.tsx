@@ -6,7 +6,7 @@
  *   smooth scrollable specialist track with 24px feather masks + pinned `+` add button).
  * - GPU-composited (`transform`/`opacity` only) spring shared active indicator pill, magnetic
  *   hover cascade (`1.09` / `1.03` / `0.93`), living micro-status rings, portal hover nameplate
- *   card (never clipped by overflow), and `Alt+1..9` / `Alt+[` / `Alt+]` keyboard switching.
+ *   card (never clipped by overflow), and native `⌥1..9` / `⌥[` / `⌥]` (`Alt+1..9` on Win/Linux) switching.
  */
 import {
   memo,
@@ -31,6 +31,7 @@ import {
   type AssistantQuickRailItem,
 } from "../lib/assistantQuickRail";
 import { isImeComposingKeyEvent } from "../lib/composerKeys";
+import { formatAltChord } from "../lib/contextualShortcutHints";
 import { prefersReducedMotion } from "../lib/pipMotion";
 import { BotAvatarImg } from "./BotTeamRosterSection";
 import "../styles/assistant-quick-rail.css";
@@ -296,7 +297,7 @@ export const AssistantQuickRail = memo(function AssistantQuickRail({
           : Math.abs(hoveredIdx - index) === 1
             ? "near"
             : undefined;
-    const shortcutLabel = index < 9 ? `Alt+${index + 1}` : null;
+    const shortcutLabel = index < 9 ? formatAltChord(String(index + 1)) : null;
     const ariaLabel = `${item.name}（${item.roleLabel}）· ${item.statusText}${shortcutLabel ? ` · ${shortcutLabel}` : ""}`;
 
     return (
@@ -481,7 +482,7 @@ export const AssistantQuickRail = memo(function AssistantQuickRail({
                   <div className="aqr-hover-name-row">
                     <strong data-testid="quick-rail-hover-name" title={liveHoverItem.name}>{liveHoverItem.name}</strong>
                     {hoverCard.index < 9 ? (
-                      <kbd className="aqr-hover-kbd mono" data-testid="quick-rail-hover-kbd">Alt+{hoverCard.index + 1}</kbd>
+                      <kbd className="aqr-hover-kbd mono" data-testid="quick-rail-hover-kbd">{formatAltChord(String(hoverCard.index + 1))}</kbd>
                     ) : null}
                   </div>
                   <span className={`aqr-hover-status is-${liveHoverItem.status}`} data-testid="quick-rail-hover-status">{liveHoverItem.statusText}</span>
