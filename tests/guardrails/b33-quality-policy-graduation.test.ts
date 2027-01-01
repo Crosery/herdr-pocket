@@ -97,38 +97,45 @@ test("blob-SHA-pinned approved test edits pass only on exact byte match and fail
   assert.equal(unpinnedReport.ok, false);
 });
 
-test("bootstrap anchor fallback runs strictly when published base predates policy.mjs and never triggers afterward", (t) => {
+test("bootstrap anchor fallback runs strictly for pre-policy train tags and never hijacks to an unpublished policy tag", (t) => {
   const repo = createTempRepo(t);
   writeRel(repo, "package.json", JSON.stringify({ scripts: { "verify:benchmark": "node scripts/verify/run-benchmarks.mjs" } }));
   const v1 = commitAll(repo, "legacy release without policy");
   tagCommit(repo, "v1.0.0");
   assert.equal(hasPolicyOn(repo, v1), false);
 
-  writeRel(repo, POLICY_PATH, REAL_POLICY_SOURCE);
-  const v1Beta = commitAll(repo, "prerelease introducing policy");
+  writeRel(repo, "CHANGELOG.md", "pre-policy beta\n");
+  const v1PrePolicyBeta = commitAll(repo, "latest pre-policy train beta");
   tagCommit(repo, "v1.1.0-beta.1");
-  assert.equal(hasPolicyOn(repo, v1Beta), true);
+  assert.equal(hasPolicyOn(repo, v1PrePolicyBeta), false);
 
   writeRel(repo, "README.md", "candidate\n");
   commitAll(repo, "candidate");
 
-  // One-time bootstrap: v1.0.0 predates policy.mjs -> anchors to latest train tag v1.1.0-beta.1.
+  // One-time bootstrap: v1.0.0 and v1.1.0-beta.1 both predate policy.mjs -> anchors to latest pre-policy train tag.
   const bootstrapped = previousRelease(repo, "v1.0.0");
   assert.equal(bootstrapped.tag, "v1.1.0-beta.1");
-  assert.equal(bootstrapped.commit, v1Beta);
+  assert.equal(bootstrapped.commit, v1PrePolicyBeta);
   assert.equal(bootstrapped.bootstrap, true);
   assert.equal(bootstrapped.requestedTag, "v1.0.0");
 
-  // Post-bootstrap: v1.1.0-beta.1 already carries policy.mjs -> NEVER falls back.
-  writeRel(repo, "CHANGELOG.md", "next\n");
-  const v1Next = commitAll(repo, "next release");
-  tagCommit(repo, "v1.1.0");
-  writeRel(repo, "NOTES.md", "future\n");
-  commitAll(repo, "future candidate");
+  // Unpublished tag that already carries policy.mjs MUST NOT hijack a pre-policy published base.
+  writeRel(repo, POLICY_PATH, REAL_POLICY_SOURCE);
+  const v1Unpublished = commitAll(repo, "unpublished attempt with policy");
+  tagCommit(repo, "v1.1.0-beta.2");
+  assert.equal(hasPolicyOn(repo, v1Unpublished), true);
 
-  const postBootstrap = previousRelease(repo, "v1.1.0-beta.1");
-  assert.equal(postBootstrap.tag, "v1.1.0-beta.1");
-  assert.equal(postBootstrap.commit, v1Beta);
+  writeRel(repo, "NOTES.md", "retry candidate\n");
+  commitAll(repo, "retry candidate");
+
+  const keptPublished = previousRelease(repo, "v1.1.0-beta.1");
+  assert.equal(keptPublished.tag, "v1.1.0-beta.1");
+  assert.equal(keptPublished.commit, v1PrePolicyBeta);
+  assert.equal(keptPublished.bootstrap, true);
+
+  // Post-bootstrap: once published base carries policy.mjs -> NEVER falls back.
+  const postBootstrap = previousRelease(repo, "v1.1.0-beta.2");
+  assert.equal(postBootstrap.tag, "v1.1.0-beta.2");
+  assert.equal(postBootstrap.commit, v1Unpublished);
   assert.equal(postBootstrap.bootstrap, false);
-  assert.notEqual(postBootstrap.commit, v1Next);
 });

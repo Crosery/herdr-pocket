@@ -52,11 +52,11 @@ jobs:
             node "$RUNNER_TEMP/policy.mjs" "$BASE"
           else
             TRAIN_BASE=$(git describe --first-parent --tags --match 'v[0-9]*' --abbrev=0 HEAD^)
-            if [[ -n "$TRAIN_BASE" && "$TRAIN_BASE" != "$BASE" ]] && git merge-base --is-ancestor "$BASE" "$TRAIN_BASE"; then
-              echo "::warning::One-time bootstrap: $BASE predates $policy; anchoring quality/hardcoding replay to latest train tag $TRAIN_BASE (keeping release metadata previous=$BASE intact)."
+            if [[ -n "$TRAIN_BASE" && "$TRAIN_BASE" != "$BASE" ]] && git merge-base --is-ancestor "$BASE" "$TRAIN_BASE" && ! git cat-file -e "$TRAIN_BASE:$policy" 2>/dev/null; then
+              echo "::warning::One-time bootstrap: $BASE predates $policy; anchoring quality/hardcoding replay to latest pre-policy train tag $TRAIN_BASE (keeping release metadata previous=$BASE intact)."
               BASE="$TRAIN_BASE"
             else
-              echo "::warning::First installation: no trusted policy on base. Review bootstrap separately."
+              echo "::warning::First installation: no trusted policy on base $BASE. Review bootstrap separately."
             fi
             echo "POLICY_BASE=$(git rev-parse --verify "$BASE^{commit}")" >> "$GITHUB_ENV"
             node "$policy" "$BASE"

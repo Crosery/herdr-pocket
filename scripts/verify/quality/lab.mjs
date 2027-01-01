@@ -43,7 +43,7 @@ export function previousRelease(root = REPO_ROOT, published = "") {
   }
   const trainTag = describePreviousTag(root);
   const train = resolveAnchorCommit(root, trainTag);
-  if (train.commit === requested.commit) {
+  if (train.commit === requested.commit || hasPolicyOn(root, train.commit)) {
     return { ...requested, bootstrap: true };
   }
   try {
