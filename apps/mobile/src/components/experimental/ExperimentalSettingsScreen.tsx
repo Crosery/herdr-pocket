@@ -21,7 +21,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { HostMetricsSheet } from "../HostMetricsSheet";
 import { HostToolsSheet } from "../HostToolsSheet";
-import { MobileOfficialServerSwitchCard } from "../MobileOfficialServerSwitchCard";
+import { MobileServerSwitcherCard } from "../MobileServerSwitcherCard";
 import { CompanionPickerSheet } from "../MobileLivingCompanion";
 import { MobilePortalModal } from "../MobilePortalModal";
 import { PocketButton, PocketDialog, PocketSegmented, PocketSheet, PocketSpinner } from "../pocket";
@@ -502,7 +502,7 @@ function ExperimentalHostsSheetBody({
         <PocketButton size="sm" grow icon="qrcode-scan" onPress={() => { onClose(); router.push("/scan"); }}>扫码加电脑</PocketButton>
         <PocketButton size="sm" grow variant="soft" icon="qrcode" onPress={() => { onClose(); router.push("/pair-new"); }}>邀请设备</PocketButton>
       </View>
-      <MobileOfficialServerSwitchCard onSwitched={onClose} />
+      <MobileServerSwitcherCard onSwitched={onClose} />
       {hosts.map((h) => <Row key={h.id} icon="laptop" title={h.name} sub={`${h.online ? "在线" : "离线"}${direct[h.id] ? " · 直连" : ""}`} onPress={() => onSelectHost(h)} />)}
     </View>
   );
@@ -515,6 +515,7 @@ function ExperimentalDiagnosticsSheetBody({ onRequestRePair }: { onRequestRePair
   return (
     <View style={{ gap: space.sm }}>
       <Row icon="pulse" title="链路延迟" sub={rttMs != null ? `${rttMs} ms · ${directCount > 0 ? `${directCount} 路直连` : "中继模式"}` : "等待测速"} />
+      <MobileServerSwitcherCard />
       <View style={{ flexDirection: "row", gap: space.sm }}>
         <PocketButton size="sm" grow variant="soft" icon="refresh" onPress={() => pingNow()}>立即重连测速</PocketButton>
         <PocketButton size="sm" grow variant="danger" icon="link-off" onPress={onRequestRePair}>重新配对</PocketButton>

@@ -42,7 +42,9 @@ import {
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
 import { ModelBrandIcon } from "./ModelBrandIcon";
+import { MobileQuotaCacheCard } from "./MobileQuotaCacheCard";
 import { MobileQuotaQuickSwitchBar } from "./MobileQuotaQuickSwitchBar";
+import { resolveMobileProviderHeaderBadges } from "../lib/mobileQuotaCacheBreakdown";
 import { PocketButton, PocketSheet, PocketSpinner } from "./pocket";
 import { Toggle } from "./rows";
 
@@ -495,10 +497,20 @@ function ProviderQuotaCard({
             <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: p.muted }}>登记</Text>
           </Pressable>
         ) : null}
-        <View style={{ paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.pill, backgroundColor: groupTone.bg, borderWidth: 1, borderColor: groupTone.border }}>
-          <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: groupTone.fg }}>
-            {group.minRemainPct <= 0 ? "已用完" : `剩 ${formatPctLabel(group.minRemainPct)}`}
-          </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+          {resolveMobileProviderHeaderBadges({
+            alertSeverity: group.alertSeverity,
+            minRemainPct: group.minRemainPct,
+            tone: group.tone,
+            overallRemainLabel: group.minRemainPct <= 0 ? "已用完" : `剩 ${formatPctLabel(group.minRemainPct)}`,
+          }).map((badge) => {
+            const bt = toneColors(badge.tone, p);
+            return (
+              <View key={badge.key} testID={`mobile-quota-header-badge-${badge.key}`} style={{ paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.pill, backgroundColor: bt.bg, borderWidth: 1, borderColor: bt.border }}>
+                <Text style={{ fontFamily: badge.mono ? fonts.monoBold : fonts.bodyBold, fontSize: 11.5, color: bt.fg }}>{badge.label}</Text>
+              </View>
+            );
+          })}
         </View>
       </View>
 
@@ -574,6 +586,7 @@ export function MobileQuotasModal({
 
   const { onlineHosts, aggregated, loading, refreshing, refresh, refreshAfterAccountSwitch } = state;
   const [foldedOpen, setFoldedOpen] = useState(false);
+  const [usageRefreshNonce, setUsageRefreshNonce] = useState(0);
   const [pendingRemove, setPendingRemove] = useState<RegisteredAccountView | null>(null);
   const [recentSwitch, setRecentSwitch] = useState<{ hostId: string; provider: ManagedAccountProvider; accountLabel: string } | null>(null);
 
@@ -607,6 +620,7 @@ export function MobileQuotasModal({
   }, [aggregated.alerts, visible]);
 
   const handleRefreshAll = useCallback(() => {
+    setUsageRefreshNonce((n) => n + 1);
     void Promise.all([refresh(true), accountRegistry.refresh(true)]);
   }, [accountRegistry, refresh]);
 
@@ -639,6 +653,7 @@ export function MobileQuotasModal({
       }
     >
       <View style={{ gap: space.md, paddingBottom: space.md }}>
+        <MobileQuotaCacheCard onlineHosts={onlineHosts} visible={visible} refreshNonce={usageRefreshNonce} />
         <MobileQuotaQuickSwitchBar
           groups={aggregated.groups} alerts={aggregated.alerts} accounts={accountRegistry.accounts} onlineHosts={onlineHosts}
           recentSwitch={recentSwitch} onClearRecentSwitch={() => setRecentSwitch(null)}

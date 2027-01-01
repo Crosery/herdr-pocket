@@ -1716,22 +1716,27 @@ function MobilePortalModalContent({
     const resetProgress = () => { progress = new PortalFrameProgress(); progressRef.current = progress; };
     progressRef.current = progress;
     let capturing = false;
-    const capture = (fastFirstFrame = false) => {
-      if (capturing || !alive) return;
+    let captureSeq = 0;
+    const capture = (fastFirstFrame = false, opts?: { force?: boolean }) => {
+      if (!alive || (capturing && !opts?.force)) return;
       capturing = true;
+      const mySeq = ++captureSeq;
       const latestCfg = sharpHoldActiveRef.current ? PORTAL_SHARP_HOLD_PRESET : presetRef.current;
       const capCfg = resolveMobileInitialCaptureConfig({ hasFrame: !fastFirstFrame || hasFrameRef.current, presetMaxWidth: latestCfg.maxWidth, presetQuality: latestCfg.quality });
-      void call(deviceId, "portal.frame", { portalId: active.id, maxWidth: capCfg.maxWidth, quality: capCfg.quality, showCursor: !hideRemoteCursorRef.current }, PORTAL_FRAME_CAPTURE_TIMEOUT_MS)
+      void call(deviceId, "portal.frame", { portalId: active.id, maxWidth: capCfg.maxWidth, quality: capCfg.quality, showCursor: !hideRemoteCursorRef.current }, PORTAL_FRAME_CAPTURE_TIMEOUT_MS, { priority: "interactive" })
         .then((res) => {
-          if (!alive) return;
+          if (!alive || mySeq !== captureSeq) return;
           if (res.item) setItemPatch((prev) => mergeMobilePortalItemPatch(prev, normalizeIncomingPortalItemCursor(res.item!, lastRawCursorByKeyRef.current)));
-          if (res.frame && res.frame.portalId === active.id && (res.frame.rawBytes?.byteLength || res.frame.data) && (progressRef.current ?? progress).accept(res.frame.seq)) {
-            lastFrameRef.current = res.frame;
-            stageRef.current?.pushFrame(res.frame);
+          if (res.frame && res.frame.portalId === active.id && (res.frame.rawBytes?.byteLength || res.frame.data)) {
+            const accepted = (progressRef.current ?? progress).accept(res.frame.seq);
+            if (accepted || !hasFrameRef.current) {
+              lastFrameRef.current = res.frame;
+              stageRef.current?.pushFrame(res.frame);
+            }
           }
         })
         .catch(() => {})
-        .finally(() => { capturing = false; });
+        .finally(() => { if (mySeq === captureSeq) capturing = false; });
     };
 
     const buildStreamParams = () => {
@@ -1778,8 +1783,23 @@ function MobilePortalModalContent({
         })
       : null;
 
+    const requestKeyframeNow = () => {
+      if (!alive) return;
+      void call(deviceId, "portal.input", { portalId: active.id, input: { type: "config", keyframe: true } }, PORTAL_INPUT_RPC_TIMEOUT_MS, { priority: "interactive" }).catch(() => {});
+    };
+
     const stopHydration = startMobilePortalFastHydration({
-      hasFrame: () => hasFrameRef.current, capture,
+      hasFrame: () => hasFrameRef.current,
+      capture,
+      onRequestKeyframe: requestKeyframeNow,
+      onFirstFrameStalled: () => {
+        if (!alive || hasFrameRef.current) return;
+        // If WebRTC P2P is stalling before first frame arrives, immediately evict onto Relay binary stream.
+        if (getDirectTransportInfo(deviceId).isDirect) {
+          evictMobileDirectLinkForBypass(deviceId);
+        }
+        resetProgress();
+      },
       subscribeStream: () => {
         const sub = subscribe(deviceId, "portal", buildStreamParams, (raw) => {
             const ev = raw as Partial<PortalStreamEvent> & { kind?: string };
@@ -1789,10 +1809,10 @@ function MobilePortalModalContent({
             if ((raw as { kind?: string } | null)?.kind === "portal_backpressure") {
               const bp = raw as { pendingBytes?: number; droppedCount?: number; requestKeyframe?: boolean };
               backpressureBytes = Math.max(backpressureBytes, bp.pendingBytes ?? 0); backpressureDrops += bp.droppedCount ?? 0;
-              if (bp.requestKeyframe) void call(deviceId, "portal.input", { portalId: active.id, input: { type: "config", keyframe: true } }).catch(() => {});
+              if (bp.requestKeyframe) requestKeyframeNow();
               return;
             }
-            if ((raw as { kind?: string } | null)?.kind === "host_resumed") { resetProgress(); inputLane.resetForRehome(); void call(deviceId, "portal.input", { portalId: active.id, input: { type: "config", keyframe: true } }).catch(() => {}); capture(false); return; }
+            if ((raw as { kind?: string } | null)?.kind === "host_resumed") { resetProgress(); inputLane.resetForRehome(); requestKeyframeNow(); capture(false, { force: true }); return; }
             if (ev.kind === "portal_event" && ev.item && ev.item.id === active.id) {
               if (ev.action === "opened" || ev.action === "closed") {
                 lastRawCursorByKeyRef.current.delete(`${ev.item.id}:cu`); lastRawCursorByKeyRef.current.delete(`${ev.item.id}:aib`);
@@ -1814,6 +1834,15 @@ function MobilePortalModalContent({
               setVideoStageActive(false);
               lastFrameRef.current = f;
               stageRef.current?.pushFrame(f);
+            }
+          },
+          (st: { status?: string } | null) => {
+            if (!alive || !st) return;
+            if (st.status === "rehomed" || (st.status === "open" && !hasFrameRef.current)) {
+              resetProgress();
+              inputLane.resetForRehome();
+              requestKeyframeNow();
+              capture(true, { force: true });
             }
           },
         );

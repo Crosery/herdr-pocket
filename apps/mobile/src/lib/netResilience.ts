@@ -390,6 +390,7 @@ export const MOBILE_COALESCED_READ_METHODS: ReadonlySet<string> = new Set([
   "agent.usage",
   "host.quotas",
   "host.usage",
+  "accounts.list",
   "agent.commands",
   "files.list",
   "files.read",
@@ -421,6 +422,9 @@ export function createMobileReadCoalescer() {
       return ["agents.list", "spaces.list", "session.children"];
     }
     if (method === "agent.setModel") return ["agent.models"];
+    if (method === "accounts.switch" || method === "accounts.capture" || method === "accounts.remove" || method === "accounts.rename") {
+      return ["accounts.list", "host.quotas"];
+    }
     if (method === "browser.create" || method === "browser.close" || method === "browser.delete") return ["browser.status"];
     return null;
   }
@@ -487,6 +491,7 @@ export const MOBILE_SAFE_RETRY_METHODS: ReadonlySet<string> = new Set([
   "agent.usage",
   "host.quotas",
   "host.usage",
+  "accounts.list",
   "agent.commands",
 ]);
 

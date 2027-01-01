@@ -83,6 +83,10 @@ const HTTP_STATUS_UNAUTHORIZED = 401;
 const HTTP_STATUS_FORBIDDEN = 403;
 const REGISTRY_SCHEMA_VERSION = 1;
 const PCT_MAX = 100;
+/** In-memory `listAccounts()` SWR fresh window (ms): instant `<1ms` response without touching disk/probes. */
+const ACCOUNT_LIST_SWR_FRESH_MS = 30_000;
+/** Bounded foreground settle budget (ms) for stale SWR revalidation before returning cached snapshot immediately. */
+const ACCOUNT_LIST_SWR_SETTLE_MS = 10;
 
 export type CodexAuthState = "present" | "incomplete" | "no-credential" | "missing" | "unreadable";
 
@@ -540,6 +544,9 @@ export class AccountRegistryManager {
     { controller: AbortController; promise: Promise<void> }
   >();
   private readonly standbyBgTimers = new Map<ManagedAccountProvider, ReturnType<typeof setTimeout>>();
+  private readonly listCache = new Map<ManagedAccountProvider, { views: RegisteredAccountView[]; cachedAt: number }>();
+  private readonly listRefreshInFlight = new Map<string, Promise<RegisteredAccountView[]>>();
+  private readonly listCacheVersion = new Map<ManagedAccountProvider, number>();
   private providerSweepCursor = 0;
   private readonly recoveredProviders = new Set<ManagedAccountProvider>();
 
@@ -625,9 +632,19 @@ export class AccountRegistryManager {
     return next;
   }
 
+  private invalidateListCache(provider?: ManagedAccountProvider): void {
+    const targets: readonly ManagedAccountProvider[] = provider ? [provider] : MANAGED_ACCOUNT_PROVIDERS;
+    for (const p of targets) {
+      this.listCacheVersion.set(p, (this.listCacheVersion.get(p) ?? 0) + 1);
+      this.listCache.delete(p);
+    }
+  }
+
   /** Cancels any active or queued standby sweeps (safe to call on host shutdown). */
   stop(): void {
     for (const p of MANAGED_ACCOUNT_PROVIDERS) this.bumpStandbyGeneration(p);
+    this.invalidateListCache();
+    this.listRefreshInFlight.clear();
   }
 
   private loadRegistry(provider: ManagedAccountProvider): ProviderRegistryFile {
@@ -1130,6 +1147,7 @@ export class AccountRegistryManager {
         rec.status = metrics.status; delete rec.statusNote; delete rec.retryAfterUntilMs;
       }
       this.saveRegistry(liveReg);
+      this.invalidateListCache(provider);
     });
     return this.listRecoveryCandidates(provider).find((a) => a.id === accountId) ?? null;
   }
@@ -1148,6 +1166,7 @@ export class AccountRegistryManager {
         return this.toView(rec, reg.activeAccountId);
       });
       if (view) captured.push(view);
+      this.invalidateListCache(p);
     }
     const accounts = provider ? this.listProviderViews(provider) : MANAGED_ACCOUNT_PROVIDERS.flatMap((p) => this.listProviderViews(p));
     return { captured, accounts };
@@ -1162,13 +1181,13 @@ export class AccountRegistryManager {
     const nowMs = this.now();
     if (meta?.status === "expired") {
       rec.status = "expired"; rec.lastProbedAt = nowMs; rec.statusNote = meta.statusNote ?? "登录凭证已过期，请重新登录";
-      delete rec.quotaBars; delete rec.primaryRemainPct; this.saveRegistry(reg); return;
+      delete rec.quotaBars; delete rec.primaryRemainPct; this.saveRegistry(reg); this.invalidateListCache(provider); return;
     }
     if (meta?.status === "rate_limited") {
       rec.status = "cooldown"; rec.lastProbedAt = nowMs;
       rec.retryAfterUntilMs = nowMs + Math.max(ACCOUNT_RETRY_AFTER_MIN_MS, meta.retryAfterMs ?? ACCOUNT_RETRY_AFTER_MIN_MS);
       rec.statusNote = meta.statusNote ?? "额度接口限流中（429），稍后自动恢复";
-      this.saveRegistry(reg); return;
+      this.saveRegistry(reg); this.invalidateListCache(provider); return;
     }
     const metrics = computePrimaryQuotaMetrics(bars);
     if (metrics.primaryBars.length === 0) return;
@@ -1177,40 +1196,71 @@ export class AccountRegistryManager {
     rec.status = metrics.status; rec.lastProbedAt = nowMs;
     delete rec.statusNote; delete rec.retryAfterUntilMs;
     this.saveRegistry(reg);
+    this.invalidateListCache(provider);
   }
 
-  /** Lists non-secret registered accounts on this host (auto-captures live logins & staggered standby sweeps). */
+  private refreshListSingleFlight(sfKey: string, targets: readonly ManagedAccountProvider[], sweepStandby: boolean, forceRefresh: boolean): Promise<RegisteredAccountView[]> {
+    const existing = this.listRefreshInFlight.get(sfKey);
+    if (existing) return existing;
+    const verBefore = new Map(targets.map((p) => [p, this.listCacheVersion.get(p) ?? 0] as const));
+    const run = (async () => {
+      for (const p of targets) {
+        await this.recoverStrandedIfNeeded(p);
+        await this.withProviderLock(p, async () => {
+          const extracted = await this.readLiveCredential(p);
+          if (!extracted) return;
+          const reg = this.loadRegistry(p);
+          try { this.upsertCapturedLocked(reg, extracted); } catch {
+            const existingRec = reg.accounts.find((a) => a.accountKey === extracted.accountKey);
+            if (existingRec) { reg.activeAccountId = existingRec.id; this.saveRegistry(reg); }
+          }
+        });
+      }
+      if (sweepStandby) {
+        const deadlineMs = this.now() + STANDBY_ACCOUNT_STAGGER_MS;
+        const ordered = targets.length > 1
+          ? (() => { const s = (this.providerSweepCursor ?? 0) % targets.length; this.providerSweepCursor = (s + 1) % targets.length; return [...targets.slice(s), ...targets.slice(0, s)]; })()
+          : targets;
+        for (const p of ordered) {
+          if (this.now() >= deadlineMs && ordered.length > 1) break;
+          await this.maybeSweepStandbyQuotas(p, { forceRefresh, deadlineMs });
+        }
+      }
+      const doneAt = this.now();
+      return targets.flatMap((p) => {
+        const views = this.listProviderViews(p);
+        if ((this.listCacheVersion.get(p) ?? 0) === verBefore.get(p)) this.listCache.set(p, { views: views.map((v) => ({ ...v })), cachedAt: doneAt });
+        return views;
+      });
+    })().finally(() => { if (this.listRefreshInFlight.get(sfKey) === run) this.listRefreshInFlight.delete(sfKey); });
+    this.listRefreshInFlight.set(sfKey, run);
+    return run;
+  }
+
+  /** Lists non-secret registered accounts on this host with in-memory SWR snapshot cache & single-flight refresh. */
   async listAccounts(opts?: { provider?: ManagedAccountProvider; forceRefresh?: boolean; sweepStandby?: boolean }): Promise<RegisteredAccountView[]> {
     const targets: readonly ManagedAccountProvider[] = opts?.provider ? [opts.provider] : MANAGED_ACCOUNT_PROVIDERS;
-    for (const p of targets) {
-      await this.recoverStrandedIfNeeded(p);
-      await this.withProviderLock(p, async () => {
-        const extracted = await this.readLiveCredential(p);
-        if (!extracted) return;
-        const reg = this.loadRegistry(p);
-        try { this.upsertCapturedLocked(reg, extracted); } catch {
-          const existing = reg.accounts.find((a) => a.accountKey === extracted.accountKey);
-          if (existing) { reg.activeAccountId = existing.id; this.saveRegistry(reg); }
-        }
-      });
-    }
-    if (opts?.sweepStandby !== false) {
-      // Single shared foreground budget across ALL providers (<= 2s stagger so first paint never stalls behind slow networks or multi-provider lists).
-      const deadlineMs = this.now() + STANDBY_ACCOUNT_STAGGER_MS;
-      const ordered = targets.length > 1
-        ? (() => {
-            const start = (this.providerSweepCursor ?? 0) % targets.length;
-            this.providerSweepCursor = (start + 1) % targets.length;
-            return [...targets.slice(start), ...targets.slice(0, start)];
-          })()
-        : targets;
-      for (const p of ordered) {
-        if (this.now() >= deadlineMs && ordered.length > 1) break;
-        await this.maybeSweepStandbyQuotas(p, { forceRefresh: opts?.forceRefresh === true, deadlineMs });
+    const sweepStandby = opts?.sweepStandby !== false;
+    const forceRefresh = opts?.forceRefresh === true;
+    const sfKey = `${targets.join(",")}:${sweepStandby ? 1 : 0}`;
+    if (!forceRefresh && targets.every((p) => this.listCache.has(p))) {
+      const nowMs = this.now();
+      const cached = () => targets.flatMap((p) => (this.listCache.get(p)?.views ?? []).map((v) => ({ ...v })));
+      if (targets.every((p) => nowMs - (this.listCache.get(p)?.cachedAt ?? 0) < ACCOUNT_LIST_SWR_FRESH_MS) || this.listRefreshInFlight.has(sfKey)) {
+        return cached();
       }
+      const bg = this.refreshListSingleFlight(sfKey, targets, sweepStandby, false);
+      bg.catch(() => undefined);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const settled = await Promise.race([
+          bg.then((views) => ({ ok: true as const, views }), () => ({ ok: false as const })),
+          new Promise<{ ok: false }>((r) => { timer = setTimeout(() => r({ ok: false }), ACCOUNT_LIST_SWR_SETTLE_MS); timer.unref?.(); }),
+        ]);
+        return settled.ok ? settled.views : cached();
+      } finally { if (timer) clearTimeout(timer); }
     }
-
-    return targets.flatMap((p) => this.listProviderViews(p));
+    return this.refreshListSingleFlight(forceRefresh ? `${sfKey}:force` : sfKey, targets, sweepStandby, forceRefresh);
   }
 
   /**
@@ -1299,40 +1349,17 @@ export class AccountRegistryManager {
         };
       }
 
-      if (existsSync(strandedFile)) {
-        try {
-          unlinkSync(strandedFile);
-        } catch {
-          // Non-fatal cleanup.
-        }
-      }
-
+      if (existsSync(strandedFile)) { try { unlinkSync(strandedFile); } catch { /* Non-fatal cleanup. */ } }
       // Step 4: Persist new active slot, bump standby sweep generation, invalidate quota caches.
       const nowMs = this.now();
       target.lastSeenAt = nowMs;
       if (this.evaluateWindowResetState(target, nowMs).status === "ok" && (target.status === "cooldown" || target.status === "exhausted")) {
-        target.status = "ok";
-        delete target.statusNote;
-        delete target.primaryRemainPct;
-        delete target.primaryResetAt;
+        target.status = "ok"; delete target.statusNote; delete target.primaryRemainPct; delete target.primaryResetAt;
       }
       reg.activeAccountId = target.id;
-      this.saveRegistry(reg);
-      this.bumpStandbyGeneration(provider);
-      try {
-        this.onProviderSwitched?.(provider);
-      } catch {
-        // Never fail switch result if cache observer throws.
-      }
-
-      return {
-        ok: true,
-        provider,
-        ...(previousAccountId ? { previousAccountId } : {}),
-        activeAccountId: target.id,
-        rolledBack: false,
-        accounts: this.listProviderViews(provider),
-      };
+      this.saveRegistry(reg); this.invalidateListCache(provider); this.bumpStandbyGeneration(provider);
+      try { this.onProviderSwitched?.(provider); } catch { /* Never fail switch result if cache observer throws. */ }
+      return { ok: true, provider, ...(previousAccountId ? { previousAccountId } : {}), activeAccountId: target.id, rolledBack: false, accounts: this.listProviderViews(provider) };
     });
   }
 
@@ -1340,43 +1367,20 @@ export class AccountRegistryManager {
    * Removes a registered account slot and shreds its local vaulted credential file.
    * Refuses removing the active slot unless `allowActive: true` (never deletes the host's live CLI login).
    */
-  async removeAccount(
-    provider: ManagedAccountProvider,
-    accountId: string,
-    opts?: { allowActive?: boolean },
-  ): Promise<{ ok: boolean; removedId?: string; error?: string; accounts: RegisteredAccountView[] }> {
+  async removeAccount(provider: ManagedAccountProvider, accountId: string, opts?: { allowActive?: boolean }): Promise<{ ok: boolean; removedId?: string; error?: string; accounts: RegisteredAccountView[] }> {
     await this.recoverStrandedIfNeeded(provider);
     return this.withProviderLock(provider, async () => {
       const reg = this.loadRegistry(provider);
       const idx = reg.accounts.findIndex((a) => a.id === accountId);
-      if (idx < 0) {
-        return {
-          ok: false,
-          error: "未找到指定的本地已登记账号",
-          accounts: this.listProviderViews(provider),
-        };
-      }
+      if (idx < 0) return { ok: false, error: "未找到指定的本地已登记账号", accounts: this.listProviderViews(provider) };
       if (reg.activeAccountId === accountId && opts?.allowActive !== true) {
-        return {
-          ok: false,
-          error: "当前活跃账号需先切换其他账号或显式确认后再移除登记",
-          accounts: this.listProviderViews(provider),
-        };
+        return { ok: false, error: "当前活跃账号需先切换其他账号或显式确认后再移除登记", accounts: this.listProviderViews(provider) };
       }
       reg.accounts.splice(idx, 1);
-      if (reg.activeAccountId === accountId) {
-        delete reg.activeAccountId;
-      }
+      if (reg.activeAccountId === accountId) delete reg.activeAccountId;
       const sp = this.slotPath(provider, accountId);
-      if (existsSync(sp)) {
-        try {
-          rmSync(sp, { force: true });
-        } catch {
-          // Best-effort removal.
-        }
-      }
-      this.saveRegistry(reg);
-      this.bumpStandbyGeneration(provider);
+      if (existsSync(sp)) { try { rmSync(sp, { force: true }); } catch { /* Best-effort removal. */ } }
+      this.saveRegistry(reg); this.invalidateListCache(provider); this.bumpStandbyGeneration(provider);
       return { ok: true, removedId: accountId, accounts: this.listProviderViews(provider) };
     });
   }
@@ -1392,6 +1396,7 @@ export class AccountRegistryManager {
       if (!safe) return { ok: false, error: "别名不能为空且不可包含敏感凭据", accounts: this.listProviderViews(provider) };
       rec.label = safe;
       this.saveRegistry(reg);
+      this.invalidateListCache(provider);
       return { ok: true, account: this.toView(rec, reg.activeAccountId), accounts: this.listProviderViews(provider) };
     });
   }
@@ -1484,27 +1489,14 @@ export class AccountRegistryManager {
             const finishNow = this.now();
             rec.lastProbedAt = finishNow;
 
-            if (
-              res.expired ||
-              res.statusCode === HTTP_STATUS_UNAUTHORIZED ||
-              res.statusCode === HTTP_STATUS_FORBIDDEN
-            ) {
-              rec.status = "expired";
-              rec.rejectedCredHash = rec.credHash;
+            if (res.expired || res.statusCode === HTTP_STATUS_UNAUTHORIZED || res.statusCode === HTTP_STATUS_FORBIDDEN) {
+              rec.status = "expired"; rec.rejectedCredHash = rec.credHash;
               rec.statusNote = res.statusNote ?? "登录凭证已过期，切回并重新登录后自动恢复";
-              this.saveRegistry(liveReg);
-              return;
+              this.saveRegistry(liveReg); return;
             }
-
             if (res.statusCode === HTTP_STATUS_TOO_MANY_REQUESTS) {
-              const backoffMs = Math.max(
-                ACCOUNT_RETRY_AFTER_MIN_MS,
-                typeof res.retryAfterMs === "number" && Number.isFinite(res.retryAfterMs)
-                  ? res.retryAfterMs
-                  : ACCOUNT_RETRY_AFTER_MIN_INTERVAL_FALLBACK_MS,
-              );
-              rec.retryAfterUntilMs = finishNow + backoffMs;
-              rec.statusNote = "额度接口限流中，已暂停待命探测";
+              const backoffMs = Math.max(ACCOUNT_RETRY_AFTER_MIN_MS, typeof res.retryAfterMs === "number" && Number.isFinite(res.retryAfterMs) ? res.retryAfterMs : ACCOUNT_RETRY_AFTER_MIN_INTERVAL_FALLBACK_MS);
+              rec.retryAfterUntilMs = finishNow + backoffMs; rec.statusNote = "额度接口限流中，已暂停待命探测";
               this.saveRegistry(liveReg);
               return;
             }

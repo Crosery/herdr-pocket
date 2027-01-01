@@ -23,6 +23,8 @@ import { clearMobileAssistantAttachmentCache } from "./assistantAttachments";
 import { clearMobileAssistantStateEtag } from "./mobileAssistantEtag";
 import { buildFullFileReadViewerScope, clearFullFileReadCache, setFullFileReadViewerScope } from "./mobileFullFileReadCache";
 import { clearMobileSessionEventsCache, setMobileSessionEventsCacheScope } from "./mobileSessionEventsCache";
+import { reconcileAgentWithInFlightSeen } from "./agentSeenOptimistic";
+import { runMobileSocketFullSync, type MobileFullSyncReason } from "./mobileReconnectSync";
 import { onLinkBack } from "./assistantConfig";
 import { notifyMobileBotRoomChanged, resetMobileBotRoomLiveSync } from "./mobileBotRoomLiveSync";
 import { applog } from "./applog";
@@ -39,6 +41,7 @@ import {
   MOBILE_DIRECT_READ_FAILOVER_MS,
   MOBILE_DIRECT_STALL_BACKOFF_MS,
   MOBILE_RPC_MIN_RETRY_BUDGET_MS,
+  MOBILE_WEBRTC_LONG_SERVER_METHODS,
   computeMobileDirectStallBackoffMs,
   type DirectHandlers,
 } from "./direct";
@@ -186,10 +189,11 @@ export function shallowEqualAgent(a: Agent, b: Agent): boolean {
  * `prevList` verbatim when every item is unchanged so FlashList & selectors stay quiet.
  */
 export function reconcileAgentList(prevList: Agent[] | undefined, nextList: Agent[]): Agent[] {
-  if (!prevList || prevList.length === 0) return nextList;
+  const projected = nextList.map(reconcileAgentWithInFlightSeen);
+  if (!prevList || prevList.length === 0) return projected;
   const prevByKey = new Map(prevList.map((a) => [a.key, a] as const));
-  let allSame = prevList.length === nextList.length;
-  const out = nextList.map((nextItem, i) => {
+  let allSame = prevList.length === projected.length;
+  const out = projected.map((nextItem, i) => {
     const prevItem = prevByKey.get(nextItem.key);
     if (prevItem && shallowEqualAgent(prevItem, nextItem)) {
       if (allSame && prevList[i] !== prevItem) allSame = false;
@@ -447,7 +451,7 @@ type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; time
 type Stream = {
   id: string; to: string; stream: StreamKind; params: unknown; getParams?: () => unknown;
   onEvent: StreamEvent; onState?: StreamEvent; via?: DirectLink;
-  needsResync?: boolean; bindRetryAttempt?: number; bindRetryTimer?: ReturnType<typeof setTimeout>;
+  needsResync?: boolean; forceKeyframeOnce?: boolean; bindRetryAttempt?: number; bindRetryTimer?: ReturnType<typeof setTimeout>;
 };
 
 /**
@@ -513,6 +517,7 @@ class SocketLink implements Link {
   private priorityUnsub: (() => void) | null = null;
   private deferredProbeWaiters = new Set<(aborted: boolean) => void>();
   private pendingDirectResume = false; private foregroundDirectReset = false;
+  private needsReconnectSync = false; private pendingForegroundSync = false;
   private wasAssistantPriority = false;
   private wasDirectDeferred = false;
   private closed = false;
@@ -590,6 +595,7 @@ class SocketLink implements Link {
       switch (action.kind) {
         case "suspend":
           // Timers stop in the background; a pong check or drift probe started now would only misfire on return.
+          this.pendingForegroundSync = true;
           this.clearPongWait();
           this.rttTracker.cancelPendingPing();
           this.clearPingScheduleTimers();
@@ -722,8 +728,10 @@ class SocketLink implements Link {
         this.streams.delete(oldId);
         s.id = this.streamId();
         if (s.stream === "session") { this.cursors().rename(oldId, s.id); s.needsResync = true; }
+        if (s.stream === "portal") s.forceKeyframeOnce = true;
         this.streams.set(s.id, s);
         this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params: this.formatPortalStreamParams(s, undefined) });
+        if (s.stream === "portal") s.onState?.({ status: "rehomed", via: "relay" });
       }
       // Baseline ping is intentionally deferred until after welcome / first snapshot hydration completes
       // so cold-start state hydration never inflates initial Relay RTT.
@@ -733,6 +741,10 @@ class SocketLink implements Link {
       this.hasReceivedFrame = true;
       this.hb.onInboundActivity();
       mobileLinkPriority.onInboundActivity();
+      if (this.pendingForegroundSync && this.welcomed) {
+        this.pendingForegroundSync = false;
+        this.dispatchFullStateSync("foreground_resume");
+      }
       if (typeof ev.data !== "string") {
         this.rttTracker.cancelPendingPing();
         this.portalCoalescer.ingestBinary(ev.data, (bytes) => this.traffic.add("relay", "rx", bytes));
@@ -763,6 +775,7 @@ class SocketLink implements Link {
     ws.onclose = (ev) => {
       if (this.ws !== ws) return;
       this.ws = null;
+      this.needsReconnectSync = true;
       this.clearPongWait();
       this.clearPingScheduleTimers();
       this.rttTracker.reset();
@@ -829,6 +842,7 @@ class SocketLink implements Link {
 
   private reconnectNow() {
     if (this.closed) return;
+    this.needsReconnectSync = true;
     this.clearForegroundReconnectTimer();
     this.clearPingScheduleTimers();
     this.rttTracker.reset();
@@ -896,6 +910,10 @@ class SocketLink implements Link {
         void import("./assistantWorkspace").then(m => m.invalidateAssistantWorkspace()).catch(() => {});
         onLinkBack();
         void import("./assistant").then((m) => m.notifyTeaReconnect?.()).catch(() => {});
+        if (this.needsReconnectSync || this.pendingForegroundSync) {
+          this.needsReconnectSync = false; this.pendingForegroundSync = false;
+          this.dispatchFullStateSync("welcome_reconnect");
+        }
         if (!this.baselinePingScheduled) {
           this.scheduleBaselinePing(BASELINE_PING_POST_HYDRATION_DELAY_MS * WELCOME_BASELINE_PING_FALLBACK_MULT);
         }
@@ -1176,11 +1194,42 @@ class SocketLink implements Link {
     };
   }
 
+  private dispatchFullStateSync(reason: MobileFullSyncReason) {
+    if (this.closed) return;
+    runMobileSocketFullSync({
+      reason, isClosed: () => this.closed,
+      clearWatermarks: () => { clearMobileAssistantStateEtag(); clearMobileSessionEventsCache(); },
+      refreshAssistantAndConfig: () => {
+        void import("./assistant").then((m) => { if (m.hydrateMobileAssistantOnWelcome) m.hydrateMobileAssistantOnWelcome?.(); else void assistantMod.loadAssistant(); }).catch(() => {});
+        void import("./assistantWorkspace").then((m) => m.invalidateAssistantWorkspace()).catch(() => {});
+        onLinkBack();
+      },
+      refreshDevices: () => { void rest<{ devices?: Device[] }>(this.server, "/v1/devices", { token: this.token }).then((r) => { if (!this.closed && Array.isArray(r?.devices)) useLive.setState((s) => ({ devices: reconcileDeviceMap(s.devices, r.devices!) })); }).catch(() => {}); },
+      resyncSessionStreams: () => {
+        for (const s of [...this.streams.values()]) {
+          if (s.stream !== "session") continue;
+          const oldId = s.id; s.needsResync = true;
+          if (s.via) s.via.unsubscribe(oldId); else this.send({ type: "stream_unsubscribe", id: oldId, to: s.to });
+          this.streams.delete(oldId); s.id = this.streamId(); this.cursors().rename(oldId, s.id); this.streams.set(s.id, s); this.openStream(s);
+        }
+      },
+      refreshOnlineHostAgents: () => {
+        for (const d of Object.values(useLive.getState().devices)) {
+          if (d.kind === "host" && d.online) {
+            void this.call(d.id, "agents.list", {}, 8_000).then((res) => { const list = (res as { agents?: Agent[] } | null)?.agents; if (!this.closed && Array.isArray(list)) useLive.setState((s) => { const prev = s.agents[d.id]; const next = reconcileAgentList(prev, list); return next === prev ? s : { agents: { ...s.agents, [d.id]: next } }; }); }).catch(() => {});
+          }
+        }
+      },
+    });
+  }
+
   private formatPortalStreamParams(s: Stream, via?: DirectLink): unknown {
     const rawParams = this.resolveStreamParams(s);
     if (s.stream === "session") return this.cursors().buildSubscribeParams(s.id, rawParams, Boolean(s.needsResync));
     if (s.stream !== "portal") return rawParams;
-    return augmentMobilePortalStreamParams(rawParams, via, !this.welcomed || this.relayBinaryPortal);
+    const forceKeyframe = Boolean(s.forceKeyframeOnce);
+    s.forceKeyframeOnce = false;
+    return augmentMobilePortalStreamParams(rawParams, via, !this.welcomed || this.relayBinaryPortal, forceKeyframe);
   }
 
   private openStream(s: Stream) {
@@ -1212,9 +1261,11 @@ class SocketLink implements Link {
       this.streams.delete(oldId);
       s.id = this.streamId();
       if (s.stream === "session") { this.cursors().rename(oldId, s.id); s.needsResync = true; }
+      if (s.stream === "portal") s.forceKeyframeOnce = true;
       s.via = target;
       this.streams.set(s.id, s);
       this.openStream(s);
+      if (s.stream === "portal") s.onState?.({ status: "rehomed", via: target ? target.kind : "relay" });
     }
   }
 
@@ -1644,13 +1695,14 @@ class SocketLink implements Link {
       method === "portal.input" &&
       Boolean(params && typeof params === "object" && classifyPortalInputLane((params as { input?: unknown }).input) === "interactive");
     const isSafeRead = SAFE_AGAIN.has(method);
+    const isLongServer = MOBILE_WEBRTC_LONG_SERVER_METHODS.has(method);
     const canReplayOnRelay = isSafeRead || hasDedupInputId || isInteractivePortalInput;
     let directTimeoutMs = timeoutMs;
     if (hostRelayOpen) {
       if (isInteractivePortalInput) directTimeoutMs = Math.min(timeoutMs, PORTAL_INTERACTIVE_INPUT_FAILOVER_MS);
       else if (hasDedupInputId) directTimeoutMs = Math.min(timeoutMs, MOBILE_DIRECT_INTERACTIVE_FAILOVER_MS);
-      else if (link.kind === "webrtc-p2p" && isSafeRead) directTimeoutMs = Math.min(resolveReadRpcWebRtcTimeoutMs(method, timeoutMs, hostRelayOpen, false), MOBILE_DIRECT_READ_FAILOVER_MS);
-      else directTimeoutMs = resolveMobileSessionControlTimeoutMs({ kind: link.kind, method, baseTimeoutMs: directTimeoutMs, relayReady: hostRelayOpen });
+      else if (link.kind === "webrtc-p2p" && isSafeRead && !isLongServer) directTimeoutMs = Math.min(resolveReadRpcWebRtcTimeoutMs(method, timeoutMs, hostRelayOpen, false), MOBILE_DIRECT_READ_FAILOVER_MS);
+      else if (!isLongServer) directTimeoutMs = resolveMobileSessionControlTimeoutMs({ kind: link.kind, method, baseTimeoutMs: directTimeoutMs, relayReady: hostRelayOpen });
     }
     const attemptStartedAt = Date.now();
     return link.call(method, params, directTimeoutMs).then(
@@ -1659,11 +1711,12 @@ class SocketLink implements Link {
         if (!(e instanceof DirectError)) throw e;
         recordMobileRpcPerf({ method, transport: link.kind, durationMs: Date.now() - attemptStartedAt, ok: false, errorCode: e.code, to });
         const hostRelayNow = isMobileHostReachableViaRelay(this.ws?.readyState === WebSocket.OPEN, this.relayOnlineByHost, to);
-        if (e.code === "timeout" && hostRelayNow && isMobileWanP2pKind(link.kind) && isMobileSessionControlMethod(method)) {
+        if (e.code === "timeout" && hostRelayNow && isMobileWanP2pKind(link.kind) && isMobileSessionControlMethod(method) && !isLongServer) {
           this.pref().markPreferRelay(to, link, `timeout:${method}`);
           this.rehome(to);
         }
-        if ((e.code === "offline" || e.code === "timeout") && hostRelayNow && (canReplayOnRelay || !e.uncertain)) {
+        const skipLongRelayStorm = isLongServer && e.code === "timeout" && link.open && !link.isDegradedForInteractive(relayRtt);
+        if ((e.code === "offline" || e.code === "timeout") && hostRelayNow && !skipLongRelayStorm && (canReplayOnRelay || !e.uncertain)) {
           const failoverBudgetMs = Math.max(Math.min(timeoutMs, MOBILE_RPC_MIN_RETRY_BUDGET_MS), timeoutMs - Math.max(0, Date.now() - attemptStartedAt));
           return this.relayCall(to, method, params, failoverBudgetMs);
         }
@@ -1774,58 +1827,21 @@ export function stopLink() {
 
 setMobileUiStateSyncTransport({
   isMockServer,
-  getAuth: () => ({
-    server: currentServerUrl ?? useSettings.getState().server,
-    token: currentAuthToken,
-    deviceId: useSettings.getState().deviceId,
-  }),
-  fetchUiState: async (server, token) => {
-    const r = await rest<{ uiState?: SyncedUiStateV1 }>(server, "/v1/ui-state", {
-      method: "GET",
-      token,
-    });
-    return r?.uiState ?? null;
-  },
-  patchUiState: async (server, token, patch: SyncedUiStatePatchV1) => {
-    const r = await rest<{ uiState?: SyncedUiStateV1 }>(server, "/v1/ui-state", {
-      method: "PATCH",
-      token,
-      body: JSON.stringify(patch),
-    });
-    return r?.uiState ?? null;
-  },
+  getAuth: () => ({ server: currentServerUrl ?? useSettings.getState().server, token: currentAuthToken, deviceId: useSettings.getState().deviceId }),
+  fetchUiState: async (server, token) => (await rest<{ uiState?: SyncedUiStateV1 }>(server, "/v1/ui-state", { method: "GET", token }))?.uiState ?? null,
+  patchUiState: async (server, token, patch: SyncedUiStatePatchV1) => (await rest<{ uiState?: SyncedUiStateV1 }>(server, "/v1/ui-state", { method: "PATCH", token, body: JSON.stringify(patch) }))?.uiState ?? null,
 });
 
 export function subscribe(to: string, stream: StreamKind, params: unknown, onEvent: StreamEvent, onState?: StreamEvent): StreamSubscription {
-  if (!current) {
-    onState?.({ status: "error", message: "还没连上服务器" });
-    return () => undefined;
-  }
-  if (current instanceof SocketLink) {
-    return current.subscribe(to, stream, params, onEvent, onState);
-  }
-  const resolved = typeof params === "function" ? (params as () => unknown)() : params;
-  return current.subscribe(to, stream, resolved, onEvent, onState);
+  if (!current) { onState?.({ status: "error", message: "还没连上服务器" }); return () => undefined; }
+  if (current instanceof SocketLink) return current.subscribe(to, stream, params, onEvent, onState);
+  return current.subscribe(to, stream, typeof params === "function" ? (params as () => unknown)() : params, onEvent, onState);
 }
 
-/**
- * Immediately tears down all active `"portal"` streams for `to` (both host list and frame streams)
- * until the returned `resume()` callback runs. Required when upgrading legacy v0.3.32 hosts that
- * treat passive portal streams as active work.
- */
-export function suspendHostPortalStreams(to: string): () => void {
-  if (!to || !(current instanceof SocketLink)) return () => undefined;
-  return current.suspendPortalStreams(to);
-}
-
-export function getDirectEndpoint(to: string): { addr: string; port: number } | null {
-  return current?.directEndpoint?.(to) ?? null;
-}
-
-export function ensureDirectLinkNow(to: string): void {
-  if (!to || !(current instanceof SocketLink)) return;
-  current.forceDirectNow(to);
-}
+/** Tears down active `"portal"` streams for `to` until the returned `resume()` runs. */
+export function suspendHostPortalStreams(to: string): () => void { return to && current instanceof SocketLink ? current.suspendPortalStreams(to) : () => undefined; }
+export function getDirectEndpoint(to: string): { addr: string; port: number } | null { return current?.directEndpoint?.(to) ?? null; }
+export function ensureDirectLinkNow(to: string): void { if (to && current instanceof SocketLink) current.forceDirectNow(to); }
 
 /** True when `to` has an active, non-degraded WebRTC direct link supporting file channels. */
 export function hasDirectRtcFileTransfer(to: string): boolean {
@@ -1835,28 +1851,17 @@ export function hasDirectRtcFileTransfer(to: string): boolean {
 }
 
 /** Downloads a file or byte range directly over WebRTC (`hp-get`); returns `null` when unavailable. */
-export async function directRtcGetFile(
-  to: string,
-  req: MobileRtcGetFileRequest,
-  opts?: MobileRtcGetFileOptions,
-): Promise<MobileRtcGetFileResult | null> {
+export async function directRtcGetFile(to: string, req: MobileRtcGetFileRequest, opts?: MobileRtcGetFileOptions): Promise<MobileRtcGetFileResult | null> {
   if (!to || !(current instanceof SocketLink)) return null;
   const link = current.directLink(to);
-  if (!link?.supportsRtcFileTransfer || link.isDegradedForFileTransfer(useLive.getState().rttMs)) return null;
-  return link.getFile(req, opts);
+  return link?.supportsRtcFileTransfer && !link.isDegradedForFileTransfer(useLive.getState().rttMs) ? link.getFile(req, opts) : null;
 }
 
 /** Uploads a file directly over WebRTC (`hp-put`); returns `false` when unavailable or failed. */
-export async function directRtcPutFile(
-  to: string,
-  token: string,
-  source: MobileRtcPutFileSource,
-  opts?: MobileRtcPutFileOptions,
-): Promise<boolean> {
+export async function directRtcPutFile(to: string, token: string, source: MobileRtcPutFileSource, opts?: MobileRtcPutFileOptions): Promise<boolean> {
   if (!to || !(current instanceof SocketLink)) return false;
   const link = current.directLink(to);
-  if (!link?.supportsRtcFileTransfer || link.isDegradedForFileTransfer(useLive.getState().rttMs)) return false;
-  return link.putFile(token, source, opts);
+  return link?.supportsRtcFileTransfer && !link.isDegradedForFileTransfer(useLive.getState().rttMs) ? link.putFile(token, source, opts) : false;
 }
 
 export function getDirectTransportInfo(to: string): {

@@ -83,7 +83,7 @@ export function stripActionRequiredPrefix(raw: string | null | undefined): strin
 
 export function agentTitle(a: Agent): string {
   const previewOpts = {
-    completed: !a.errored && (a.status === "done" || (a.status === "idle" && Boolean(a.lastTurnDone))),
+    completed: !a.errored && a.status === "done",
     errored: Boolean(a.errored),
   };
   const title = sessionPreview(unwrapEnvelopeTitle(a.title), previewOpts);

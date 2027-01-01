@@ -20,6 +20,7 @@ import { useAppToast, useSettings } from "../lib/store";
 import { loadToken } from "../lib/auth";
 import { MOBILE_QUERY_STALE_TIME_MS, initMobileColdStart, scheduleDeferredMobileFonts } from "../lib/mobileColdStart";
 import { startLink, stopLink } from "../lib/relay";
+import { MOBILE_RECONNECT_INVALIDATE_QUERY_KEYS, onMobileFullSync } from "../lib/mobileReconnectSync";
 import { isMockServer } from "../lib/mockFlag";
 import { applog, startAppLog } from "../lib/applog";
 import { installMobileUnhandledRejectionTelemetry, reportMobileErrorBoundary } from "../lib/mobileRuntimeTelemetry";
@@ -49,6 +50,12 @@ registerMobileExpoConstants(Constants);
 
 const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: 1, staleTime: MOBILE_QUERY_STALE_TIME_MS, refetchOnWindowFocus: false } },
+});
+
+onMobileFullSync(() => {
+  for (const queryKey of MOBILE_RECONNECT_INVALIDATE_QUERY_KEYS) {
+    void queryClient.invalidateQueries({ queryKey });
+  }
 });
 
 const mobilePageTracker = createMobilePageTracker((kind, msg, data) => {

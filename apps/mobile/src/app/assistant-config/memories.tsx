@@ -26,6 +26,8 @@ import {
   type AssistantMemoryTemporalKind,
 } from "@herdr-pocket/protocol";
 import { Card, PageBackground, PocketToast } from "../../components/ui";
+import { MobileUnifiedMemoryView } from "../../components/MobileUnifiedMemoryView";
+import { getMobileUnifiedMemoryClient } from "../../lib/mobileUnifiedMemories";
 import { ConfigSnackbar, Field, Input, LoadState } from "../../components/configParts";
 import {
   PocketButton,
@@ -126,6 +128,13 @@ export default function AssistantMemoriesScreen() {
   const [confirmDelete, setConfirmDelete] = useState<AssistantMemoryNode | null>(null);
   const [busyAction, setBusyAction] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const unifiedClient = useMemo(() => getMobileUnifiedMemoryClient(), []);
+  const unifiedServerBacked = unifiedClient.useStore((s) => s.serverBacked);
+  const [viewOverride, setViewOverride] = useState<"unified" | "graph" | null>(null);
+  const [unifiedCreateNonce, setUnifiedCreateNonce] = useState(0);
+  const activeView: "unified" | "graph" = viewOverride ?? (unifiedServerBacked ? "unified" : "graph");
+  const targetAssistantId = routeParams.assistantId?.trim() || "main";
+  useEffect(() => { void unifiedClient.load(targetAssistantId); }, [scopeEpoch, targetAssistantId, unifiedClient]);
 
   const searchSeqRef = useRef(0);
   const scopeEpochRef = useRef(scopeEpoch);
@@ -315,7 +324,7 @@ export default function AssistantMemoriesScreen() {
           ),
         } : {}),
         headerRight: () => (
-          <Pressable accessibilityRole="button" accessibilityLabel="新建记忆" onPress={() => { Haptics.selectionAsync().catch(() => undefined); setEditorMode({ mode: "create" }); }} hitSlop={8}
+          <Pressable accessibilityRole="button" accessibilityLabel="新建记忆" onPress={() => { Haptics.selectionAsync().catch(() => undefined); if (activeView === "unified") setUnifiedCreateNonce((n) => n + 1); else setEditorMode({ mode: "create" }); }} hitSlop={8}
             style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.pill, backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider })}>
             <MaterialCommunityIcons name="plus" size={16} color={p.ink} />
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}>新建</Text>
@@ -324,6 +333,15 @@ export default function AssistantMemoriesScreen() {
       }}
     />
   );
+
+  if (activeView === "unified") {
+    return (
+      <PageBackground>
+        {header}
+        <MobileUnifiedMemoryView assistantId={targetAssistantId} scopeBanner={scopeLanding.banner} createNonce={unifiedCreateNonce} onSwitchToGraph={() => setViewOverride("graph")} />
+      </PageBackground>
+    );
+  }
 
   if (!memories) {
     return (
@@ -366,11 +384,22 @@ export default function AssistantMemoriesScreen() {
           <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.muted }}>
             {totalNodes} 条记忆 · {totalEdges} 条关联
           </Text>
-          {reviewCount > 0 ? (
-            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.warn }}>
-              {reviewCount} 条待复核
-            </Text>
-          ) : null}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {reviewCount > 0 ? (
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.warn }}>
+                {reviewCount} 条待复核
+              </Text>
+            ) : null}
+            <Pressable
+              testID="mobile-memory-switch-unified-btn"
+              accessibilityRole="button"
+              accessibilityLabel="切换到双层统一记忆"
+              onPress={() => setViewOverride("unified")}
+              style={({ pressed }) => ({ paddingHorizontal: 9, paddingVertical: 4, borderRadius: radius.pill, backgroundColor: pressed ? p.surface3 : p.accentContainer, borderWidth: StyleSheet.hairlineWidth, borderColor: p.accentBorder })}
+            >
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.accentText }}>双层记忆</Text>
+            </Pressable>
+          </View>
         </View>
 
         {/* First-Screen Hit-Rate & Utilization Overview Card */}

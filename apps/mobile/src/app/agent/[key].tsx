@@ -22,6 +22,7 @@ import { EmptyState, HarnessAvatar, PageBackground, PocketToast, SendPill, Statu
 import { MobileQuietSessionEmpty } from "../../components/MobileSessionRow";
 import { PocketButton, PocketSegmented, PocketSpinner } from "../../components/pocket";
 import { useLive, useSettings } from "../../lib/store";
+import { markMobileAgentSeenOptimistic } from "../../lib/agentSeenOptimistic";
 import { recordPhoneSessionView } from "../../lib/mobilePhoneSessionActivity";
 import { call, pingNow } from "../../lib/relay";
 import { safeDecodeAgentKey } from "../../lib/chatSessionState";
@@ -265,18 +266,16 @@ function MainDetail({ agent, initialTab, search }: { agent: Agent; initialTab?: 
   const runtimeTotal = ports.length + subs + procCount + todoCount;
   const showRuntimeTab = runtimeTotal > 0;
 
-  // Opening a finished agent marks ONLY this agent as seen — never clears unviewed "done" siblings in the same space.
+  // Opening a finished agent optimistically flips `done -> idle` in `useLive` (turn-guarded with rollback on RPC error).
   useEffect(() => {
     if (agent.status !== "done") return;
-    const mark = `${agent.key}:${agent.turn ?? ""}`;
-    if (seenSent.has(mark)) return;
-    seenSent.add(mark);
-    call(agent.deviceId, "agent.seen", {
-      agent: agent.key,
-      ...(typeof agent.turn === "number" ? { turn: agent.turn } : {}),
-    }).catch(() => {
-      /* failed (offline/timeout) or unsupported: reset dedupe so re-viewing retries cleanly */
-      seenSent.delete(mark);
+    void markMobileAgentSeenOptimistic({
+      store: useLive,
+      deviceId: agent.deviceId,
+      agentKey: agent.key,
+      turn: agent.turn,
+      seenSent,
+      sendSeen: (deviceId, p) => call(deviceId, "agent.seen", p),
     });
   }, [agent.key, agent.deviceId, agent.status, agent.turn]);
 
