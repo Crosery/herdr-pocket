@@ -1,91 +1,84 @@
+import type { ReactNode } from "react";
 import { ChevronDown, ChevronRight, Monitor, UserPlus } from "lucide-react";
-import type { ManagedAccountProvider, RegisteredAccountView } from "@herdr-pocket/protocol";
 import { ModelBrandIcon } from "../ModelBrandIcon";
-import { PocketBadge } from "../PocketUI";
-import { resolveOrphanGroupStatusBadge } from "../../lib/quotaPresentationHelpers";
-import type { HostQuotaTarget } from "../../lib/hostQuotasStore";
 import { QuotaCardMenu } from "./QuotaCardMenu";
-import { formatAccountPoolSummary } from "./quotaPaneHelpers";
+import type { QuotaBadgeView } from "./quotaPaneHelpers";
 
-export interface OrphanProviderGroupView {
-  key: string;
-  provider: ManagedAccountProvider;
+export interface QuotaOrphanProviderCardProps {
+  provider: string;
   brandProvider: string;
   title: string;
   hostId: string;
   hostName: string;
-  accounts: RegisteredAccountView[];
-}
-
-export interface QuotaOrphanProviderCardProps {
-  group: OrphanProviderGroupView;
-  targetHost: HostQuotaTarget | undefined;
-  accountBusyKey: string | null;
+  badge: QuotaBadgeView;
+  poolSummary: string;
   poolExpanded: boolean;
+  canCapture: boolean;
+  captureDisabled: boolean;
   onTogglePool: () => void;
-  onCaptureTarget: (host: HostQuotaTarget, provider: ManagedAccountProvider) => void;
-  switcherTray: React.ReactNode;
+  onCapture: () => void;
+  switcherTray: ReactNode;
 }
 
 /**
- * Calm de-nested card for registered local account pools without active live quota telemetry.
+ * Pure leaf card for registered local account pools without active live quota telemetry.
+ * Zero store / PocketUI imports to keep the module cycle-free.
  */
 export function QuotaOrphanProviderCard({
-  group: og,
-  targetHost,
-  accountBusyKey,
+  provider,
+  brandProvider,
+  title,
+  hostId,
+  hostName,
+  badge,
+  poolSummary,
   poolExpanded,
+  canCapture,
+  captureDisabled,
   onTogglePool,
-  onCaptureTarget,
+  onCapture,
   switcherTray,
 }: QuotaOrphanProviderCardProps) {
-  const orphanBadge = resolveOrphanGroupStatusBadge(og.accounts);
-  const poolSummary = formatAccountPoolSummary({
-    accountCount: og.accounts.length,
-    hostCount: 1,
-    poolHealth: null,
-  });
-
   return (
     <section
       className="sf-quota-card"
       data-testid="quotas-orphan-provider-card"
-      data-provider={og.provider}
-      data-host-id={og.hostId}
+      data-provider={provider}
+      data-host-id={hostId}
     >
       <div className="sf-quota-card-head">
         <div className="sf-quota-card-brand">
           <span className="sf-quota-card-ic" aria-hidden="true">
-            <ModelBrandIcon provider={og.brandProvider} label={og.title} size={15} />
+            <ModelBrandIcon provider={brandProvider} label={title} size={15} />
           </span>
           <div className="sf-quota-card-title-wrap">
             <div className="sf-quota-card-title-row">
-              <span className="sf-quota-card-title truncate">{og.title}</span>
-              <span className="sf-quota-source-pill mono">{og.provider}</span>
+              <span className="sf-quota-card-title truncate">{title}</span>
+              <span className="sf-quota-source-pill mono">{provider}</span>
             </div>
             <div className="sf-quota-meta-row">
-              <span className="sf-quota-host-summary" title={`来源设备：${og.hostName}`}>
+              <span className="sf-quota-host-summary" title={`来源设备：${hostName}`}>
                 <Monitor size={10} aria-hidden="true" />
-                <span className="truncate">{og.hostName}</span>
+                <span className="truncate">{hostName}</span>
               </span>
             </div>
           </div>
         </div>
 
         <div className="sf-quota-card-badges">
-          <PocketBadge tone={orphanBadge.tone} className="sf-quota-status-pill">
-            {orphanBadge.label}
-          </PocketBadge>
-          {targetHost ? (
+          <span className={`pk-badge ${badge.tone} sf-quota-status-pill`}>
+            {badge.label}
+          </span>
+          {canCapture ? (
             <QuotaCardMenu
-              label={`${og.title} 更多操作`}
+              label={`${title} 更多操作`}
               items={[
                 {
                   key: "capture",
                   label: "登记当前账号",
                   icon: <UserPlus size={12} aria-hidden="true" />,
-                  disabled: accountBusyKey !== null,
-                  onSelect: () => onCaptureTarget(targetHost, og.provider),
+                  disabled: captureDisabled,
+                  onSelect: onCapture,
                 },
               ]}
             />

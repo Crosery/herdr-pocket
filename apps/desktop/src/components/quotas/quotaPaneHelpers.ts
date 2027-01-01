@@ -1,8 +1,6 @@
 /**
- * Pure presentation helpers for QuotasPane:
- * - Attention vs Healthy status partitioning
- * - Calm bar tone & window label formatting
- * - Compact collapsible account-pool summary copy
+ * Pure presentation helpers for QuotasPane.
+ * Strictly zero store / UI-primitive imports so this module stays a cycle-free leaf.
  */
 
 import type {
@@ -10,13 +8,44 @@ import type {
   HostQuotaProviderGroup,
   InlineQuotaTone,
 } from "@herdr-pocket/protocol";
-import type { ProviderPoolHealthSummary } from "../../lib/quotaPoolHelpers";
 import { normalizeQuotaWindowLabel } from "../../lib/turnTelemetry";
 
+export const ALL_HOSTS_FILTER = "all";
+export const ATTENTION_FILTER = "attention";
 export const BAR_TONE_BAD_BELOW_PCT = 20;
 export const BAR_TONE_WARN_BELOW_PCT = 50;
 export const MIN_VISIBLE_FILL_PCT = 2;
 export const MAX_PCT = 100;
+
+export interface PoolHealthCounts {
+  availableCount: number;
+  cooldownCount: number;
+  expiredCount: number;
+}
+
+export interface QuotaBadgeView {
+  key?: string;
+  label: string;
+  tone: "mint" | "warn" | "blush" | "neutral";
+  mono?: boolean;
+}
+
+export interface QuotaBarView {
+  key: string;
+  label: string;
+  remainPct: number;
+  usedPct: number;
+  remainText: string;
+  usedText: string;
+  resetLabel: string;
+  barTone: InlineQuotaTone;
+  fillWidth: number;
+  paceStatus: string | null;
+  paceElapsedPct: number | null;
+  paceLabel: string | null;
+  statusMeta: string | null;
+  tooltip: string;
+}
 
 export function clampPct(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -70,37 +99,31 @@ export function resolveBarHostNames(
   return names;
 }
 
-/**
- * Determines whether a provider group belongs in the top "需要关注" partition.
- */
 export function groupNeedsAttention(
   group: HostQuotaProviderGroup,
   stuckCount: number,
   warnRemainingPct: number,
 ): boolean {
   if (stuckCount > 0) return true;
-  if (group.alertSeverity === "exhausted" || group.alertSeverity === "critical" || group.alertSeverity === "warn") {
+  if (
+    group.alertSeverity === "exhausted" ||
+    group.alertSeverity === "critical" ||
+    group.alertSeverity === "warn"
+  ) {
     return true;
   }
-  if (group.minRemainPct <= warnRemainingPct) return true;
-  return false;
+  return group.minRemainPct <= warnRemainingPct;
 }
 
-/**
- * Produces a calm one-line summary for the collapsed `本机账号池` footer toggle.
- * Avoids repeating email, percentage, and reset timestamps already visible in the card header/meter.
- */
 export function formatAccountPoolSummary(opts: {
   accountCount: number;
   hostCount: number;
-  poolHealth: ProviderPoolHealthSummary | null;
+  poolHealth: PoolHealthCounts | null;
 }): string {
   const parts: string[] = [];
-  if (opts.hostCount > 1) {
-    parts.push(`${opts.hostCount} 台设备`);
-  } else {
-    parts.push(`${opts.accountCount} 个账号`);
-  }
+  if (opts.hostCount > 1) parts.push(`${opts.hostCount} 台设备`);
+  else parts.push(`${opts.accountCount} 个账号`);
+
   const h = opts.poolHealth;
   if (h) {
     if (h.expiredCount > 0 && h.cooldownCount > 0) {

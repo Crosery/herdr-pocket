@@ -1,80 +1,52 @@
-import {
-  AlertTriangle,
-  CheckCircle2,
-  LogIn,
-  RefreshCw,
-  Server,
-  UserPlus,
-  X,
-} from "lucide-react";
-import type { ManagedAccountProvider, QuotaAlertItem } from "@herdr-pocket/protocol";
-import { PocketButton, PocketIconButton } from "../PocketUI";
-import { QuotasToolbarLoginTray } from "../QuotasPoolSections";
-import type { HostQuotaTarget } from "../../lib/hostQuotasStore";
-import { formatDisambiguatedHostName } from "../../lib/quotaPresentationHelpers";
-import { ALL_HOSTS_FILTER, ATTENTION_FILTER } from "./useQuotasPaneController";
+import type { ReactNode } from "react";
+import { ALL_HOSTS_FILTER, ATTENTION_FILTER } from "./quotaPaneHelpers";
+
+export interface QuotasHostFilterPill {
+  id: string;
+  label: string;
+  count: number;
+  title: string;
+}
 
 export interface QuotasPaneHeaderProps {
-  onlineHosts: readonly HostQuotaTarget[];
-  usageHosts: readonly HostQuotaTarget[];
-  hostStatsById: ReadonlyMap<string, { quotaCount: number; accountCount: number }>;
+  hostPills: readonly QuotasHostFilterPill[];
   effectiveSelectedHost: string;
   onSelectHost: (id: string) => void;
   totalSubscriptionCount: number;
   subscriptionCount: number;
   attentionCount: number;
+  onlineHostCount: number;
   barCount: number;
-  alerts: readonly QuotaAlertItem[];
+  alertCount: number;
+  hasCriticalAlert: boolean;
   syncSummaryText: string;
-  refreshing: boolean;
   isBusy: boolean;
-  accountBusyKey: string | null;
-  accountFeedback: { tone: "ok" | "error"; text: string } | null;
-  onClearFeedback: () => void;
-  toolbarLoginOpen: boolean;
-  toolbarLoginProvider: ManagedAccountProvider | null;
-  onToggleToolbarLogin: () => void;
-  onSelectToolbarLoginProvider: (p: ManagedAccountProvider | null) => void;
-  onCloseToolbarLogin: () => void;
-  onRefreshAll: () => void;
-  onCaptureAll: () => void;
-  onOpenMachines: () => void;
+  actionsSlot: ReactNode;
+  loginTraySlot?: ReactNode;
+  feedbackSlot?: ReactNode;
 }
 
 /**
- * Calm Partition 1 header for QuotasPane:
- * single-row scope filters + concise action controls + whisper-quiet inline KPI summary.
+ * Pure leaf Partition 1 header for QuotasPane.
+ * Zero store / PocketUI imports to keep the module cycle-free.
  */
 export function QuotasPaneHeader({
-  onlineHosts,
-  usageHosts,
-  hostStatsById,
+  hostPills,
   effectiveSelectedHost,
   onSelectHost,
   totalSubscriptionCount,
   subscriptionCount,
   attentionCount,
+  onlineHostCount,
   barCount,
-  alerts,
+  alertCount,
+  hasCriticalAlert,
   syncSummaryText,
-  refreshing,
   isBusy,
-  accountBusyKey,
-  accountFeedback,
-  onClearFeedback,
-  toolbarLoginOpen,
-  toolbarLoginProvider,
-  onToggleToolbarLogin,
-  onSelectToolbarLoginProvider,
-  onCloseToolbarLogin,
-  onRefreshAll,
-  onCaptureAll,
-  onOpenMachines,
+  actionsSlot,
+  loginTraySlot,
+  feedbackSlot,
 }: QuotasPaneHeaderProps) {
-  const hasCriticalAlert = alerts.some(
-    (a) => a.severity === "exhausted" || a.severity === "critical",
-  );
-
   return (
     <>
       <div className="sf-quotas-top-bar">
@@ -108,121 +80,54 @@ export function QuotasPaneHeader({
               <span className="sf-quotas-host-count mono num">{attentionCount}</span>
             </button>
           ) : null}
-          {onlineHosts.map((h) => {
-            const stat = hostStatsById.get(h.id);
-            const pillCount = stat ? stat.accountCount || stat.quotaCount : 0;
-            const active = effectiveSelectedHost === h.id;
-            const hostDisplayLabel = formatDisambiguatedHostName(h.id, h.name, onlineHosts);
+          {hostPills.map((pill) => {
+            const active = effectiveSelectedHost === pill.id;
             return (
               <button
-                key={h.id}
+                key={pill.id}
                 type="button"
                 role="tab"
                 aria-selected={active}
                 className={`sf-quotas-host-pill${active ? " is-active" : ""}`}
-                title={`${hostDisplayLabel} · ${stat?.accountCount ?? 0} 订阅 · ${stat?.quotaCount ?? 0} 窗口`}
-                onClick={() => onSelectHost(h.id)}
+                title={pill.title}
+                onClick={() => onSelectHost(pill.id)}
               >
-                <span className="truncate">{hostDisplayLabel}</span>
-                <span className="sf-quotas-host-count mono num">{pillCount}</span>
+                <span className="truncate">{pill.label}</span>
+                <span className="sf-quotas-host-count mono num">{pill.count}</span>
               </button>
             );
           })}
         </div>
 
-        <div className="sf-quotas-toolbar-actions">
-          <PocketIconButton
-            size="sm"
-            tooltip={refreshing ? "刷新中…" : "刷新全部额度"}
-            aria-label="刷新"
-            data-testid="quotas-refresh-all-btn"
-            disabled={onlineHosts.length === 0 || isBusy}
-            onClick={onRefreshAll}
-          >
-            <RefreshCw size={13} className={isBusy ? "spin" : ""} />
-          </PocketIconButton>
-          {onlineHosts.length === 0 ? (
-            <PocketButton size="sm" variant="soft" onClick={onOpenMachines}>
-              <Server size={13} />
-              <span>设备连接</span>
-            </PocketButton>
-          ) : (
-            <>
-              <PocketButton
-                size="sm"
-                variant="ghost"
-                data-testid="quotas-capture-all-btn"
-                disabled={usageHosts.length === 0 || accountBusyKey !== null}
-                onClick={onCaptureAll}
-              >
-                <UserPlus size={12.5} />
-                <span>登记当前账号</span>
-              </PocketButton>
-              <PocketButton
-                size="sm"
-                variant="primary"
-                data-testid="quotas-toolbar-login-btn"
-                disabled={usageHosts.length === 0}
-                onClick={onToggleToolbarLogin}
-              >
-                <LogIn size={12.5} />
-                <span>新增账号</span>
-              </PocketButton>
-            </>
-          )}
-        </div>
+        <div className="sf-quotas-toolbar-actions">{actionsSlot}</div>
       </div>
 
       <div className="sf-quotas-kpi-line mono num" data-testid="quotas-kpi-grid">
         <span className="sf-quotas-kpi-dot-wrap">
           <span
-            className={`sf-quotas-sync-dot${isBusy ? " is-syncing" : onlineHosts.length > 0 ? " is-online" : ""}`}
+            className={`sf-quotas-sync-dot${isBusy ? " is-syncing" : onlineHostCount > 0 ? " is-online" : ""}`}
             aria-hidden="true"
           />
           <span>{syncSummaryText}</span>
         </span>
         <span className="sf-quotas-kpi-sep" aria-hidden="true">·</span>
-        <span>{onlineHosts.length} 台在线</span>
+        <span>{onlineHostCount} 台在线</span>
         <span className="sf-quotas-kpi-sep" aria-hidden="true">·</span>
         <span>{subscriptionCount} 账号</span>
         <span className="sf-quotas-kpi-sep" aria-hidden="true">·</span>
         <span>{barCount} 窗口</span>
-        {alerts.length > 0 ? (
+        {alertCount > 0 ? (
           <>
             <span className="sf-quotas-kpi-sep" aria-hidden="true">·</span>
             <span className={`sf-quotas-kpi-alert${hasCriticalAlert ? " is-bad" : " is-warn"}`}>
-              {alerts.length} 项预警
+              {alertCount} 项预警
             </span>
           </>
         ) : null}
       </div>
 
-      {toolbarLoginOpen && usageHosts[0] ? (
-        <QuotasToolbarLoginTray
-          host={usageHosts[0]}
-          selectedProvider={toolbarLoginProvider}
-          onSelectProvider={onSelectToolbarLoginProvider}
-          onClose={onCloseToolbarLogin}
-        />
-      ) : null}
-
-      {accountFeedback ? (
-        <div
-          className={`sf-quotas-feedback is-${accountFeedback.tone}`}
-          data-testid="quotas-account-feedback"
-          role="status"
-        >
-          {accountFeedback.tone === "ok" ? (
-            <CheckCircle2 size={14} aria-hidden="true" />
-          ) : (
-            <AlertTriangle size={14} aria-hidden="true" />
-          )}
-          <span className="sf-quotas-feedback-text">{accountFeedback.text}</span>
-          <PocketIconButton size="sm" aria-label="关闭提示" onClick={onClearFeedback}>
-            <X size={13} />
-          </PocketIconButton>
-        </div>
-      ) : null}
+      {loginTraySlot}
+      {feedbackSlot}
     </>
   );
 }

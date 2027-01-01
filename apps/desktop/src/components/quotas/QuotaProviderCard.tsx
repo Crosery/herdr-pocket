@@ -1,65 +1,29 @@
 import type { ReactNode } from "react";
-import {
-  ChevronDown,
-  ChevronRight,
-  Monitor,
-  RotateCcw,
-  UserPlus,
-} from "lucide-react";
-import type {
-  HostQuotaGroupBar,
-  HostQuotaProviderGroup,
-  ManagedAccountProvider,
-} from "@herdr-pocket/protocol";
+import { ChevronDown, ChevronRight, Monitor } from "lucide-react";
 import { ModelBrandIcon } from "../ModelBrandIcon";
-import { PocketBadge } from "../PocketUI";
 import { QuotaCardMenu, type QuotaCardMenuItem } from "./QuotaCardMenu";
-import type { ProviderHeaderBadge, ProviderPoolHealthSummary } from "../../lib/quotaPoolHelpers";
-import type { HostQuotaTarget } from "../../lib/hostQuotasStore";
-import {
-  resolveBlockingLongerWindowCap,
-  resolveLiveBarResetCountdown,
-} from "../../lib/quotaPresentationHelpers";
-import { fmtPctClean } from "../../lib/turnTelemetry";
-import {
-  MAX_PCT,
-  MIN_VISIBLE_FILL_PCT,
-  clampPct,
-  formatAccountPoolSummary,
-  formatWindowLabel,
-  resolveBarHostNames,
-  resolveBarTone,
-  resolveGroupHostNames,
-} from "./quotaPaneHelpers";
-
-export interface CaptureTargetChip {
-  host: HostQuotaTarget;
-  label: string;
-}
-
-export interface HostDisplayChip {
-  key: string;
-  label: string;
-}
+import { MAX_PCT, clampPct, type QuotaBadgeView, type QuotaBarView } from "./quotaPaneHelpers";
 
 export interface QuotaProviderCardProps {
-  group: HostQuotaProviderGroup;
-  hostChips: readonly HostDisplayChip[];
-  headerBadges: readonly ProviderHeaderBadge[];
-  managedProvider: ManagedAccountProvider | null;
-  captureTargets: readonly CaptureTargetChip[];
-  poolHealth: ProviderPoolHealthSummary | null;
-  providerAccountCount: number;
-  stuckCount: number;
-  countdownNowMs: number;
-  accountBusyKey: string | null;
-  secondaryExpanded: boolean;
+  id: string;
+  brandProvider: string;
+  title: string;
+  source?: string;
+  account?: string;
+  alertSeverity?: string | null;
+  hostSummaryLabel: string;
+  hostSummaryTitle: string;
+  primaryBadge: QuotaBadgeView | null;
+  menuItems: readonly QuotaCardMenuItem[];
+  primaryBars: readonly QuotaBarView[];
+  secondaryBars: readonly QuotaBarView[];
+  hasPool: boolean;
+  poolSummary: string;
   poolExpanded: boolean;
+  secondaryExpanded: boolean;
   needsAttention: boolean;
   onToggleSecondary: () => void;
   onTogglePool: () => void;
-  onCaptureTarget: (host: HostQuotaTarget, provider: ManagedAccountProvider) => void;
-  onRecoverStuck: (() => void) | null;
   quickSwitchBar?: ReactNode;
   switcherTray?: ReactNode;
   renderSecondaryToggle?: (ctx: {
@@ -69,178 +33,106 @@ export interface QuotaProviderCardProps {
   }) => ReactNode;
 }
 
+function QuotaBarItem({ bar }: { bar: QuotaBarView }) {
+  return (
+    <div className="sf-quota-bar-item">
+      <div className="sf-quota-bar-top">
+        <span className="sf-quota-bar-win truncate">{bar.label}</span>
+        <span className="sf-quota-bar-right mono num">
+          <span className={`sf-quota-bar-remain tone-${bar.barTone}`}>
+            {bar.remainPct <= 0 ? "已用完" : `剩 ${bar.remainText}`}
+          </span>
+          {bar.resetLabel ? <span className="sf-quota-bar-reset">· {bar.resetLabel}</span> : null}
+        </span>
+      </div>
+
+      <div className="sf-quota-bar-track" title={bar.tooltip}>
+        <div className="sf-quota-bar-fill-clip">
+          <span
+            className={`sf-quota-bar-fill tone-${bar.barTone}`}
+            style={{ width: `${bar.fillWidth}%` }}
+          />
+        </div>
+        {bar.paceElapsedPct !== null ? (
+          <span
+            className={`sf-quota-pace-tick status-${bar.paceStatus ?? "on_track"}`}
+            style={{ left: `${clampPct(MAX_PCT - bar.paceElapsedPct)}%` }}
+            aria-hidden="true"
+          />
+        ) : null}
+      </div>
+
+      <div className="sf-quota-bar-foot">
+        <span className="sf-quota-bar-used mono num">{bar.usedText}</span>
+        {bar.paceLabel ? (
+          <span className={`sf-quota-pace-text status-${bar.paceStatus ?? "on_track"} mono`}>
+            {bar.paceLabel}
+          </span>
+        ) : bar.statusMeta ? (
+          <span className={`sf-quota-pace-text status-${bar.paceStatus ?? "on_track"} mono`}>
+            {bar.statusMeta}
+          </span>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 /**
- * De-nested, restrained Bento provider card for QuotasPane.
- * Uses a clean hairline border and subtle 3px left accent stripe ONLY when attention is required.
+ * Pure leaf Bento provider card for QuotasPane.
+ * Receives pre-formatted view-model props and callbacks; zero store / PocketUI imports.
  */
 export function QuotaProviderCard({
-  group: g,
-  hostChips,
-  headerBadges,
-  managedProvider,
-  captureTargets,
-  poolHealth,
-  providerAccountCount,
-  stuckCount,
-  countdownNowMs,
-  accountBusyKey,
-  secondaryExpanded,
+  id,
+  brandProvider,
+  title,
+  source,
+  account,
+  alertSeverity,
+  hostSummaryLabel,
+  hostSummaryTitle,
+  primaryBadge,
+  menuItems,
+  primaryBars,
+  secondaryBars,
+  hasPool,
+  poolSummary,
   poolExpanded,
+  secondaryExpanded,
   needsAttention,
   onToggleSecondary,
   onTogglePool,
-  onCaptureTarget,
-  onRecoverStuck,
   quickSwitchBar,
   switcherTray,
   renderSecondaryToggle,
 }: QuotaProviderCardProps) {
-  const hostNames = resolveGroupHostNames(g);
-  const secondaryBars = g.secondaryBars ?? [];
-  const menuItems: QuotaCardMenuItem[] = [];
-  if (managedProvider && captureTargets.length > 0) {
-    for (const target of captureTargets) {
-      menuItems.push({
-        key: `cap-${target.host.id}`,
-        label: captureTargets.length > 1 ? `登记到 ${target.label}` : "登记当前账号",
-        icon: <UserPlus size={12} aria-hidden="true" />,
-        disabled: accountBusyKey !== null,
-        testId: "quotas-provider-capture-btn",
-        hostId: target.host.id,
-        onSelect: () => onCaptureTarget(target.host, managedProvider),
-      });
-    }
-  }
-  if (stuckCount > 0 && onRecoverStuck) {
-    menuItems.push({
-      key: "recover-stuck",
-      label: `重拉受阻会话 (${stuckCount})`,
-      icon: <RotateCcw size={12} aria-hidden="true" />,
-      disabled: accountBusyKey !== null,
-      onSelect: onRecoverStuck,
-    });
-  }
-  const poolSummary = formatAccountPoolSummary({
-    accountCount: providerAccountCount,
-    hostCount: hostChips.length,
-    poolHealth,
-  });
-
-  // Deduplicate redundant header status badges: keep at most 1 concise badge on card header.
-  const primaryBadge = headerBadges[0] ?? null;
-
-  const renderQuotaBarRow = (bar: HostQuotaGroupBar, idx: number, keyPrefix: string) => {
-    const blockingCap = resolveBlockingLongerWindowCap(bar, g.bars, countdownNowMs);
-    const barTone = blockingCap ? "bad" : resolveBarTone(bar);
-    const winLabel = formatWindowLabel(bar.label);
-    const resetLabel = resolveLiveBarResetCountdown(bar, countdownNowMs);
-    const remainPct = clampPct(bar.remainPct);
-    const fillWidth =
-      remainPct > 0
-        ? Math.max(MIN_VISIBLE_FILL_PCT, Math.min(MAX_PCT, remainPct))
-        : 0;
-    const barHosts = resolveBarHostNames(bar, hostNames);
-
-    const statusMeta = blockingCap
-      ? blockingCap.notice
-      : bar.pace
-        ? bar.pace.projectedExhaustText
-          ? `${bar.pace.label} · ${bar.pace.projectedExhaustText}`
-          : bar.pace.label
-        : null;
-
-    return (
-      <div key={`${keyPrefix}-${bar.label}-${idx}`} className="sf-quota-bar-item">
-        <div className="sf-quota-bar-top">
-          <span className="sf-quota-bar-win truncate">{winLabel}</span>
-          <span className="sf-quota-bar-right mono num">
-            <span className={`sf-quota-bar-remain tone-${barTone}`}>
-              {bar.remainPct <= 0 ? "已用完" : `剩 ${bar.remainText}`}
-            </span>
-            {resetLabel ? <span className="sf-quota-bar-reset">· {resetLabel}</span> : null}
-          </span>
-        </div>
-
-        <div
-          className="sf-quota-bar-track"
-          title={
-            blockingCap
-              ? `原始剩余 ${bar.remainText} · ${blockingCap.notice}`
-              : bar.pace
-                ? `剩余 ${bar.remainText} · 已用 ${fmtPctClean(bar.usedPct)} · 时间进度 ${fmtPctClean(bar.pace.elapsedPct)} · ${bar.pace.label}`
-                : `剩余 ${bar.remainText} · 已用 ${fmtPctClean(bar.usedPct)}`
-          }
-        >
-          <div className="sf-quota-bar-fill-clip">
-            <span
-              className={`sf-quota-bar-fill tone-${barTone}`}
-              style={{ width: `${fillWidth}%` }}
-            />
-          </div>
-          {bar.pace && !blockingCap ? (
-            <span
-              className={`sf-quota-pace-tick status-${bar.pace.status}`}
-              style={{ left: `${clampPct(MAX_PCT - bar.pace.elapsedPct)}%` }}
-              aria-hidden="true"
-            />
-          ) : null}
-        </div>
-
-        <div className="sf-quota-bar-foot">
-          <span className="sf-quota-bar-used mono num">
-            {blockingCap ? blockingCap.notice : `已用 ${fmtPctClean(bar.usedPct)}`}
-            {bar.note ? ` · ${bar.note}` : ""}
-            {barHosts.length > 0 ? ` · ${barHosts.join("、")}` : ""}
-          </span>
-          {blockingCap ? (
-            <span className="sf-quota-pace-text status-exhausted mono">
-              {blockingCap.badgeLabel}
-            </span>
-          ) : statusMeta ? (
-            <span className={`sf-quota-pace-text status-${bar.pace?.status ?? "on_track"} mono`}>
-              {statusMeta}
-            </span>
-          ) : null}
-        </div>
-      </div>
-    );
-  };
-
   return (
     <section
-      className={`sf-quota-card${g.alertSeverity ? ` alert-${g.alertSeverity}` : ""}${needsAttention ? " is-attention" : ""}`}
+      className={`sf-quota-card${alertSeverity ? ` alert-${alertSeverity}` : ""}${needsAttention ? " is-attention" : ""}`}
       data-testid="quotas-provider-card"
-      data-provider={g.id}
+      data-provider={id}
     >
       <div className="sf-quota-card-head">
         <div className="sf-quota-card-brand">
           <span className="sf-quota-card-ic" aria-hidden="true">
-            <ModelBrandIcon provider={g.brandProvider} label={g.title} size={15} />
+            <ModelBrandIcon provider={brandProvider} label={title} size={15} />
           </span>
           <div className="sf-quota-card-title-wrap">
             <div className="sf-quota-card-title-row">
-              <span className="sf-quota-card-title truncate">{g.title}</span>
-              {g.source ? <span className="sf-quota-source-pill mono">{g.source}</span> : null}
+              <span className="sf-quota-card-title truncate">{title}</span>
+              {source ? <span className="sf-quota-source-pill mono">{source}</span> : null}
             </div>
-            {g.account || hostChips.length > 0 ? (
+            {account || hostSummaryLabel ? (
               <div className="sf-quota-meta-row">
-                {g.account ? (
-                  <span className="sf-quota-meta-sub mono truncate" title={g.account}>
-                    {g.account}
+                {account ? (
+                  <span className="sf-quota-meta-sub mono truncate" title={account}>
+                    {account}
                   </span>
                 ) : null}
-                {hostChips.length > 1 ? (
-                  <span
-                    className="sf-quota-host-summary"
-                    title={`来源设备：${hostChips.map((c) => c.label).join("、")}`}
-                  >
+                {hostSummaryLabel ? (
+                  <span className="sf-quota-host-summary" title={hostSummaryTitle}>
                     <Monitor size={10} aria-hidden="true" />
-                    <span>{hostChips.length} 台设备</span>
-                  </span>
-                ) : hostChips.length === 1 ? (
-                  <span className="sf-quota-host-summary" title={`来源设备：${hostChips[0]!.label}`}>
-                    <Monitor size={10} aria-hidden="true" />
-                    <span className="truncate">{hostChips[0]!.label}</span>
+                    <span className="truncate">{hostSummaryLabel}</span>
                   </span>
                 ) : null}
               </div>
@@ -250,16 +142,14 @@ export function QuotaProviderCard({
 
         <div className="sf-quota-card-badges" data-testid="quotas-card-header-badges">
           {primaryBadge ? (
-            <PocketBadge
-              tone={primaryBadge.tone}
-              className={`sf-quota-status-pill${primaryBadge.mono ? " mono num" : ""}`}
+            <span
+              className={`pk-badge ${primaryBadge.tone} sf-quota-status-pill${primaryBadge.mono ? " mono num" : ""}`}
             >
               {primaryBadge.label}
-            </PocketBadge>
+            </span>
           ) : null}
-
           <QuotaCardMenu
-            label={`${g.title} 更多操作`}
+            label={`${title} 更多操作`}
             testId="quotas-card-more-btn"
             items={menuItems}
           />
@@ -269,14 +159,15 @@ export function QuotaProviderCard({
       {quickSwitchBar}
 
       <div className="sf-quota-bar-list">
-        {g.bars.map((bar, idx) => renderQuotaBarRow(bar, idx, `${g.id}-primary`))}
+        {primaryBars.map((bar) => (
+          <QuotaBarItem key={bar.key} bar={bar} />
+        ))}
       </div>
 
-      {/* Progressive Disclosure Footer: Secondary buckets + Local account pool */}
-      {secondaryBars.length > 0 || (managedProvider && providerAccountCount > 0) ? (
+      {secondaryBars.length > 0 || hasPool ? (
         <div className="sf-quota-card-foot">
           <div className="sf-quota-disclosure-row">
-            {managedProvider && providerAccountCount > 0 ? (
+            {hasPool ? (
               <button
                 type="button"
                 className={`sf-quota-disclosure-btn${poolExpanded ? " is-open" : ""}`}
@@ -321,13 +212,13 @@ export function QuotaProviderCard({
 
           {secondaryBars.length > 0 && secondaryExpanded ? (
             <div className="sf-quota-secondary-list" data-testid="quotas-secondary-bars">
-              {secondaryBars.map((bar, idx) =>
-                renderQuotaBarRow(bar, idx, `${g.id}-secondary`),
-              )}
+              {secondaryBars.map((bar) => (
+                <QuotaBarItem key={bar.key} bar={bar} />
+              ))}
             </div>
           ) : null}
 
-          {managedProvider && providerAccountCount > 0 && poolExpanded ? switcherTray : null}
+          {hasPool && poolExpanded ? switcherTray : null}
         </div>
       ) : null}
     </section>
