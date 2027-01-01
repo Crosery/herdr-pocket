@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Bot, Calendar, Check, ChevronDown, ChevronRight, Cloud, Columns2, FolderKanban, Laptop, ListFilter, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, Ungroup, Wifi, X } from "lucide-react";
+import { AlertTriangle, Bot, Calendar, Check, ChevronDown, ChevronRight, Cloud, Columns2, FolderKanban, Laptop, ListFilter, LogOut, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, Ungroup, Wifi, X } from "lucide-react";
 import { buildSwarmHiveOverview, isManagedOfficialServerUrl, type Agent, type SubSession } from "@herdr-pocket/protocol";
 import { isSavedOfficialServerProfile } from "../lib/serverProfiles";
 import { StatusIndicatorGlyph } from "../components/StatusIndicator";
@@ -20,10 +20,10 @@ import { useImeKeyGuard } from "../lib/composerKeys";
 import { useClientConfig } from "../lib/config";
 import { runOptimisticSpaceRename } from "../lib/optimisticSpaceState";
 import { useLocalHostDeviceId } from "../lib/fonts";
-import { isMockServer } from "../lib/mock";
+import { isGuidedDemoDevice, isMockServer } from "../lib/mock";
 import "../styles/space-close.css";
 import "../styles/agent-error-visibility.css";
-import { pingRelay, refreshHostSpaces, rpcCall } from "../lib/relay";
+import { pingRelay, refreshHostSpaces, rpcCall, signOut } from "../lib/relay";
 import { flushWorkspaceStateNow } from "../lib/workspacePersist";
 import {
   describeSpaceCloseDialog, dismissSpaceCloseEntry, evaluateSpaceCloseTarget, findPendingSpaceCloseLock, findSpaceCloseEntry,
@@ -1359,18 +1359,12 @@ export const ShellSidebar = memo(function ShellSidebar({
   const demo = isMockServer(server);
   const realServer = Boolean(server && !demo);
   const serverModeInfo = useMemo(() => classifyServerMode(server), [server]);
-  const onlineHostCount = useMemo(
-    () => Object.values(devices).filter((d) => d.kind === "host" && d.online).length,
-    [devices],
-  );
-  const serverRowLabel = !server
-    ? "连接服务"
-    : demo
-      ? "演示模式 · 连接服务"
-      : serverModeInfo.label;
-  const serverRowTitle = collapsed
-    ? `${serverModeInfo.label}${realServer ? ` · ${serverLabel(server)}` : ""}`
-    : `${serverModeInfo.label}${realServer ? ` · ${serverLabel(server)}` : ""}（点击查看电脑与中继）`;
+  const onlineHostCount = useMemo(() => Object.values(devices).filter(d => d.kind === "host" && d.online).length, [devices]);
+  const guidedDemo = settingsStore.use(s => isMockServer(s.server) && isGuidedDemoDevice(s.deviceId));
+  const serverRowLabel = guidedDemo ? "退出演示" : !server ? "连接服务"
+    : demo ? "演示模式 · 连接服务" : serverModeInfo.label;
+  const serverRowTitle = guidedDemo ? "退出本地演示，返回欢迎页" : serverModeInfo.label +
+    (realServer ? " · " + serverLabel(server) : "") + (collapsed ? "" : "（点击查看电脑与中继）");
   const notice =
     !server ? { text: "还没连接中转服务器", action: "连接", run: onConnectRelay }
     : link === "offline" ? { text: "和服务器断开了，正在重连", action: "立即重连", run: () => pingRelay() }
@@ -2251,10 +2245,14 @@ export const ShellSidebar = memo(function ShellSidebar({
           className="v3-foot-row v3-foot-server"
           data-tour="sidebar-server"
           data-server-mode={serverModeInfo.mode}
-          title={serverRowTitle}
-          onClick={() => (server && !demo ? openSettingsFrame("machines") : onConnectRelay())}
+          title={serverRowTitle} aria-label={guidedDemo ? serverRowTitle : undefined}
+          onClick={() => {
+            if (guidedDemo && isMockServer(settingsStore.get().server)) void signOut();
+            else if (server && !demo) openSettingsFrame("machines");
+            else onConnectRelay();
+          }}
         >
-          {serverModeInfo.mode === "lan" ? (
+          {guidedDemo ? (collapsed ? <span>退出</span> : <LogOut size={14} />) : serverModeInfo.mode === "lan" ? (
             <Wifi size={14} />
           ) : serverModeInfo.mode === "cloudflare" ? (
             <Cloud size={14} />
@@ -2264,12 +2262,12 @@ export const ShellSidebar = memo(function ShellSidebar({
           {collapsed ? null : (
             <>
               <span className="grow truncate">{serverRowLabel}</span>
-              {connected && onlineHostCount > 0 ? (
+              {connected && !guidedDemo && onlineHostCount > 0 ? (
                 <span className="v3-foot-host-pill">{onlineHostCount}台在线</span>
               ) : null}
             </>
           )}
-          <span className={`v3-dot ${connected ? "ok" : link === "connecting" ? "warn" : "off"}${collapsed ? " corner" : ""}`} aria-label={connected ? "已连接" : "未连接"} />
+          {!guidedDemo && <span className={`v3-dot ${connected ? "ok" : link === "connecting" ? "warn" : "off"}${collapsed ? " corner" : ""}`} aria-label={connected ? "已连接" : "未连接"} />}
         </button>
         <button className="v3-foot-row" data-tour="sidebar-pair-phone" title={collapsed ? "扫码连接手机" : undefined} onClick={onPairPhone}>
           <QrCode size={14} />

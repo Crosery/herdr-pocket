@@ -496,6 +496,7 @@ export interface DemoTerminalKeyOutcome {
 export function applyDemoTerminalKeys(opts: {
   agent: Agent;
   keys: readonly string[];
+  choiceReply?: (agent: Agent, key: string) => string | undefined;
   events: readonly ConvEvent[];
   nowTs: number;
 }): DemoTerminalKeyOutcome | null {
@@ -641,7 +642,7 @@ export function applyDemoTerminalKeys(opts: {
     const isRefusal = REFUSAL_CHOICE_RE.test(cleanLabel);
     const text = isRefusal
       ? `演示已选择保留现状 · ${cleanLabel}（未执行改动）`
-      : `演示已选择 · ${cleanLabel}`;
+      : opts.choiceReply?.(agent, chosen.key) ?? `演示已选择 · ${cleanLabel}`;
     const ask = events.at(-1);
     const session = ask?.session ?? agent.sessionKey ?? agent.key;
     const appendedEvents: ConvEvent[] =

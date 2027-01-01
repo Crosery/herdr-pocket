@@ -25,7 +25,7 @@ import { OfficialServerLoginCard } from "./OfficialServerLoginCard";
 import { logger } from "../lib/log";
 import "../styles/entry-polish.css";
 
-export const RELAY_EXPLAINER = "连接官方高速节点（端到端加密），支持 Google 与 GitHub 一键登录；也可展开使用自建服务器或配对码。";
+export const RELAY_EXPLAINER = "使用邀请链接，或填写服务器地址和配对码。";
 export const RELAY_DEPLOY_DOCS = `https://github.com/${RELEASE_REPO}/tree/main/docs/deploy`;
 
 /**
@@ -38,19 +38,22 @@ export function ConnectRelayPanel({
   initialHint = null,
   autoFocus = false,
   hideDeviceBanner = false,
+  onboarding = false,
 }: {
   onConnected?: (res?: PairResponse) => void;
   initialError?: string | null;
   initialHint?: IdentityHintResponse | null;
   autoFocus?: boolean;
   hideDeviceBanner?: boolean;
+  onboarding?: boolean;
 }) {
   const toast = useToast();
   const h5 = isH5Web();
   const lastServer = settingsStore.use((s) => s.lastServer);
   const recognized = useMemo(() => (h5 ? recognizeWebDevice() : null), [h5]);
   const officialRelayUrl = readOfficialRelayUrl();
-  const hasOfficialRelay = Boolean(officialRelayUrl);
+  const hasOfficialRelay = !onboarding && Boolean(officialRelayUrl);
+  const [entry, setEntry] = useState<"invite" | "code">("invite");
   const [local, setLocal] = useState<HostdLocalStatus | null>(null);
   const [server, setServer] = useState(() => (lastServer && !isMockServer(lastServer) ? lastServer : "") || (h5 && typeof window !== "undefined" ? inferRelayUrlFromLocation(window.location) : ""));
   const [code, setCode] = useState("");
@@ -119,7 +122,7 @@ export function ConnectRelayPanel({
   };
 
   const fail = (err: unknown) => {
-    const msg = (err as Error)?.message || "连接失败";
+    const msg = (typeof err === "string" ? err : (err as Error)?.message) || "连接失败";
     setError(msg);
     logger.warn("connect", msg);
   };
@@ -214,21 +217,27 @@ export function ConnectRelayPanel({
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (busy) return;
-    if (!server.trim() || isMockServer(server)) return setError("先填服务器地址，例如 https://pocket.example.com");
-    if (!code.trim()) return setError("先填配对码：在已登录的设备上点“扫码连接手机”，或在电脑终端运行 atma invite 生成");
+    // The two drafts are independent. Never pair using fields hidden in the other tab.
+    const viaInvite = onboarding && entry === "invite";
+    const invite = viaInvite ? parsePairInput(paste) : null;
+    if (viaInvite && !invite?.server) return setError("请粘贴完整邀请链接。只有配对码？请选择「配对码」。");
+    const address = (invite?.server ?? server).trim();
+    const pairingCode = (invite?.code ?? code).trim();
+    if (!address || isMockServer(address)) return setError("请填写服务器地址");
+    if (!pairingCode) return setError("先填配对码：在已登录的设备上点“扫码连接手机”，或在电脑终端运行 atma invite 生成");
     setBusy("manual");
     setError(null);
     try {
       // The relay's log records whether the code came from a pasted invite or was typed.
-      const fromLink = parsePairInput(paste)?.code?.toUpperCase() === code.trim().toUpperCase();
-      const res = await completePairing(server, code, name, fromLink ? "link" : "typed");
+      const fromLink = onboarding ? viaInvite : parsePairInput(paste)?.code?.toUpperCase() === code.trim().toUpperCase();
+      const res = await completePairing(address, pairingCode, name.trim() || defaultDeviceName(), fromLink ? "link" : "typed");
       toast("连接成功");
       onConnected?.(res);
     } catch (err) {
       const msg = (err as Error)?.message ?? "";
       fail(
-        /code|配对码|expired|过期|not found|bad_request/i.test(msg)
-          ? `配对码不对或已过期：在已登录的设备上点“扫码连接手机”或运行 atma invite 生成新码。（${msg}）`
+        /配对码|expired|过期|invalid[_ ]code/i.test(msg)
+          ? "配对码无效或已过期。请在已连接的电脑上运行 atma invite，获取新的邀请。"
           : err,
       );
     } finally {
@@ -238,6 +247,43 @@ export function ConnectRelayPanel({
 
   const localReady = !h5 && Boolean(local?.configured);
   const showH5Recovery = h5 && Boolean(normServer) && !isMockServer(normServer) && Boolean(hint?.anchored || hint?.passkeyLinked || isPasskeySupported());
+
+  const codeFields = (
+    <>
+      <label className="field">
+        <span className="field-label">服务器地址</span>
+        <PocketInput
+          placeholder="https://pocket.example.com"
+          autoFocus={onboarding && autoFocus}
+          data-testid="connect-server-input"
+          value={server}
+          onChange={(e) => {
+            const nextVal = e.target.value;
+            setError(null);
+            const smart = parseServerAddressSmartInput(nextVal);
+            if (smart) {
+              if (!onboarding) setPaste(nextVal);
+              setServer(smart.server);
+              setCode(smart.code);
+              toast("已自动识别服务器地址和配对码");
+            } else {
+              setServer(nextVal);
+            }
+          }}
+        />
+      </label>
+      <label className="field">
+        <span className="field-label">配对码</span>
+        <PocketInput data-testid="onboarding-code" mono placeholder="MEOW-4821" value={code} onChange={(e) => { setCode(e.target.value.toUpperCase()); setError(null); }} />
+      </label>
+    </>
+  );
+
+  const selectEntry = (next: "invite" | "code") => {
+    if (next === entry) return;
+    setEntry(next);
+    setError(null);
+  };
 
   const selfHostedSections = (
     <>
@@ -283,69 +329,96 @@ export function ConnectRelayPanel({
         </div>
       ) : null}
 
-      <div className="choice-card column" data-testid="h5-manual-connect-card">
-        <button type="button" className="choice-toggle" onClick={() => setManualOpen((v) => !v)} aria-expanded={manualOpen}>
-          {manualOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
-          <span className="choice-title">{localReady ? "连接别的服务器" : "填写邀请链接或配对码"}</span>
-        </button>
-        {manualOpen ? (
-          <form className="stack" style={{ gap: 12 }} onSubmit={submit}>
+      {onboarding ? (
+        <form className="wf-pair" onSubmit={submit} aria-label="连接工作台">
+          <div className="wf-seg" role="group" aria-label="连接方式">
+            <PocketButton
+              variant="ghost"
+              className={entry === "invite" ? "on" : ""}
+              data-testid="onboarding-use-invite"
+              aria-pressed={entry === "invite"}
+              disabled={Boolean(busy)}
+              onClick={() => selectEntry("invite")}
+            >邀请链接</PocketButton>
+            <PocketButton
+              variant="ghost"
+              className={entry === "code" ? "on" : ""}
+              data-testid="onboarding-use-code"
+              aria-pressed={entry === "code"}
+              disabled={Boolean(busy)}
+              onClick={() => selectEntry("code")}
+            >配对码</PocketButton>
+          </div>
+          {entry === "invite" ? (
             <label className="field">
-              <span className="field-label">粘贴邀请链接（最省事）</span>
               <PocketInput
-                autoFocus={autoFocus && !localReady && !hasOfficialRelay}
-                placeholder="https://pocket.example.com/p/MEOW-4821"
+                autoFocus={autoFocus && !localReady}
+                aria-label="邀请链接"
+                autoComplete="off"
+                data-testid="onboarding-invite"
+                placeholder="粘贴邀请链接或整段邀请消息"
                 value={paste}
-                onChange={(e) => handlePaste(e.target.value)}
+                onChange={(e) => { setPaste(e.target.value); setError(null); }}
               />
-              <span className="field-hint">别人发给你的链接或整段邀请文字都可以，会自动识别地址和配对码。</span>
+              <span className="field-hint">在已连接的电脑上运行 <code>atma invite</code> 获取邀请。</span>
             </label>
-            <div className="field-grid">
-              <label className="field">
-                <span className="field-label">服务器地址</span>
-                <PocketInput
-                  placeholder="https://pocket.example.com"
-                  data-testid="connect-server-input"
-                  value={server}
-                  onChange={(e) => {
-                    const nextVal = e.target.value;
-                    const smart = parseServerAddressSmartInput(nextVal);
-                    if (smart) {
-                      setPaste(nextVal);
-                      setServer(smart.server);
-                      setCode(smart.code);
-                      setError(null);
-                      toast("已自动识别服务器地址和配对码");
-                    } else {
-                      setServer(nextVal);
-                    }
-                  }}
-                />
-              </label>
-              <label className="field">
-                <span className="field-label">配对码</span>
-                <PocketInput mono placeholder="MEOW-4821" value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} />
-              </label>
-            </div>
+          ) : codeFields}
+          <PocketButton size="lg" type="submit" disabled={busy !== null} data-testid="onboarding-pair">
+            {busy === "manual" ? "正在连接…" : "连接"}
+            <ArrowRight size={16} />
+          </PocketButton>
+          <details className="wf-device">
+            <summary>设备名称 · {name || defaultDeviceName()}</summary>
             <label className="field">
-              <span className="field-label">这台设备叫什么</span>
+              <span className="field-label">在其他设备上显示为</span>
               <PocketInput value={name} onChange={(e) => setName(e.target.value)} />
-              <span className="field-hint">会显示在其他设备的“设备”列表里，之后可以改。</span>
             </label>
-            <div className="row wrap" style={{ justifyContent: "space-between" }}>
-              <button type="button" className="link-btn" onClick={() => void openExternalUrl(RELAY_DEPLOY_DOCS)}>
-                <ExternalLink size={13} />
-                <span>还没有中转服务器？看部署说明</span>
-              </button>
-              <PocketButton variant={localReady || hasOfficialRelay ? "soft" : "primary"} type="submit" disabled={busy !== null}>
-                <Link2 size={15} />
-                <span>{busy === "manual" ? "正在连接…" : "连接"}</span>
-                <ArrowRight size={15} />
-              </PocketButton>
-            </div>
-          </form>
-        ) : null}
-      </div>
+          </details>
+          <PocketButton variant="ghost" className="wf-text-btn" onClick={() => void openExternalUrl(RELAY_DEPLOY_DOCS)}>
+            如何搭建服务器 <ExternalLink size={13} />
+          </PocketButton>
+        </form>
+      ) : (
+        <div className="choice-card column" data-testid="h5-manual-connect-card">
+          <button type="button" className="choice-toggle" onClick={() => setManualOpen((v) => !v)} aria-expanded={manualOpen}>
+            {manualOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+            <span className="choice-title">{localReady ? "连接别的服务器" : "填写邀请链接或配对码"}</span>
+          </button>
+          {manualOpen ? (
+            <form className="stack" style={{ gap: 12 }} onSubmit={submit}>
+              <label className="field">
+                <span className="field-label">粘贴邀请链接（最省事）</span>
+                <PocketInput
+                  autoFocus={autoFocus && !localReady && !hasOfficialRelay}
+                  placeholder="https://pocket.example.com/p/MEOW-4821"
+                  value={paste}
+                  onChange={(e) => handlePaste(e.target.value)}
+                />
+                <span className="field-hint">别人发给你的链接或整段邀请文字都可以，会自动识别地址和配对码。</span>
+              </label>
+              <div className="field-grid">
+                {codeFields}
+              </div>
+              <label className="field">
+                <span className="field-label">这台设备叫什么</span>
+                <PocketInput value={name} onChange={(e) => setName(e.target.value)} />
+                <span className="field-hint">会显示在其他设备的“设备”列表里，之后可以改。</span>
+              </label>
+              <div className="row wrap" style={{ justifyContent: "space-between" }}>
+                <button type="button" className="link-btn" onClick={() => void openExternalUrl(RELAY_DEPLOY_DOCS)}>
+                  <ExternalLink size={13} />
+                  <span>还没有中转服务器？看部署说明</span>
+                </button>
+                <PocketButton variant={localReady || hasOfficialRelay ? "soft" : "primary"} type="submit" disabled={busy !== null}>
+                  <Link2 size={15} />
+                  <span>{busy === "manual" ? "正在连接…" : "连接"}</span>
+                  <ArrowRight size={15} />
+                </PocketButton>
+              </div>
+            </form>
+          ) : null}
+        </div>
+      )}
 
       {showH5Recovery ? (
         <div

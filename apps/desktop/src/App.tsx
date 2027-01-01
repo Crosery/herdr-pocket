@@ -38,7 +38,7 @@ import {
   isFirstRunSessionDeferred, markFirstRunAutoOverlayHandled, queueFirstRunPasskeyPrompt, resetAllFirstRunOverlays,
   resetFirstRunOverlaysForScope, resolveActiveFirstRunOverlay, subscribeFirstRunOverlay,
 } from "./lib/firstRunOverlayCoordinator";
-import { DEMO_URL, isMockServer } from "./lib/mock";
+import { DEMO_URL, isGuidedDemoDevice, isMockServer } from "./lib/mock";
 import { native } from "./lib/native";
 import { startTrafficLightSync } from "./lib/trafficLightSync";
 import { installWindowDragBridge } from "./lib/windowDrag";
@@ -369,8 +369,9 @@ function PocketAppShell() {
     lifecycle, configLoaded: assistantCfgLoaded, legacyOnboardingCompleted: assistantCfg?.onboardingCompleted,
     hasExistingMessages: assistantStore.get().items.length > 0, localDismissed: assistantOnboardingDismissSeq < 0 || undefined,
   });
-  const autoAssistantEligible = Boolean((showAutoAssistantOnboarding || firstAssistantEntryEligible) && !(firstChat && (!assistantCfgLoaded || assistantCfg?.firstConversation)));
-  const autoTutorialEligible = Boolean(
+  const guidedDemo = isMockServer(server) && isGuidedDemoDevice(deviceId);
+  const autoAssistantEligible = !guidedDemo && Boolean((showAutoAssistantOnboarding || firstAssistantEntryEligible) && !(firstChat && (!assistantCfgLoaded || assistantCfg?.firstConversation)));
+  const autoTutorialEligible = !guidedDemo && Boolean(
     boot === "ready" && server && !guide && !partnerIntent && !firstAssistantEntryEligible &&
     !(phoneOpen && phoneNavigationStore.get().page?.kind === "room") &&
     !(firstChat && showAutoAssistantOnboarding) && tutorialStatus === 0 && (tutorialServerSynced || autoSyncGraceElapsed),
@@ -959,7 +960,9 @@ function PocketAppShell() {
   }, []);
   const handleCloseCmd = useCallback(() => setCmdOpen(false), []);
 
+  const showPairingSteps = () => setGuide({ step: "local", error: null });
   const openDemoQuestion = () => {
+    setFirstGuideClosed(false);
     const key = demoQuestion(isMockServer(settingsStore.get().server), allAgents(liveStore.get().agents));
     if (!key) return;
     if (mobileLayout) openAgent(key);
@@ -1035,20 +1038,23 @@ function PocketAppShell() {
     );
   }
 
-  if (!server && mobileLayout) {
-    return (
-      <>
-        <TitlebarStrip />
-        <OnboardingView
-          onDemo={openDemoQuestion}
-          key={autoError ?? "guide"}
-          initialStep={autoError || onboarding !== "new" ? "relay" : "welcome"}
-          initialError={autoError}
-          onClose={() => firstChat && firstGuideClosed ? handleReopenGuide() : setAutoError(null)}
-        />
-      </>
-    );
-  }
+  const firstGuide = !server && !guide && (mobileLayout || !firstGuideClosed) ? (
+    <OnboardingView
+      key={autoError ?? "guide"}
+      onDemo={openDemoQuestion}
+      onPaired={showPairingSteps}
+      overlay={!mobileLayout}
+      frame={!mobileLayout}
+      initialStep={autoError || onboarding !== "new" ? "relay" : "welcome"}
+      initialError={autoError}
+      onClose={() => {
+        setAutoError(null);
+        if (!mobileLayout) setFirstGuideClosed(!settingsStore.get().server);
+        else if (firstChat && firstGuideClosed) handleReopenGuide();
+      }}
+    />
+  ) : null;
+  if (mobileLayout && firstGuide) return <><TitlebarStrip />{firstGuide}</>;
 
   const banner =
     link === "connecting" ? (
@@ -1266,28 +1272,16 @@ function PocketAppShell() {
         </Suspense>
       ) : (
         <div className="v3-root" style={{ fontSize }}>
-          <DesktopShell
-            collapsed={rail}
-            canToggleSidebar={tier !== "rail"}
-            onToggleSidebar={handleToggleSidebar}
-            onPairPhone={handlePairPhone}
-            onConnectRelay={handleConnectRelay}
-            onReopenGuide={handleReopenGuide}
-          />
-          {!server && !firstGuideClosed && !guide ? (
-            <OnboardingView
-              onDemo={openDemoQuestion}
-              key={autoError ?? "guide"}
-              overlay
-              frame
-              initialStep={autoError || onboarding !== "new" ? "relay" : "welcome"}
-              initialError={autoError}
-              onClose={() => {
-                setAutoError(null);
-                setFirstGuideClosed(true);
-              }}
+          {firstGuide ?? (
+            <DesktopShell
+              collapsed={rail}
+              canToggleSidebar={tier !== "rail"}
+              onToggleSidebar={handleToggleSidebar}
+              onPairPhone={handlePairPhone}
+              onConnectRelay={handleConnectRelay}
+              onReopenGuide={handleReopenGuide}
             />
-          ) : null}
+          )}
         </div>
       )}
       <div className="v3-overlay-host" style={{ display: "contents", fontSize }}>

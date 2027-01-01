@@ -77,6 +77,8 @@ import {
   type SubSession,
 } from "@herdr-pocket/protocol";
 import { demoEvents } from "./onboarding";
+import { createDemoScenes, guidedChoiceReply } from "./mockWorkspace";
+export { beginGuidedDemo, isGuidedDemoDevice, GUIDED_DEMO_DEVICE_ID } from "./mockWorkspace";
 import { clientConfigStore } from "./config";
 import { browserSpacesStore } from "./browserSpaces";
 import { liveStore, settingsStore } from "./store";
@@ -594,7 +596,7 @@ const DEMO_FILES: Array<{ dir: string; name: string; kind: "file" | "dir"; size?
   },
 ];
 
-let demoAssistantState: AssistantState = {
+const demoAssistantState: AssistantState = {
   ready: true,
   voice: true,
   busy: false,
@@ -755,66 +757,6 @@ let mockTermSeq = 20;
 let mockPaneSeq = 20;
 let mockSplitSeq = 20;
 
-const demoHerdrDocs: Record<string, { value: HerdrDoc; version: number }> = {
-  "dev-mac": {
-    version: 1,
-    value: {
-      spaces: [
-        {
-          id: "sp-1",
-          name: "backend",
-          folder: "~/work/demo-app",
-          tabs: [
-            {
-              id: "tb1",
-              name: "",
-              root: {
-                id: "s1",
-                type: "row",
-                children: [
-                  { id: "p1", type: "block", size: { weight: 1 }, content: { terminal: "t1" } },
-                  { id: "p2", type: "block", size: { weight: 1 }, content: { terminal: "t4" } },
-                ],
-              },
-            },
-            {
-              id: "tb2",
-              name: "",
-              root: { id: "p3", type: "block", content: { terminal: "t2" } },
-            },
-            {
-              id: "tb3",
-              name: "",
-              root: { id: "p4", type: "block", content: { terminal: "t5" } },
-            },
-          ],
-        },
-        { id: "sp-2", name: "release", folder: "~/repos/sample-cli", tabs: [] },
-        { id: "sp-3", name: "sandbox", folder: "~/scratch", tabs: [] },
-      ],
-    },
-  },
-  "dev-linux": {
-    version: 1,
-    value: {
-      spaces: [
-        {
-          id: "sp-lin-1",
-          name: "release",
-          folder: "~/repos/sample-cli",
-          tabs: [
-            {
-              id: "tb1",
-              name: "",
-              root: { id: "p1", type: "block", content: { terminal: "t3" } },
-            },
-          ],
-        },
-      ],
-    },
-  },
-};
-
 const DEMO_SPACE_COLORS: Record<string, string> = {
   "sp-1": "ansi6",
   "sp-2": "ansi3",
@@ -832,7 +774,7 @@ function countDocRootTerminals(node: any): number {
 }
 
 function demoSpacesForHost(hostId: string) {
-  const entry = demoHerdrDocs[hostId];
+  const entry = demos.current.demoHerdrDocs[hostId];
   if (!entry) return [];
   return entry.value.spaces.map((sp, i) => ({
     id: sp.id,
@@ -1585,8 +1527,19 @@ type MockTermWatcher = {
 };
 const demoTermWatchers = new Set<MockTermWatcher>();
 
+function demoTerminalLines(key: string): string[] {
+  const { DEMO_AGENTS, DEMO_TERMINALS } = demos.current;
+  const menu = DEMO_AGENTS.find(a => a.key === key)?.interaction;
+  const lines = [...(DEMO_TERMINALS[key] ?? ["(demo terminal)"])];
+  if (menu?.choices?.length) {
+    lines.push(menu.prompt ?? "", ...menu.choices.map(c => `${c.selected ? "›" : " "} ${c.key}. ${c.label}`));
+  }
+  return lines;
+}
+
 function buildDemoRawTerminalPayload(agentKey: string): string {
-  const existing = DEMO_TERMINALS[agentKey] ?? [`\x1b[38;5;212mHerdr Agent\x1b[0m · ${agentKey}`];
+  const existing = demos.current.DEMO_TERMINALS[agentKey] ?? [`\x1b[38;5;212mHerdr Agent\x1b[0m · ${agentKey}`];
+  if (demos.guided) return demoTerminalLines(agentKey).join("\r\n") + "\r\n";
   const lines: string[] = [];
   for (let i = 1; i <= 120; i += 1) {
     lines.push(`\x1b[90m[${String(i).padStart(3, "0")}]\x1b[0m 检查分屏宽度重排与跨端同步基线状态，验证中文宽字符自动折行对齐 (${agentKey})`);
@@ -1795,14 +1748,18 @@ function getMockRegisteredAccounts(hostId: string, hostName: string): Registered
   return list;
 }
 
+const demos = createDemoScenes({
+  DEMO_DEVICES, DEMO_AGENTS, DEMO_EVENTS, DEMO_TERMINALS,
+  demoAssistantState, demoPortals, demoBrowserSpaces,
+});
+
 export const mockApi = {
   pair(_code: string, name: string, platform: string): PairResponse {
-    const me: Device = { id: "dev-viewer", name, kind: "viewer", platform, online: true, createdAt: Date.now(), lastSeenAt: Date.now() };
-    DEMO_DEVICES[2] = me;
-    return { device: me, token: "demo-token" };
+    return demos.pair(name, platform);
   },
   connect(): void {
     ensureDemoTaskBridgeBound();
+    const { DEMO_DEVICES, DEMO_AGENTS } = demos.connect(settingsStore.get().deviceId);
     const agents: Record<string, Agent[]> = {};
     for (const d of DEMO_DEVICES) if (d.kind === "host") agents[d.id] = [];
     for (const a of DEMO_AGENTS) (agents[a.deviceId] ??= []).push(a);
@@ -1811,10 +1768,7 @@ export const mockApi = {
       hasSnapshot: true,
       devices: Object.fromEntries(DEMO_DEVICES.map((d) => [d.id, d])),
       agents,
-      spaces: {
-        "dev-mac": demoSpacesForHost("dev-mac"),
-        "dev-linux": demoSpacesForHost("dev-linux"),
-      },
+      spaces: Object.fromEntries(Object.keys(agents).map(id => [id, demoSpacesForHost(id)])),
       direct: { "dev-mac": "127.0.0.1" },
       directMeta: {
         "dev-mac": {
@@ -1824,7 +1778,7 @@ export const mockApi = {
           connectedAt: Date.now(),
         },
       },
-      hostProbeRttMs: { "dev-mac": 2, "dev-linux": 44 },
+      hostProbeRttMs: demos.guided ? { "dev-mac": 2 } : { "dev-mac": 2, "dev-linux": 44 },
       rttMs: 28,
       relayConnectMs: 112,
       lastPongAt: Date.now(),
@@ -1839,6 +1793,8 @@ export const mockApi = {
     return buildDemoPairCode(kind, Date.now());
   },
   async call(to: string, method: RpcMethod, params: any): Promise<any> {
+    const { DEMO_DEVICES, DEMO_AGENTS, DEMO_EVENTS, DEMO_TERMINALS,
+      demoHerdrDocs, demoPortals, demoBrowserSpaces } = demos.current;
     if (String(method) === "restore.settings.get" || String(method) === "restore.settings.set") {
       return demoRestoreSettings(to, method, params);
     }
@@ -1862,11 +1818,7 @@ export const mockApi = {
       return buildDemoHostMetrics(to);
     }
     if (method === "terminal.read") {
-      const menu = DEMO_AGENTS.find(a => a.key === params.agent)?.interaction;
-      const lines = [...(DEMO_TERMINALS[params.agent] ?? ["(demo terminal)"])];
-      if (menu?.choices?.length) {
-        lines.push(menu.prompt ?? "", ...menu.choices.map(c => `${c.selected ? "›" : " "} ${c.key}. ${c.label}`));
-      }
+      const lines = demoTerminalLines(params.agent);
       return { text: lines.join("\n"), ansi: lines.join("\n"), cols: 80, rows: 24, complete: true };
     }
     if (method === "session.events") {
@@ -2428,6 +2380,8 @@ export const mockApi = {
     }
     if (method === "host.quotas") {
       const ts = Date.now();
+      // A new workspace has no linked quota accounts. Keep the alert examples in the full scene.
+      if (demos.guided) return { updatedAt: ts, accounts: [], quotas: [], sources: [] } satisfies HostQuotasResult;
       const HOUR_MS = 3_600_000;
       const DAY_MS = 86_400_000;
       const MIN_MS = 60_000;
@@ -3209,7 +3163,10 @@ export const mockApi = {
       const agent = index >= 0 ? DEMO_AGENTS[index] : undefined;
       if (agent) {
         const events = DEMO_EVENTS[agent.key] ?? [];
-        const outcome = applyDemoTerminalKeys({ agent, keys: params.keys ?? [], events, nowTs: Date.now() });
+        const outcome = applyDemoTerminalKeys({
+          agent, keys: params.keys ?? [], events, nowTs: Date.now(),
+          choiceReply: demos.guided ? guidedChoiceReply : undefined,
+        });
         if (outcome) {
           DEMO_AGENTS[index] = outcome.nextAgent;
           if (outcome.appendedEvents.length > 0) {
@@ -3588,6 +3545,7 @@ export const mockApi = {
       return { ok: true };
     }
     if (method === "portal.egoSpaces") {
+      if (demos.guided) return { available: true, spaces: [] };
       return {
         available: true,
         spaces: [
@@ -4301,6 +4259,7 @@ export const mockApi = {
       return demoSessions.listen(params.agent, event => onEvent({ kind: "session_event", event }));
     }
     if (stream === "portal") {
+      const { demoPortals } = demos.current;
       const agent = typeof params?.agent === "string" ? params.agent : undefined;
       const portalId = typeof params?.portalId === "string" ? params.portalId : undefined;
       const watcher: MockPortalWatcher = { to, agent, portalId, onEvent };
@@ -4431,8 +4390,8 @@ export const mockApi = {
     return () => {};
   },
   assistantState: (): AssistantState => ({
-    ...demoAssistantState,
-    items: [...demoAssistantState.items],
+    ...demos.current.demoAssistantState,
+    items: [...demos.current.demoAssistantState.items],
     memorySummary: getDemoMemorySummary(),
   }),
   say(
@@ -4440,6 +4399,7 @@ export const mockApi = {
     sourceHint?: AssistantSourceDeviceHint,
     images?: readonly AssistantImageUploadInput[],
   ): AssistantItem {
+    const { DEMO_DEVICES, DEMO_AGENTS } = demos.current;
     const nowTs = Date.now();
     const matchedHost =
       sourceHint?.localHostId
@@ -4487,22 +4447,22 @@ export const mockApi = {
       nowTs,
       attachments,
       agents: DEMO_AGENTS,
-      reminders: demoAssistantState.reminders ?? [],
+      reminders: demos.current.demoAssistantState.reminders ?? [],
       files: DEMO_FILES,
     });
-    demoAssistantState = {
-      ...demoAssistantState,
+    demos.current.demoAssistantState = {
+      ...demos.current.demoAssistantState,
       busy,
-      items: [...demoAssistantState.items, userItem, reply],
+      items: [...demos.current.demoAssistantState.items, userItem, reply],
     };
     return userItem;
   },
   stopAssistant(): { ok: boolean; stopped: boolean } {
-    const hadActive = Boolean(demoAssistantState.busy);
-    demoAssistantState = {
-      ...demoAssistantState,
+    const hadActive = Boolean(demos.current.demoAssistantState.busy);
+    demos.current.demoAssistantState = {
+      ...demos.current.demoAssistantState,
       busy: false,
-      items: demoAssistantState.items.map((it) =>
+      items: demos.current.demoAssistantState.items.map((it) =>
         it.streaming || it.thinkingStreaming
           ? {
               ...it,
@@ -4523,10 +4483,10 @@ export const mockApi = {
     return { ok: true, stopped: hadActive };
   },
   clearAssistant(): void {
-    demoAssistantState = { ...demoAssistantState, busy: false, items: [] };
+    demos.current.demoAssistantState = { ...demos.current.demoAssistantState, busy: false, items: [] };
   },
   assistantSettings: (): AssistantSettings => {
-    const cur: AssistantSettings = demoAssistantState.settings ?? { confirm: "never" };
+    const cur: AssistantSettings = demos.current.demoAssistantState.settings ?? { confirm: "never" };
     return {
       confirm: cur.confirm,
       ...(cur.plugins ? { plugins: { ...cur.plugins } } : {}),
@@ -4549,7 +4509,7 @@ export const mockApi = {
     };
   },
   saveAssistantSettings(patch: Partial<AssistantSettings> & { actionChainApiKey?: string | null }): AssistantSettings {
-    const cur: AssistantSettings = demoAssistantState.settings ?? { confirm: "never" };
+    const cur: AssistantSettings = demos.current.demoAssistantState.settings ?? { confirm: "never" };
     const nextPlugins = patch.plugins ? { ...(cur.plugins ?? {}), ...patch.plugins } : cur.plugins;
     const nextWebhooks = patch.webhooks !== undefined ? patch.webhooks.map((w) => ({ ...w })) : cur.webhooks;
     const cleanPlugins: AssistantSettings["plugins"] = {};
@@ -4605,8 +4565,8 @@ export const mockApi = {
         nextKeyPreview = undefined;
       }
     }
-    demoAssistantState = {
-      ...demoAssistantState,
+    demos.current.demoAssistantState = {
+      ...demos.current.demoAssistantState,
       settings: {
         confirm: patch.confirm ?? cur.confirm,
         ...(Object.keys(cleanPlugins).length ? { plugins: cleanPlugins } : {}),
