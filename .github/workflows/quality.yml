@@ -82,6 +82,7 @@ jobs:
       - name: Replay previous release and current revision
         env:
           QUALITY_PUBLISHED_BASE: ${{ inputs.published }}
+          NODE_OPTIONS: "--max-old-space-size=6144"
         run: node scripts/verify/run-benchmarks.mjs
       - name: Require successful hardcoding scan
         if: always() && steps.literals.outcome != 'success'
