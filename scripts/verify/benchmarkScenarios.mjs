@@ -151,6 +151,13 @@ export const SCENARIO_SPECS = Object.freeze([
         file: "tests/e2e/feishu-scenario-multibot.bench.test.ts",
         mode: "test",
       }),
+      Object.freeze({
+        id: "feishu-owner-dialogue",
+        minimumCases: 2,
+        title: "机主私聊：限制操作、保留指定格式、同会话追问和账号隔离（受控模型）",
+        file: "apps/relay/test/b33-feishu-owner-dialogue.test.ts",
+        mode: "test",
+      }),
     ]),
   }),
   Object.freeze({
