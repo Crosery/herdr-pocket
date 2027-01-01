@@ -6,6 +6,12 @@
  * exactly two cells.
  */
 
+import {
+  KITTY_VIRTUAL_PLACEHOLDER,
+  consumeKittyPlaceholder,
+  isKittyCombiningDiacritic,
+} from "../../../../packages/protocol/src/kittyPlaceholders.ts";
+
 export interface Sgr {
   fg?: string;
   bg?: string;
@@ -22,10 +28,21 @@ export interface Run extends Sgr {
   wide?: boolean;
 }
 
+export interface KittyLineMeta {
+  /** Number of Kitty U+10EEEE virtual placeholder cells on this line. */
+  cols: number;
+  /** True when the line has no visible non-Kitty content (only placeholders & whitespace). */
+  only: boolean;
+  /** Active foreground color (encodes Kitty 24-bit image ID) on the first placeholder cell. */
+  color?: string;
+}
+
 export interface TermLine {
   runs: Run[];
   /** Width in cells. */
   cells: number;
+  /** Present when the line contained Kitty U+10EEEE virtual image placeholders. */
+  kitty?: KittyLineMeta;
 }
 
 /** Dark terminal palette (normal 0-7, bright 8-15); every colour is ≥4.5:1 on `TERM_BG`. */
@@ -161,17 +178,31 @@ export function sgrKey(s: Sgr): string {
   return s.fg || s.bg || flags ? `${s.fg ?? ""}/${s.bg ?? ""}/${flags}` : "";
 }
 
+const EMPTY_SGR: Sgr = {};
+
 function parseLines(input: string, start: Sgr): { lines: TermLine[]; end: Sgr } {
   const lines: TermLine[] = [];
   let runs: Run[] = [];
   let cells = 0;
   let st: Sgr = start;
+  let kittyCols = 0;
+  let hasNonKittyVisible = false;
+  let kittyColor: string | undefined;
 
   const push = (text: string, wide: boolean, n: number) => {
+    if (!hasNonKittyVisible && (st.bg || st.inverse || /\S/.test(text))) {
+      hasNonKittyVisible = true;
+    }
     const last = runs[runs.length - 1];
     if (last && !!last.wide === wide && sameStyle(last, st)) last.text += text;
     else runs.push({ ...st, text, wide: wide || undefined });
     cells += wide ? 2 * n : n;
+  };
+  const pushPlainSpace = () => {
+    const last = runs[runs.length - 1];
+    if (last && !last.wide && sameStyle(last, EMPTY_SGR)) last.text += " ";
+    else runs.push({ text: " " });
+    cells += 1;
   };
   const endLine = () => {
     // Trailing spaces without a background draw nothing.
@@ -182,9 +213,15 @@ function parseLines(input: string, start: Sgr): { lines: TermLine[]; end: Sgr } 
       if (trimmed) last.text = trimmed;
       else runs.pop();
     }
-    lines.push({ runs, cells });
+    const line: TermLine = kittyCols > 0
+      ? { runs, cells, kitty: { cols: kittyCols, only: !hasNonKittyVisible, ...(kittyColor ? { color: kittyColor } : {}) } }
+      : { runs, cells };
+    lines.push(line);
     runs = [];
     cells = 0;
+    kittyCols = 0;
+    hasNonKittyVisible = false;
+    kittyColor = undefined;
   };
 
   const s = input;
@@ -245,11 +282,23 @@ function parseLines(input: string, start: Sgr): { lines: TermLine[]; end: Sgr } 
       continue;
     }
     const cp = s.codePointAt(i)!;
+    if (cp === KITTY_VIRTUAL_PLACEHOLDER) {
+      i = consumeKittyPlaceholder(s, i);
+      kittyCols += 1;
+      if (!kittyColor && st.fg) kittyColor = st.fg;
+      pushPlainSpace();
+      continue;
+    }
     const glyph = String.fromCodePoint(cp);
     i += glyph.length;
     if (cp < 0x20 || cp === 0x7f) continue; // other C0 controls
-    if ((cp >= 0x300 && cp <= 0x36f) || cp === 0x200d || (cp >= 0xfe00 && cp <= 0xfe0f)) {
-      // Combining marks / ZWJ / variation selectors: attach without taking a cell.
+    if (
+      (cp >= 0x300 && cp <= 0x36f) ||
+      cp === 0x200d ||
+      (cp >= 0xfe00 && cp <= 0xfe0f) ||
+      isKittyCombiningDiacritic(cp)
+    ) {
+      // Combining marks / ZWJ / variation selectors / Kitty diacritics: attach without taking a cell.
       const last = runs[runs.length - 1];
       if (last) last.text += glyph;
       continue;

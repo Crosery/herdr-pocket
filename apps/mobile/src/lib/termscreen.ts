@@ -5,7 +5,8 @@
  * row does not render again).
  */
 import { applyRows, diffRows, type RowsChange, type TerminalRowsEvent } from "@herdr-pocket/protocol";
-import { parseAnsiLine, runColors, sgrKey, type Sgr, type TermColorTheme } from "./ansi";
+import { stripKittyPlaceholders } from "../../../../packages/protocol/src/kittyPlaceholders.ts";
+import { parseAnsiLine, runColors, sgrKey, type KittyLineMeta, type Sgr, type TermColorTheme } from "./ansi";
 
 export interface ShownRun {
   text: string;
@@ -24,6 +25,8 @@ export interface ShownRow {
   cells: number;
   /** Nothing visible: no text and no background. */
   blank: boolean;
+  /** Present when parsed from Kitty U+10EEEE virtual image placeholders. */
+  kitty?: KittyLineMeta;
 }
 
 export interface TermCursor {
@@ -56,7 +59,12 @@ function parse(line: string, start: Sgr, theme?: TermColorTheme): Parsed {
     return { text: r.text, fg: c.fg, bg: c.bg, bold: r.bold || undefined, italic: r.italic || undefined, underline: r.underline || undefined, wide: r.wide };
   });
   return {
-    row: { runs, cells: l.cells, blank: runs.every((r) => !r.text || (!r.text.trim() && !r.bg)) },
+    row: {
+      runs,
+      cells: l.cells,
+      blank: runs.every((r) => !r.text || (!r.text.trim() && !r.bg)),
+      ...(l.kitty ? { kitty: l.kitty } : {}),
+    },
     end,
     endKey: sgrKey(end),
   };
@@ -161,25 +169,75 @@ export class TermScreen {
     this.ids = ids;
   }
 
-  /** Rows to draw; trailing blank lines are left out, as before. */
+  /** Rows to draw; trailing blank lines are left out, and Kitty-only image blocks collapse cleanly. */
   view(theme?: TermColorTheme): ScreenView {
     const themeKey = theme && (theme.bg || theme.fg) ? `${theme.bg ?? ""}/${theme.fg ?? ""}` : "";
-    const rows: ScreenView["rows"] = [];
+    const rawRows: ScreenView["rows"] = [];
     let start: Sgr = {};
     let startKey = "";
     let widest = 0;
+    let hasKittyOnly = false;
     for (let i = 0; i < this.lines.length; i++) {
       const p = this.cache.get(this.lines[i]!, start, startKey, theme, themeKey);
-      rows.push({ id: this.ids[i]!, row: p.row });
+      rawRows.push({ id: this.ids[i]!, row: p.row });
+      if (p.row.kitty?.only) hasKittyOnly = true;
       if (p.row.cells > widest) widest = p.row.cells;
       start = p.end;
       startKey = p.endKey;
     }
-    const minRowsForCursor = this.explicitCursor?.visible ? Math.min(rows.length, this.explicitCursor.row + 1) : 0;
-    while (rows.length > minRowsForCursor && rows[rows.length - 1]!.row.blank) rows.pop();
+    const minRowsForCursor = this.explicitCursor?.visible ? Math.min(rawRows.length, this.explicitCursor.row + 1) : 0;
+    while (rawRows.length > minRowsForCursor && rawRows[rawRows.length - 1]!.row.blank && !rawRows[rawRows.length - 1]!.row.kitty?.only) {
+      rawRows.pop();
+    }
+
+    let rows = rawRows;
+    let mappedCursorRow = this.explicitCursor?.row ?? 0;
+    if (hasKittyOnly) {
+      const collapsed: ScreenView["rows"] = [];
+      widest = 0;
+      const targetRawCursor = this.explicitCursor ? Math.max(0, this.explicitCursor.row) : -1;
+      let cursorMapped = false;
+      let i = 0;
+      while (i < rawRows.length) {
+        const entry = rawRows[i]!;
+        if (entry.row.kitty?.only) {
+          const groupColor = entry.row.kitty.color;
+          let maxCols = entry.row.kitty.cols;
+          let j = i + 1;
+          while (j < rawRows.length && rawRows[j]!.row.kitty?.only && rawRows[j]!.row.kitty?.color === groupColor) {
+            if (rawRows[j]!.row.kitty!.cols > maxCols) maxCols = rawRows[j]!.row.kitty!.cols;
+            j += 1;
+          }
+          const runHeight = j - i;
+          const outIdx = collapsed.length;
+          if (targetRawCursor >= i && targetRawCursor < j) {
+            mappedCursorRow = outIdx;
+            cursorMapped = true;
+          }
+          const label = `\x1b[2m[终端图片 ${maxCols}×${runHeight} · 桌面端可查看]\x1b[0m`;
+          const placeholderRow = this.cache.get(label, {}, "", theme, themeKey).row;
+          collapsed.push({ id: entry.id, row: placeholderRow });
+          if (placeholderRow.cells > widest) widest = placeholderRow.cells;
+          i = j;
+          continue;
+        }
+        if (targetRawCursor === i) {
+          mappedCursorRow = collapsed.length;
+          cursorMapped = true;
+        }
+        collapsed.push(entry);
+        if (entry.row.cells > widest) widest = entry.row.cells;
+        i += 1;
+      }
+      if (this.explicitCursor && !cursorMapped) {
+        mappedCursorRow = Math.max(0, collapsed.length - 1);
+      }
+      rows = collapsed;
+    }
+
     const cursor: TermCursor = this.explicitCursor
       ? {
-          row: Math.min(Math.max(0, this.explicitCursor.row), Math.max(0, rows.length - 1)),
+          row: Math.min(Math.max(0, mappedCursorRow), Math.max(0, rows.length - 1)),
           col: Math.max(0, this.explicitCursor.col),
           visible: this.explicitCursor.visible,
         }
@@ -193,7 +251,11 @@ export class TermScreen {
   /** The screen as plain text, for copying. */
   plain(): string {
     return this.lines
-      .map((l) => l.replace(ESCAPES, "").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "").replace(/\s+$/, ""))
+      .map((l) =>
+        stripKittyPlaceholders(l.replace(ESCAPES, ""), " ")
+          .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "")
+          .replace(/\s+$/, ""),
+      )
       .join("\n")
       .replace(/\s+$/, "");
   }

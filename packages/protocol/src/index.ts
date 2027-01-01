@@ -9246,3 +9246,4 @@ export * from "./phoneFeedV2.ts";
 export * from "./assistantThreads.ts";
 export * from "./modelPricing.ts";
 export * from "./autoResumeClassifier.ts";
+export * from "./kittyPlaceholders.ts";
