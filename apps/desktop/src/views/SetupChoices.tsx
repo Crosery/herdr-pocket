@@ -1,6 +1,6 @@
 import {
   ArrowRight, Check, Cloud, KeyRound, Laptop, Link2, Monitor, Server,
-  Smartphone, SquareTerminal, type LucideIcon,
+  Smartphone, type LucideIcon,
 } from "lucide-react";
 import { PocketButton } from "../components/PocketUI";
 
@@ -24,9 +24,9 @@ const own: Choice = {
   graphic: [Monitor, Server, KeyRound],
 };
 const initialize: Choice = {
-  to: "quick", id: "onboarding-quick-start", label: "快速初始化",
-  purpose: "用 Docker 启动临时公网通道。",
-  graphic: [SquareTerminal, Server, Cloud],
+  to: "quick", id: "onboarding-quick-start", label: "创建工作台",
+  purpose: "在这台电脑上创建，手机也能用。",
+  graphic: [Laptop, Server, Cloud],
 };
 const join: Choice = {
   to: "relay", id: "onboarding-existing", label: "加入已有工作台",
@@ -57,7 +57,7 @@ export function SetupChoices({ official, initialError, go }: {
       <h2 className="wf-title">{official ? "选择连接方式" : "接入自己的服务器"}</h2>
       <p className="wf-sub">{official
         ? "在电脑上安排任务，离开时用手机继续。"
-        : "首次使用可以快速搭建。已经有邀请？直接加入就好。"}</p>
+        : "已经有工作台？用邀请加入，保留原来的任务。"}</p>
       {initialError && <p className="wf-entry-error" role="alert">上次连接未能恢复，请重新连接。</p>}
       <div className="wf-options">
         {choices.map(({ to, id, label, purpose, graphic }) => (

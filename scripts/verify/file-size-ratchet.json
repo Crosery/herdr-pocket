@@ -30,7 +30,7 @@
     "apps/desktop/src/components/AgentUsageCard.tsx": 843,
     "apps/desktop/src/components/AiBrowserFloatingPiP.tsx": 1560,
     "apps/desktop/src/components/AiBrowserTabPane.tsx": 4941,
-    "apps/desktop/src/components/AssistantAvatarChooser.tsx": 896,
+    "apps/desktop/src/components/AssistantAvatarChooser.tsx": 870,
     "apps/desktop/src/components/AssistantInlineProseNotice.tsx": 814,
     "apps/desktop/src/components/AssistantInlineWorkspace.tsx": 1864,
     "apps/desktop/src/components/AssistantUnifiedModelPopover.tsx": 818,

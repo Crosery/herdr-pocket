@@ -8,13 +8,12 @@
  *   2. Zero clipping, elementFromPoint zero occlusion, zero horizontal overflow, zero errors.
  *   3. Real OAuth click -> waiting state -> callback -> automatic transition to Post-Login
  *      standalone tasks (computer, workbench, assistant, phone) with a reversible
- *      path, on-demand QR and "进入工作台" on every page; copy the quick-start command.
+ *      path, on-demand QR and "进入工作台" on every page; browser invite fallback.
  *   4. OAuth failure & 1-click retry recovery flow.
  *   5. Zero Emoji, zero "Herdr Pocket", zero external brand names.
  */
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { quickRelaySetup } from "../src/lib/quickRelaySetup.ts";
 import { runRendererProbe } from "./_v0347Renderer.mjs";
 
 function buildCraftProbeEntry() {
@@ -351,7 +350,7 @@ describe("b32 onboarding craft, Google/GitHub brand SVGs & 4-step post-login flo
           assert.equal(overflow, 0, `H5 horizontal overflow in ${theme}`);
         }
 
-        // 3. Copy the actual quick-start command without touching the OS clipboard or running it.
+        // 3. A browser without the native launcher can still join by invitation.
         await page.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
         await page.evalJson('window.run.setTheme("light")');
         await page.evalJson("window.run.setFailProvidersOnce(true)");
@@ -360,15 +359,18 @@ describe("b32 onboarding craft, Google/GitHub brand SVGs & 4-step post-login flo
         const before = await probeCount();
         await tap("onboarding-connect-relay-btn");
         await tap("onboarding-quick-start");
-        await tap("onboarding-quick-copy");
-        await page.waitFor(`${query(byId("onboarding-quick-copy"))}?.innerText.includes("已复制")`);
-        const copied = await page.evalJson("window.run.state().copiedTexts");
-        assert.deepEqual(copied, [quickRelaySetup().command]);
-        assert.ok(copied[0].includes("--tunnel quick"));
-        assert.doesNotMatch(await page.evalJson("window.run.state().bodyText"), /更多选项|稍后设置/);
+        await page.waitFor(has("onboarding-quick-continue"));
+        assert.equal(await page.evalJson(`!!${query(byId("onboarding-quick-create") + ":enabled")}`), false);
+        assert.doesNotMatch(await page.evalJson("window.run.state().bodyText"), /更多选项|稍后设置|打开终端|复制命令|--tunnel/);
+        await tap("onboarding-quick-continue");
+        await page.waitFor(has("onboarding-invite"));
+        assert.equal(await page.evalJson("window.run.state().server"), null);
+        await tap("onboarding-back");
+        await button("onboarding-quick-continue");
+        assert.deepEqual(await page.evalJson("window.run.state().copiedTexts"), []);
         await tap("onboarding-back");
         await page.waitFor(has("onboarding-quick-start"));
-        assert.equal(await page.evalJson(has("onboarding-quick-copy")), false);
+        assert.equal(await page.evalJson(has("onboarding-quick-continue")), false);
         await tap("onboarding-back");
         await checkWelcome();
         assert.equal(await probeCount(), before);
@@ -418,8 +420,8 @@ describe("b32 onboarding craft, Google/GitHub brand SVGs & 4-step post-login flo
         await page.waitFor(query(byId("setup-host-copy") + ":enabled"));
         assert.match((await button("setup-host-copy")).text, /复制|拷贝/);
         await tap("setup-host-copy");
-        await page.waitFor("window.run.state().copiedTexts.length === 2");
-        const [, hostCommand] = await page.evalJson("window.run.state().copiedTexts");
+        await page.waitFor("window.run.state().copiedTexts.length === 1");
+        const [hostCommand] = await page.evalJson("window.run.state().copiedTexts");
         assert.ok(hostCommand.includes("install-host.") && hostCommand.includes("HOST-1234"));
         assert.deepEqual(await page.evalJson("window.run.state().pairKinds"), ["host"]);
         await tap(modal + ' [aria-label="关闭"]');

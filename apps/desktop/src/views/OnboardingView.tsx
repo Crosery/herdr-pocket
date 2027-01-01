@@ -101,12 +101,13 @@ export function OnboardingView({
           </section>
         );
       case "quick":
-        return <QuickRelayGuide onContinue={() => go("relay")} />;
+        return <QuickRelayGuide onContinue={() => go("relay")} onPaired={paired}
+          onOfficial={official ? () => go("official") : undefined} />;
       case "relay":
         return (
           <section className="wf-join">
             <h2 className="wf-title">加入工作台</h2>
-            <ConnectRelayPanel onboarding onConnected={paired} fromQuickSetup={path.at(-2) === "quick"} />
+            <ConnectRelayPanel onboarding onConnected={paired} />
           </section>
         );
       case "welcome":
@@ -136,7 +137,7 @@ export function OnboardingView({
               </PocketButton>
             )}
             {lesson && <PocketButton variant="ghost" className="wf-text-btn wf-enter" data-testid="setup-enter" onClick={finish}>
-              进入工作台 <ArrowRight size={15} aria-hidden />
+              直接进入工作台 <ArrowRight size={15} aria-hidden />
             </PocketButton>}
           </nav>
           {lesson && <div className="wf-progress" role="progressbar" aria-label="上手进度"

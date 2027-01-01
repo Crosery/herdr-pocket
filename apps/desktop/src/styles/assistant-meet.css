@@ -19,7 +19,8 @@
   overscroll-behavior: contain;
   padding: 16px clamp(16px, 5vw, 28px) 24px;
 }
-.meet .meet-close { position: absolute; top: 12px; right: 12px; z-index: 1; }
+.meet .meet-close.pk-btn { align-self: flex-end; margin: 8px 12px 0; min-height: 44px; color: var(--muted); }
+.meet-close + .meet-body { padding-top: 0; }
 .meet-nav {
   display: grid;
   grid-template-columns: 1fr auto 1fr;
@@ -81,32 +82,58 @@
   margin-top: 16px;
   border-top: 1px solid var(--divider);
 }
-.meet-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.meet-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px 8px;
+}
 .meet .meet-grid .pk-btn {
-  display: flex;
-  flex-direction: column;
-  position: relative;
-  padding: 12px 0;
-  gap: 8px;
-  font-size: .9em;
+  display: grid;
+  grid-template-rows: auto auto;
+  justify-items: center;
+  align-items: center;
+  padding: 6px 0;
+  gap: 10px;
+  font-size: .93em;
   height: auto;
+  min-width: 0;
+  color: var(--muted);
   white-space: normal;
   overflow-wrap: anywhere;
-  background: var(--surface-2);
-  border: 1px solid transparent;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  border-radius: var(--r-md);
 }
-.meet .meet-grid .pk-btn[aria-pressed=true], .meet .meet-grid .pk-btn:hover { border-color: var(--ink); }
+.meet .meet-grid .pk-btn[aria-pressed=true] { color: var(--lav-text); font-weight: 600; }
+.meet-grid .v3-asst-onb-living-media {
+  grid-area: 1 / 1;
+  max-width: 100%;
+  height: auto !important;
+  aspect-ratio: 1;
+  border-radius: 50%;
+}
+.meet-grid .pk-btn[aria-pressed=true] .v3-asst-onb-living-media {
+  box-shadow: 0 0 0 3px var(--surface), 0 0 0 5px var(--lav-text);
+}
 .meet-grid .pk-btn > svg {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  background: var(--ink);
+  grid-area: 1 / 1;
+  position: relative;
+  place-self: end;
+  background: var(--lav-text);
   color: var(--surface);
-  border-radius: 100%;
-  padding: 2px;
-  width: 18px;
-  height: 18px;
+  border-radius: 50%;
+  padding: 3px;
+  width: 21px;
+  height: 21px;
+  box-shadow: 0 0 0 2px var(--surface);
 }
+@media (prefers-reduced-motion: no-preference) {
+  .meet-body { animation: meet-in var(--travel-navigate) var(--ease-out); }
+  .meet-grid .v3-asst-onb-living-media { transition: transform var(--travel-arrive) var(--ease-spring); }
+  .meet-grid .pk-btn[aria-pressed=false]:is(:hover, :focus-visible) .v3-asst-onb-living-media { transform: translateY(-3px); }
+}
+@keyframes meet-in { from { opacity: .75; transform: scale(.985); } }
 @media (max-height: 480px) {
   .meet-hello { padding: 0; gap: 8px; }
   .meet-name { gap: 12px; }

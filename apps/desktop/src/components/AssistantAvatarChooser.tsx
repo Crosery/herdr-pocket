@@ -1,3 +1,4 @@
+import { prefersReducedMotion, usePrefersReducedMotion } from "../lib/usePrefersReducedMotion";
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronRight, Pencil, Plus, Sparkles, X } from "lucide-react";
@@ -81,33 +82,6 @@ interface VideoCrossfadeState {
   activeSlot: 0 | 1 | null;
   prevSlot: 0 | 1 | null;
   slots: [string | null, string | null];
-}
-
-function prefersReducedMotion(): boolean {
-  return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
-}
-
-function usePrefersReducedMotion(): boolean {
-  const [reduced, setReduced] = useState<boolean>(() => prefersReducedMotion());
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const sync = (ev?: MediaQueryListEvent) => {
-      setReduced(typeof ev?.matches === "boolean" ? ev.matches : mq.matches);
-    };
-    sync();
-    if (typeof mq.addEventListener === "function") {
-      mq.addEventListener("change", sync);
-      return () => mq.removeEventListener("change", sync);
-    }
-    const legacy = mq as MediaQueryList & {
-      addListener?: (cb: (ev: MediaQueryListEvent) => void) => void;
-      removeListener?: (cb: (ev: MediaQueryListEvent) => void) => void;
-    };
-    legacy.addListener?.(sync);
-    return () => legacy.removeListener?.(sync);
-  }, []);
-  return reduced;
 }
 
 function expressionToDefaultMood(expr?: CompanionExpression, busy = false): CompanionMood {

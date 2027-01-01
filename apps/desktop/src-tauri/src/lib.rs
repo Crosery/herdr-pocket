@@ -40,6 +40,7 @@ mod perms;
 mod portal_bridge;
 pub mod pty_termios;
 pub mod qos;
+mod quick_workspace;
 mod redact;
 mod relaylog;
 mod resources;
@@ -1151,12 +1152,10 @@ pub fn run() {
             let parsed_uri = tauri::Url::parse(&uri_str).ok();
             let is_cap = parsed_uri
                 .as_ref()
-                .map(|u| u.path().starts_with("/cap/"))
-                .unwrap_or(false);
+                .is_some_and(|u| u.path().starts_with("/cap/"));
             let is_mem_term_img = parsed_uri
                 .as_ref()
-                .map(|u| u.path().starts_with("/term-img/") || u.host_str() == Some("term-img"))
-                .unwrap_or(false);
+                .is_some_and(|u| u.path().starts_with("/term-img/") || u.host_str() == Some("term-img"));
             let allowed = label == "main" || (is_cap && label.starts_with("browser-"));
             if !allowed {
                 let res = tauri::http::Response::builder()
@@ -1205,6 +1204,7 @@ pub fn run() {
             server_profiles::save_server_profiles,
             server_profiles::clear_server_profiles,
             hostd_status,
+            quick_workspace::quick_workspace,
             upgrade_local_hostd,
             hostd_local_pair_code,
             relay_http_request,

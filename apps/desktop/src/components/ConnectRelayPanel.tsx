@@ -39,7 +39,6 @@ export function ConnectRelayPanel({
   autoFocus = false,
   hideDeviceBanner = false,
   onboarding = false,
-  fromQuickSetup = false,
 }: {
   onConnected?: (res?: PairResponse) => void;
   initialError?: string | null;
@@ -47,7 +46,6 @@ export function ConnectRelayPanel({
   autoFocus?: boolean;
   hideDeviceBanner?: boolean;
   onboarding?: boolean;
-  fromQuickSetup?: boolean;
 }) {
   const toast = useToast();
   const h5 = isH5Web();
@@ -225,7 +223,7 @@ export function ConnectRelayPanel({
     const address = (invite?.server ?? server).trim();
     const pairingCode = (invite?.code ?? code).trim();
     if (!address || isMockServer(address)) return setError("请填写服务器地址");
-    if (!pairingCode) return setError("先填配对码：在已登录的设备上点“扫码连接手机”，或在电脑终端运行 atma invite 生成");
+    if (!pairingCode) return setError("请在已登录的设备上点「连接手机」，获取配对码。");
     setBusy("manual");
     setError(null);
     try {
@@ -334,19 +332,17 @@ export function ConnectRelayPanel({
         <form className="wf-pair" onSubmit={submit} aria-label="连接工作台">
           {entry === "invite" ? (
             <>
-              {fromQuickSetup ? <p className="wf-sub">复制终端里 <code>link=</code> 后的完整邀请地址。</p> : <>
-                <p className="wf-sub">在已连接的设备上打开「连接手机」，获取邀请。</p>
-                <PocketButton variant="soft" className="wf-scan-entry" data-testid="onboarding-scan"
-                  disabled={busy !== null} onClick={() => { setError(null); setScannerOpen(true); }}>
-                  <ScanLine aria-hidden />
-                  <span><strong>扫码连接</strong><small>使用摄像头或选择二维码图片</small></span>
-                  <ChevronRight size={17} aria-hidden />
-                </PocketButton>
-                <div className="wf-either"><span>或使用邀请地址</span></div>
-              </>}
+              <p className="wf-sub">在已连接的设备上打开「连接手机」，获取邀请。</p>
+              <PocketButton variant="soft" className="wf-scan-entry" data-testid="onboarding-scan"
+                disabled={busy !== null} onClick={() => { setError(null); setScannerOpen(true); }}>
+                <ScanLine aria-hidden />
+                <span><strong>扫码连接</strong><small>使用摄像头或选择二维码图片</small></span>
+                <ChevronRight size={17} aria-hidden />
+              </PocketButton>
+              <div className="wf-either"><span>或使用邀请地址</span></div>
               <label className="wf-address">
                 <Link2 size={17} aria-hidden />
-                <PocketInput autoFocus={autoFocus || fromQuickSetup} aria-label="邀请地址" autoComplete="off"
+                <PocketInput autoFocus={autoFocus} aria-label="邀请地址" autoComplete="off"
                   data-testid="onboarding-invite" spellCheck={false} placeholder="粘贴邀请地址" value={paste}
                   onChange={e => { setPaste(e.target.value); setError(null); }} />
               </label>

@@ -76,15 +76,17 @@
 .wf-nav .wf-enter { margin-inline-end: -8px; }
 .wf-progress {
   display: flex;
+  justify-content: center;
   gap: 6px;
   margin: 20px var(--wf-edge) 0;
 }
 .wf-progress span {
-  flex: 1;
+  width: 6px;
   border-radius: var(--r-pill);
-  height: 4px;
+  height: 6px;
   background: var(--lav);
 }
+.wf-progress .current { width: 22px; background: var(--lav-text); }
 .wf-progress .current ~ span { background: var(--surface-3); }
 .wf-complete, .wf-recommend {
   display: inline-flex;
@@ -284,29 +286,13 @@
 .wf-node { min-width: 0; }
 .wf-official .official-oauth-btn { white-space: normal; height: auto; min-height: 44px; padding-block: 10px; }
 .wf-quick { display: grid; gap: 8px; min-width: 0; }
-.wf-quick h3 { margin: 0; font-size: 1em; font-weight: 600; }
 .wf-quick p {
   margin: 0;
   line-height: 1.55;
   font-size: calc(13px * var(--ts, 1));
   color: var(--muted);
 }
-.wf-command-list .wf-quick { grid-template-columns: minmax(0, 1fr); }
-.wf-command-list .wf-quick h3 { margin-top: 0; border: none; padding: 0; }
-.wf-quick pre {
-  margin: 0 0 4px;
-  max-height: 24vh;
-  overflow: auto;
-  background: var(--surface-2);
-  border-radius: var(--r-sm);
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
-  font-size: calc(12px * var(--ts, 1));
-  line-height: 1.55;
-  padding: 12px;
-  user-select: text;
-}
-
+.wf-quick p[role="alert"] { color: var(--accent-text); }
 
 .wf-actions {
   display: grid;
@@ -359,3 +345,9 @@
 @media (prefers-reduced-motion: reduce) {
   .wf-root .wf-card .wf-option.pk-btn { transition: none; }
 }
+
+@media (prefers-reduced-motion: no-preference) {
+  .wf-progress span { transition: width var(--travel-navigate) var(--ease-out); }
+  .wf-card { animation: wf-next var(--travel-navigate) var(--ease-out); }
+}
+@keyframes wf-next { from { opacity: .75; } }

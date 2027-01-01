@@ -3114,7 +3114,7 @@ export async function claimWebJoinTicket(serverInput: string, id: string, secret
   });
 }
 
-export async function completePairing(serverInput: string, code: string, customName?: string, via: PairVia = "typed"): Promise<PairResponse> {
+export async function completePairing(serverInput: string, code: string, customName?: string, via: PairVia = "typed", current?: () => boolean): Promise<PairResponse> {
   const server = normalizeServer(serverInput);
   if (!server) throw new RelayError("bad_request", "请填写服务器地址");
   if (typeof isTrialIsolatedRuntime === "function" && isTrialIsolatedRuntime() && !isTrialAllowedServer(server)) {
@@ -3124,12 +3124,12 @@ export async function completePairing(serverInput: string, code: string, customN
   const name = customName?.trim() || defaultDeviceName();
   const prevServer = settingsStore.get().server;
   const prevToken = prevServer === server ? currentToken ?? undefined : undefined;
-  // Never the code or the token in the log: only how the code arrived.
   logger.info("pair", `pairing "${name}" with ${server} via ${via}`);
   const res = await pairDevice(server, code || "DEMO-0000", name, detectPlatform(), prevToken, via).catch((err: Error) => {
     logger.warn("pair", `pairing via ${via} failed: ${err.message}`);
     throw err;
   });
+  if (current && !current()) throw new RelayError("conflict", "连接已切换");
   logger.info("pair", `paired as ${res.device.id}`);
   await applyAuthenticatedPairResponse(server, res);
   return res;

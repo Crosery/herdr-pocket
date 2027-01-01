@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, Check, ChevronRight, Pencil, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, ChevronRight, Pencil } from "lucide-react";
 import { LIVE_AVATAR_BACKGROUND_HEX, acpCatalogIssue, buildAutoFailoverCandidates, isLiveAvatarId, type OnboardingEngineChoice } from "@herdr-pocket/protocol";
 import {
   LEGACY_RELAY_ONBOARDING_LOCAL_TOAST, applyAssistantOnboarding, assistantActionError,
@@ -40,6 +40,7 @@ import { LiveAvatarCanvas } from "./LiveAvatarCanvas";
 import { LiveAvatarDiyModal } from "./LiveAvatarDiyModal";
 import { VendorIcon } from "./MascotAndVendor";
 import { ModelBrandIcon } from "./ModelBrandIcon";
+import { usePrefersReducedMotion } from "../lib/usePrefersReducedMotion";
 import { useEnvironmentMotionPaused } from "./XiaoyangLivingSvg";
 const AVATAR_PRESETS = COMPANION_CHARACTERS.slice(0, 6);
 /** Per-tile CSS stagger step (ms) so the 6 companion cards breathe naturally without locking in unison. */
@@ -52,6 +53,7 @@ export function OnboardingAnimatedCompanion({
   mood,
   size,
   alt,
+  still = false,
   staggerIndex = 0,
   testId,
 }: {
@@ -59,13 +61,15 @@ export function OnboardingAnimatedCompanion({
   mood: CompanionMood;
   size: number;
   alt: string;
+  still?: boolean;
   staggerIndex?: number;
   testId?: string;
 }) {
-  const motionPaused = useEnvironmentMotionPaused(false);
+  const paused = useEnvironmentMotionPaused(usePrefersReducedMotion());
+  const motionPaused = paused || still;
   const portraitSrc = useMemo(
-    () => assetUrl(resolveCompanionMoodAsset(characterId, mood, { staticOnly: false })),
-    [characterId, mood],
+    () => assetUrl(resolveCompanionMoodAsset(characterId, mood, { staticOnly: motionPaused })),
+    [characterId, mood, motionPaused],
   );
   const animatedWebpRel = `motion/${characterId}/idle.webp`;
   const animatedWebpSrc = useMemo(() => assetUrl(animatedWebpRel), [animatedWebpRel]);
@@ -93,7 +97,7 @@ export function OnboardingAnimatedCompanion({
 
   return (
     <span
-      className={`v3-asst-onb-living-media is-living-anim is-anim-${mood}${videoReady && useVideo ? " is-video-ready" : ""}`}
+      className={`v3-asst-onb-living-media ${motionPaused ? "" : "is-living-anim"} is-anim-${mood}${videoReady && useVideo ? " is-video-ready" : ""}`}
       data-testid={testId}
       data-animated-companion="true"
       data-character-id={characterId}
@@ -177,6 +181,7 @@ function MeetAssistant({ mode, onClose, onEnterAssistant }: AssistantOnboardingM
   const toast = useToast();
   const model = useSetupModel();
   const { cfg, selected: activeChoice, deviceId: acpDeviceId, harnesses } = model;
+  const [preview, setPreview] = useState<CompanionCharacterId | null>(null);
   const [page, go] = useState<Page>("hello");
   const [detail, setDetail] = useState<{ back(): void } | null>(null);
   const [savingService, setSavingService] = useState(false);
@@ -223,6 +228,7 @@ function MeetAssistant({ mode, onClose, onEnterAssistant }: AssistantOnboardingM
   const selectedCharacter = resolveCompanionCharacter(avatarId);
   const ready = model.ready || demo;
   const enter = (next: Page) => {
+    setPreview(null);
     if (processing.current) return;
     setSubmitError(null);
     go(next);
@@ -400,8 +406,8 @@ function MeetAssistant({ mode, onClose, onEnterAssistant }: AssistantOnboardingM
       onOpenChange={open => { if (!open) back(); }}>
       <div className="meet" data-testid="assistant-onboarding-modal" data-page={page}>
         {page === "hello" ? (
-          <PocketIconButton className="meet-close" aria-label="关闭" data-testid="onb-skip-btn"
-            disabled={busy} onClick={back}><X size={17} /></PocketIconButton>
+          <PocketButton variant="ghost" className="meet-close" data-testid="onb-skip-btn"
+            disabled={busy} onClick={back}>以后再说</PocketButton>
         ) : detail ? null : (
           <div className="meet-nav">
             <PocketIconButton aria-label="返回" data-testid="onb-back-btn" onClick={back}>
@@ -473,14 +479,17 @@ function MeetAssistant({ mode, onClose, onEnterAssistant }: AssistantOnboardingM
               <div className="meet-grid">
                 {AVATAR_PRESETS.map((char, idx) => {
                   const active = !activeLiveRig && selectedCharacter.id === char.id;
+                  const lively = preview ? preview === char.id : active;
                   return <PocketButton key={char.id} aria-pressed={active} variant="ghost"
+                    onPointerEnter={() => setPreview(char.id)} onPointerLeave={() => setPreview(null)}
+                    onFocus={() => setPreview(char.id)} onBlur={() => setPreview(null)}
                     data-testid={`onb-avatar-${char.id}`} onClick={() => {
                       setAvatarId(char.id);
                       setUseLiveRig(false);
                       enter("hello");
                     }}>
-                    <OnboardingAnimatedCompanion characterId={char.id} mood={active ? "greeting" : "idle"}
-                      size={52} alt={char.tagline} staggerIndex={idx} testId={`onb-avatar-anim-${char.id}`} />
+                    <OnboardingAnimatedCompanion characterId={char.id} mood={lively ? "greeting" : "idle"}
+                      still={!lively} size={88} alt={char.tagline} staggerIndex={idx} testId={`onb-avatar-anim-${char.id}`} />
                     <span>{char.name}</span>
                     {active && <Check aria-hidden="true" size={14} />}
                   </PocketButton>;

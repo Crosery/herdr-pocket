@@ -1059,6 +1059,22 @@ void boot();
     await waitForControl("onb-avatar-kuro-cat");
     assert.equal(await browser.eval('document.querySelectorAll(".meet-grid button").length'), 6);
     assert.equal(await checked("onboarding-live-avatar-diy-toggle"), "false");
+    const selectedPortrait = () => browser.eval('document.querySelector(".meet-grid [aria-pressed=true]")?.dataset.testid');
+    const original = await selectedPortrait();
+    assert.ok(original);
+    // Keyboard exploration previews the alternative, it never commits a change.
+    // Background headless tabs otherwise set activeElement without emitting focusin.
+    await browser.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+    await browser.eval('document.querySelector(".meet-grid [aria-pressed=true]").focus()');
+    for (const type of ["keyDown", "keyUp"]) {
+      await browser.send("Input.dispatchKeyEvent", { type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    }
+    await browser.waitFor('document.activeElement?.matches(".meet-grid [aria-pressed=false]") && !!document.activeElement.querySelector(".is-anim-greeting")');
+    assert.equal(await selectedPortrait(), original);
+    assert.equal(await browser.eval('document.querySelectorAll(".meet-grid .is-anim-greeting").length'), 1);
+    assert.ok(await browser.eval('document.querySelectorAll(".meet-grid video").length <= 1'));
+    await browser.eval('document.activeElement.blur()');
+    await browser.send("Emulation.setFocusEmulationEnabled", { enabled: false });
     await auditModalGeometry("Portrait light");
     assert.equal(await browser.eval('!!document.querySelector("[data-testid=onb-open-live-avatar-studio-btn]")'), false);
     await click("onboarding-live-avatar-diy-toggle");

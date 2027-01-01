@@ -14,9 +14,15 @@ import "/src/styles/welcome.css";
 import "/src/styles/entry-polish.css";
 
 const requests = [];
+const workspaceActions = [];
 window.__POCKET_OFFICIAL_RELAY_URL__ = "";
 window.__TAURI_INTERNALS__ = {
-  async invoke(cmd) {
+  async invoke(cmd, args) {
+    if (cmd === "quick_workspace") {
+      workspaceActions.push(args?.action);
+      if (args?.action !== "check") throw new Error("浏览选择页不能启动或停止服务");
+      return { status: "ready" };
+    }
     return cmd === "hostd_status" ? { configured: false, running: false } : null;
   },
 };
@@ -44,7 +50,7 @@ window.run = {
     flushSync(() => root.render(createElement(ToastProvider, { key: ++generation },
       createElement(OnboardingView, { frame: true, onClose: () => { closed = true; } }))));
   },
-  by, requests,
+  by, requests, workspaceActions,
   step: () => dialog()?.dataset.step,
   signedOut: () => !closed && !settingsStore.get().server && !settingsStore.get().deviceId,
   text: () => dialog().innerText,
@@ -117,7 +123,7 @@ test("未登录且无官方服务时首屏只有快速初始化与已有连接�
       const actions = await page.evalJson('run.ids("button, summary, a[href], [role=button]")');
       for (const obsolete of ["onboarding-more", "onboarding-demo-btn", "onboarding-commands"]) assert.ok(!actions.includes(obsolete));
       for (const id of [quick, existing]) assert.ok((await point(id)).enabled);
-      assert.match(await page.evalJson(`run.by("${quick}").innerText`), /初始化|自建|搭建|部署|启动/);
+      assert.match(await page.evalJson(`run.by("${quick}").innerText`), /初始化|自建|搭建|部署|启动|创建/);
       assert.doesNotMatch(await page.evalJson("run.text()"), /稍后设置|更多选项|演示|导入/);
       assert.ok(await page.evalJson("run.signedOut()"));
     };
@@ -146,18 +152,24 @@ test("未登录且无官方服务时首屏只有快速初始化与已有连接�
         await page.send("Emulation.setDeviceMetricsOverride", { width, height, mobile: false, deviceScaleFactor: 1 });
         await page.evalJson(`run.mount("${theme}")`);
         await welcome();
+        const before = await page.evalJson("run.workspaceActions.length");
         await click(quick);
         await page.waitFor('run.step() === "quick"');
+        await page.waitFor('run.shown("onboarding-quick-create") && !run.by("onboarding-quick-create").disabled');
         await fields();
-        for (const id of ["onboarding-quick-copy", "onboarding-commands", "onboarding-quick-continue"]) {
+        assert.deepEqual(await page.evalJson(`run.workspaceActions.slice(${before})`), ["check"]);
+        assert.match(await page.evalJson("run.text()"), /公开|公网|互联网/);
+        assert.doesNotMatch(await page.evalJson("run.text()"), /打开终端|复制命令|--tunnel/);
+        for (const id of ["onboarding-quick-create", "onboarding-quick-continue"]) {
           assert.ok((await point(id)).enabled);
         }
         await click("onboarding-back");
         await welcome();
+        assert.deepEqual(await page.evalJson(`run.workspaceActions.slice(${before})`), ["check"]);
 
         await click(existing);
         await page.waitFor(`run.step() === "relay" && run.shown("${invite}")`);
-        assert.equal(await page.evalJson('run.shown("onboarding-quick-copy")'), false);
+        assert.equal(await page.evalJson('run.shown("onboarding-quick-create")'), false);
         await fields(invite);
         await fill(invite, relay + "/p/" + linkCode);
         await rejectPair(relay, linkCode, "link");
