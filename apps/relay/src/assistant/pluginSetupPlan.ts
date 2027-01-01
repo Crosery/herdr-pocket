@@ -12,28 +12,37 @@ import { CATALOG_PROOF_SUMMARY, observeSetup, setupBinding, type PluginSetupCont
 import { stalePluginPlan, type SetupOperation } from "./pluginSetupStore.ts";
 import { normalizePlugins } from "./plugins.ts";
 
-function stepsFor(ctx: PluginSetupContext, state: PluginSetupDiagnosis, request: PluginSetupPrepareRequest): PluginSetupStep[] {
+const UNSUPPORTED_LIVE_PROBE_REASON = "当前配置不支持安全的模型目录检查，已跳过联网核实";
+
+function stepsFor(ctx: PluginSetupContext, state: PluginSetupDiagnosis, request: PluginSetupPrepareRequest): {
+  steps: PluginSetupStep[];
+  liveProbeSkippedReason?: string;
+} {
   if (state.needsHumanSecret || state.needsLocalRuntime) {
-    return [{
-      id: randomUUID(), title: state.summary, safeAuto: false, requiresHuman: true,
-      kind: state.needsHumanSecret ? "request_secret" : "local_runtime",
-    }];
+    return {
+      steps: [{
+        id: randomUUID(), title: state.summary, safeAuto: false, requiresHuman: true,
+        kind: state.needsHumanSecret ? "request_secret" : "local_runtime",
+      }],
+    };
   }
   const { pluginId } = state;
   const meta = getOfficialAssistantPluginMeta(pluginId);
-  if (state.readiness !== "ready" || !meta?.isSdkPlugin) return [];
+  if (state.readiness !== "ready" || !meta?.isSdkPlugin) return { steps: [] };
   const steps: PluginSetupStep[] = [];
+  let liveProbeSkippedReason: string | undefined;
   if (state.canReuseAssistant) {
     steps.push({ id: randomUUID(), kind: "inherit_assistant", title: "复核小羊的默认服务，不复制密钥", safeAuto: true });
   }
   if (request.includeLiveProbe) {
-    if (!ctx.catalogService.canProbeConfiguredModel(pluginId)) {
-      throw new ConfigError(400, "unsupported", "此配置不支持安全的模型目录检查");
+    if (ctx.catalogService.canProbeConfiguredModel(pluginId)) {
+      steps.push({
+        id: randomUUID(), kind: "live_probe", title: "向已配置的服务查询一次模型目录，不生成内容",
+        safeAuto: false, requiresHuman: true, mayIncurCost: true,
+      });
+    } else {
+      liveProbeSkippedReason = UNSUPPORTED_LIVE_PROBE_REASON;
     }
-    steps.push({
-      id: randomUUID(), kind: "live_probe", title: "向已配置的服务查询一次模型目录，不生成内容",
-      safeAuto: false, requiresHuman: true, mayIncurCost: true,
-    });
   }
   if (request.goal === "configure_and_enable" && !state.enabled) {
     const paid = CLOUD_MEDIA_PLUGINS.some(id => id === pluginId);
@@ -43,7 +52,7 @@ function stepsFor(ctx: PluginSetupContext, state: PluginSetupDiagnosis, request:
       ...(paid ? { mayIncurCost: true } : {}),
     });
   }
-  return steps;
+  return { steps, ...(liveProbeSkippedReason ? { liveProbeSkippedReason } : {}) };
 }
 
 export async function preparePluginSetup(
@@ -55,12 +64,14 @@ export async function preparePluginSetup(
 async function prepare(ctx: PluginSetupContext, pluginId: string, request: PluginSetupPrepareRequest, preferAssistant: boolean) {
   const { diagnosis, binding } = await observeSetup(ctx, pluginId, request.deviceId);
   const restore = preferAssistant && !diagnosis.enabled && ctx.config.preferAssistantModel(pluginId, ctx.actor, false);
-  const steps: PluginSetupStep[] = restore
-    ? [{ id: randomUUID(), kind: "inherit_assistant", title: "保留原模型，改回复用小羊服务", safeAuto: true }]
+  const built: { steps: PluginSetupStep[]; liveProbeSkippedReason?: string } = restore
+    ? { steps: [{ id: randomUUID(), kind: "inherit_assistant", title: "保留原模型，改回复用小羊服务", safeAuto: true }] }
     : stepsFor(ctx, diagnosis, request);
+  const { steps, liveProbeSkippedReason } = built;
   const plan: PluginSetupPlan = {
     planId: randomUUID(), planRev: ctx.store.pluginSetup.revision(), expiresAt: Date.now() + PLUGIN_SETUP_REVIEW_MS,
     steps, diagnosis, canAutoApply: diagnosis.readiness === "ready" && steps.every(step => step.safeAuto),
+    ...(liveProbeSkippedReason ? { liveProbeSkippedReason } : {}),
   };
   ctx.store.pluginSetup.remember({ plan, scope: ctx.scope, binding });
   return plan;

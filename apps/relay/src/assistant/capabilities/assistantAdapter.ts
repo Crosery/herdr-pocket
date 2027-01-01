@@ -48,6 +48,8 @@ export interface TurnAuthorityInput {
   readonly askFirst: boolean;
   readonly humanApproved?: boolean;
   readonly isExternalPartition?: boolean;
+  /** Immutable triggering user item captured at turn ingress (prevents mid-turn external IM arrivals from hijacking authority). */
+  readonly userItem?: AssistantItem;
   readonly items: readonly AssistantItem[];
 }
 
@@ -58,7 +60,7 @@ export interface TurnAuthorityInput {
  * - External contact, group chat, tea peer, or unverified channel: strictly external non-owner.
  */
 export function resolveAssistantTurnAuthority(input: TurnAuthorityInput): CapabilityCallerContext {
-  const latestUser = [...input.items].reverse().find((it) => it.role === "user");
+  const latestUser = input.userItem ?? [...input.items].reverse().find((it) => it.role === "user");
   const origin = input.origin ?? latestUser?.origin;
   const rawChannel = input.occasion === "call"
     ? "voice"

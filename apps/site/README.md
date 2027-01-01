@@ -70,7 +70,7 @@ GitHub Pages: publish `apps/site/dist` with the official Pages actions:
 
 ## Intro film
 
-The 40-second stereo master is `video/audio/quiet-handoff.flac`. Keep the progressive MP4 and both HLS variants on the same mix. The film is published as HLS under `public/video/hls/master.m3u8` with poster `public/video/intro-poster.webp` and plays in the page's video modal via native Safari HLS or `hls.js/light`.
+The film is published as HLS under `public/video/hls/master.m3u8` with poster `public/video/intro-poster.webp` and plays in the page's video modal via native Safari HLS or `hls.js/light`.
 
 ## License
 

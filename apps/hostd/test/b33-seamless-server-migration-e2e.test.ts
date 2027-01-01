@@ -33,6 +33,14 @@ import { backupConfigPath } from "../src/serverMigration.ts";
 import type { HostConfig } from "../src/config.ts";
 
 const RELAY_MAIN_PATH = resolve(fileURLToPath(new URL("../../relay/src/main.ts", import.meta.url)));
+/** Poll interval (ms) while awaiting real child-process and WebSocket state transitions. */
+const E2E_POLL_INTERVAL_MS = 30;
+/** Maximum wait (ms) for a spawned Relay child process to bind and print its loopback URL. */
+const RELAY_STARTUP_TIMEOUT_MS = 15_000;
+/** SIGTERM -> SIGKILL escalation grace (ms) when tearing down spawned Relay child processes. */
+const RELAY_SIGKILL_GRACE_MS = 3_000;
+/** Maximum wait (ms) for a viewer WebSocket handshake to receive the initial welcome frame. */
+const VIEWER_WS_WELCOME_TIMEOUT_MS = 8_000;
 const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
@@ -46,7 +54,7 @@ async function until(check: () => boolean | Promise<boolean>, timeoutMs: number,
   const deadline = Date.now() + timeoutMs;
   while (!(await check())) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, E2E_POLL_INTERVAL_MS));
   }
 }
 
@@ -79,7 +87,10 @@ async function spawnRealRelay(tag: string): Promise<SpawnedRelay> {
   let stdout = "";
   let stderr = "";
   const url = await new Promise<string>((resolveUrl, rejectUrl) => {
-    const timer = setTimeout(() => rejectUrl(new Error(`relay ${tag} startup timeout:\n${stdout}\n${stderr}`)), 15_000);
+    const timer = setTimeout(
+      () => rejectUrl(new Error(`relay ${tag} startup timeout:\n${stdout}\n${stderr}`)),
+      RELAY_STARTUP_TIMEOUT_MS,
+    );
     proc.stdout?.on("data", (buf) => {
       stdout += buf.toString("utf8");
       const m = /listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(stdout);
@@ -93,7 +104,7 @@ async function spawnRealRelay(tag: string): Promise<SpawnedRelay> {
     if (proc.exitCode === null) {
       proc.kill("SIGTERM");
       await new Promise<void>((res) => {
-        const t = setTimeout(() => { proc.kill("SIGKILL"); res(); }, 3_000);
+        const t = setTimeout(() => { proc.kill("SIGKILL"); res(); }, RELAY_SIGKILL_GRACE_MS);
         proc.once("exit", () => { clearTimeout(t); res(); });
       });
     }
@@ -136,7 +147,7 @@ async function connectViewerWs(relayUrl: string, token: string): Promise<{
   let seq = 0;
 
   await new Promise<void>((resolveReady, rejectReady) => {
-    const t = setTimeout(() => rejectReady(new Error("viewer WS welcome timeout")), 8_000);
+    const t = setTimeout(() => rejectReady(new Error("viewer WS welcome timeout")), VIEWER_WS_WELCOME_TIMEOUT_MS);
     ws.on("message", (raw) => {
       const frame = JSON.parse(raw.toString()) as ServerFrame;
       if (frame.type === "welcome") { clearTimeout(t); resolveReady(); }

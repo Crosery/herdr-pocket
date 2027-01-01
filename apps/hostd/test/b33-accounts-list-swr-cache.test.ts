@@ -6,6 +6,16 @@ import { describe, test } from "node:test";
 import { AccountRegistryManager } from "../src/accountRegistry.ts";
 
 const BASE_CLOCK_MS = Date.UTC(2026, 11, 20, 10, 0, 0);
+/** Guard timeout (ms) for deterministic background SWR probe completion waits. */
+const SWR_CONDITION_TIMEOUT_MS = 2_000;
+
+async function waitCondition(check: () => boolean | Promise<boolean>, label: string): Promise<void> {
+  const deadline = performance.now() + SWR_CONDITION_TIMEOUT_MS;
+  while (!(await check())) {
+    if (performance.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
 
 function makeCodexAuth(accountId: string, email: string, tag: string): string {
   return JSON.stringify({
@@ -28,6 +38,7 @@ describe("B33 Hostd AccountRegistryManager: listAccounts SWR cache, single-fligh
 
     let clock = BASE_CLOCK_MS;
     let probeCalls = 0;
+    let probeCompleted = 0;
     let probeDelayMs = 0;
     let probeUsedPct = 30;
     const slowProbeRef: { release: (() => void) | null } = { release: null };
@@ -41,29 +52,33 @@ describe("B33 Hostd AccountRegistryManager: listAccounts SWR cache, single-fligh
       sleep: async () => {},
       probeStandby: async () => {
         probeCalls += 1;
-        if (probeDelayMs > 0) {
-          await new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, probeDelayMs);
-            timer.unref?.();
-            slowProbeRef.release = () => {
-              clearTimeout(timer);
-              resolve();
-            };
-          });
+        try {
+          if (probeDelayMs > 0) {
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, probeDelayMs);
+              timer.unref?.();
+              slowProbeRef.release = () => {
+                clearTimeout(timer);
+                resolve();
+              };
+            });
+          }
+          return {
+            bars: [
+              {
+                provider: "openai",
+                source: "codex",
+                label: "5h",
+                usedPct: probeUsedPct,
+                windowMinutes: 300,
+                resetAt: clock + 3_600_000,
+              },
+            ],
+            expired: false,
+          };
+        } finally {
+          probeCompleted += 1;
         }
-        return {
-          bars: [
-            {
-              provider: "openai",
-              source: "codex",
-              label: "5h",
-              usedPct: probeUsedPct,
-              windowMinutes: 300,
-              resetAt: clock + 3_600_000,
-            },
-          ],
-          expired: false,
-        };
       },
     });
     t.after(() => mgr.stop());
@@ -107,7 +122,12 @@ describe("B33 Hostd AccountRegistryManager: listAccounts SWR cache, single-fligh
     }
 
     // Wait for background refresh to complete -> next fresh hit reflects updated 45% remaining!
-    await new Promise((r) => setTimeout(r, 260));
+    slowProbeRef.release?.();
+    await waitCondition(async () => {
+      if (probeCompleted < 2) return false;
+      const rows = await mgr.listAccounts({ provider: "codex" });
+      return rows.find((a) => a.id === idA)?.primaryRemainPct === 45;
+    }, "background SWR cache update to 45%");
     const afterBg = await mgr.listAccounts({ provider: "codex" });
     assert.equal(afterBg.find((a) => a.id === idA)?.primaryRemainPct, 45);
     assert.equal(probeCalls, 2);
@@ -136,8 +156,10 @@ describe("B33 Hostd AccountRegistryManager: listAccounts SWR cache, single-fligh
     assert.equal(switched.activeAccountId, idA);
 
     // Let the superseded background refresh finish
+    const beforeReleaseCompleted = probeCompleted;
     slowProbeRef.release?.();
-    await new Promise((r) => setTimeout(r, 40));
+    await waitCondition(() => probeCompleted > beforeReleaseCompleted, "superseded background probe completion");
+    await new Promise<void>((resolve) => setImmediate(resolve));
 
     const afterSwitch = await mgr.listAccounts({ provider: "codex", sweepStandby: false });
     assert.equal(afterSwitch.find((a) => a.isActive)?.id, idA, "stale background SWR refresh must never clobber switched active account");

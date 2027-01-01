@@ -221,6 +221,8 @@ describe("B33 iOS Live-Log Fixes: WebRTC Resilience for Slow accounts.list & Por
     );
 
     // Real DirectLink.fromRtc: slow accounts.list timeout must NOT call onDegraded or evict healthy WebRTC P2P!
+    /** Simulated loopback ping RTT (ms) so measureRtt observes a positive >= 1ms round-trip. */
+    const SIMULATED_LOOPBACK_RTT_MS = 5;
     const sentFrames: string[] = [];
     let rtcOpen = true;
     const fakeRtc = {
@@ -231,7 +233,7 @@ describe("B33 iOS Live-Log Fixes: WebRTC Resilience for Slow accounts.list & Por
         sentFrames.push(json);
         const parsed = JSON.parse(json) as { type?: string; t?: number };
         if (parsed.type === "ping") {
-          setTimeout(() => fakeRtc.onFrame?.({ type: "pong", t: parsed.t }), 5);
+          setTimeout(() => fakeRtc.onFrame?.({ type: "pong", t: parsed.t }), SIMULATED_LOOPBACK_RTT_MS);
         }
         return "sent" as const;
       },
@@ -289,22 +291,39 @@ describe("B33 iOS Live-Log Fixes: WebRTC Resilience for Slow accounts.list & Por
     );
 
     // 2-stage forced capture + keyframe + stall fallback
+    /** Guard timeout (ms) waiting for deterministic stall fallback callback. */
+    const PORTAL_STALL_GUARD_TIMEOUT_MS = 2_000;
     const captures: Array<{ fast: boolean; force?: boolean }> = [];
     let keyframes = 0;
     let stalledFallback = 0;
     let unsubbed = false;
+    let resolveStalled!: () => void;
+    const stalledPromise = new Promise<void>((resolve) => { resolveStalled = resolve; });
     const stop = startMobilePortalFastHydration({
       hasFrame: () => false,
       capture: (fast, opts) => { captures.push({ fast, force: opts?.force }); },
       subscribeStream: () => () => { unsubbed = true; },
       onRequestKeyframe: () => { keyframes += 1; },
-      onFirstFrameStalled: () => { stalledFallback += 1; },
+      onFirstFrameStalled: () => {
+        stalledFallback += 1;
+        resolveStalled();
+      },
       retryDelayMs: 15,
       secondRetryDelayMs: 35,
     });
     assert.equal(captures.length, 1);
-    await new Promise((r) => setTimeout(r, 60));
-    stop();
+    let guardTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        stalledPromise,
+        new Promise<never>((_resolve, reject) => {
+          guardTimer = setTimeout(() => reject(new Error("timed out waiting for portal stall fallback")), PORTAL_STALL_GUARD_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (guardTimer) clearTimeout(guardTimer);
+      stop();
+    }
     assert.equal(unsubbed, true);
     assert.equal(captures.length, 3);
     assert.equal(captures[1]?.force, true);

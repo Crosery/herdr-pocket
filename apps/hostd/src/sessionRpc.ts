@@ -297,7 +297,11 @@ export class SessionRpcReader {
     const handed = await handoffIfSuperseded();
     if (handed) return handed;
     if (headEntry?.sameRevEvicted) {
-      if (this.source.revision(key) !== revision || (this.source.projectionRevision?.() ?? 0) !== projectionRev) {
+      if (
+        page.events.length === 0 ||
+        this.source.revision(key) !== revision ||
+        (this.source.projectionRevision?.() ?? 0) !== projectionRev
+      ) {
         throw new RpcFailure("conflict", "对话已更新，请重新读取");
       }
     } else {

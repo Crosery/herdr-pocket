@@ -24,7 +24,6 @@ const descriptions = {
 function ConfirmChange({ intent, name, busy, cancel, approve }: {
   intent: Confirm; name: string; busy: boolean; cancel: () => void; approve: () => void;
 }) {
-  const [value, setValue] = useState("");
   const intentKey = typeof intent === "string" ? intent : "routine";
   const [title, subtitle, action] = descriptions[intentKey];
   const isDelete = intent === "delete";
@@ -39,26 +38,15 @@ function ConfirmChange({ intent, name, busy, cancel, approve }: {
     className="cb-modal cb-confirm-modal"
     onOpenChange={open => { if (!open && !busy) cancel(); }}
   >
-    {isDelete && <>
+    {isDelete && (
       <div className="cb-confirm-impact" role="note">
-        <strong>此操作不可撤销</strong>
+        <strong>此操作不可撤销 · 将永久删除「{name}」</strong>
         <span>将永久删除全部话题、专属记忆、工作笔记、巡检与绑定；已经投递到其他会话的任务不会撤回。</span>
       </div>
-      <label className="cb-field">
-        <span>请输入<code className="cb-confirm-token">{name}</code>确认删除</span>
-        <PocketInput
-          aria-label="确认助理名称"
-          autoComplete="off"
-          autoFocus
-          placeholder={`输入「${name}」`}
-          value={value}
-          onChange={e => setValue(e.currentTarget.value)}
-        />
-      </label>
-    </>}
+    )}
     <div className="cb-actions cb-confirm-actions">
       <PocketButton variant="ghost" disabled={busy} onClick={cancel}>取消</PocketButton>
-      <PocketButton variant="danger" disabled={busy || (isDelete && !confirmsName(value, name))} onClick={approve}>{action}</PocketButton>
+      <PocketButton variant="danger" data-testid="collab-config-confirm-btn" disabled={busy} onClick={approve}>{action}</PocketButton>
     </div>
   </PocketModal>;
 }

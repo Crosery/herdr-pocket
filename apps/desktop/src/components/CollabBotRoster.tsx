@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Activity, ChevronRight, MessagesSquare, Plus, Users } from "lucide-react";
+import { Activity, ChevronRight, MessagesSquare, Plus, Trash2, Users } from "lucide-react";
 import { resolveBotLinkedSpaces, type CollabBotLinkedSpace } from "@herdr-pocket/protocol";
 import { loadProjectBotOverview, projectBotStore } from "../lib/projectBotClient";
 import { defaultBotAvatarIdForRole } from "../lib/botAvatars";
 import { botCollaborationStore, openBotActivityPanel } from "../lib/botCollaborationClient";
 import { BotAvatarImg } from "./BotTeamRosterSection";
 import { CollabIdentity } from "./CollabBotConfigPanel";
+import { CollabBotDeleteModal } from "./CollabBotDeleteModal";
 import { CollabBotSpacePicker } from "./CollabBotSpacePicker";
 import { buildUniqueTopicMenuLabels, createIndependentBot } from "./collabBotClient";
 import { PocketButton, PocketIconButton, PocketInput, PocketModal } from "./PocketUI";
@@ -27,6 +28,7 @@ export function CollabBotRoster({ close, enter, create = false }: {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
   const [draft, setDraft] = useState<{
     name: string; specialty: string; avatarId: ReturnType<typeof defaultBotAvatarIdForRole>; linkedSpaces: CollabBotLinkedSpace[];
   }>({ name: "", specialty: "", avatarId: defaultBotAvatarIdForRole("specialist"), linkedSpaces: [] });
@@ -100,11 +102,24 @@ export function CollabBotRoster({ close, enter, create = false }: {
               const spaceMeta = linked.length ? `关联 ${linked.map(sp => sp.spaceName).slice(0, 2).join("、")}${linked.length > 2 ? ` 等 ${linked.length} 个空间` : ""}` : "";
               const sub = topic ? "话题 · " + topic : [bot.specialty, spaceMeta].filter(Boolean).join(" · ") || "协作助理";
               return <PocketArrival interactive key={bot.projectId + ":" + (roomId ?? "")}>
-                <PocketButton variant="ghost" className="cb-member" onClick={() => enter(bot.projectId, roomId)}>
-                  <BotAvatarImg bot={bot} size={36} />
-                  <span><strong>{bot.name}</strong><small>{sub}</small></span>
-                  <ChevronRight size={16} />
-                </PocketButton>
+                <div className="cb-member-row">
+                  <PocketButton variant="ghost" className="cb-member" onClick={() => enter(bot.projectId, roomId)}>
+                    <BotAvatarImg bot={bot} size={36} />
+                    <span><strong>{bot.name}</strong><small>{sub}</small></span>
+                    <ChevronRight size={16} />
+                  </PocketButton>
+                  {!topic ? (
+                    <PocketIconButton
+                      className="cb-member-delete"
+                      data-testid={`collab-roster-delete-${bot.projectId}`}
+                      aria-label={`删除${bot.name}`}
+                      tooltip={`删除${bot.name}`}
+                      onClick={() => setDeleteTarget({ id: bot.projectId, name: bot.name })}
+                    >
+                      <Trash2 size={15} />
+                    </PocketIconButton>
+                  ) : null}
+                </div>
               </PocketArrival>;
             }) : <small>没有匹配的协作助理</small>
           ) : <small>{loading ? "正在读取助理" : "还没有协作助理。可以先新建一位。"}</small>}
@@ -119,6 +134,13 @@ export function CollabBotRoster({ close, enter, create = false }: {
         {creating ? <PocketButton disabled={!draft.name.trim() || saving} onClick={submit}><MessagesSquare size={16} />创建并直聊</PocketButton>
           : <PocketButton onClick={() => setCreating(true)}><Plus size={16} />新建助理</PocketButton>}
       </div>
+      {deleteTarget ? (
+        <CollabBotDeleteModal
+          botId={deleteTarget.id}
+          botName={deleteTarget.name}
+          onClose={() => setDeleteTarget(null)}
+        />
+      ) : null}
     </PocketMotionScope>
   </PocketModal>;
 }

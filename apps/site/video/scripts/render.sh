@@ -1,6 +1,6 @@
 #!/bin/sh
 # Render the 40s 1080p60 Atmamis flagship promo film, poster frame, and HLS ABR segments.
-# The site master is 48 kHz stereo at about -19 LUFS; AUDIO_WAV overrides it for local renders.
+# Muxes loudness-normalized (-15 LUFS, 48kHz stereo) audio if AUDIO_WAV or public/audio/score-40s-lufs15.wav exists.
 set -eu
 cd "$(dirname "$0")/.."
 if [ -n "${REMOTION_BROWSER:-}" ]; then
@@ -14,7 +14,7 @@ mkdir -p out ../public/video
 npx remotion render src/index.ts Intro out/intro-video.mp4 "$@" --codec=h264 --crf=17 --pixel-format=yuv420p --concurrency="${CONCURRENCY:-4}" --log=error
 ffmpeg -v error -i out/intro-video.mp4 -vf scale=192:108,format=gray -f rawvideo - | node scripts/check-frames.mjs
 
-AUDIO_SRC="${AUDIO_WAV:-audio/quiet-handoff.flac}"
+AUDIO_SRC="${AUDIO_WAV:-public/audio/score-40s-lufs15.wav}"
 if [ -f "$AUDIO_SRC" ]; then
   ffmpeg -v error -y -i out/intro-video.mp4 -i "$AUDIO_SRC" \
     -map 0:v:0 -map 1:a:0 \

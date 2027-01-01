@@ -11,7 +11,7 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { resolveBotLinkedSpaces, type CollabBotLinkedSpace } from "@herdr-pocket/protocol";
 import { mobileRouter as router } from "../../lib/routerReadiness";
 import { useMobileBotCollaboration, type BotRoomReplyMode } from "../../lib/mobileBotCollaborationClient";
-import { useMobileProjectBots } from "../../lib/mobileProjectBotClient";
+import { deleteMobileProjectBot, useMobileProjectBots } from "../../lib/mobileProjectBotClient";
 import { useSettings } from "../../lib/store";
 import { fonts, radius, space, type Palette } from "../../theme/tokens";
 import { MobileCollabBotLinkedSpaceChips, MobileCollabBotSpaceEditorCard, buildMobileLinkedSpaceSettingsPatch } from "../MobileCollabBotSpacePicker";
@@ -48,7 +48,30 @@ export const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
   const [createRoomMode, setCreateRoomMode] = useState(false);
   const [feishuBotId, setFeishuBotId] = useState<string | null>(null);
   const [spaceBotId, setSpaceBotId] = useState<string | null>(null);
+  const [deleteBotId, setDeleteBotId] = useState<string | null>(null);
+  const [deletingBotId, setDeletingBotId] = useState<string | null>(null);
   const [FeishuCardComp, setFeishuCardComp] = useState<ComponentType<MobileFeishuBotCardProps> | null>(null);
+
+  const handleConfirmDeleteBot = async (botId: string) => {
+    if (deletingBotId) return;
+    setDeletingBotId(botId);
+    try {
+      const deletingActiveDirect = Boolean(
+        activeRoomId &&
+          (activeRoomId === `direct:${botId}` ||
+            rooms.some((r) => r.roomId === activeRoomId && r.kind === "direct" && r.directBotId === botId)),
+      );
+      await deleteMobileProjectBot(botId);
+      if (deletingActiveDirect) {
+        useMobileBotCollaboration.getState().setActiveRoomId(null);
+      }
+      setDeleteBotId(null);
+    } catch (err) {
+      onError(err instanceof Error && err.message.trim() ? err.message.trim() : "删除协作助理失败，请重试");
+    } finally {
+      setDeletingBotId(null);
+    }
+  };
 
   const jumpToLinkedSpace = (sp: CollabBotLinkedSpace) => {
     const st = useSettings.getState();
@@ -242,8 +265,81 @@ export const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
                           飞书
                         </Text>
                       </Pressable>
+                      <Pressable
+                        testID={`experimental-team-bot-delete-${entry.bot.projectId}`}
+                        accessibilityRole="button"
+                        accessibilityLabel={`删除 ${entry.bot.name}`}
+                        hitSlop={6}
+                        disabled={deletingBotId !== null}
+                        onPress={() => {
+                          setSpaceBotId(null);
+                          setFeishuBotId(null);
+                          setDeleteBotId((cur) => (cur === entry.bot.projectId ? null : entry.bot.projectId));
+                        }}
+                        style={[
+                          styles.teamDeletePill,
+                          {
+                            backgroundColor:
+                              deleteBotId === entry.bot.projectId ? p.error : p.errorContainer,
+                            opacity: deletingBotId && deletingBotId !== entry.bot.projectId ? 0.5 : 1,
+                          },
+                        ]}
+                      >
+                        <MaterialCommunityIcons
+                          name="trash-can-outline"
+                          size={15}
+                          color={deleteBotId === entry.bot.projectId ? p.onPrimary : p.error}
+                        />
+                      </Pressable>
                       <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
                     </Pressable>
+                    {deleteBotId === entry.bot.projectId ? (
+                      <View
+                        testID={`experimental-team-bot-delete-confirm-${entry.bot.projectId}`}
+                        style={[
+                          styles.deleteConfirmCard,
+                          { backgroundColor: p.errorContainer, borderColor: p.errorBorder },
+                        ]}
+                      >
+                        <Text style={[styles.deleteConfirmTitle, { color: p.error }]}>
+                          永久删除「{entry.bot.name}」？
+                        </Text>
+                        <Text style={[styles.deleteConfirmDesc, { color: p.muted }]}>
+                          将永久删除全部话题、专属记忆、工作笔记、巡检与绑定，无法恢复。
+                        </Text>
+                        <View style={styles.deleteConfirmActions}>
+                          <Pressable
+                            testID={`experimental-team-bot-delete-cancel-${entry.bot.projectId}`}
+                            accessibilityRole="button"
+                            disabled={deletingBotId === entry.bot.projectId}
+                            onPress={() => setDeleteBotId(null)}
+                            style={[
+                              styles.deleteConfirmBtn,
+                              { backgroundColor: p.surface, borderColor: p.divider, borderWidth: 1 },
+                            ]}
+                          >
+                            <Text style={[styles.deleteConfirmBtnText, { color: p.ink }]}>取消</Text>
+                          </Pressable>
+                          <Pressable
+                            testID={`experimental-team-bot-delete-ok-${entry.bot.projectId}`}
+                            accessibilityRole="button"
+                            disabled={deletingBotId === entry.bot.projectId}
+                            onPress={() => void handleConfirmDeleteBot(entry.bot.projectId)}
+                            style={[
+                              styles.deleteConfirmBtn,
+                              {
+                                backgroundColor: p.error,
+                                opacity: deletingBotId === entry.bot.projectId ? 0.65 : 1,
+                              },
+                            ]}
+                          >
+                            <Text style={[styles.deleteConfirmBtnText, { color: p.onPrimary }]}>
+                              {deletingBotId === entry.bot.projectId ? "正在删除…" : "确认删除"}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                    ) : null}
                     {linkedSpaces.length > 0 && spaceBotId !== entry.bot.projectId ? (
                       <View style={styles.chipInset}>
                         <MobileCollabBotLinkedSpaceChips
@@ -414,6 +510,13 @@ const styles = StyleSheet.create({
   roleText: { fontFamily: fonts.bodySemi, fontSize: 10.5 },
   countText: { fontFamily: fonts.bodyBold, fontSize: 11 },
   teamRolePill: { minHeight: 32, justifyContent: "center", paddingHorizontal: 8, paddingVertical: 4, borderRadius: radius.pill, flexShrink: 0 },
+  teamDeletePill: { width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center", flexShrink: 0 },
+  deleteConfirmCard: { marginHorizontal: 12, marginBottom: 12, padding: 12, borderRadius: 12, borderWidth: 1, gap: 6 },
+  deleteConfirmTitle: { fontFamily: fonts.bodyBold, fontSize: 13.5 },
+  deleteConfirmDesc: { fontFamily: fonts.body, fontSize: 12, lineHeight: 17 },
+  deleteConfirmActions: { flexDirection: "row", justifyContent: "flex-end", gap: 8, marginTop: 4 },
+  deleteConfirmBtn: { minHeight: 34, paddingHorizontal: 14, borderRadius: radius.sm, alignItems: "center", justifyContent: "center" },
+  deleteConfirmBtnText: { fontFamily: fonts.bodyBold, fontSize: 12.5 },
   teamCountPill: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.pill, flexShrink: 0 },
   teamCheckBadge: { width: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", flexShrink: 0 },
   chipInset: { paddingLeft: 66, paddingRight: 14, paddingBottom: 9 },

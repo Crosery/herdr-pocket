@@ -11,7 +11,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve as resolvePath } from "node:path";
 import { CLAUDE_BRIDGE_CHILD_ENV_FN_JS, CLAUDE_BRIDGE_SILENT_ENV_DEFAULTS, buildBuiltinBridgeChildEnv } from "./acpSilentEnv.ts";
-export { CLAUDE_BRIDGE_SILENT_ENV_DEFAULTS, buildBuiltinBridgeChildEnv };
+import { BUILTIN_BRIDGE_IMAGE_HELPER_JS, BUILTIN_IMAGE_CAPABLE_BRIDGES, builtinBridgeSupportsImages } from "./acpImageDelivery.ts";
+export { CLAUDE_BRIDGE_SILENT_ENV_DEFAULTS, buildBuiltinBridgeChildEnv, BUILTIN_IMAGE_CAPABLE_BRIDGES, builtinBridgeSupportsImages };
 export type BuiltinAcpBridgeKind = "claude-cli" | "codex-cli" | "pi-cli";
 
 /** Per-CLI timeout for live model enumeration inside built-in bridges. */
@@ -1212,50 +1213,7 @@ function extractSystemText(systemPrompt) {
   return "";
 }
 
-function extractPromptImages(promptBlocks) {
-  if (!Array.isArray(promptBlocks)) return [];
-  const out = [];
-  for (const b of promptBlocks) {
-    if (out.length >= MAX_BRIDGE_IMAGES) break;
-    if (!b || b.type !== "image" || typeof b.mimeType !== "string" || typeof b.data !== "string") continue;
-    const mime = b.mimeType.trim().toLowerCase();
-    if (!/^image\/[a-z0-9.+-]+$/.test(mime)) continue;
-    const data = b.data.trim();
-    if (!data || data.length > MAX_BRIDGE_IMAGE_BASE64_CHARS) continue;
-    out.push({ mimeType: mime, data });
-  }
-  return out;
-}
-
-function imageExt(mimeType) {
-  if (mimeType === "image/jpeg" || mimeType === "image/jpg") return ".jpg";
-  if (mimeType === "image/webp") return ".webp";
-  if (mimeType === "image/gif") return ".gif";
-  return ".png";
-}
-
-function writeTempImages(images) {
-  if (!images.length) return { dir: null, files: [] };
-  const dir = mkdtempSync(join(tmpdir(), "hp-acp-img-"));
-  const files = [];
-  try {
-    for (let i = 0; i < images.length; i++) {
-      const img = images[i];
-      const file = join(dir, "img-" + (i + 1) + imageExt(img.mimeType));
-      writeFileSync(file, Buffer.from(img.data, "base64"), { mode: 0o600 });
-      files.push(file);
-    }
-    return { dir, files };
-  } catch (err) {
-    try { rmSync(dir, { recursive: true, force: true }); } catch {}
-    throw err;
-  }
-}
-
-function cleanupTempDir(dir) {
-  if (!dir) return;
-  try { rmSync(dir, { recursive: true, force: true }); } catch {}
-}
+${BUILTIN_BRIDGE_IMAGE_HELPER_JS}
 
 function runPromptTurn(reqId, params) {
   const sessionId = params && typeof params.sessionId === "string" ? params.sessionId : "";
@@ -1265,12 +1223,19 @@ function runPromptTurn(reqId, params) {
 
   const turnMeta = params && params._meta && typeof params._meta === "object" ? params._meta[TURN_META] : undefined;
   const userText = extractPromptText(params.prompt);
+  const rawImageCount = countRawPromptImages(params.prompt);
   const promptImages = extractPromptImages(params.prompt);
   if (!userText.trim() && promptImages.length === 0) {
+    if (rawImageCount > 0) emitBridgeImageTelemetry(kind, sessionId, rawImageCount, 0, "invalid_image");
     return ok(reqId, { stopReason: "end_turn" });
   }
 
   let tempImages = { dir: null, files: [] };
+  const releaseTempImages = () => {
+    const dir = tempImages.dir;
+    tempImages.dir = null;
+    cleanupTempDir(dir);
+  };
   const activeLevels = getActiveModelThinkingLevels(session);
   const effectiveEffort =
     session.effort && activeLevels.length > 0 && activeLevels.includes(session.effort.toLowerCase())
@@ -1286,6 +1251,7 @@ function runPromptTurn(reqId, params) {
     else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)) {
       cliArgs.push("--session-id", sessionId);
     }
+    if (rawImageCount > 0) emitBridgeImageTelemetry(kind, sessionId, rawImageCount, 0, "unsupported_capability");
     cliArgs.push(userText);
   } else if (kind === "codex-cli") {
     const fullPrompt = session.systemPrompt && !session.hasTurn
@@ -1302,11 +1268,15 @@ function runPromptTurn(reqId, params) {
       try {
         tempImages = writeTempImages(promptImages);
       } catch (err) {
+        emitBridgeImageTelemetry(kind, sessionId, rawImageCount, 0, "temp_write_failed");
         return fail(reqId, -32000, String(err && err.message ? err.message : err));
       }
       for (const file of tempImages.files) {
         cliArgs.push("-i", file);
       }
+    }
+    if (rawImageCount > 0) {
+      emitBridgeImageTelemetry(kind, sessionId, rawImageCount, tempImages.files.length, rawImageCount > tempImages.files.length ? "invalid_image" : undefined);
     }
     cliArgs.push(fullPrompt);
   } else {
@@ -1323,7 +1293,18 @@ function runPromptTurn(reqId, params) {
     if (session.model && session.model !== "default") cliArgs.push("--model", session.model);
     if (effectiveEffort) cliArgs.push("--thinking", effectiveEffort);
     cliArgs.push("--session-dir", piSessionDir, "--session-id", piSessionId);
-    cliArgs.push(fullPrompt);
+    if (promptImages.length > 0) {
+      try {
+        tempImages = writeTempImages(promptImages);
+      } catch (err) {
+        emitBridgeImageTelemetry(kind, sessionId, rawImageCount, 0, "temp_write_failed");
+        return fail(reqId, -32000, String(err && err.message ? err.message : err));
+      }
+    }
+    if (rawImageCount > 0) {
+      emitBridgeImageTelemetry(kind, sessionId, rawImageCount, tempImages.files.length, rawImageCount > tempImages.files.length ? "invalid_image" : undefined);
+    }
+    cliArgs.push(...buildPiImagePromptArgs(tempImages.files, fullPrompt));
   }
 
   let child;
@@ -1339,7 +1320,7 @@ function runPromptTurn(reqId, params) {
       detached: process.platform !== "win32",
     });
   } catch (err) {
-    cleanupTempDir(tempImages.dir);
+    releaseTempImages();
     return fail(reqId, -32000, String(err && err.message ? err.message : err));
   }
 
@@ -1348,6 +1329,7 @@ function runPromptTurn(reqId, params) {
     sessionId,
     turnMeta,
     child,
+    releaseTempImages,
     cancelled: false,
     emittedText: false,
     emittedThought: false,
@@ -1624,7 +1606,7 @@ function runPromptTurn(reqId, params) {
   });
 
   child.once("error", (err) => {
-    cleanupTempDir(tempImages.dir);
+    releaseTempImages();
     if (activeTurn !== state) return;
     flushPendingTools("failed");
     activeTurn = null;
@@ -1632,7 +1614,7 @@ function runPromptTurn(reqId, params) {
   });
 
   child.once("close", (code) => {
-    cleanupTempDir(tempImages.dir);
+    releaseTempImages();
     if (state.stdoutBuf.trim()) handleJsonLine(state.stdoutBuf);
     if (activeTurn !== state) return;
     activeTurn = null;
@@ -1666,7 +1648,7 @@ async function handleFrame(frame) {
         loadSession: true,
         modelSelection: true,
         promptCapabilities: {
-          image: kind === "codex-cli",
+          image: builtinBridgeSupportsImages(kind),
         },
         sessionCapabilities: {
           resume: {},
@@ -1769,7 +1751,9 @@ rl.on("line", (line) => {
 });
 
 process.stdin.on("close", () => {
+  const release = activeTurn && activeTurn.releaseTempImages;
   killActiveChild();
+  if (release) release();
   process.exit(0);
 });
 `;

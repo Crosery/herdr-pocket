@@ -20,49 +20,98 @@ export interface ProjectAuthority {
 }
 interface VerifiedOwnerSession {
   actor: string;
+  text: string;
+  expires: number;
   current: () => boolean;
 }
+interface IdKeyedTicket {
+  authority: ProjectAuthority;
+  expires: number;
+}
+const MAX_ID_INDEXED_SESSIONS = 256;
 const tickets = new WeakMap<AssistantItem, ProjectAuthority>();
+const ticketsById = new Map<string, IdKeyedTicket>();
 const verifiedOwnerSessions = new WeakMap<AssistantItem, VerifiedOwnerSession>();
+const verifiedOwnerSessionsById = new Map<string, VerifiedOwnerSession>();
 const CHAT_BODY_KEYS = new Set(["text", "sourceDevice", "images", "attachments", "busyMode", "busyMessageMode", "channel", "saveHash", "clientMessageId"]);
+
+function pruneById<T extends { expires: number }>(map: Map<string, T>, nowMs: number): void {
+  for (const [k, v] of map) {
+    if (v.expires <= nowMs) map.delete(k);
+  }
+  while (map.size > MAX_ID_INDEXED_SESSIONS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
 
 export function registerDirectChat(
   services: ChatServices, req: IncomingMessage, auth: Device | "admin", body: Record<string, unknown>, item: AssistantItem,
 ): void {
-  if (auth === "admin" || auth.kind !== "viewer" || typeof body.text !== "string" ||
-      item.text !== body.text.trim() || item.role !== "user" || item.via !== "text" ||
-      item.sourceDevice?.viewerDeviceId !== auth.id ||
+  const expectedText = typeof body.text === "string" ? body.text.trim() : "";
+  if (item.text !== expectedText || item.role !== "user" || item.via !== "text" ||
       item.origin?.channel !== "app" || item.origin.chatType !== "dm" || item.origin.direction !== "inbound" ||
       (body.channel !== undefined && body.channel !== "main") || Object.keys(body).some(key => !CHAT_BODY_KEYS.has(key))) return;
+  const nowMs = Date.now();
+  const expires = nowMs + ASSISTANT_ACTION_TTL_MS;
+  if (auth === "admin") {
+    const text = item.text;
+    const session: VerifiedOwnerSession = { actor: "admin", text, expires, current: () => Date.now() < expires && text === item.text };
+    verifiedOwnerSessions.set(item, session);
+    pruneById(verifiedOwnerSessionsById, nowMs);
+    verifiedOwnerSessionsById.set(item.id, session);
+    return;
+  }
+  if (auth.kind !== "viewer" || item.sourceDevice?.viewerDeviceId !== auth.id) return;
   const bearer = extractBearerToken(req);
   if (!bearer) return;
   const digest = hashToken(bearer);
   const actor = auth.id, createdAt = auth.createdAt, text = item.text;
-  const expires = Date.now() + ASSISTANT_ACTION_TTL_MS;
   const isCurrentSession = () => Date.now() < expires && text === item.text && services.store.matchesViewerSession(actor, createdAt, digest);
-  // Every authenticated paired viewer DM carries verifiable owner authority regardless of exact phrasing.
-  verifiedOwnerSessions.set(item, { actor, current: isCurrentSession });
-  if (registerImageChat(services, auth, digest, item) || item.attachments?.length) return;
+  // Every authenticated paired viewer DM carries verifiable owner authority regardless of exact phrasing or queue transit.
+  const session: VerifiedOwnerSession = { actor, text, expires, current: isCurrentSession };
+  verifiedOwnerSessions.set(item, session);
+  pruneById(verifiedOwnerSessionsById, nowMs);
+  verifiedOwnerSessionsById.set(item.id, session);
+  if (registerImageChat(services, auth, digest, item)) return;
   if (!parseProjectRequest(item.text, true)) return registerPluginChat(services, auth, digest, item);
-  tickets.set(item, {
+  const authority: ProjectAuthority = {
     actor, digest, text, canWriteWithoutReview: services.assistant.settings().confirm === "never",
     current: isCurrentSession,
-  });
+  };
+  tickets.set(item, authority);
+  pruneById(ticketsById, nowMs);
+  ticketsById.set(item.id, { authority, expires });
+}
+
+function lookupVerifiedSession(item: AssistantItem | undefined): VerifiedOwnerSession | undefined {
+  if (!item) return undefined;
+  const direct = verifiedOwnerSessions.get(item);
+  if (direct) return direct;
+  const byId = verifiedOwnerSessionsById.get(item.id);
+  if (!byId) return undefined;
+  if (byId.expires <= Date.now() || byId.text !== item.text) {
+    verifiedOwnerSessionsById.delete(item.id);
+    return undefined;
+  }
+  return byId;
 }
 
 export function isVerifiedOwnerDirectItem(item: AssistantItem | undefined): boolean {
-  if (!item) return false;
-  return Boolean(verifiedOwnerSessions.get(item)?.current());
+  return Boolean(lookupVerifiedSession(item)?.current());
 }
 
 export function getVerifiedOwnerActor(item: AssistantItem | undefined): string | undefined {
-  if (!item) return undefined;
-  const session = verifiedOwnerSessions.get(item);
+  const session = lookupVerifiedSession(item);
   return session?.current() ? session.actor : undefined;
 }
 
 export function consumeProjectTicket(item: AssistantItem): ProjectAuthority | undefined {
-  const authority = tickets.get(item);
+  const direct = tickets.get(item);
   tickets.delete(item);
+  const byId = ticketsById.get(item.id);
+  ticketsById.delete(item.id);
+  const authority = direct ?? (byId && byId.expires > Date.now() && byId.authority.text === item.text ? byId.authority : undefined);
   return authority?.current() ? authority : undefined;
 }

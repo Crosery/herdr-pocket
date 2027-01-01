@@ -1,6 +1,6 @@
 {
   "name": "@herdr-pocket/protocol",
-  "version": "0.3.46-beta.32",
+  "version": "0.3.46-beta.33",
   "license": "AGPL-3.0-only",
   "private": true,
   "type": "module",
@@ -8,7 +8,7 @@
   "types": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./kitty-placeholder": "./src/kittyPlaceholder.ts",
+    "./kitty-placeholder": "./src/public/kitty-placeholder.ts",
     "./conversation": "./src/public/conversation.ts",
     "./viewer": "./src/public/viewer.ts",
     "./appearance": "./src/public/appearance.ts",

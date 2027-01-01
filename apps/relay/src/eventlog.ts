@@ -18,6 +18,7 @@ import {
 import {
   extractAppVersionHint,
   mapClientLogToPrivacyTelemetry,
+  mapRelayEventToPrivacyTelemetry,
   normalizeAppVersion,
   normalizeTelemetryPlatform,
   resolvePersistedDevicePlatform,
@@ -128,10 +129,11 @@ export class EventLog {
       normalizeAppVersion(ev.appVersion) ??
       normalizeAppVersion(ev.data?.appVersion) ??
       normalizeAppVersion(this.opts.relayVersion);
+    const nowTs = this.now();
     this.opts.journal?.(this.line({ kind: ev.kind, level, msg, data, device: ev.device }));
     this.write([
       {
-        ts: this.now(),
+        ts: nowTs,
         source: "relay",
         device: ev.device,
         kind: clipKind(ev.kind),
@@ -142,6 +144,15 @@ export class EventLog {
         appVersion,
       },
     ]);
+    if (this.opts.onTelemetryEvent) {
+      const mapped = mapRelayEventToPrivacyTelemetry(
+        { kind: ev.kind, level, ts: nowTs, data: ev.data },
+        { platform: normalizeTelemetryPlatform(ev.platform, { data: ev.data }), appVersion, nowMs: nowTs },
+      );
+      if (mapped) {
+        try { this.opts.onTelemetryEvent(mapped); } catch { /* telemetry bridge never disrupts event log recording */ }
+      }
+    }
   }
 
   /** Lines a phone or computer uploaded; returns how many were durably stored or already deduplicated. */

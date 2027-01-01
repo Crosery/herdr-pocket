@@ -482,11 +482,11 @@ describe("b32 real Headless Chromium onboarding, H5 & already-bound switch accep
             assert.equal(badge.found, true);
             assert.ok(badge.text.includes(OFFICIAL_RELAY_REGION_BADGE), `expected HK badge, got ${badge.text}`);
             assert.equal(gh.found, true);
-            assert.match(gh.text, /GitHub/i);
+            assert.equal(gh.text, "使用 GitHub 登录");
             assert.equal(gh.inViewport, true, `GitHub button clipped at ${vw}x${vh} ${theme}`);
             assert.equal(gh.hitSelf, true, `GitHub button occluded at ${vw}x${vh} ${theme}`);
             assert.equal(gg.found, true);
-            assert.match(gg.text, /Google/i);
+            assert.equal(gg.text, "使用 Google 登录");
             assert.equal(gg.inViewport, true, `Google button clipped at ${vw}x${vh} ${theme}`);
             assert.equal(gg.hitSelf, true, `Google button occluded at ${vw}x${vh} ${theme}`);
             assert.equal(gg.cursor, "pointer");

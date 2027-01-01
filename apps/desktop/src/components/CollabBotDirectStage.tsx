@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, BookUser, ChevronDown, ChevronRight, ContactRound, MessageSquare, Plus } from "lucide-react";
+import { ArrowLeft, BookUser, ChevronDown, ChevronRight, ContactRound, MessageSquare, Plus, Trash2 } from "lucide-react";
 import { botModelToChat, collabBotHeader, PROJECT_BOT_LIMITS, resolveBotLinkedSpaces, type AssistantImageUploadInput, type AssistantItem } from "@herdr-pocket/protocol";
 import { assistantStore } from "../lib/assistant";
 import {
@@ -30,6 +30,7 @@ import {
   type BotTopic, type CollabBotChanges, type CollabBotSettings, type CollabClient, type CollabBotHeader, type RoomExtras,
 } from "./collabBotClient";
 import { CollabBotConfigPanel } from "./CollabBotConfigPanel";
+import { CollabBotDeleteModal } from "./CollabBotDeleteModal";
 import { CollabBotRoster } from "./CollabBotRoster";
 import { CollabBotLinkedSpaceChips } from "./CollabBotSpacePicker";
 import { ConversationPortrait, type ConversationPresence } from "./ConversationPresence";
@@ -211,8 +212,8 @@ function DirectStagePortrait({ settings, presence, configure, profileOpen = fals
   );
 }
 
-function DirectHeader({ settings, presence, home, roster, configure, topics, roomId, choose, create, isStartLayout = false, stage = false }: Nav & {
-  settings: CollabBotHeader; presence: ConversationPresence; configure: () => void;
+function DirectHeader({ settings, presence, home, roster, configure, remove, topics, roomId, choose, create, isStartLayout = false, stage = false }: Nav & {
+  settings: CollabBotHeader; presence: ConversationPresence; configure: () => void; remove: () => void;
   topics: BotTopic[]; roomId: string; choose: (id: string) => void; create: () => void;
   isStartLayout?: boolean;
 }) {
@@ -252,6 +253,9 @@ function DirectHeader({ settings, presence, home, roster, configure, topics, roo
       </PocketButton>
       <PocketButton className="cb-context-tool" variant="ghost" aria-label="编辑能力档案" title={`编辑${bot.name}的能力档案`} onClick={configure}>
         <ContactRound size={16} /><span>档案</span>
+      </PocketButton>
+      <PocketButton className="cb-context-tool cb-context-danger" variant="ghost" data-testid="collab-direct-delete-btn" aria-label={`删除${bot.name}`} title={`删除${bot.name}`} onClick={remove}>
+        <Trash2 size={16} /><span>删除</span>
       </PocketButton>
     </>
   );
@@ -295,6 +299,9 @@ function DirectHeader({ settings, presence, home, roster, configure, topics, roo
       <PocketButton className="cb-context-tool" variant="ghost" aria-label="编辑能力档案" title={`编辑${bot.name}的能力档案`} onClick={configure}>
         <ContactRound size={17} /><span>档案</span>
       </PocketButton>
+      <PocketButton className="cb-context-tool cb-context-danger" variant="ghost" data-testid="collab-direct-delete-btn" aria-label={`删除${bot.name}`} title={`删除${bot.name}`} onClick={remove}>
+        <Trash2 size={17} /><span>删除</span>
+      </PocketButton>
     </PocketArrival>
     {!isStartLayout && linkedSpaces.length > 0 ? (
       <div className="cb-header-spaces-row">
@@ -304,9 +311,9 @@ function DirectHeader({ settings, presence, home, roster, configure, topics, roo
   </>;
 }
 
-export function RoomConversation({ client, room, settings, setSettings, topics, choose, configure, create, home, roster, stage, profileOpen, onToggleProfile, render }: Nav & {
+export function RoomConversation({ client, room, settings, setSettings, topics, choose, configure, remove, create, home, roster, stage, profileOpen, onToggleProfile, render }: Nav & {
   client: CollabClient; room: BotRoomRecord; settings: CollabBotHeader; setSettings: (v: CollabBotSettings) => void;
-  topics: BotTopic[]; choose: (roomId: string) => void; configure: () => void; create: () => void;
+  topics: BotTopic[]; choose: (roomId: string) => void; configure: () => void; remove: () => void; create: () => void;
   render: (direct: DirectTurn) => ReactNode;
 }) {
   const { roomId } = room;
@@ -379,7 +386,7 @@ export function RoomConversation({ client, room, settings, setSettings, topics, 
     send, save: async patch => setSettings(await client.save(patch)),
     stop: async () => { try { await client.stop(roomId, room); } catch { toast("未能停止这轮回复，请再试一次", true); } },
     stagePortrait: stage && !isStartLayout ? state => <DirectStagePortrait {...{ settings, configure, profileOpen, onToggleProfile }} presence={state} /> : undefined,
-    header: state => <DirectHeader {...{ home, roster, configure, create, choose, topics, roomId, settings, isStartLayout, stage, profileOpen, onToggleProfile }} presence={state} />,
+    header: state => <DirectHeader {...{ home, roster, configure, remove, create, choose, topics, roomId, settings, isStartLayout, stage, profileOpen, onToggleProfile }} presence={state} />,
     startHero: state => isStartLayout ? <PocketArrival className="cb-intro is-hero">
       <button type="button" className="cb-hero-avatar-btn" data-testid="collab-hero-avatar-btn"
         aria-label={`编辑${settings.bot.name}的能力档案`} title="查看或编辑能力档案" onClick={configure}>
@@ -417,7 +424,7 @@ export function CollabBotDirectStage({ client, requestedRoom, home, roster, stag
   const [roomId, setRoomId] = useState(() => readInitialDirectRoomId(client.id, requestedRoom));
   const [settings, setSettings] = useState<CollabBotHeader | undefined>(() => readInitialDirectHeader(client.id));
   const [topics, setTopics] = useState<BotTopic[]>(() => readInitialDirectTopics(client.id));
-  const [dialog, setDialog] = useState<"config" | "topic">();
+  const [dialog, setDialog] = useState<"config" | "topic" | "delete">();
   const [failed, setFailed] = useState(false);
   const [attempt, retry] = useState(0);
   const configReqSeq = assistantStageNavStore.use(s => s.configRequestSeq);
@@ -506,8 +513,9 @@ export function CollabBotDirectStage({ client, requestedRoom, home, roster, stag
   </div>;
   return <>
     <RoomConversation {...{ client, room, settings, topics, home, roster, stage, profileOpen, onToggleProfile, render, choose }} key={roomId}
-      create={() => setDialog("topic")} configure={() => setDialog("config")} setSettings={apply} />
+      create={() => setDialog("topic")} configure={() => setDialog("config")} remove={() => setDialog("delete")} setSettings={apply} />
     {dialog === "config" && <CollabBotConfigPanel botId={client.id} onClose={close} onSaved={apply} onRemoved={home} />}
+    {dialog === "delete" && <CollabBotDeleteModal botId={client.id} botName={settings.bot.name} onClose={close} onDeleted={home} />}
     {dialog === "topic" && <TopicCreator cancel={close} submit={async name => {
       const stamp = ++navigation.current;
       const next = await client.newTopic(name);

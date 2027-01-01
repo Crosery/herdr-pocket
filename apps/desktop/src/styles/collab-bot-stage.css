@@ -57,6 +57,7 @@
   font-weight: 500;
 }
 .cb-header .cb-context-tool.pk-btn:hover { background: var(--surface-2); color: var(--ink); }
+.cb-header .cb-context-danger.pk-btn:hover { background: var(--blush-soft); color: var(--blush-text); }
 .cb-title strong { font-size: calc(16px * var(--ts, 1)); line-height: 1.5; }
 .cb-header small, .cb-modal small, .cb-popover small, .cb-status {
   font-size: calc(12px * var(--ts, 1));
@@ -171,6 +172,10 @@
   border-radius: 16px;
 }
 .cb-modal .cb-member { background: var(--surface-2); }
+.cb-modal .cb-member-row { display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%; }
+.cb-modal .cb-member-row > .cb-member { flex: 1 1 0; min-width: 0; width: auto; }
+.cb-modal .cb-member-delete.pk-icon-btn { flex: none; color: var(--muted); }
+.cb-modal .cb-member-delete.pk-icon-btn:hover { color: var(--blush-text); background: var(--blush-soft); }
 .cb-modal .cb-member:hover, .cb-modal .cb-section-label:hover { background: var(--surface-3); }
 .cb-modal .cb-section-label > svg { color: var(--accent-text); flex: none; }
 .cb-modal .cb-section-label strong, .cb-modal .cb-member strong {

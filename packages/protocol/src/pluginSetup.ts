@@ -99,6 +99,8 @@ export interface PluginSetupPlan {
   steps: PluginSetupStep[];
   canAutoApply: boolean;
   diagnosis: PluginSetupDiagnosis;
+  /** Present when `includeLiveProbe` was requested but the active config does not support model-catalog probing. */
+  liveProbeSkippedReason?: string;
 }
 
 export interface PluginSetupApplyRequest extends PluginSetupDiagnoseRequest {

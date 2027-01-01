@@ -205,6 +205,11 @@ export const MobileConnectorQuickAuthPanel = memo(function MobileConnectorQuickA
               {activePreset.authUrl ? <Pressable testID="mobile-connector-qa-preset-open-auth" accessibilityRole="button" onPress={() => void safeOpenOfficial(activePreset.authUrl)} style={{ alignSelf: "flex-start", paddingHorizontal: 10, paddingVertical: 5, borderRadius: radius.sm, backgroundColor: p.accentContainer }}><Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.accentText }}>{card.connectorKind === "calendar" ? "前往官方获取订阅链接" : "前往官方获取授权码"}</Text></Pressable> : null}
             </View>
           ) : null}
+          {card.connectorKind === "email" ? (
+            <Text testID="mobile-connector-qa-email-honest-note" style={{ fontFamily: fonts.body, fontSize: 12, lineHeight: 17, color: p.muted }}>
+              当前版本仅安全保存邮箱连接凭证，自动拉取与代发邮件能力仍在完善中；如需即时消息提醒，建议优先接入飞书或 Webhook。
+            </Text>
+          ) : null}
           {card.connectorKind !== "email" ? (
             <View style={{ gap: space.xs }}>
               <TextInput testID="mobile-connector-qa-discover-input" value={discoverUrl} onChangeText={(v) => { setDiscoverUrl(v); setErrorText(null); }} placeholder={card.connectorKind === "rss" ? "输入任意网站或订阅地址" : card.connectorKind === "calendar" ? "粘贴日历订阅链接即可自动接入" : "输入接口地址"} placeholderTextColor={p.faint} autoCapitalize="none" autoCorrect={false} editable={!busy} style={{ minHeight: 42, paddingHorizontal: 12, borderRadius: radius.sm, backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider, color: p.ink, fontFamily: fonts.body, fontSize: 13.5 }} />

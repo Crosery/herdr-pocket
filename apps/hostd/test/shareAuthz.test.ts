@@ -149,7 +149,7 @@ describe("Hostd ShareAuthz Cryptography, Redaction & CLI", () => {
       status: "running",
       online: true,
       updatedAt: 123,
-      summary: "Called API with Bearer eyJhbGciOiJIUzI1NiJ9.abcdefgh.ijklmnop in /home/demo/app",
+      summary: "Called API with Bearer eyJhbGciOiJIUzI1NiJ9.abcdefgh.ijklmnop in /workspace/demo/app",
       lastEvent: "OPENAI_API_KEY=sk-testsecret999999999",
       messages: [{ role: "user", text: "token sk-ant-secret12345678" }, { role: "user", text: `before\n${pem}after` }],
       terminalRaw: "export GITHUB_TOKEN=ghp_1234567890abcdef",

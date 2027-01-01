@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertTriangle, CheckCircle2, Lock, RefreshCw, Sparkles, Wand2, Wrench } from "lucide-react";
 import type { OfficialAssistantPluginCatalogEntry } from "@herdr-pocket/protocol";
+import { assistantConfigStore } from "../lib/assistant";
 import {
   PluginSetupConflictError,
   applyPluginSetup,
@@ -47,6 +48,14 @@ function defaultCheckedStepIds(steps: readonly PluginSetupPlanStep[]): string[] 
   );
 }
 
+function isLiveProbeUnsupportedError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { httpStatus?: unknown; status?: unknown; code?: unknown; message?: unknown };
+  const code = typeof rec.code === "string" ? rec.code.toLowerCase() : "";
+  const msg = typeof rec.message === "string" ? rec.message : "";
+  return code === "unsupported" || rec.httpStatus === 400 || /不支持.*目录|unsupported/i.test(msg);
+}
+
 /**
  * In-place guided setup panel rendered inside `SdkPluginDetailView`.
  * Never closes SettingsFrame, never injects messages into Assistant main chat,
@@ -63,11 +72,13 @@ export function PluginAutoSetupPanel({
   onApplied,
 }: PluginAutoSetupPanelProps) {
   const toast = useToast();
+  const executionMode = assistantConfigStore.use((s) => s.config?.executionMode);
   const [expanded, setExpanded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
   const [savingSecret, setSavingSecret] = useState(false);
   const [includeLiveProbe, setIncludeLiveProbe] = useState(false);
+  const [probeNotice, setProbeNotice] = useState<string | null>(null);
   const [diagnosis, setDiagnosis] = useState<PluginSetupDiagnosis | null>(null);
   const [plan, setPlan] = useState<PluginSetupPlan | null>(null);
   const [selectedStepIds, setSelectedStepIds] = useState<string[]>([]);
@@ -80,6 +91,7 @@ export function PluginAutoSetupPanel({
   useEffect(() => {
     setExpanded(false);
     setIncludeLiveProbe(false);
+    setProbeNotice(null);
     setDiagnosis(null);
     setPlan(null);
     setSelectedStepIds([]);
@@ -109,12 +121,23 @@ export function PluginAutoSetupPanel({
     });
   }, [activeHealth, diagnosis, savedCfg]);
 
+  const hasProbeableModelFields = useMemo(
+    () => (entry.configFields ?? []).some((f) => f.key === "apiKey" || f.key === "baseUrl"),
+    [entry.configFields],
+  );
+  const hasExplicitPluginSecret = useMemo(
+    () => Object.values(savedCfg?.secrets ?? {}).some((s) => s?.set === true),
+    [savedCfg?.secrets],
+  );
+  const liveProbeUnsupported = !hasProbeableModelFields || (executionMode === "acp" && !hasExplicitPluginSecret);
+
   const runDiagnoseAndPrepare = useCallback(
     async (probeOverride?: boolean) => {
-      const wantProbe = probeOverride !== undefined ? probeOverride : includeLiveProbe;
+      const wantProbe = !liveProbeUnsupported && (probeOverride !== undefined ? probeOverride : includeLiveProbe);
       setExpanded(true);
       setLoading(true);
       setErrorMsg(null);
+      setProbeNotice(null);
       setConflictNotice(null);
       setApplyResult(null);
       try {
@@ -126,16 +149,35 @@ export function PluginAutoSetupPanel({
           fallbackHealth: activeHealth,
         });
         setDiagnosis(diag);
-        const nextPlan = await preparePluginSetup(entry.id, {
-          goal: enabled ? "configure" : "configure_and_enable",
-          deviceId,
-          ...(wantProbe ? { includeLiveProbe: true } : {}),
-          entry,
-          enabled,
-          savedConfig: savedCfg,
-          fallbackHealth: activeHealth,
-          fallbackDiagnosis: diag,
-        });
+        let nextPlan: PluginSetupPlan;
+        try {
+          nextPlan = await preparePluginSetup(entry.id, {
+            goal: enabled ? "configure" : "configure_and_enable",
+            deviceId,
+            ...(wantProbe ? { includeLiveProbe: true } : {}),
+            entry,
+            enabled,
+            savedConfig: savedCfg,
+            fallbackHealth: activeHealth,
+            fallbackDiagnosis: diag,
+          });
+        } catch (prepErr) {
+          if (wantProbe && isLiveProbeUnsupportedError(prepErr)) {
+            setIncludeLiveProbe(false);
+            setProbeNotice("当前执行方式或服务商暂不支持模型目录联网探测，已自动切换为安全离线检查。");
+            nextPlan = await preparePluginSetup(entry.id, {
+              goal: enabled ? "configure" : "configure_and_enable",
+              deviceId,
+              entry,
+              enabled,
+              savedConfig: savedCfg,
+              fallbackHealth: activeHealth,
+              fallbackDiagnosis: diag,
+            });
+          } else {
+            throw prepErr;
+          }
+        }
         if (nextPlan.diagnosis) {
           setDiagnosis(nextPlan.diagnosis);
         }
@@ -150,7 +192,7 @@ export function PluginAutoSetupPanel({
         setLoading(false);
       }
     },
-    [activeHealth, deviceId, enabled, entry, includeLiveProbe, savedCfg, toast],
+    [activeHealth, deviceId, enabled, entry, includeLiveProbe, liveProbeUnsupported, savedCfg, toast],
   );
 
   const toggleStep = useCallback(
@@ -431,15 +473,28 @@ export function PluginAutoSetupPanel({
               style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)" }}
             >
               <PocketCheckbox
-                checked={includeLiveProbe}
-                disabled={loading || applying}
+                checked={!liveProbeUnsupported && includeLiveProbe}
+                disabled={loading || applying || liveProbeUnsupported}
                 ariaLabel="方案中附带联网探测步骤"
                 onCheckedChange={(next) => {
                   setIncludeLiveProbe(next);
                   void runDiagnoseAndPrepare(next);
                 }}
               />
-              <span>方案中附带联网探测步骤（按需勾选，可能发起一次轻量上游请求）</span>
+              <span>
+                {liveProbeUnsupported
+                  ? "当前模式或本地扩展无需模型目录联网探测（已默认离线校验）"
+                  : "方案中附带联网探测步骤（按需勾选，可能发起一次轻量上游请求）"}
+              </span>
+            </div>
+          ) : null}
+
+          {probeNotice ? (
+            <div
+              data-testid="plugin-auto-setup-probe-notice"
+              style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)" }}
+            >
+              {probeNotice}
             </div>
           ) : null}
 

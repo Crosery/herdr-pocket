@@ -247,7 +247,9 @@ export interface ActionExecutionDeps {
   hasSeenAgent: (agentKey: string) => boolean;
   watchFirstResult: (agent?: Agent) => void;
   newReminderId: () => string;
-  approveSafetyAction?: (safetyActionId: string, expectedPayloadHash?: string) => string;
+  approveSafetyAction?: (
+    act: AssistantAction,
+  ) => string | { state: AssistantAction["state"]; result: string } | Promise<string | { state: AssistantAction["state"]; result: string }>;
 }
 
 /**
@@ -328,7 +330,13 @@ export async function runAssistantActionExecution(
       if (!act.safetyActionId || !deps.approveSafetyAction) {
         throw new Error("缺少系统安全审批执行器，无法批准高风险操作");
       }
-      result = deps.approveSafetyAction(act.safetyActionId, act.safetyPayloadHash);
+      const outcome = await deps.approveSafetyAction(act);
+      if (typeof outcome === "string") {
+        result = outcome;
+      } else {
+        state = outcome.state;
+        result = outcome.result;
+      }
     } else {
       const createParams = {
         launcher: act.launcher!,

@@ -46,7 +46,7 @@ export const SAFETY_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "assistant_service_list", "assistant_service_logs", "subagent_status", "subagent_collect",
   "skill_list", "skill_load", "webhook_list", "hook_list", "memory_rule_list", "memory_profile_list",
   "connector_request_setup", "connector_github_api", "connector_rss_read", "connector_calendar_sync",
-  "connector_custom_api", "connector_webhook_dispatch", "connector_email_bridge", "connector_feishu_user_query",
+  "connector_custom_api", "connector_email_bridge", "connector_feishu_user_query",
   "assistant.service.list", "assistant.service.logs", "subagent.status", "subagent.collect",
   "skill.load", "skill.list", "webhook.list", "hook.list", "memory.structured.list",
 ]);
@@ -253,6 +253,13 @@ export function classifyToolRisk(
 ): { riskClass: AssistantToolRiskClass; reason: string } {
   const cleanName = toolName.trim();
   if (SAFETY_READ_ONLY_TOOLS.has(cleanName)) return { riskClass: "read_only", reason: "只读查询能力，静默直通放行" };
+  if (cleanName === "connector_webhook_dispatch") {
+    const act = typeof sanitizedArgs.action === "string" ? sanitizedArgs.action.trim().toLowerCase() : "status";
+    if (act === "send" || act === "dispatch") {
+      return { riskClass: "high_risk_write", reason: "通过外部 Webhook 发送通知属于对外写操作，须先经系统层人工审批" };
+    }
+    return { riskClass: "read_only", reason: "Webhook 连接状态只读查看，静默放行" };
+  }
   if (cleanName === "browser_net" && sanitizedArgs.action !== "clear") return { riskClass: "read_only", reason: "浏览器网络只读查看，静默放行" };
   if (cleanName === "computer_act" && (sanitizedArgs.tool === "list_apps" || sanitizedArgs.tool === "get_app_state")) {
     return { riskClass: "read_only", reason: "应用状态只读读取，静默放行" };
@@ -296,6 +303,12 @@ export function classifyToolRisk(
         : {};
     if (inner.untrustedScript === true || inner.outsideWorkspace === true || inner.externalThirdParty === true) {
       return { riskClass: "high_risk_write", reason: "能力调用参数涉及未信任脚本、工作区外执行或第三方外部写操作，必须系统层审批" };
+    }
+    if (dom === "assistants" && act === "delete") {
+      return {
+        riskClass: "high_risk_write",
+        reason: "删除协作助理会永久移除话题、记忆与绑定，必须先经系统层人工审批",
+      };
     }
     if (dom === "feishu" && act === "send_text") {
       const threadId = typeof inner.threadId === "string" ? inner.threadId.trim() : "";

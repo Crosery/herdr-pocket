@@ -45,6 +45,13 @@ import {
 
 export { useSdkPluginConfigsController, type PluginFormDraft, type SdkPluginConfigsController };
 
+/** Lightweight prompt-template helpers sorted after external/media capabilities when browsing. */
+export const LIGHTWEIGHT_HELPER_PLUGIN_IDS: ReadonlySet<string> = new Set([
+  "doc-digest",
+  "translate-pro",
+  "schedule-brief",
+]);
+
 function groupLabelFor(groupId: string): string {
   return ASSISTANT_PLUGIN_CATEGORY_GROUPS.find((g) => g.id === groupId)?.labelZh ?? "官方插件";
 }
@@ -176,6 +183,16 @@ export function SdkPluginDetailView({
           </div>
 
           <p className="sdk-detail-desc">{entry.summaryZh}</p>
+
+          {LIGHTWEIGHT_HELPER_PLUGIN_IDS.has(entry.id) ? (
+            <div
+              className="sdk-detail-callout"
+              data-testid="sdk-plugin-lightweight-note"
+              style={{ fontSize: "calc(12px * var(--ts, 1))", color: "var(--muted)" }}
+            >
+              内置轻量文本整理能力：直接配合当前对话模型生成结构化提纲、术语对照或日程简报，无需独立外部服务或密钥。
+            </div>
+          ) : null}
 
           {(entry.requires ?? []).length > 0 ? (
             <div className="sdk-detail-deps">
@@ -381,11 +398,16 @@ export function SdkPluginCenterSection({
   }, [initialExpandedId]);
 
   const filteredCatalog = useMemo(() => {
-    return OFFICIAL_ASSISTANT_PLUGIN_CATALOG.filter((item) => {
+    const matched = OFFICIAL_ASSISTANT_PLUGIN_CATALOG.filter((item) => {
       if (audienceFilter !== "all" && item.audience !== audienceFilter) return false;
       if (enabledOnly && plugins[item.id] !== true) return false;
       return matchesMarketplaceCatalog(item, queryWords, hasBrowserPack);
     });
+    if (queryWords.length > 0) return matched;
+    return [
+      ...matched.filter((item) => !LIGHTWEIGHT_HELPER_PLUGIN_IDS.has(item.id)),
+      ...matched.filter((item) => LIGHTWEIGHT_HELPER_PLUGIN_IDS.has(item.id)),
+    ];
   }, [audienceFilter, enabledOnly, plugins, queryWords, hasBrowserPack]);
 
   const displayGroups = useMemo(() => {

@@ -29,9 +29,9 @@ mkdir -p "$HLS_DIR"
 #   720p30: fast start, Lanczos downscale, CRF 22, maxrate 2200k
 #   1080p60: native 60fps studio crispness, CRF 20, maxrate 4800k
 #   Keyframes forced every 4s for seamless ABR switching & exact VOD segment boundaries.
-ffmpeg -nostdin -v error -y -i "$SRC_MP4" -i "${AUDIO_WAV:-$SCRIPT_DIR/../audio/quiet-handoff.flac}" \
+ffmpeg -nostdin -v error -y -i "$SRC_MP4" \
   -filter_complex "[0:v]split=2[hd][x];[x]scale=1280:720:flags=lanczos+accurate_rnd+full_chroma_int,fps=30[sd]" \
-  -map "[sd]" -map 1:a:0 -map "[hd]" -map 1:a:0 \
+  -map "[sd]" -map 0:a:0 -map "[hd]" -map 0:a:0 \
   -c:v libx264 -preset slow -profile:v high -pix_fmt yuv420p \
   -colorspace bt709 -color_trc bt709 -color_primaries bt709 \
   -crf:v:0 22 -maxrate:v:0 2200k -bufsize:v:0 4400k \

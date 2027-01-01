@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer, type AddressInfo } from "node:net";
 import { describe, test } from "node:test";
 import {
   HOST_MIGRATE_DEFAULT_VERIFY_TIMEOUT_MS,
@@ -22,13 +23,23 @@ describe("packages/protocol serverMigration contracts", () => {
     assert.ok(HOST_MIGRATE_DEFAULT_VERIFY_TIMEOUT_MS <= HOST_MIGRATE_MAX_VERIFY_TIMEOUT_MS);
   });
 
-  test("normalizeMigrationTargetServerUrl accepts HTTPS remotes and loopback HTTP, trims trailing slashes", () => {
+  test("normalizeMigrationTargetServerUrl accepts HTTPS remotes and loopback HTTP, trims trailing slashes", async () => {
+    const ephemeralPort = await new Promise<number>((resolvePort, rejectPort) => {
+      const srv = createServer();
+      srv.once("error", rejectPort);
+      srv.listen(0, "127.0.0.1", () => {
+        const port = (srv.address() as AddressInfo).port;
+        srv.close(() => resolvePort(port));
+      });
+    });
     assert.equal(normalizeMigrationTargetServerUrl("https://pocket.example.com/"), "https://pocket.example.com");
     assert.equal(normalizeMigrationTargetServerUrl("  https://pocket.example.com/relay///  "), "https://pocket.example.com/relay");
     assert.equal(normalizeMigrationTargetServerUrl("https://pocket.example.com./sub"), "https://pocket.example.com./sub");
-    assert.equal(normalizeMigrationTargetServerUrl("http://localhost:8787/"), "http://localhost:8787");
+    assert.equal(normalizeMigrationTargetServerUrl("http://localhost/"), "http://localhost");
+    assert.equal(normalizeMigrationTargetServerUrl(`http://localhost:${ephemeralPort}/`), `http://localhost:${ephemeralPort}`);
     assert.equal(normalizeMigrationTargetServerUrl("http://127.0.0.1:0/"), "http://127.0.0.1:0");
-    assert.equal(normalizeMigrationTargetServerUrl("http://[::1]:8787/"), "http://[::1]:8787");
+    assert.equal(normalizeMigrationTargetServerUrl("http://[::1]/"), "http://[::1]");
+    assert.equal(normalizeMigrationTargetServerUrl(`http://[::1]:${ephemeralPort}/`), `http://[::1]:${ephemeralPort}`);
   });
 
   test("normalizeMigrationTargetServerUrl fails closed on insecure remotes, credentials, queries, hashes, and auth/encoded paths", () => {

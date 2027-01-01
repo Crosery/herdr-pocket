@@ -23,6 +23,8 @@ import { AcpCatalogAuthority, catalogFailure, emptyHarness } from "./acpCatalogA
 import { brandEnv, invalidateAcpHarness, snapReasoningLevel, ACP_PROBE_TIMEOUT_MS } from "@herdr-pocket/protocol";
 import { stateDir } from "@herdr-pocket/update";
 import { BUILTIN_CLI_ACP_BRIDGE_JS } from "./acpBuiltinBridges.ts";
+import { prepareAcpPromptImages, reportAcpImageDelivery, type AcpImageDeliveryTelemetry, type AcpImageDropReason } from "./acpImageDelivery.ts";
+export type { AcpImageDeliveryTelemetry, AcpImageDropReason };
 import {
   ACP_AUTO_REPROBE_INTERVAL_MS,
   ACP_CATALOG_DISK_CACHE_DIR_NAME,
@@ -285,6 +287,7 @@ export interface AcpRunnerDeps {
   onSessionsChange?: (sessions: AcpSavedSession[]) => void;
   onResumeFailure?: (diagnostic: ResumeDiagnostic) => void;
   onCatalogUpdate?: (info: AcpHarnessInfo) => void;
+  onImageDelivery?: (telemetry: AcpImageDeliveryTelemetry) => void;
 }
 type Json = Record<string, unknown>;
 function object(value: unknown): Json {
@@ -2532,7 +2535,7 @@ class AcpSession {
     } else turn.notify({ type: "update", update: kind });
   }
 
-  async prompt(turn: Turn, signal: AbortSignal) {
+  async prompt(turn: Turn, signal: AbortSignal, onImageDelivery?: (telemetry: AcpImageDeliveryTelemetry) => void) {
     const { request } = turn;
     await this.wire.fence(this.sessionId!, signal);
     turn.signal = signal;
@@ -2549,18 +2552,10 @@ class AcpSession {
         pendingInlineSystemHash = nextSystemHash;
       }
     }
-    const validImages = (request.images ?? []).filter(
-      (img) => img && typeof img.mimeType === "string" && /^image\/[a-z0-9.+-]+$/i.test(img.mimeType.trim()) && typeof img.data === "string" && img.data.trim().length > 0,
-    );
-    if (validImages.length > 0 && this.supportsImages) {
-      for (const img of validImages) {
-        prompt.push({ type: "image", mimeType: img.mimeType.trim().toLowerCase(), data: img.data.trim() });
-      }
-    }
-    const imageNote = validImages.length > 0 && !this.supportsImages
-      ? `\n[当前本地智能体未声明原生图片输入能力，已忽略 ${validImages.length} 张附件截图]`
-      : "";
-    prompt.push({ type: "text", text: `${request.prompt}${imageNote}` });
+    const preparedImages = prepareAcpPromptImages({ harness: this.harness, model: this.requestedOrObservedModel ?? request.model, sessionKey: request.sessionKey, supportsImages: this.supportsImages, images: request.images });
+    for (const block of preparedImages.imageBlocks) prompt.push(block);
+    if (preparedImages.telemetry) reportAcpImageDelivery(preparedImages.telemetry, onImageDelivery);
+    prompt.push({ type: "text", text: `${request.prompt}${preparedImages.imageNote}` });
     turn.firstToken = setTimeout(() => this.wire.interrupt("first_token_timeout", this.sessionId),
       timerMs(request.firstTokenTimeoutMs, limits.firstTokenTimeoutMs));
     try {
@@ -3511,7 +3506,7 @@ export class AcpAssistantRunner {
             notify({ type: "ready" });
             lease.check();
             catalogOrder = this.authority.next();
-            const stopReason = await session.prompt(turn, signal);
+            const stopReason = await session.prompt(turn, signal, this.deps.onImageDelivery);
             const activeCfg = this.adapters.get(candidate.harness);
             if (activeCfg) this.absorbLiveSessionCatalog(activeCfg, cwd, session, catalogOrder, true);
             // Update persisted ACP session volume telemetry so future turns auto-rotate before bloat stalls.

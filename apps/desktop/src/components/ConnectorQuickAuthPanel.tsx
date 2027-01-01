@@ -285,6 +285,11 @@ export const ConnectorQuickAuthPanel = memo(function ConnectorQuickAuthPanel({
               ) : null}
             </div>
           ) : null}
+          {card.connectorKind === "email" ? (
+            <div className="csc-qr-status-row" data-testid="connector-qa-email-honest-note">
+              <span>当前版本仅安全保存邮箱连接凭证，自动拉取与代发邮件能力仍在完善中；如需即时消息提醒，建议优先接入飞书或 Webhook。</span>
+            </div>
+          ) : null}
           {card.connectorKind !== "email" ? (
             <div className="csc-qa-discover-row">
               <input type="url" className="csc-input" data-testid="connector-qa-discover-input" value={discoverUrl} placeholder={card.connectorKind === "rss" ? "输入任意博客或网站地址，如 https://example.com" : card.connectorKind === "calendar" ? "粘贴日历订阅链接即可自动接入" : "输入接口基础地址，如 https://api.example.com"} disabled={busy} onChange={(ev) => { setDiscoverUrl(ev.target.value); setErrorText(null); }} onKeyDown={(ev) => { if (ev.key === "Enter") { ev.preventDefault(); void handleDiscoverSubmit(); } }} />

@@ -833,7 +833,7 @@ export class Relay {
       getSocialPhone: () => this.socialPhone, getFeishuBridge: () => this.feishuBridge, onSocialActivity: (ev) => { this.socialPhone?.emitActivity(ev); },
       model: opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
       collabTargets: { target: (id, model) => this.config.targetFor(id, model), providerLabels: () => this.config.effective().view.providers },
-      configuredEffort: this.primaryConfiguredEffort(), name: this.eff.name, voice: !!this.eff.live?.apiKey, confirm: opts.assistantConfirm, ...opts.assistantTiming,
+      configuredEffort: this.primaryConfiguredEffort(), name: this.eff.name, voice: !!this.eff.live?.apiKey, confirm: opts.assistantConfirm, onCustomNameChanged: (nextName, by) => { if (!this.closing && this.eff.name !== nextName) { try { const said = this.config.apply({ rev: this.config.rev(), name: nextName }, by); this.reconfigure("config", by, `assistant rename: ${said}`); } catch { /* best-effort sync */ } } }, ...opts.assistantTiming,
       host: {
         devices: () => this.devices(), agents: () => this.allAgents(),
         call: (to, method, params, timeoutMs) => this.callHost(to, method, params, timeoutMs),

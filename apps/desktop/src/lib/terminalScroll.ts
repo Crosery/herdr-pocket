@@ -99,6 +99,26 @@ export function safeResizeTerminal(term: { resize: (cols: number, rows: number) 
   try { term.resize(cols, rows); return true; } catch { return false; }
 }
 
+/**
+ * Safely refreshes visible xterm rows without throwing
+ * `TypeError: undefined is not an object (evaluating 'this._renderer.value.dimensions')`
+ * when the active renderer is detached, disposed, or mid-WebGL handoff.
+ */
+export function safeRefreshXterm(
+  term: { rows?: number; refresh?: (start: number, end: number) => void } | null | undefined,
+  start = 0,
+  end?: number,
+): boolean {
+  if (!term || typeof term.refresh !== "function" || !hasXtermRendererDims(term)) return false;
+  const lastRow = end !== undefined ? end : Math.max(0, (term.rows ?? 1) - 1);
+  try {
+    term.refresh(start, lastRow);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function wakeTerminalRendererImmediate(term: Pick<XTerm, "cols" | "rows"> | null | undefined): boolean {
   if (!term) return false;
   try {
@@ -209,11 +229,7 @@ export function snapTerminalViewportImmediate(
   }
   const moved = syncLogicalBuffer();
   if (bs && moved) {
-    const termWithRefresh = term as unknown as {
-      refresh?: (start: number, end: number) => void;
-      rows?: number;
-    };
-    termWithRefresh.refresh?.(0, Math.max(0, (termWithRefresh.rows ?? 1) - 1));
+    safeRefreshXterm(term as unknown as { refresh?: (start: number, end: number) => void; rows?: number });
   }
   if (vp) {
     vp._latestYDisp = undefined;

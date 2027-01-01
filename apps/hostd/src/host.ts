@@ -440,7 +440,7 @@ export function classifyRpcHandlerError(e: unknown): RpcError {
   if (e instanceof SupersededSessionRead) return { code: "conflict", message: e.message };
   if (e instanceof AssistantWorkspaceError) return { code: e.code, message: e.message };
   const message = e instanceof Error ? e.message : String(e);
-  if (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError" || /\btimed?\s*out\b/i.test(message))) return { code: "timeout", message };
+  if (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError" || /\btimed\s+out\b/i.test(message))) return { code: "timeout", message };
   if (GONE_TARGET_RE.test(message)) return { code: "not_found", message };
   return { code: "internal", message };
 }
@@ -4456,7 +4456,7 @@ export class Host {
     this.streamReplyBinary?.delete(id);
     this.streamPeerBufferedBytes?.delete(id);
     this.streamSentPortalFrame.delete(id);
-    this.sessionDropGrace.clear(id);
+    this.sessionDropGrace?.clear(id);
     if (meta) {
       this.note("info", "stream", `${meta.kind} stream closed ${meta.agent || "(global)"} (${this.who(meta.from)})`);
     }

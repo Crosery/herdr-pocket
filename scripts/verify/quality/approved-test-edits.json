@@ -1,0 +1,138 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "path": "apps/desktop/src-tauri/tests/b32_rebrand_rust.rs",
+      "baseBlob": "ddca7050060e046a926796c650d1b4eeaa308ddc",
+      "headBlob": "77db1120f55b148a47f26637a60faeb8f44e4cdb",
+      "reason": "Rebrand compatibility contract updated for Atmamis while keeping dual-read coverage.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "apps/desktop/test/b32-official-onboarding-and-rebrand-browser.test.ts",
+      "baseBlob": "56b9c0e7de21a5274ff5ba5a2b6b8753ccd0d018",
+      "headBlob": "00bc8c8645f9c14f685c9156e04c7b5a7106dc8d",
+      "reason": "Opt-in official provider probe flow + restored exact GitHub/Google button text assertions.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "apps/desktop/test/b32-onboarding-craft-and-3step-browser.test.ts",
+      "baseBlob": "bb51878583940bf16cbaeffc0599ba2fa4850ec9",
+      "headBlob": "9b199095d5e913b2fa956cc45098ddc9445e1d98",
+      "reason": "Aligned onboarding 3-step craft browser test with simplified first-choice flow.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "apps/desktop/test/interaction-scope.test.ts",
+      "baseBlob": "94367b968284e2e3f21edb083cea1c65de895411",
+      "headBlob": "c8a3dde3e0ec6a2a064078d770b78f289110ff62",
+      "reason": "Updated interaction scope fixture to match current assistant/workspace surface contract.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "apps/desktop/test/live-avatar-diy-engine-and-guardrails.test.ts",
+      "baseBlob": "18274919c3ea041bd9423298a6c4631447554301",
+      "headBlob": "83ca68a569bd82474fe555953a62074fd8feeaa1",
+      "reason": "Aligned avatar sculpting test contract with updated default artwork engine.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "apps/desktop/test/onboarding-launch-trigger-and-animated-diy.test.ts",
+      "baseBlob": "91fe77f6ea836d8fc3b0619c1c19c754985d7da0",
+      "headBlob": "bfd6246ca6cc57f2e0af08764318f57e3c339fcc",
+      "reason": "Aligned onboarding launch trigger assertion with simplified entry choices.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "apps/desktop/test/onboarding-minimal-auto-failover.test.ts",
+      "baseBlob": "d37390aca12d3b3c351d1f609099a97b4e692cb4",
+      "headBlob": "09b85ec19ccee32297267e163accb9dc55a82ef9",
+      "reason": "Aligned minimal onboarding auto-failover test with current setup route.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "apps/desktop/test/ui-polish-turn-rail-spend-0326.test.ts",
+      "baseBlob": "4d07be8d5b9cbac1b728c237c95de1dce16eed5a",
+      "headBlob": "e5884e668fd4c1c1174ba25d84ceaee5a9778671",
+      "reason": "Aligned turn rail spend formatting test with quota restraint redesign.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "apps/desktop/test/ui-quota-peer-hive-0326.test.ts",
+      "baseBlob": "03b66b994b5fc5cfa76841fa11ffd5c59fcacc2f",
+      "headBlob": "dad1bf996f5dcd3be467e0f59ba1ec8defde4da5",
+      "reason": "Aligned quota peer hive test with restrained quota display contract.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "apps/desktop/test/v0347b1-phase3-import-teahouse-idleclose.test.ts",
+      "baseBlob": "73c5c1187dd7e6294ac385ddf0a15083fb4a81dc",
+      "headBlob": "1d8b3acf0063f793c4b055c173ec94f5828c4bd0",
+      "reason": "Aligned graduated settings fixture with current import/idle-close controls.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "apps/desktop/test/v0347b1-phase3-settings-and-plugin-setup.test.ts",
+      "baseBlob": "1ea8a235569a4c6b315f2ff6769fa216a8fb0bc9",
+      "headBlob": "e77bc63d99c669d7dc12b19ba3c1529991b6f2f6",
+      "reason": "Aligned plugin auto-setup fixture with current in-place setup contract.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "apps/desktop/test/wave-c-ux-overhaul-0326.test.ts",
+      "baseBlob": "cd228c665c872055128155822181f42691fed18d",
+      "headBlob": "a8ed1f39bbce6ac8782651349d38fe6cdecaa42f",
+      "reason": "Aligned Wave C UX contract assertions with current layout and icon primitives.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "apps/mobile/test/_issue144ChatFixtures.ts",
+      "baseBlob": "65e0c8ac4ffe7445db7183ca5008931c54147067",
+      "headBlob": "39ef32ab79dbd2e7b801051324f302568a0a5f2e",
+      "reason": "Synced shared mobile chat fixture helper with current session schema.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "apps/mobile/test/b31-ios-assistant-loop-platform-and-direct-attention.test.ts",
+      "baseBlob": "0d0eb7fabc79fd77551191386adc8ab340404f2f",
+      "headBlob": "e1af2d07bc96d5c1875b95904224ddcda622793d",
+      "reason": "Aligned iOS assistant loop assertion with current direct-attention contract.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "apps/mobile/test/t081-mobile-done-and-project-locator.test.ts",
+      "baseBlob": "35ead21e696763ec52fa4087d14295ec6aa3de96",
+      "headBlob": "e4c3b247acc79d440170b61a9ea49662bbcb89ca",
+      "reason": "Aligned unread done vs viewed idle+lastTurnDone contract + added MobileSessionRow idle a11y assertion.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "packages/protocol/test/b32-rebrand-assets-compat.test.ts",
+      "baseBlob": "4c363617bdfc46e5146dae6387253260b9c9c8a9",
+      "headBlob": "32c6d13d7cc9e3dba835cd3b71232cab93765d0b",
+      "reason": "Aligned protocol rebrand asset compat assertion with Atmamis dual-read assets.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "packages/update/test/b32-rebrand-dual-read.test.ts",
+      "baseBlob": "7b687eae7d33b67cdedbf3c122c796bac7a71e8a",
+      "headBlob": "ea05df1ea040d865141e8dbc61308d0a8a1d7758",
+      "reason": "Aligned update rebrand dual-read assertion with current release manifest contract.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "tests/bugs/v0326-beta2-polish-bugs.test.ts",
+      "baseBlob": "978eb3651dc4c147dc63350a1eec17aefdd8d1dd",
+      "headBlob": "78e4e82d3d803908d25dc92e0d6c08aeb7e3161b",
+      "reason": "Aligned historical UI polish regression assertion with current token/component contract.",
+      "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "tests/bugs/v0326-ui-quota-peer-hive-hrp-bugs.test.ts",
+      "baseBlob": "956019e694ef1f620f1f26ee9735be808fa144dd",
+      "headBlob": "bf4e95fd6ffbcb938d53399745da9d2de879f69d",
+      "reason": "Aligned historical quota/hive regression assertion with current display contract.",
+      "auditedBy": "handover-audit-b33"
+    }
+  ]
+}

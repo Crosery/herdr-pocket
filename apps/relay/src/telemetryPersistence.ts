@@ -314,6 +314,7 @@ export function mapClientLogToPrivacyTelemetry(
   if (!ctx.platform || !ctx.appVersion) return null;
   let event: TelemetryEventName | null = null;
   if (entry.kind === "sys.boot" || entry.kind === "sys.mobile_boot") event = "app.boot";
+  else if (entry.kind === "app.error") event = "app.error";
   else if (entry.kind === "perf.rpc") event = "rpc.latency";
   else if (entry.kind === "files.read") event = "file.read";
   else if (entry.kind === "files.list") event = "file.list";
@@ -332,13 +333,68 @@ export function mapClientLogToPrivacyTelemetry(
           : 0;
   const durationMs = Number.isFinite(rawDuration) && rawDuration >= 0 ? Math.min(3_600_000, Math.round(rawDuration)) : 0;
   const errorCode =
-    sanitizeMetricErrorCode(data.errorCode ?? data.code ?? (entry.level === "error" ? "client_error" : undefined));
+    sanitizeMetricErrorCode(data.errorCode ?? data.code ?? (entry.level === "error" || event === "app.error" ? "client_error" : undefined));
   const check = validateTelemetryEvent(
     {
       event,
       durationMs,
       platform: ctx.platform,
       appVersion: ctx.appVersion,
+      ...(errorCode ? { errorCode } : {}),
+      ts: entry.ts,
+    },
+    ctx.nowMs,
+  );
+  return check.ok ? check.event : null;
+}
+
+/** Maps Relay-originated assistant/capability/plugin lifecycle events into content-free privacy telemetry. */
+export function mapRelayEventToPrivacyTelemetry(
+  entry: { kind: string; level: string; ts: number; data?: Record<string, unknown> },
+  ctx: { platform?: TelemetryPlatform; appVersion?: string; nowMs: number },
+): SanitizedTelemetryEvent | null {
+  if (!ctx.appVersion) return null;
+  const platform: TelemetryPlatform = ctx.platform ?? normalizeTelemetryPlatform(process.platform) ?? "linux";
+  let event: TelemetryEventName | null = null;
+  if (entry.kind === "assistant.tool" && (entry.level === "warn" || entry.level === "error")) {
+    event = "assistant.tool";
+  } else if (entry.kind === "assistant.capability" && (entry.level === "warn" || entry.level === "error")) {
+    event = "assistant.capability";
+  } else if (entry.kind === "assistant.turn") {
+    event = "assistant.turn";
+  } else if (entry.kind === "plugin.setup" && (entry.level === "warn" || entry.level === "error")) {
+    event = "plugin.setup";
+  }
+  if (!event) return null;
+
+  const data = entry.data ?? {};
+  const rawDuration =
+    typeof data.ms === "number"
+      ? data.ms
+      : typeof data.durationMs === "number"
+        ? data.durationMs
+        : typeof data.totalMs === "number"
+          ? data.totalMs
+          : 0;
+  const durationMs = Number.isFinite(rawDuration) && rawDuration >= 0 ? Math.min(3_600_000, Math.round(rawDuration)) : 0;
+  const rawStatus = typeof data.status === "number" ? data.status : typeof data.statusCode === "number" ? data.statusCode : undefined;
+  const statusCode =
+    typeof rawStatus === "number" && Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599
+      ? rawStatus
+      : undefined;
+  const isFailure = entry.level === "warn" || entry.level === "error" || data.outcome === "failed_step";
+  const errorCode = isFailure
+    ? sanitizeMetricErrorCode(
+        data.errorCode ?? data.decisionCode ?? data.code ?? (typeof data.outcome === "string" ? data.outcome : undefined) ?? `${event.replace(".", "_")}_failed`,
+      )
+    : undefined;
+  const check = validateTelemetryEvent(
+    {
+      event,
+      durationMs,
+      platform,
+      appVersion: ctx.appVersion,
+      ...(statusCode !== undefined ? { statusCode } : {}),
       ...(errorCode ? { errorCode } : {}),
       ts: entry.ts,
     },

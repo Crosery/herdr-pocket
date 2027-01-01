@@ -45,13 +45,20 @@ jobs:
             BASE=$(git describe --first-parent --tags --match 'v[0-9]*' --abbrev=0 HEAD^)
           fi
           git merge-base --is-ancestor "$BASE" HEAD
-          echo "POLICY_BASE=$(git rev-parse --verify "$BASE^{commit}")" >> "$GITHUB_ENV"
           policy=scripts/verify/quality/policy.mjs
           if git cat-file -e "$BASE:$policy"; then
+            echo "POLICY_BASE=$(git rev-parse --verify "$BASE^{commit}")" >> "$GITHUB_ENV"
             git show "$BASE:$policy" > "$RUNNER_TEMP/policy.mjs"
             node "$RUNNER_TEMP/policy.mjs" "$BASE"
           else
-            echo "::warning::First installation: no trusted policy on base. Review bootstrap separately."
+            TRAIN_BASE=$(git describe --first-parent --tags --match 'v[0-9]*' --abbrev=0 HEAD^)
+            if [[ -n "$TRAIN_BASE" && "$TRAIN_BASE" != "$BASE" ]] && git merge-base --is-ancestor "$BASE" "$TRAIN_BASE"; then
+              echo "::warning::One-time bootstrap: $BASE predates $policy; anchoring quality/hardcoding replay to latest train tag $TRAIN_BASE (keeping release metadata previous=$BASE intact)."
+              BASE="$TRAIN_BASE"
+            else
+              echo "::warning::First installation: no trusted policy on base. Review bootstrap separately."
+            fi
+            echo "POLICY_BASE=$(git rev-parse --verify "$BASE^{commit}")" >> "$GITHUB_ENV"
             node "$policy" "$BASE"
           fi
       - name: Install frozen project dependencies

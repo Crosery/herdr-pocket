@@ -280,6 +280,10 @@ describe("b33 Real Headless Chromium: Usage, Pricing & Quotas Restraint Redesign
       await viteServer.listen();
 
       cdp = await HeadlessCdpSession.launch(chromeBin);
+      const waitPaint = () =>
+        cdp!.evalJson<boolean>(
+          "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))",
+        );
       await cdp.setViewport(1440, 900);
       await cdp.goto(`http://127.0.0.1:${port}/__b33_restraint_harness.html`);
       await cdp.waitFor("window.__B33_READY__ === true && Boolean(document.querySelector('[data-testid=\"spend-cache-summary\"]'))");
@@ -287,7 +291,7 @@ describe("b33 Real Headless Chromium: Usage, Pricing & Quotas Restraint Redesign
       // Screen 1: switch to 价格与榜单
       await cdp.evalJson(`document.querySelector('[data-testid="spend-dim-tab-pricing"]')?.click()`);
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"pricing-leaderboard-table\"]'))");
-      await new Promise((r) => setTimeout(r, 80));
+      await waitPaint();
 
       const s1 = await cdp.evalJson<{
         tabHeights: number[];
@@ -328,18 +332,20 @@ describe("b33 Real Headless Chromium: Usage, Pricing & Quotas Restraint Redesign
 
       await saveShot("screen1-pricing-light-1440.png");
       await cdp.evalJson(`window.__SET_THEME__('dark')`);
-      await new Promise((r) => setTimeout(r, 60));
+      await cdp.waitFor("document.documentElement.getAttribute('data-theme') === 'dark'");
+      await waitPaint();
       await saveShot("screen1-pricing-dark-1440.png");
       await cdp.evalJson(`window.__SET_THEME__('light')`);
       await cdp.setViewport(390, 844);
-      await new Promise((r) => setTimeout(r, 80));
+      await cdp.waitFor("document.documentElement.getAttribute('data-theme') === 'light' && window.innerWidth === 390");
+      await waitPaint();
       await saveShot("screen1-pricing-light-390.png");
 
       // Screen 2: QuotasPane
       await cdp.setViewport(1440, 900);
       await cdp.evalJson(`window.__RENDER_MODE__('quotas')`);
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"quotas-section-attention\"]')) && Boolean(document.querySelector('[data-testid=\"quotas-section-healthy\"]'))", 10_000);
-      await new Promise((r) => setTimeout(r, 120));
+      await cdp.waitFor("window.innerWidth === 1440 && Boolean(document.querySelector('[data-testid=\"quotas-section-attention\"]')) && Boolean(document.querySelector('[data-testid=\"quotas-section-healthy\"]'))", 10_000);
+      await waitPaint();
 
       const s2 = await cdp.evalJson<{
         attentionCount: number;
@@ -386,22 +392,25 @@ describe("b33 Real Headless Chromium: Usage, Pricing & Quotas Restraint Redesign
 
       await saveShot("screen2-quotas-light-1440.png");
       await cdp.evalJson(`window.__SET_THEME__('dark')`);
-      await new Promise((r) => setTimeout(r, 60));
+      await cdp.waitFor("document.documentElement.getAttribute('data-theme') === 'dark'");
+      await waitPaint();
       await saveShot("screen2-quotas-dark-1440.png");
 
       // Expanded account-pool drawer state
       await cdp.evalJson(`window.__SET_THEME__('light')`);
+      await cdp.waitFor("document.documentElement.getAttribute('data-theme') === 'light'");
       await cdp.evalJson(`(() => {
         const codexCard = [...document.querySelectorAll('[data-testid="quotas-provider-card"]')].find(c => /Codex/i.test(c.textContent || ''));
         codexCard?.querySelector('[data-testid="quotas-pool-toggle"]')?.click();
       })()`);
       await cdp.waitFor("(() => { const c = [...document.querySelectorAll('[data-testid=\"quotas-provider-card\"]')].find(x => /Codex/i.test(x.textContent || '')); return Boolean(c?.querySelector('[data-testid=\"quotas-account-switcher\"]')); })()");
-      await new Promise((r) => setTimeout(r, 60));
+      await waitPaint();
       await saveShot("screen2-quotas-expanded-light-1440.png");
 
       // Narrow mobile viewport (390px)
       await cdp.setViewport(390, 844);
-      await new Promise((r) => setTimeout(r, 100));
+      await cdp.waitFor("window.innerWidth === 390");
+      await waitPaint();
       const narrowCheck = await cdp.evalJson<{ cols: number; overflow: boolean }>(`(() => {
         const g = document.querySelector('[data-testid="quotas-section-healthy"] .sf-quotas-bento-grid');
         const cols = g ? getComputedStyle(g).gridTemplateColumns.split(' ').filter(Boolean).length : 0;

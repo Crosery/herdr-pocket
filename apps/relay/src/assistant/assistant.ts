@@ -360,6 +360,7 @@ import type { ConnectorReadyEvent } from "@herdr-pocket/protocol";
 import type { Sealer } from "../sealer.ts";
 import { evaluateToolSafetyBoundaryForTurn, createFiveLayerRuntime, executeFiveLayerTool, FIVE_LAYER_TOOL_DEFS, type FiveLayerRuntime } from "./fiveLayerTools.ts";
 import { APP_CAPABILITY_TOOL_DEFS, APP_CAPABILITY_TOOL_NAMES, createAssistantCapabilityRegistry, resolveAssistantTurnAuthority, type AppCapabilityRegistry, type CapabilityFeishuBridgeLike } from "./capabilities/index.ts";
+import { executeApprovedSafetyAction, extractStructuredToolErrorCode, isStructuredToolFailure, maybePromoteCapabilityConfirmationToCard } from "./safetyActionDispatch.ts";
 import {
   DelegatedFollowThroughStore,
   WAKE_TOOL_ROUNDS,
@@ -499,6 +500,7 @@ export interface AssistantOptions {
   scheduledRetry?: ScheduledRetryConfig;
   /** Optional quiet-hours range for non-urgent outbound reachouts (Tier 2 urgent breaks through safely). */
   quietHours?: { startHour: number; endHour: number };
+  onCustomNameChanged?: (name: string, by: string) => void;
   now?: () => number;
 }
 
@@ -522,7 +524,7 @@ interface Turn {
   replyTurnId?: string;
   ownerDelivery?: OwnerDeliveryIntent;
   inboundText?: string;
-  senderRole?: "owner" | "external" | "system"; isExternalPartition?: boolean;
+  senderRole?: "owner" | "external" | "system"; isExternalPartition?: boolean; userItem?: AssistantItem;
   occasion: Occasion;
   facts: RunFacts;
   /** Agents held once for a look before acting on them at once (readFirst). */
@@ -922,7 +924,7 @@ export class Assistant {
       getEnabledPlugins: () => this.pluginMap(), getTeaSourceSummary: () => this.opts.getTeaSourceSummary?.() ?? null,
       broadcastWorkspaceRow: (row) => { const v = (row as { version?: number } | null)?.version; if (typeof v === "number") this.host.toViewers({ type: "assistant_workspace", version: v }); },
       sendOutboundFeishu: async (o) => { const r = await this.outboundGateway.sendChannelReply({ targetChannel: "feishu", text: o.text, ...(o.threadId ? { threadId: o.threadId } : {}), chatType: o.chatType === "group" ? "group" : "dm", confirmed: o.humanConfirmed === true }); return { ok: r.status === "sent", error: r.reason }; },
-      onAudit: (e) => this.event({ kind: "assistant.capability", level: e.allowed ? "info" : "warn", msg: `${e.domain}.${e.action} (${e.decisionCode})`, data: { auditId: e.auditId, channel: e.channel, ok: e.ok } }),
+      onAudit: (e) => this.event({ kind: "assistant.capability", level: e.ok ? "info" : "warn", msg: `${e.domain}.${e.action} (${e.decisionCode})`, data: { auditId: e.auditId, channel: e.channel, ok: e.ok, decisionCode: e.decisionCode, ms: e.durationMs } }),
     });
     this.memoStore.bindGenerationResolver((aid) => (aid.toLowerCase() === "main" ? null : (this.projectBots.store.collaboration.generation(aid) ?? null)), (aid, ex) => this.projectBots.store.hasRetiredGeneration(aid, ex));
     this.turnSlots = opts.turnSlots ?? new TurnSlots({ maxSlots: 1 + MAX_CONCURRENT_BACKGROUND_GOALS, reservedForegroundSlots: 1, now: () => this.now() });
@@ -2187,10 +2189,8 @@ export class Assistant {
       if (nextName !== undefined) {
         const before = normalizeSyncedAssistantCustomName(this.store.getSetting(SETTING_CUSTOM_NAME));
         this.store.putSetting(SETTING_CUSTOM_NAME, nextName);
-        if (before !== nextName) {
-          event(`customName updated (by ${by})`);
-          appearanceChanged = true;
-        }
+        if (nextName) this.name = nextName;
+        if (before !== nextName) { event(`customName updated (by ${by})`); appearanceChanged = true; if (nextName) afterCommit(() => this.opts.onCustomNameChanged?.(nextName, by)); }
       }
     }
     if (patch.statusIndicatorSkin !== undefined) {
@@ -3388,7 +3388,7 @@ export class Assistant {
           ? [...this.messagesFromThread(), { role: "user" as const, content: resumeEntry.text }]
           : this.messagesFromThread();
       const run = await this.run(runMessages, {
-        occasion: "text",
+        occasion: "text", senderRole: isSyntheticWake ? "system" : "owner", userItem: !isSyntheticWake ? latestUser : undefined,
         appUserId: !isSyntheticWake && !image && !pluginChat?.intent ? latestUser?.id : undefined,
         pluginChat, image,
         ownerDelivery: !isSyntheticWake && latestUser?.origin?.channel === "app" &&
@@ -3797,7 +3797,7 @@ export class Assistant {
       outreach?: WakeOutreach;
       ownerDelivery?: OwnerDeliveryIntent;
       inboundText?: string;
-      senderRole?: "owner" | "external" | "system";
+      senderRole?: "owner" | "external" | "system"; userItem?: AssistantItem;
       /** Only foreground interactive chat (`answer`) broadcasts chat-box busy status. */
       reportBusy?: boolean;
       /** Verified sender-device metadata for this turn (injected ONLY into model/ACP prompt context). */
@@ -4020,7 +4020,7 @@ export class Assistant {
       replyTurnId: opts.draftItemId ?? newId("reply"),
       ownerDelivery: opts.ownerDelivery,
       ...(opts.inboundText ? { inboundText: opts.inboundText } : {}),
-      ...(opts.senderRole ? { senderRole: opts.senderRole } : {}), isExternalPartition: Boolean(opts.partitionBoundary && !resolveChannelIsolationPolicy(opts.partitionBoundary.partitionKey).allowPersonalMemories),
+      ...(opts.senderRole ? { senderRole: opts.senderRole } : {}), ...(opts.userItem ? { userItem: opts.userItem } : {}), isExternalPartition: Boolean(opts.partitionBoundary && !resolveChannelIsolationPolicy(opts.partitionBoundary.partitionKey).allowPersonalMemories),
       occasion: opts.occasion,
       facts: newFacts(),
       sourceContext: withActiveProject(opts.sourceContext, !opts.origin && !isBackgroundTask ? this.projectBots.store.getActiveProjectId() : null),
@@ -5004,16 +5004,15 @@ export class Assistant {
           results.push({type:"tool_result",tool_use_id:item.call.id,content:clip(item.out,6000),is_error:item.isError || undefined});
           continue; // No raw private tool args/results in traces, timeline, memory or promise ledgers.
         }
+        const toolFailed = item.isError || isStructuredToolFailure(item.out);
         this.event({
           kind: "assistant.tool",
-          level: item.isError ? "warn" : "info",
-          msg: `${opts.occasion} ${item.call.name} ${item.isError ? "failed" : "ok"} ${item.ms}ms${item.isError ? `: ${clip(oneLine(item.out), 200)}` : ""}`,
+          level: toolFailed ? "warn" : "info",
+          msg: `${opts.occasion} ${item.call.name} ${toolFailed ? "failed" : "ok"} ${item.ms}ms${toolFailed ? `: ${clip(oneLine(item.out), 200)}` : ""}`,
           data: {
-            traceId: rootSpan.traceId,
-            ...(goalId ? { goalId } : {}),
-            round,
-            args: turn.image ? undefined : argSummary(item.input),
-            result: item.isError || turn.image ? undefined : clip(oneLine(item.out), 200),
+            traceId: rootSpan.traceId, ...(goalId ? { goalId } : {}), round, tool: item.call.name, ms: item.ms,
+            ...(toolFailed ? { errorCode: extractStructuredToolErrorCode(item.out, `${item.call.name}_failed`) } : {}),
+            args: turn.image ? undefined : argSummary(item.input), result: toolFailed || turn.image ? undefined : clip(oneLine(item.out), 200),
           },
         });
         if (!item.isError) notes.push(clip(oneLine(item.out), NOTE_CHARS));
@@ -6682,7 +6681,7 @@ export class Assistant {
           escalateBackup,
           ...(collapsibleDetails?.length ? { collapsibleDetails } : {}),
           ...(turn.occasion !== "woken" && (turn.origin || turn.inboundText || turn.userQuery)
-            ? { inboundTurn: { inboundText: turn.inboundText ?? turn.userQuery ?? "", origin: turn.origin ?? { channel: "app", chatType: "dm" }, senderRole: turn.senderRole ?? (turn.origin ? "external" : "owner"), occasion: turn.occasion } }
+            ? { inboundTurn: { inboundText: turn.inboundText ?? turn.userQuery ?? "", origin: turn.origin ?? { channel: "app", chatType: "dm" }, senderRole: turn.senderRole ?? (!turn.origin || (turn.origin.channel === "app" && turn.origin.chatType === "dm") ? "owner" : "external"), occasion: turn.occasion } }
             : {}),
         });
         if (res.status === "sent") {
@@ -6757,12 +6756,12 @@ export class Assistant {
         return executeChannelReply(name, input, turn, this.outboundGateway, this.opts.onSocialActivity, this.pluginRuntime);
       default: {
         const turnAuthority = resolveAssistantTurnAuthority({
-          occasion: turn.occasion, origin: turn.origin, senderRole: turn.senderRole, isExternalPartition: turn.isExternalPartition,
+          occasion: turn.occasion, origin: turn.origin, senderRole: turn.senderRole, isExternalPartition: turn.isExternalPartition, userItem: turn.userItem,
           isBackgroundTask: turn.isBackgroundTask, userQuery: turn.userQuery, askFirst: !this.direct(turn), humanApproved: safetyCheck.decision.allowed && safetyCheck.decision.riskClass === "high_risk_write", items: this.items,
         });
         if (APP_CAPABILITY_TOOL_NAMES.has(name)) {
           const capRes = await this.capabilities.executeTool(name, input, turnAuthority, { signal: turn.signal });
-          if (capRes) return capRes;
+          if (capRes) return maybePromoteCapabilityConfirmationToCard(capRes, name, input, this.fiveLayer.safetyApprovals, this.fiveLayer.vault, (d, st) => this.propose(d, st));
         }
         const fiveLayerRes = await executeFiveLayerTool(name, input, {
           runtime: this.fiveLayer, askFirst: !this.direct(turn), ownerAuthority: turnAuthority, preVerifiedDecision: safetyCheck.decision,
@@ -6776,7 +6775,7 @@ export class Assistant {
           ? resolveActionChainAccess(this.opts.actionChainSecrets, sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND)))
           : undefined;
         const pluginResult = await executePluginTool(name, input, {
-          plugins: imagePermissionsForChat(this.pluginMap(), name, turn.image),
+          plugins: imagePermissionsForChat(this.pluginMap(), name, turn.image, { allowComposedImageGen: this.direct(turn) && turn.occasion === "text" && !turn.isBackgroundTask && !turn.isExternalPartition && turnAuthority.verifiedOwner }),
           webhooks: this.storedWebhooks(),
           actionChainEnabled, actionChainBackend: access?.backend, actionChainApiKey: access?.apiKey,
           webSearchConfig: this.opts.webSearch?.(),
@@ -6973,7 +6972,7 @@ export class Assistant {
         }
       },
       hasSeenAgent: (key) => this.runs.has(key), watchFirstResult: (a) => this.watchFirstResult(a), newReminderId: () => newId("r"),
-      approveSafetyAction: (sid, hash) => { this.fiveLayer.safetyApprovals.approve(sid, hash); return `已批准系统安全审批单（${sid}），可按原参数执行一次`; },
+      approveSafetyAction: (safetyAct) => executeApprovedSafetyAction(safetyAct, { safetyApprovals: this.fiveLayer.safetyApprovals, vault: this.fiveLayer.vault, collabBots: this.fiveLayer.collabBots, capabilities: this.capabilities }),
     });
     const done: AssistantAction = { ...act, state, result };
     this.put({ ...it, action: done });

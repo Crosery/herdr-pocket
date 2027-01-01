@@ -10,7 +10,7 @@ import { REPO_ROOT } from "../lib.mjs";
 import { SCENARIO_SPECS } from "../benchmarkScenarios.mjs";
 import { auditHardcoding } from "../hardcoding.mjs";
 import { resolveChromeBinary } from "../scorecard/chromeHarness.mjs";
-import { git, harnessPath, inspectPolicy, testPath } from "./policy.mjs";
+import { git, harnessPath, hasPolicyOn, inspectPolicy, testPath } from "./policy.mjs";
 
 // Three is the smallest number of runs with an observed median and a
 // distinguishable outlier. The gate checks ALL runs, not the best or median.
@@ -19,12 +19,39 @@ const cli = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
 const read = file => JSON.parse(readFileSync(file, "utf8"));
 const sha = input => createHash("sha256").update(input).digest("hex");
 
-export function previousRelease(root = REPO_ROOT, published = "") {
-  const tag = published || git(root, "describe", "--first-parent", "--tags", "--match", "v[0-9]*", "--abbrev=0", "HEAD^");
+function describePreviousTag(root) {
+  return git(root, "describe", "--first-parent", "--tags", "--match", "v[0-9]*", "--abbrev=0", "HEAD^");
+}
+
+function resolveAnchorCommit(root, tag) {
   if (!/^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(tag)) throw new Error("Invalid release identity");
   const commit = git(root, "rev-parse", "refs/tags/" + tag + "^{commit}");
   git(root, "merge-base", "--is-ancestor", commit, "HEAD^");
   return { tag, commit };
+}
+
+/**
+ * Resolves the baseline tag for paired replay and hardcoding checks.
+ * Strictly when the requested `published` release predates `policy.mjs` (one-time bootstrap),
+ * anchors to the latest published prior tag on HEAD^'s first-parent history that already carries
+ * the current platform train. Once `published` carries `policy.mjs`, fallback NEVER triggers.
+ */
+export function previousRelease(root = REPO_ROOT, published = "") {
+  const requested = published ? resolveAnchorCommit(root, published) : resolveAnchorCommit(root, describePreviousTag(root));
+  if (!published || hasPolicyOn(root, requested.commit)) {
+    return { ...requested, bootstrap: false };
+  }
+  const trainTag = describePreviousTag(root);
+  const train = resolveAnchorCommit(root, trainTag);
+  if (train.commit === requested.commit) {
+    return { ...requested, bootstrap: true };
+  }
+  try {
+    git(root, "merge-base", "--is-ancestor", requested.commit, train.commit);
+    return { ...train, requestedTag: requested.tag, bootstrap: true };
+  } catch {
+    return { ...requested, bootstrap: true };
+  }
 }
 
 // Newly registered package-level benchmarks must exercise both revisions.

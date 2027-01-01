@@ -112,6 +112,15 @@ import { useActionChainProbe } from "./useActionChainProbe";
 import { ActionChainPluginModal } from "./ActionChainPluginModal";
 import { OpenCuZeroBurdenPanel } from "../../components/OpenCuZeroBurdenPanel";
 import {
+  CU_TOGGLE_RPC_TIMEOUT_MS,
+  MAX_CACHED_CU_STATUS_HOSTS,
+  loadPersistedCefStatus,
+  loadPersistedCuStatusMap,
+  persistCefStatus,
+  persistCuStatusMap,
+  syncDesktopComputerUseEnabled,
+} from "./openCuToggleHelper";
+import {
   createCuStatusRefreshCoalescer,
   dispatchSetWindowMoveConsent,
   formatOpenCuCardMeta,
@@ -183,10 +192,6 @@ const CU_PERMISSION_POLL_INTERVAL_MS = 2_500;
 const CU_INSTALL_RPC_TIMEOUT_MS = 180_000;
 const CU_DOCTOR_RPC_TIMEOUT_MS = 30_000;
 const CU_SETUP_RPC_TIMEOUT_MS = 30_000;
-/** Bounded module-level + localStorage SWR cache capacity for per-host OpenCU & CEF status (zero cold first-entry flash). */
-const MAX_CACHED_CU_STATUS_HOSTS = 32;
-const PLUGINS_CEF_STATUS_STORAGE_KEY = "herdr.plugins.cefStatus.v1";
-const PLUGINS_CU_STATUS_STORAGE_KEY = "herdr.plugins.cuStatusByHost.v1";
 /** Fixed capability plugin avatar minimum diameter (px) so detail icons never pop or shift layout. */
 const CAPABILITY_PLUGIN_AVATAR_PX = 36;
 /** Reserved metadata row min-height (px) so async status updates never cause vertical card jump. */
@@ -200,71 +205,6 @@ function isEditableEventTarget(target: EventTarget | null): boolean {
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
   if (target.isContentEditable) return true;
   return Boolean(target.closest('[contenteditable="true"]'));
-}
-
-function loadPersistedCefStatus(): CefRuntimeInstallStatus | null {
-  if (typeof localStorage === "undefined") return null;
-  try {
-    const raw = localStorage.getItem(PLUGINS_CEF_STATUS_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const rec = parsed as Partial<CefRuntimeInstallStatus>;
-    if (typeof rec.installed !== "boolean" || typeof rec.running !== "boolean") return null;
-    // Never hydrate a stale in-progress download flag across cold app launches.
-    return { ...(rec as CefRuntimeInstallStatus), downloading: false };
-  } catch {
-    return null;
-  }
-}
-
-function persistCefStatus(next: CefRuntimeInstallStatus | null): void {
-  if (typeof localStorage === "undefined") return;
-  try {
-    if (!next) {
-      localStorage.removeItem(PLUGINS_CEF_STATUS_STORAGE_KEY);
-      return;
-    }
-    localStorage.setItem(PLUGINS_CEF_STATUS_STORAGE_KEY, JSON.stringify({ ...next, downloading: false }));
-  } catch {
-    // ignore storage errors
-  }
-}
-
-function loadPersistedCuStatusMap(): Map<string, RpcResult<"cu.status">> {
-  const out = new Map<string, RpcResult<"cu.status">>();
-  if (typeof localStorage === "undefined") return out;
-  try {
-    const raw = localStorage.getItem(PLUGINS_CU_STATUS_STORAGE_KEY);
-    if (!raw) return out;
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return out;
-    for (const [hostId, val] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!hostId || !val || typeof val !== "object" || Array.isArray(val)) continue;
-      const rec = val as Partial<RpcResult<"cu.status">>;
-      if (typeof rec.platform !== "string" || typeof rec.installed !== "boolean") continue;
-      out.set(hostId, {
-        ...(rec as RpcResult<"cu.status">),
-        sessions: Array.isArray(rec.sessions) ? rec.sessions : [],
-        devices: Array.isArray(rec.devices) ? rec.devices : undefined,
-      });
-      if (out.size >= MAX_CACHED_CU_STATUS_HOSTS) break;
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return out;
-}
-
-function persistCuStatusMap(map: ReadonlyMap<string, RpcResult<"cu.status">>): void {
-  if (typeof localStorage === "undefined") return;
-  try {
-    const obj: Record<string, RpcResult<"cu.status">> = {};
-    for (const [k, v] of map.entries()) obj[k] = v;
-    localStorage.setItem(PLUGINS_CU_STATUS_STORAGE_KEY, JSON.stringify(obj));
-  } catch {
-    // ignore storage errors
-  }
 }
 
 let cachedCefStatus: CefRuntimeInstallStatus | null = loadPersistedCefStatus();
@@ -663,7 +603,8 @@ export function PluginsPane({
 
   useEffect(() => {
     setTab(initialTab);
-  }, [initialTab]);
+    if (initialExpandedId) setActiveSdkPluginId(initialExpandedId);
+  }, [initialTab, initialExpandedId]);
 
   useEffect(() => {
     if (server) void loadAssistantSettings().catch(() => undefined);
@@ -897,11 +838,22 @@ export function PluginsPane({
     }
   };
 
+  const isRemoteCuHost = Boolean(targetCuHostId && localHostId && targetCuHostId !== localHostId);
+
   const syncComputerUseState = async (enabled: boolean) => {
-    await setConfig("plugins.computerUse", enabled);
-    if (targetCuHostId && targetCuHostOnline) {
-      void refreshCuStatus(targetCuHostId, true);
-    }
+    await syncDesktopComputerUseEnabled({
+      enabled,
+      targetHostId: targetCuHostId,
+      targetHostOnline: targetCuHostOnline,
+      isRemoteHost: isRemoteCuHost,
+      isMock: isMockServer(server),
+      setLocalConfig: (next) => setConfig("plugins.computerUse", next),
+      callHostSetEnabled: (_hostId, next) =>
+        rpcCall(targetCuHostId, "cu.setEnabled", { enabled: next, actor: "user" }, CU_TOGGLE_RPC_TIMEOUT_MS),
+      refreshStatus: (hostId) => {
+        void refreshCuStatus(hostId, true);
+      },
+    });
   };
 
   const syncActionChainState = async (enabled: boolean, opts?: { clearBackend?: boolean }) => {
@@ -1103,8 +1055,6 @@ export function PluginsPane({
     }
   };
 
-  const isRemoteCuHost = Boolean(targetCuHostId && localHostId && targetCuHostId !== localHostId);
-
   const handleToggleCuHostEnabled = async (enabled: boolean) => {
     if (isRemoteCuHost && targetCuHostId) {
       if (!targetCuHostOnline) {
@@ -1113,8 +1063,7 @@ export function PluginsPane({
       }
       setCuBusy("toggle");
       try {
-        await rpcCall(targetCuHostId, "cu.setEnabled", { enabled, actor: "user" }, 15_000);
-        await refreshCuStatus(targetCuHostId, true);
+        await syncComputerUseState(enabled);
         toast(enabled ? `已在「${targetCuHost?.name || targetCuHostId}」启用 OpenCU` : `已在「${targetCuHost?.name || targetCuHostId}」停用 OpenCU`);
       } catch (e) {
         toast((e as Error).message || "切换远端主机 OpenCU 开关失败", true);

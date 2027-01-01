@@ -60,6 +60,7 @@ import {
   groupLabelForPlugin,
 } from "../../components/MobileSdkPluginCenter";
 import { computeAssistantPrimaryModelSignature } from "../../lib/mobilePluginZeroBurdenHelper";
+import { syncMobileComputerUseEnabled } from "../../lib/mobileOpenCuToggleHelper";
 import { MobileSettingsQuickConnectSection } from "../../components/MobileSettingsQuickConnectSection";
 import { Row, RowDivider, Toggle, type RowIcon } from "../../components/rows";
 import { ConfigSnackbar, Field, Input, Pill } from "../../components/configParts";
@@ -1033,21 +1034,19 @@ export default function PluginsScreen() {
                   value={item.enabled}
                   label={item.nameZh}
                   onChange={async (v) => {
-                    if (item.isActionChain) {
-                      await handleToggleActionChain(v);
-                      return;
-                    }
-                    if (ext.installedPlugins.some((inst) => inst.pack.id === item.id)) {
-                      ext.setPluginEnabled(item.id, v);
-                    }
-                    if (item.isAiBrowser) {
-                      ext.setPocketPluginEnabled("ai-browser", v);
-                      await updateAssistantPlugins({ plugins: { ...plugins, browser: v } }).catch(() => undefined);
-                    }
-                    if (item.isComputerUse) {
-                      ext.setPocketPluginEnabled("computer-use", v);
-                    }
-                    setToast(v ? `已启用「${item.nameZh}」` : `已停用「${item.nameZh}」`);
+                    try {
+                      if (item.isActionChain) { await handleToggleActionChain(v); return; }
+                      if (ext.installedPlugins.some((inst) => inst.pack.id === item.id)) ext.setPluginEnabled(item.id, v);
+                      if (item.isAiBrowser) {
+                        ext.setPocketPluginEnabled("ai-browser", v);
+                        await updateAssistantPlugins({ plugins: { ...plugins, browser: v } }).catch(() => undefined);
+                      }
+                      if (item.isComputerUse) {
+                        const res = await syncMobileComputerUseEnabled({ enabled: v, setLocalEnabled: (en) => ext.setPocketPluginEnabled("computer-use", en) });
+                        if (res.hostOffline) { setToast(v ? `已开启「${item.nameZh}」（暂无在线主机，上线后同步）` : `已停用「${item.nameZh}」（暂无在线主机）`); return; }
+                      }
+                      setToast(v ? `已启用「${item.nameZh}」` : `已停用「${item.nameZh}」`);
+                    } catch (e) { setToast((e as Error).message || "切换插件状态失败", true); }
                   }}
                 />
                 <RowAction
@@ -1055,21 +1054,18 @@ export default function PluginsScreen() {
                   danger
                   a11y={`卸载 ${item.nameZh}`}
                   onPress={async () => {
-                    if (item.isActionChain) {
-                      await handleUninstallActionChain();
-                      return;
-                    }
-                    ext.uninstallPlugin(item.id);
-                    if (item.isAiBrowser) {
-                      ext.setPocketPluginEnabled("ai-browser", false);
-                      if (plugins.browser) {
-                        await updateAssistantPlugins({ plugins: { ...plugins, browser: false } }).catch(() => undefined);
+                    try {
+                      if (item.isActionChain) { await handleUninstallActionChain(); return; }
+                      ext.uninstallPlugin(item.id);
+                      if (item.isAiBrowser) {
+                        ext.setPocketPluginEnabled("ai-browser", false);
+                        if (plugins.browser) await updateAssistantPlugins({ plugins: { ...plugins, browser: false } }).catch(() => undefined);
                       }
-                    }
-                    if (item.isComputerUse) {
-                      ext.setPocketPluginEnabled("computer-use", false);
-                    }
-                    setToast(`已卸载「${item.nameZh}」`);
+                      if (item.isComputerUse) {
+                        await syncMobileComputerUseEnabled({ enabled: false, setLocalEnabled: (en) => ext.setPocketPluginEnabled("computer-use", en) });
+                      }
+                      setToast(`已卸载「${item.nameZh}」`);
+                    } catch (e) { setToast((e as Error).message || "卸载插件失败", true); }
                   }}
                 />
               </>
@@ -1079,10 +1075,7 @@ export default function PluginsScreen() {
                 accessibilityRole="button"
                 disabled={busyId === item.id}
                 onPress={async () => {
-                  if (item.isActionChain) {
-                    await handleInstallActionChain();
-                    return;
-                  }
+                  if (item.isActionChain) { await handleInstallActionChain(); return; }
                   if (!item.store && !item.isComputerUse) return;
                   setBusyId(item.id);
                   try {
@@ -1094,14 +1087,10 @@ export default function PluginsScreen() {
                       await updateAssistantPlugins({ plugins: { ...plugins, browser: true } }).catch(() => undefined);
                     }
                     if (item.isComputerUse) {
-                      ext.setPocketPluginEnabled("computer-use", true);
+                      await syncMobileComputerUseEnabled({ enabled: true, setLocalEnabled: (en) => ext.setPocketPluginEnabled("computer-use", en) });
                     }
                     setToast(`已安装「${pack.nameZh}」`);
-                  } catch (e) {
-                    setToast((e as Error).message, true);
-                  } finally {
-                    setBusyId(null);
-                  }
+                  } catch (e) { setToast((e as Error).message, true); } finally { setBusyId(null); }
                 }}
                 style={{
                   flexDirection: "row",

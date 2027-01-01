@@ -1,5 +1,5 @@
 import type { Terminal as XTerm } from "@xterm/xterm";
-import { paintTerminalViewportImmediate, wakeTerminalRendererImmediate } from "./terminalScroll";
+import { paintTerminalViewportImmediate, safeRefreshXterm, wakeTerminalRendererImmediate } from "./terminalScroll";
 
 export const LOCAL_FONT_WAIT_MS = 60;
 export const LOCAL_HOST_READY_FALLBACK_MS = 180;
@@ -157,11 +157,7 @@ export function recoverActiveTerminalAfterWebglDispose(
   if (!isAliveAndActive || !term) return false;
   wakeTerminalRendererImmediate(term);
   paintTerminalViewportImmediate(term);
-  try {
-    term.refresh(0, Math.max(0, term.rows - 1));
-  } catch {
-    // ignore if terminal is tearing down
-  }
+  safeRefreshXterm(term);
   return true;
 }
 

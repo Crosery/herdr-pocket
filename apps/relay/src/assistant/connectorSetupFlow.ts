@@ -82,8 +82,13 @@ const DYNAMIC_TOOL_CATALOG: Readonly<Record<string, ToolDef>> = {
   ),
   connector_webhook_dispatch: dynDef(
     "connector_webhook_dispatch",
-    "查看已接入 Webhook 通道状态或校验外发目标（敏感签名密钥仅在中继运行时使用）。",
-    ["status", "describe"],
+    "查看已接入 Webhook 通道状态或向已配置目标发送受控 JSON Webhook 通知（敏感签名密钥仅在中继运行时使用）。",
+    ["status", "describe", "send"],
+    {
+      text: { type: "string", description: "发送通知时的纯文本摘要" },
+      event: { type: "string", description: "可选事件名，默认 assistant.message" },
+      payload: { type: "object", description: "可选结构化 JSON 载荷" },
+    },
   ),
   connector_rss_read: dynDef("connector_rss_read", "读取已接入 RSS 订阅源的最新条目。", ["status", "describe", "fetch"]),
   connector_custom_api: dynDef(

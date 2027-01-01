@@ -264,6 +264,7 @@ installMobileTsxHooks({
       export function PocketSearch(props) { return createElement("PocketSearch", props); }
       export function PocketSegmented() { return null; }
       export function PocketButton(props) { return createElement("PocketButton", props, props.children); }
+      export function PocketChip(props) { return createElement("PocketChip", props, props.label ?? props.children); }
       export function PocketSpinner() { return null; }
     `,
     relay: `
@@ -502,6 +503,19 @@ describe("T-081B: First-Class Completed Status & 2-Tap Project Locator (76 sessi
     const v3RowText = collectText(v3RowTree);
     assert.ok(v3RowText.includes("已完成"));
     assert.equal(v3RowText.includes("空闲"), false);
+    const v3ReadRowTree = reactHost.render(sessionRowMod.MobileSessionRow, {
+      agent: readDoneAgent,
+      online: true,
+      palette: tokensMod.makePalette(true),
+      onPress: () => {},
+    });
+    assert.equal(
+      findNodes(v3ReadRowTree, (n) => n.props.testID === "mobile-session-row-completed-head").length,
+      0,
+      "MobileSessionRow must not render completed head for viewed idle+lastTurnDone",
+    );
+    const v3ReadRowA11y = findNodes(v3ReadRowTree, (n) => typeof n.props.accessibilityLabel === "string").map((n) => String(n.props.accessibilityLabel)).join(" ");
+    assert.ok(v3ReadRowA11y.includes("空闲"), "MobileSessionRow accessibilityLabel must report 空闲 for viewed idle+lastTurnDone");
   });
 
   test("2. Searchable Project Directory orders 23 projects by urgency and pinpoints project in 2 taps across Classic & V3", () => {
@@ -556,11 +570,20 @@ describe("T-081B: First-Class Completed Status & 2-Tap Project Locator (76 sessi
     const pickVod = findNodes(cTree, (n) => n.props.testID === "mobile-project-picker-item-VOD开发")[0]!;
     (pickVod.props.onPress as () => void)();
     cTree = reactHost.render(classicAgentsMod.default, {});
-    const clearBtn = findNodes(cTree, (n) => n.props.testID === "mobile-agents-project-clear-btn")[0]!;
+    const clearBtn = findNodes(
+      cTree,
+      (n) => n.props.testID === "mobile-agents-project-clear-btn" || n.props.testID === "experimental-active-project-clear",
+    )[0]!;
     assert.ok(clearBtn, "selected project must show 1-tap clear ✕ button");
     (clearBtn.props.onPress as () => void)();
     cTree = reactHost.render(classicAgentsMod.default, {});
-    assert.equal(findNodes(cTree, (n) => n.props.testID === "mobile-agents-project-clear-btn").length, 0);
+    assert.equal(
+      findNodes(
+        cTree,
+        (n) => n.props.testID === "mobile-agents-project-clear-btn" || n.props.testID === "experimental-active-project-clear",
+      ).length,
+      0,
+    );
 
     // V3 2-tap flow: ScopeSheet -> 按项目定位 -> pick 曲库工坊 -> removable chip -> clear
     reactHost.reset();
@@ -597,15 +620,22 @@ describe("T-081B: First-Class Completed Status & 2-Tap Project Locator (76 sessi
     assert.ok(collectText([foldAllBtn]).includes("全部收起"));
 
     // Pure-idle spaces (e.g. 项目07..项目23) auto-fold while active/unread-done spaces stay expanded
-    const initialExpandedKeys = findNodes(tree, (n) => n.tag === "Pressable" && typeof n.props.accessibilityLabel === "string" && n.props.accessibilityLabel.includes("，长按有更多操作"));
-    assert.ok(initialExpandedKeys.length < 76, "23-space view must auto-fold quiet idle projects instead of dumping all 76 rows");
-    assert.ok(initialExpandedKeys.length > 0, "active/unread-done projects stay expanded");
+    const countSessionRows = (t: ReturnType<typeof reactHost.render>) =>
+      findNodes(
+        t,
+        (n) =>
+          n.props.testID === "mobile-session-row-status-glyph" ||
+          (n.tag === "Pressable" && typeof n.props.accessibilityLabel === "string" && n.props.accessibilityLabel.includes("，长按有更多操作")),
+      ).length;
+    const initialExpandedCount = countSessionRows(tree);
+    assert.ok(initialExpandedCount < 76, "23-space view must auto-fold quiet idle projects instead of dumping all 76 rows");
+    assert.ok(initialExpandedCount > 0, "active/unread-done projects stay expanded");
 
-    // 1-tap "全部收起" collapses ALL 23 projects (0 expanded agent rows)
+    // 1-tap "全部收起" collapses ALL 23 project spaces (leaving only pinned needsYou rows, never hiding urgent alerts)
     (foldAllBtn.props.onPress as () => void)();
     tree = reactHost.render(classicAgentsMod.default, {});
-    const afterCollapseAll = findNodes(tree, (n) => n.tag === "Pressable" && typeof n.props.accessibilityLabel === "string" && n.props.accessibilityLabel.includes("，长按有更多操作"));
-    assert.equal(afterCollapseAll.length, 0, "全部收起 must collapse all 23 project spaces cleanly");
+    const afterCollapseAllCount = countSessionRows(tree);
+    assert.ok(afterCollapseAllCount <= 1, `全部收起 must collapse all 23 project spaces cleanly (got ${afterCollapseAllCount} rows, expected <= 1 pinned needsYou)`);
 
     // Small list (< 6 spaces) stays 100% expanded with zero collapse-all clutter bar
     env.agentsByHost = {
@@ -620,8 +650,7 @@ describe("T-081B: First-Class Completed Status & 2-Tap Project Locator (76 sessi
     reactHost.reset();
     const smallTree = reactHost.render(classicAgentsMod.default, {});
     assert.equal(findNodes(smallTree, (n) => n.props.testID === "mobile-agents-space-fold-toggle").length, 0);
-    const smallRows = findNodes(smallTree, (n) => n.tag === "Pressable" && typeof n.props.accessibilityLabel === "string" && n.props.accessibilityLabel.includes("，长按有更多操作"));
-    assert.equal(smallRows.length, 3, "small (<6 space) lists must stay 100% expanded");
+    assert.equal(countSessionRows(smallTree), 3, "small (<6 space) lists must stay 100% expanded");
   });
 
   test("4. Within-project rows preserve agentTab & distinct basename(cwd) in both AgentRow & MobileSessionRow", () => {

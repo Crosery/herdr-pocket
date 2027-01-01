@@ -26,7 +26,9 @@ import {
 import {
   OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
   formatAcpHarnessLabel,
+  resolveAssistantPluginReadiness,
   type AssistantPluginId,
+  type OfficialAssistantPluginCatalogEntry,
 } from "@herdr-pocket/protocol";
 import {
   assistantActionError,
@@ -40,6 +42,7 @@ import {
 import { assistantSourcesStore } from "../lib/assistantSourcesStore";
 import { replayAssistantStageGuide } from "../lib/assistantStageGuide";
 import { openPhone, openPhoneSettingsPage } from "../lib/phoneNavigation";
+import { openSettingsFrame } from "../shell/shellStore";
 import { settingsStore } from "../lib/store";
 import { teaHouseStore } from "../lib/teaHouse";
 import type { AssistantPhoneIdentityOption } from "../lib/assistantPhoneState";
@@ -129,14 +132,25 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
     return `${cfg.name || "小羊"} · ${voiceState} · 说话风格`;
   }, [cfg]);
 
-  const handleTogglePlugin = async (id: AssistantPluginId, next: boolean) => {
+  const openPluginConfigInMarket = (entry: OfficialAssistantPluginCatalogEntry) => {
+    openSettingsFrame("plugins", `plugin:${entry.id}`);
+  };
+
+  const handleTogglePlugin = async (entry: OfficialAssistantPluginCatalogEntry, next: boolean) => {
     if (!server) {
       toast("请先连接服务器", true);
       return;
     }
-    setSavingPluginId(id);
+    const savedCfg = assistantSettings.pluginConfigs?.[entry.id];
+    const targetReadiness = resolveAssistantPluginReadiness(entry, true, savedCfg, activePlugins);
+    if (next && targetReadiness.state === "needs_config") {
+      openPluginConfigInMarket(entry);
+      toast(`请先在扩展市场补全「${entry.nameZh}」的必填参数`);
+      return;
+    }
+    setSavingPluginId(entry.id);
     try {
-      await updateAssistantSettings({ plugins: { ...activePlugins, [id]: next } });
+      await updateAssistantSettings({ plugins: { ...activePlugins, [entry.id]: next } });
       toast(next ? "已开启插件" : "已停用插件");
     } catch (err) {
       toast(assistantActionError(err, "更新插件状态失败"), true);
@@ -366,20 +380,44 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
               <div className="pso-plugin-list">
                 {filteredPlugins.map((entry) => {
                   const isOn = activePlugins[entry.id] === true;
+                  const savedCfg = assistantSettings.pluginConfigs?.[entry.id];
+                  const readiness = resolveAssistantPluginReadiness(entry, isOn, savedCfg, activePlugins);
+                  const projected = resolveAssistantPluginReadiness(entry, true, savedCfg, activePlugins);
+                  const badge = isOn
+                    ? readiness
+                    : projected.state === "needs_config" || projected.state === "needs_dep"
+                      ? projected
+                      : null;
                   return (
                     <div
                       key={entry.id}
                       className="pso-plugin-row"
                       data-testid={`phone-settings-plugin-${entry.id}`}
                     >
-                      <div className="pso-row-copy">
-                        <strong className="truncate">{entry.nameZh}</strong>
+                      <button
+                        type="button"
+                        className="pso-plugin-main"
+                        data-testid={`phone-settings-plugin-open-${entry.id}`}
+                        aria-label={`打开${entry.nameZh}参数设置`}
+                        onClick={() => openPluginConfigInMarket(entry)}
+                      >
+                        <span className="pso-plugin-title-line">
+                          <strong className="truncate">{entry.nameZh}</strong>
+                          {badge ? (
+                            <span
+                              className={`pso-plugin-tag is-${badge.tone}`}
+                              data-testid={`phone-settings-plugin-status-${entry.id}`}
+                            >
+                              {badge.label}
+                            </span>
+                          ) : null}
+                        </span>
                         <small className="truncate">{entry.summaryZh}</small>
-                      </div>
+                      </button>
                       <PocketSwitch
                         checked={isOn}
                         disabled={savingPluginId !== null}
-                        onCheckedChange={(next) => void handleTogglePlugin(entry.id, next)}
+                        onCheckedChange={(next) => void handleTogglePlugin(entry, next)}
                         label={entry.nameZh}
                       />
                     </div>

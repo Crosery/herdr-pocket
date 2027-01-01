@@ -473,6 +473,77 @@
   border-top: 1px solid color-mix(in srgb, var(--ap-line) 68%, transparent);
 }
 
+.pso-plugin-main {
+  appearance: none;
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  cursor: pointer;
+}
+
+.pso-plugin-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pso-plugin-main strong {
+  font-size: calc(13px * var(--ts, 1));
+  font-weight: 650;
+  line-height: 1.32;
+  color: var(--ap-ink);
+}
+
+.pso-plugin-main small {
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.36;
+  color: var(--ap-muted);
+}
+
+.pso-plugin-tag {
+  flex: none;
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1.35;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.pso-plugin-tag.is-mint {
+  background: var(--mint-soft);
+  color: var(--mint-text);
+}
+
+.pso-plugin-tag.is-sky {
+  background: var(--sky-soft);
+  color: var(--sky-text);
+}
+
+.pso-plugin-tag.is-warn {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.pso-plugin-tag.is-blush {
+  background: var(--blush-soft);
+  color: var(--blush-text);
+}
+
+.pso-plugin-tag.is-neutral {
+  background: var(--ap-surface-soft);
+  color: var(--ap-muted);
+}
+
 .pso-expand-row {
   display: flex;
   justify-content: center;

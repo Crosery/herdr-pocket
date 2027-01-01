@@ -1,4 +1,5 @@
 import type { Terminal as XTerm } from "@xterm/xterm";
+import { safeRefreshXterm } from "./terminalScroll";
 
 export interface PatchedRasterizedGlyph {
   texturePage: number;
@@ -384,6 +385,7 @@ export function patchTextureAtlas(atlas: PatchedTextureAtlas | undefined | null)
   }
 
   atlas.clearTexture = function patchedClearTexture(this: PatchedTextureAtlas) {
+    if (!Array.isArray(this._pages)) return;
     const baseSize = this._textureSize ?? 512;
     for (let i = this._pages.length - 1; i >= 1; i -= 1) {
       const page = this._pages[i];
@@ -756,11 +758,7 @@ export function clearTerminalTextureAtlasSafe(term: Pick<XTerm, "rows" | "refres
     if (!alreadyTracked) {
       invalidateRendererForAtlas(renderer);
     }
-    try {
-      term.refresh(0, Math.max(0, term.rows - 1));
-    } catch {
-      // ignore if terminal is tearing down
-    }
+    safeRefreshXterm(term);
     return;
   }
   term.clearTextureAtlas?.();

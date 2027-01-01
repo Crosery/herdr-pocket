@@ -3,6 +3,7 @@
  * `connector_rss_read`, `connector_calendar_sync`, `connector_custom_api`, etc.) plus
  * real 5-IM bridge manual credential verification aligned with `/v1/assistant/social/connect`.
  */
+import { createHmac } from "node:crypto";
 import {
   CONNECTOR_SETUP_TOOL_NAME,
   getUnlockedToolsForConnectorKind,
@@ -14,6 +15,7 @@ import type { ConfigStore, ConnectorSecretRecord } from "./configstore.ts";
 import { assertPublicHttpUrl, type LookupFn } from "./publicWeb.ts";
 
 const MAX_DYNAMIC_RESPONSE_BYTES = 32 * 1024;
+const MAX_WEBHOOK_POST_BYTES = 16 * 1024;
 const DEFAULT_DYNAMIC_TIMEOUT_MS = 10_000;
 const GITHUB_REPO_RE = /^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/;
 const SAFE_RELATIVE_PATH_RE = /^\/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]{0,240}$/;
@@ -361,6 +363,56 @@ export async function executeDynamicConnectorTool(opts: {
         out: safeJson({ ok: res.status >= 200 && res.status < 300, status: res.status, bodyPreview: res.bodyText.slice(0, 2000) }),
         step: `已查询外部接口 · ${conn.label}`,
       };
+    }
+
+    if (name === "connector_webhook_dispatch" && (action === "send" || action === "dispatch")) {
+      if (!conn.endpoint) return { out: safeJson({ ok: false, error: "缺少 Webhook 目标地址" }), step: "发送 Webhook 失败" };
+      const text = typeof input.text === "string" ? input.text.trim() : "";
+      const eventName = typeof input.event === "string" && input.event.trim() ? input.event.trim().slice(0, 64) : "assistant.message";
+      const extraPayload = input.payload && typeof input.payload === "object" && !Array.isArray(input.payload)
+        ? (input.payload as Record<string, unknown>)
+        : undefined;
+      if (!text && !extraPayload) {
+        return { out: safeJson({ ok: false, error: "请提供要发送的 text 或 payload 内容" }), step: "校验 Webhook 参数" };
+      }
+      const wireBody = redactSecretPatterns(
+        JSON.stringify({ event: eventName, ...(text ? { text } : {}), ...(extraPayload ? { payload: extraPayload } : {}), sentAt: new Date().toISOString() }),
+        secretBag,
+      );
+      if (Buffer.byteLength(wireBody, "utf8") > MAX_WEBHOOK_POST_BYTES) {
+        return { out: safeJson({ ok: false, error: `Webhook 请求体超出上限（最多 ${MAX_WEBHOOK_POST_BYTES} 字节）` }), step: "校验 Webhook 参数" };
+      }
+      const token = secrets.token || secrets.apiKey || "";
+      const signingSecret = secrets.secret || secrets.signingSecret || "";
+      const checkedUrl = await assertPublicHttpUrl(conn.endpoint, opts.lookup);
+      if ((token || signingSecret) && checkedUrl.protocol !== "https:") {
+        return { out: safeJson({ ok: false, error: "携带加密凭据或签名密钥外发 Webhook 时仅允许 HTTPS 地址" }), step: "发送 Webhook 失败" };
+      }
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "User-Agent": "Herdr-Pocket",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(signingSecret ? { "X-Pocket-Signature-256": `sha256=${createHmac("sha256", signingSecret).update(wireBody).digest("hex")}` } : {}),
+      };
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetchImpl(checkedUrl.toString(), {
+          method: "POST",
+          redirect: "error",
+          headers,
+          body: wireBody,
+          signal: controller.signal,
+        });
+        const bodyText = await readBoundedText(res);
+        const ok = res.status >= 200 && res.status < 300;
+        return {
+          out: safeJson({ ok, status: res.status, connectorId: conn.id, event: eventName, bodyPreview: bodyText.slice(0, 600) }),
+          step: ok ? `已触发 Webhook · ${conn.label}` : `Webhook 返回 HTTP ${res.status}`,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
     }
 
     return { out: safeJson(statusPayload), step: `调用外部连接 · ${conn.label}` };

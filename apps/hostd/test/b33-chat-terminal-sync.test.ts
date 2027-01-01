@@ -12,6 +12,16 @@ const S1 = "codex:session-11111111-1111-4111-8111-111111111111";
 const S2 = "codex:session-22222222-2222-4222-8222-222222222222";
 const PI_OLD = "pi:aaaa1111-1111-4111-8111-111111111111";
 const PI_NEW = "pi:bbbb2222-2222-4222-8222-222222222222";
+/** Guard timeout (ms) for deterministic in-process async state waits. */
+const CONDITION_TIMEOUT_MS = 2_000;
+
+async function waitCondition(check: () => boolean, label: string): Promise<void> {
+  const deadline = performance.now() + CONDITION_TIMEOUT_MS;
+  while (!check()) {
+    if (performance.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
 
 function makeAgent(overrides: Partial<Agent> = {}): Agent {
   return {
@@ -60,7 +70,7 @@ test("b33: non-clear same-PID session rotation emits session_replace(rotate) wit
     { type: "stream_subscribe", stream: "session", id: "sub-rot", from: "viewer", params: { agent: a1.key } },
     (f) => frames.push(f),
   );
-  await new Promise((r) => setTimeout(r, 20));
+  await waitCondition(() => frames.some((f) => f.type === "stream_open"), "initial stream_open");
   frames.length = 0;
 
   // Same live PID rotates from S1 -> S2 without any /clear (`sessionClearedAt` is undefined).
@@ -68,7 +78,10 @@ test("b33: non-clear same-PID session rotation emits session_replace(rotate) wit
   const prev = h["agents"];
   h["agents"] = [a2];
   h["reconcileStreams"](prev, [a2]);
-  await new Promise((r) => setTimeout(r, 20));
+  await waitCondition(
+    () => frames.some((f) => f.type === "stream_event" && (f.event as { kind?: string })?.kind === "session_replace"),
+    "session_replace(rotate)",
+  );
 
   const clearedFrames = frames.filter(
     (f) => f.type === "stream_event" && (f.event as { kind?: string })?.kind === "session_cleared",
@@ -95,7 +108,7 @@ test("b33: post-/clear session rotation still emits session_cleared with nextSes
     { type: "stream_subscribe", stream: "session", id: "sub-clr", from: "viewer", params: { agent: a1.key } },
     (f) => frames.push(f),
   );
-  await new Promise((r) => setTimeout(r, 20));
+  await waitCondition(() => frames.some((f) => f.type === "stream_open"), "initial stream_open for clear");
   frames.length = 0;
 
   const boundaryTs = Date.now() + 10;
@@ -103,7 +116,10 @@ test("b33: post-/clear session rotation still emits session_cleared with nextSes
   const prev = h["agents"];
   h["agents"] = [a2];
   h["reconcileStreams"](prev, [a2]);
-  await new Promise((r) => setTimeout(r, 20));
+  await waitCondition(
+    () => frames.some((f) => f.type === "stream_event" && (f.event as { kind?: string })?.kind === "session_cleared"),
+    "session_cleared after /clear",
+  );
 
   assert.ok(
     frames.some((f) => {
@@ -186,7 +202,7 @@ test("b33-r2: reconcileStreams grants bounded grace window on transient sessionK
     { type: "stream_subscribe", stream: "session", id: "sub-grace", from: "viewer", params: { agent: a1.key } },
     (f) => frames.push(f),
   );
-  await new Promise((r) => setTimeout(r, 20));
+  await waitCondition(() => frames.some((f) => f.type === "stream_open"), "initial stream_open for grace");
   frames.length = 0;
 
   // Transient Uniflo hiccup drops sessionKey while PID is alive and not exited to shell.
@@ -203,7 +219,10 @@ test("b33-r2: reconcileStreams grants bounded grace window on transient sessionK
   // Recovery within grace emits alive and rebinds in place without false session_cleared.
   h["agents"] = [a1];
   h["reconcileStreams"]([dropped], [a1]);
-  await new Promise((r) => setTimeout(r, 20));
+  await waitCondition(
+    () => frames.some((f) => f.type === "stream_event" && (f.event as { kind?: string })?.kind === "session_replace"),
+    "grace recovery session_replace",
+  );
   assert.ok(frames.some((f) => f.type === "stream_event" && (f.event as { kind?: string })?.kind === "alive"), "grace recovery must emit alive");
   assert.equal(frames.filter((f) => f.type === "stream_event" && (f.event as { kind?: string })?.kind === "session_cleared").length, 0, "grace recovery must not emit false session_cleared");
   assert.ok(frames.some((f) => f.type === "stream_event" && (f.event as { kind?: string })?.kind === "session_replace"), "grace recovery must rebind via session_replace");
@@ -243,11 +262,11 @@ test("b33-r2: SessionRpcReader lets same-revision slow-evicted head succeed clea
   }, { maxJoinAgeMs: 100, now: () => nowMs });
 
   const p1 = reader.events({ agent: owner.key, limit: 80 });
-  await new Promise((r) => setTimeout(r, 10));
+  await waitCondition(() => calls >= 1, "p1 read in-flight");
   // Advance past maxJoinAgeMs so p2 evicts p1 at the exact same revision.
   nowMs += 500;
   const p2 = reader.events({ agent: owner.key, limit: 80 });
-  await new Promise((r) => setTimeout(r, 10));
+  await waitCondition(() => calls >= 2, "p2 read in-flight");
   assert.equal(calls, 2);
 
   releaseFirst();
@@ -288,10 +307,10 @@ test("b33-r3: sameRevEvicted flight fails closed on post-eviction SSE revision/p
 
   // Case A: evict(rev=5) -> SSE bumps rev=6 -> slow flight(rev=5) finishes => MUST fail closed with conflict!
   const p1 = reader.events({ agent: owner.key, limit: 80 });
-  await new Promise((r) => setTimeout(r, 10));
+  await waitCondition(() => calls >= 1, "case A p1 in-flight");
   nowMs += 500;
   const p2 = reader.events({ agent: owner.key, limit: 80 });
-  await new Promise((r) => setTimeout(r, 10));
+  await waitCondition(() => calls >= 2, "case A p2 in-flight");
   assert.equal(calls, 2);
   liveRev = 6;
   releaseFirst();
@@ -328,10 +347,10 @@ test("b33-r3: sameRevEvicted flight fails closed on post-eviction SSE revision/p
   }, { maxJoinAgeMs: 100, now: () => nowMs });
 
   const q1 = readerProj.events({ agent: owner.key, limit: 80 });
-  await new Promise((r) => setTimeout(r, 10));
+  await waitCondition(() => calls >= 1, "case B q1 in-flight");
   nowMs += 500;
   const q2 = readerProj.events({ agent: owner.key, limit: 80 });
-  await new Promise((r) => setTimeout(r, 10));
+  await waitCondition(() => calls >= 2, "case B q2 in-flight");
   liveProjRev = 3;
   r3();
   r4();

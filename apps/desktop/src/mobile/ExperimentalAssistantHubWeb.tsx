@@ -10,6 +10,7 @@ import { appendBotRoomMention, type BotRoomReplyMode, type Device } from "@herdr
 import { AssistantPhoneMemoTab } from "../components/AssistantPhoneMemoTab";
 import { BotChatBusyIndicator, BotChatComposer, BotChatLiveReplyRow, BotChatMessageRow } from "../components/BotChatSurface";
 import { BotAvatarImg } from "../components/BotTeamRosterSection";
+import { CollabBotDeleteModal } from "../components/CollabBotDeleteModal";
 import { PhoneAssistantHeroWeb } from "../components/mobile/PhoneAssistantHeroWeb";
 import {
   createH5RoomHandoffController,
@@ -168,6 +169,7 @@ export function ExperimentalAssistantHubWeb({
   const setActiveRoomId = setWebActiveBotRoomId;
 
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [deleteBotTarget, setDeleteBotTarget] = useState<{ id: string; name: string } | null>(null);
   const removing = useBotRoomRemoving(activeRoomId);
   const [teamOpen, setTeamOpen] = useState(false);
   const [heroOpen, setHeroOpen] = useState(false);
@@ -569,26 +571,29 @@ export function ExperimentalAssistantHubWeb({
             const meta = quickRailItems.find((it) => it.id === entry.bot.projectId);
             const activeDirect = Boolean(activeRoom?.kind === "direct" && activeRoom.directBotId === entry.bot.projectId);
             return (
-              <button
-                key={entry.bot.projectId}
-                type="button"
-                className={`mp-exp-modal-item${activeDirect ? " active" : ""}`}
-                onClick={() => void openDirectSpecialist(entry.bot.projectId, meta?.failedRoomId ?? meta?.targetRoomId)}
-              >
-                <BotAvatarImg bot={entry.bot} size={28} status="idle" alt="" />
-                <span className="grow" style={{ minWidth: 0 }}>
-                  <span className="row" style={{ gap: 6, alignItems: "center" }}>
-                    <strong className="truncate">{entry.bot.name}</strong>
-                    {meta && meta.status !== "idle" ? (
-                      <span className={`mp-exp-quick-dot is-${meta.status}`} aria-hidden="true" />
-                    ) : null}
+              <div key={entry.bot.projectId} className="row" style={{ gap: 6, alignItems: "center" }}>
+                <button
+                  type="button"
+                  className={`mp-exp-modal-item${activeDirect ? " active" : ""}`}
+                  style={{ flex: 1, minWidth: 0 }}
+                  onClick={() => void openDirectSpecialist(entry.bot.projectId, meta?.failedRoomId ?? meta?.targetRoomId)}
+                >
+                  <BotAvatarImg bot={entry.bot} size={28} status="idle" alt="" />
+                  <span className="grow" style={{ minWidth: 0 }}>
+                    <span className="row" style={{ gap: 6, alignItems: "center" }}>
+                      <strong className="truncate">{entry.bot.name}</strong>
+                      {meta && meta.status !== "idle" ? <span className={`mp-exp-quick-dot is-${meta.status}`} aria-hidden="true" /> : null}
+                    </span>
+                    <span className="faint truncate" style={{ display: "block", fontSize: 12 }}>
+                      {meta?.statusText ? `${meta.roleLabel} · ${meta.statusText}` : `专职助理 · ${entry.counts.needs_you ?? 0} 项待处理`}
+                    </span>
                   </span>
-                  <span className="faint truncate" style={{ display: "block", fontSize: 12 }}>
-                    {meta?.statusText ? `${meta.roleLabel} · ${meta.statusText}` : `专职助理 · ${entry.counts.needs_you ?? 0} 项待处理`}
-                  </span>
-                </span>
-                <ChevronRight size={15} className="faint" />
-              </button>
+                  <ChevronRight size={15} className="faint" />
+                </button>
+                <PocketIconButton size="sm" data-testid={`exp-web-delete-bot-${entry.bot.projectId}`} aria-label={`删除${entry.bot.name}`} tooltip={`删除${entry.bot.name}`} onClick={() => setDeleteBotTarget({ id: entry.bot.projectId, name: entry.bot.name })}>
+                  <Trash2 size={14} />
+                </PocketIconButton>
+              </div>
             );
           })}
           {rooms.map((room) => (
@@ -765,6 +770,16 @@ export function ExperimentalAssistantHubWeb({
           />
         </div>
       </PocketModal>
+      {deleteBotTarget ? (
+        <CollabBotDeleteModal
+          botId={deleteBotTarget.id}
+          botName={deleteBotTarget.name}
+          onClose={() => setDeleteBotTarget(null)}
+          onDeleted={() => {
+            if (activeRoom?.kind === "direct" && activeRoom.directBotId === deleteBotTarget.id) h5HandoffRef.current?.commitImmediate(null);
+          }}
+        />
+      ) : null}
       <MobileQuotaQuickSwitchSheetWeb open={quotasOpen} onOpenChange={setQuotasOpen} />
     </div>
   );

@@ -10,6 +10,7 @@
 
 export const TELEMETRY_ALLOWED_EVENTS = [
   "app.boot",
+  "app.error",
   "ws.connect",
   "ws.reconnect",
   "rpc.latency",
@@ -20,6 +21,10 @@ export const TELEMETRY_ALLOWED_EVENTS = [
   "oss.download",
   "oauth.login",
   "e2ee.sync",
+  "assistant.turn",
+  "assistant.tool",
+  "assistant.capability",
+  "plugin.setup",
 ] as const;
 
 export type TelemetryEventName = (typeof TELEMETRY_ALLOWED_EVENTS)[number];

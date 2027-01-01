@@ -72,7 +72,11 @@ function isImplicitOwnerAppRead(items: readonly AssistantItem[]): boolean {
   if (!latestUser) return true;
   if (isVerifiedOwnerDirectItem(latestUser)) return true;
   if (!latestUser.origin) return true;
-  return latestUser.origin.channel === "app" && latestUser.origin.chatType === "dm" && !latestUser.origin.sender;
+  return (
+    latestUser.origin.channel === "app" &&
+    latestUser.origin.chatType === "dm" &&
+    (latestUser.origin.direction === undefined || latestUser.origin.direction === "inbound")
+  );
 }
 
 /** Owned by one Assistant; closing it revokes access to pending owner messages. */
@@ -129,8 +133,41 @@ export class CollabBotCrudScope {
       }
     }
 
-    // 3. Natural-language verified owner write (desktop/mobile paired viewer or Feishu owner DM).
-    if (!authority || tool === "collab_bot_delete") return;
+    // 3. Natural-language verified owner write / human-approved destructive delete.
+    if (!authority) return;
+    if (tool === "collab_bot_delete") {
+      if (!authority.humanApproved) return;
+      const delDecision = evaluateCapabilityAuthority({ name: tool, risk: "destructive", ownerOnly: true }, authority);
+      if (!delDecision.allowed) return;
+      const targetRef = typeof args.name === "string" ? args.name.trim() : "";
+      if (!targetRef) return { out: JSON.stringify({ ok: false, error: "请提供要删除的协作助理名称或 ID。" }), step: "删除协作助理" };
+      const allBots = runtime.listBots().bots;
+      const exact = allBots.filter((b) => b.projectId === targetRef || b.name === targetRef);
+      const lower = targetRef.toLowerCase();
+      const matched = exact.length > 0 ? exact : allBots.filter((b) => b.name.toLowerCase() === lower || b.projectId.toLowerCase() === lower);
+      if (matched.length === 0) {
+        return { out: JSON.stringify({ ok: false, errorCode: "not_found", error: `未找到协作助理「${targetRef}」。` }), step: "删除协作助理" };
+      }
+      if (matched.length > 1) {
+        return { out: JSON.stringify({ ok: false, errorCode: "ambiguous", error: `存在多位名为「${targetRef}」的协作助理，请指定唯一 ID。` }), step: "删除协作助理" };
+      }
+      const targetBot = matched[0]!;
+      const removed = runtime.deleteBot(targetBot.projectId);
+      if (!removed) {
+        return { out: JSON.stringify({ ok: false, errorCode: "delete_failed", error: `删除协作助理「${targetBot.name}」失败。` }), step: "删除协作助理" };
+      }
+      return {
+        out: JSON.stringify({
+          tool,
+          outcome: "verified",
+          deleted: true,
+          projectId: targetBot.projectId,
+          name: targetBot.name,
+          text: `已删除协作助理「${targetBot.name}」。`,
+        }),
+        step: "删除协作助理",
+      };
+    }
     const decision = evaluateCapabilityAuthority({ name: tool, risk: "write", ownerOnly: true }, authority);
     if (!decision.allowed) return;
 

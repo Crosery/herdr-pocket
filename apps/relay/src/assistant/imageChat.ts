@@ -43,14 +43,19 @@ export function isImageOperation(name: string): name is Operation {
   return name === "image_generate" || name === "image_edit";
 }
 
-// Narrow this invocation only. Nested sticker/video calls inherit the same map,
-// so they cannot add an image charge of their own. Offline prompt help remains usable.
-// Standalone SDK composition is not a chat turn and keeps its caller's explicit policy.
+const COMPOSED_MEDIA_TOOLS = new Set(["sticker_create", "sticker_pack_create", "video_generate"]);
+
+// Narrow this invocation only. Nested sticker/video calls inherit the same map by default,
+// unless the verified owner explicitly authorized direct composed media generation (`confirm === "never"`).
 export function imagePermissionsForChat(
-  enabled: AssistantPluginMap, name: string, lease?: ImageLease,
+  enabled: AssistantPluginMap,
+  name: string,
+  lease?: ImageLease,
+  opts?: { allowComposedImageGen?: boolean },
 ): AssistantPluginMap {
   if (isImageOperation(name) && lease?.name !== name) throw new Error("本次没有对应的绘图请求。");
   if (!enabled[PLUGIN] || lease?.name === name || name === "image_prompt_refine") return enabled;
+  if (opts?.allowComposedImageGen === true && COMPOSED_MEDIA_TOOLS.has(name)) return enabled;
   return { ...enabled, [PLUGIN]: false };
 }
 
@@ -159,18 +164,40 @@ function executable(
   }
   const tools: ToolDef[] = [{
     name,
-    description: job.source ? "已选定本次原图。只提交用户的改图要求，不要指定文件或网址。" : "按用户要求生成一张图片。只提交原始绘图要求。",
-    input_schema: { type: "object", properties: { prompt: { type: "string" } }, required: ["prompt"], additionalProperties: false },
+    description: job.source ? "已选定本次原图。只提交用户的改图要求，可按需附带比例/尺寸/风格，不要指定文件或网址。" : "按用户要求生成一张图片。只提交原始绘图要求，可按需附带比例/尺寸/风格。",
+    input_schema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string" },
+        aspectRatio: { type: "string", enum: ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"] },
+        size: { type: "string", enum: ["512x512", "1024x1024", "1024x1536", "1536x1024", "1024x1792", "1792x1024"] },
+        style: { type: "string" },
+      },
+      required: ["prompt"],
+      additionalProperties: false,
+    },
   }];
+  const allowedKeys = new Set(["prompt", "aspectRatio", "size", "style"]);
+  const allowedRatios = new Set(["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"]);
+  const allowedSizes = new Set(["512x512", "1024x1024", "1024x1536", "1536x1024", "1024x1792", "1792x1024"]);
   let deliveredAsset: Source | undefined;
   return {
     name, prompt: t.text, signal, check, tools,
     accept(calls) {
       const first = calls[0], input = first?.input;
-      if (accepted || calls.length !== 1 || first?.name !== name || !input || typeof input !== "object" ||
-          Object.keys(input).length !== 1 || !("prompt" in input) || typeof input.prompt !== "string" || !input.prompt.trim()) return false;
-      // The model doesn't own target selection, size, billing or the content sent to the image service.
-      first.input = { prompt: t.text };
+      if (accepted || calls.length !== 1 || first?.name !== name || !input || typeof input !== "object" || Array.isArray(input)) return false;
+      const obj = input as Record<string, unknown>;
+      if (Object.keys(obj).some((k) => !allowedKeys.has(k)) || typeof obj.prompt !== "string" || !obj.prompt.trim()) return false;
+      const aspectRatio = typeof obj.aspectRatio === "string" && allowedRatios.has(obj.aspectRatio.trim()) ? obj.aspectRatio.trim() : undefined;
+      const size = typeof obj.size === "string" && allowedSizes.has(obj.size.trim()) ? obj.size.trim() : undefined;
+      const style = typeof obj.style === "string" && obj.style.trim() ? obj.style.trim().slice(0, 48) : undefined;
+      // Preserve verified owner prompt while carrying validated non-billing presentation hints (size/aspectRatio/style).
+      first.input = {
+        prompt: t.text,
+        ...(aspectRatio ? { aspectRatio } : {}),
+        ...(size ? { size } : {}),
+        ...(style ? { style } : {}),
+      };
       accepted = true;
       return true;
     },

@@ -11,6 +11,7 @@ import { memo, useCallback, useEffect, useMemo, useState, type FormEvent } from 
 import { AlertTriangle, Blocks, CheckCircle2, ExternalLink, Lock, RefreshCw, Sparkles, Wrench } from "lucide-react";
 import { getOfficialAssistantPluginMeta } from "@herdr-pocket/protocol";
 import {
+  assistantConfigStore,
   isSamePluginSetupCard,
   loadAssistantSettings,
   readPluginSetupCard,
@@ -85,6 +86,14 @@ function renderCardIcon(action: PluginSetupCard["action"]) {
   return <Blocks size={15} aria-hidden="true" />;
 }
 
+function isCardLiveProbeUnsupportedError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { httpStatus?: unknown; code?: unknown; message?: unknown };
+  const code = typeof rec.code === "string" ? rec.code.toLowerCase() : "";
+  const msg = typeof rec.message === "string" ? rec.message : "";
+  return code === "unsupported" || rec.httpStatus === 400 || /不支持.*目录|unsupported/i.test(msg);
+}
+
 export const AssistantPluginSetupCard = memo(function AssistantPluginSetupCard({
   card,
   serverConnected: serverConnectedProp,
@@ -96,6 +105,7 @@ export const AssistantPluginSetupCard = memo(function AssistantPluginSetupCard({
   onSaveSecret,
 }: AssistantPluginSetupCardProps) {
   const toast = useToast();
+  const executionMode = assistantConfigStore.use((s) => s.config?.executionMode);
   const server = settingsStore.use((s) => s.server);
   const localHostId = localHostIdStore.use((s) => s);
   const devices = liveStore.use((s) => s.devices);
@@ -121,6 +131,7 @@ export const AssistantPluginSetupCard = memo(function AssistantPluginSetupCard({
   const [preparing, setPreparing] = useState(false);
   const [applying, setApplying] = useState(false);
   const [includeLiveProbe, setIncludeLiveProbe] = useState(false);
+  const [probeNotice, setProbeNotice] = useState<string | null>(null);
   const [diagnosis, setDiagnosis] = useState<PluginSetupDiagnosis | null>(null);
   const [plan, setPlan] = useState<PluginSetupPlan | null>(null);
   const [selectedStepIds, setSelectedStepIds] = useState<string[]>([]);
@@ -135,6 +146,7 @@ export const AssistantPluginSetupCard = memo(function AssistantPluginSetupCard({
     setSecretDraft("");
     setSecretSavedNotice(null);
     setIncludeLiveProbe(false);
+    setProbeNotice(null);
     setDiagnosis(null);
     setPlan(null);
     setSelectedStepIds([]);
@@ -181,22 +193,43 @@ export const AssistantPluginSetupCard = memo(function AssistantPluginSetupCard({
     }
   }, [card.pluginId, checking, effectiveDeviceId, entry, onDiagnose, serverConnected, toast]);
 
+  const liveProbeUnsupported = useMemo(() => {
+    const hasFields = (entry?.configFields ?? []).some((f) => f.key === "apiKey" || f.key === "baseUrl");
+    return !hasFields || executionMode === "acp";
+  }, [entry?.configFields, executionMode]);
+
   const handlePrepare = useCallback(
     async (probeOverride?: boolean) => {
       if (preparing || !serverConnected) return;
-      const wantProbe = probeOverride !== undefined ? probeOverride : includeLiveProbe;
+      const wantProbe = !liveProbeUnsupported && (probeOverride !== undefined ? probeOverride : includeLiveProbe);
       setPreparing(true);
       setErrorMsg(null);
+      setProbeNotice(null);
       setConflictNotice(null);
       setApplyResult(null);
       try {
         const prepareFn = onPrepare ?? preparePluginSetup;
-        const nextPlan = await prepareFn(card.pluginId, {
-          goal: card.goal,
-          ...(effectiveDeviceId ? { deviceId: effectiveDeviceId } : {}),
-          ...(wantProbe ? { includeLiveProbe: true } : {}),
-          ...(entry ? { entry } : {}),
-        });
+        let nextPlan: PluginSetupPlan;
+        try {
+          nextPlan = await prepareFn(card.pluginId, {
+            goal: card.goal,
+            ...(effectiveDeviceId ? { deviceId: effectiveDeviceId } : {}),
+            ...(wantProbe ? { includeLiveProbe: true } : {}),
+            ...(entry ? { entry } : {}),
+          });
+        } catch (prepErr) {
+          if (wantProbe && isCardLiveProbeUnsupportedError(prepErr)) {
+            setIncludeLiveProbe(false);
+            setProbeNotice("当前执行方式或服务商暂不支持模型目录联网探测，已自动切换为安全离线检查。");
+            nextPlan = await prepareFn(card.pluginId, {
+              goal: card.goal,
+              ...(effectiveDeviceId ? { deviceId: effectiveDeviceId } : {}),
+              ...(entry ? { entry } : {}),
+            });
+          } else {
+            throw prepErr;
+          }
+        }
         if (nextPlan.diagnosis) setDiagnosis(nextPlan.diagnosis);
         setPlan(nextPlan);
         setSelectedStepIds(defaultCheckedStepIds(nextPlan.steps));
@@ -209,7 +242,7 @@ export const AssistantPluginSetupCard = memo(function AssistantPluginSetupCard({
         setPreparing(false);
       }
     },
-    [card.goal, card.pluginId, effectiveDeviceId, entry, includeLiveProbe, onPrepare, preparing, serverConnected, toast],
+    [card.goal, card.pluginId, effectiveDeviceId, entry, includeLiveProbe, liveProbeUnsupported, onPrepare, preparing, serverConnected, toast],
   );
 
   const toggleStep = useCallback(
@@ -613,15 +646,28 @@ export const AssistantPluginSetupCard = memo(function AssistantPluginSetupCard({
               style={{ display: "flex", alignItems: "center", gap: 7, fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)" }}
             >
               <PocketCheckbox
-                checked={includeLiveProbe}
-                disabled={preparing || applying}
+                checked={!liveProbeUnsupported && includeLiveProbe}
+                disabled={preparing || applying || liveProbeUnsupported}
                 ariaLabel="附带联网探测步骤"
                 onCheckedChange={(next) => {
                   setIncludeLiveProbe(next);
                   void handlePrepare(next);
                 }}
               />
-              <span>附带联网探测步骤（按需勾选，可能产生轻量上游请求）</span>
+              <span>
+                {liveProbeUnsupported
+                  ? "当前模式或本地扩展无需模型目录联网探测（已默认离线校验）"
+                  : "附带联网探测步骤（按需勾选，可能产生轻量上游请求）"}
+              </span>
+            </div>
+          ) : null}
+
+          {probeNotice ? (
+            <div
+              data-testid="assistant-plugin-setup-probe-notice"
+              style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)" }}
+            >
+              {probeNotice}
             </div>
           ) : null}
 

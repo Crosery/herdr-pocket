@@ -1,8 +1,9 @@
 import { nextSetting } from "../../lib/interactionScope";
 import { Suspense, lazy, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { ChevronLeft, FileDown, GraduationCap, Search, X } from "lucide-react";
+import { ChevronLeft, FileDown, GraduationCap, Search, Sparkles, X } from "lucide-react";
 import {
+  PocketButton,
   isModalSuspended,
   modalStackStore,
   overlayStore,
@@ -19,6 +20,7 @@ import { isMockServer } from "../../lib/mock";
 import { liveStore, settingsStore } from "../../lib/store";
 import { PANE_FIND_EVENT, restoreSavedFocus, type PaneFindEventDetail } from "../../lib/paneFind";
 import { isDesktopUpdateBadgeVisible, updateStore } from "../../lib/updates";
+import { openAssistantPhoneSettings } from "../../shell/assistantSettingsNav";
 import { closeSettingsFrame, openSettingsFrame, shellStore, type FrameSection } from "../../shell/shellStore";
 import { AboutPane, BrowserPane, NotificationsPane, PerformancePane, UpdatesPane } from "./Panes";
 import type { MarketplaceTab } from "./PluginsPane";
@@ -203,20 +205,44 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
         return (
           <div className="pane">
             <PaneTitle title="语音唤醒与声纹" />
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "10px 12px", borderRadius: 10, background: "var(--surface-2)", border: "1px solid var(--divider)", marginBottom: 12 }}>
+              <span className="faint" style={{ fontSize: "calc(12px * var(--ts, 1))" }}>
+                助理回复方式、模型队列、名字与说话风格统一在小羊手机设置中管理。
+              </span>
+              <PocketButton
+                size="sm"
+                variant="soft"
+                data-testid="sf-open-assistant-settings-btn"
+                onClick={() => openAssistantPhoneSettings()}
+              >
+                <Sparkles size={13} />
+                <span>打开助理设置</span>
+              </PocketButton>
+            </div>
             <VoiceInputSetup />
           </div>
         );
       case "plugins": {
-        const validTab =
-          subTab === "themes" ||
-          subTab === "icon-themes" ||
-          subTab === "plugins" ||
-          subTab === "installed" ||
-          subTab === "sources" ||
-          subTab === "all"
+        const pluginDeepLinkId =
+          typeof subTab === "string" && subTab.startsWith("plugin:") ? subTab.slice("plugin:".length) || null : null;
+        const validTab: MarketplaceTab = pluginDeepLinkId
+          ? "plugins"
+          : subTab === "themes" ||
+              subTab === "icon-themes" ||
+              subTab === "plugins" ||
+              subTab === "installed" ||
+              subTab === "sources" ||
+              subTab === "all"
             ? (subTab as MarketplaceTab)
             : "all";
-        return <PluginsPane initialTab={validTab} hidePageTitle headerActionsContainer={headerActionsEl} />;
+        return (
+          <PluginsPane
+            initialTab={validTab}
+            initialExpandedId={pluginDeepLinkId}
+            hidePageTitle
+            headerActionsContainer={headerActionsEl}
+          />
+        );
       }
       case "browser":
         return <BrowserPane />;
@@ -326,8 +352,19 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
                   </div>
                 ))
               ) : (
-                <div className="faint" style={{ padding: "10px 8px", fontSize: 12 }}>
-                  未找到匹配项
+                <div className="faint" style={{ padding: "10px 8px", fontSize: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+                  <span>未找到匹配项</span>
+                  {/助理|小羊|模型|服务商|回复|提示词|记忆|名字|assistant|model|provider|prompt/i.test(navQuery) ? (
+                    <PocketButton
+                      size="sm"
+                      variant="soft"
+                      data-testid="sf-search-open-assistant-settings"
+                      onClick={() => openAssistantPhoneSettings()}
+                    >
+                      <Sparkles size={12} />
+                      <span>前往助理设置</span>
+                    </PocketButton>
+                  ) : null}
                 </div>
               )}
             </div>

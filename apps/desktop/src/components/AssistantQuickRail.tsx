@@ -19,10 +19,11 @@ import {
   type CSSProperties,
 } from "react";
 import { createPortal } from "react-dom";
-import { Plus, RotateCcw } from "lucide-react";
+import { ContactRound, Plus, RotateCcw, Trash2 } from "lucide-react";
 import {
   clampQuickRailHoverCardPos,
   navigateAssistantStage,
+  requestActiveBotConfigEdit,
   requestQuickRailCreateAssistant,
   resolveQuickRailHoverSummary,
   resolveQuickRailNextId,
@@ -34,6 +35,7 @@ import { isImeComposingKeyEvent } from "../lib/composerKeys";
 import { formatAltChord } from "../lib/contextualShortcutHints";
 import { prefersReducedMotion } from "../lib/pipMotion";
 import { BotAvatarImg } from "./BotTeamRosterSection";
+import { CollabBotDeleteModal } from "./CollabBotDeleteModal";
 import "../styles/assistant-quick-rail.css";
 import "../styles/assistant-handoff-motion.css";
 
@@ -50,13 +52,14 @@ interface HoverCardState {
   anchorTop: number;
   anchorRight: number;
   anchorHeight: number;
+  pinned?: boolean;
 }
 
 const HOVER_ENTER_DELAY_MS = 85;
 const HOVER_LEAVE_DELAY_MS = 140;
 const INDICATOR_STRETCH_MS = 190;
 const ESTIMATED_HOVER_CARD_WIDTH = 248;
-const ESTIMATED_HOVER_CARD_HEIGHT = 128;
+const ESTIMATED_HOVER_CARD_HEIGHT = 168;
 
 export interface AssistantQuickRailProps {
   /** Hide gracefully when docked companion phone or exclusive right overlay occupies the stage. */
@@ -77,6 +80,7 @@ export const AssistantQuickRail = memo(function AssistantQuickRail({
 
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [hoverCard, setHoverCard] = useState<HoverCardState | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
   const [fadeTop, setFadeTop] = useState(false);
   const [fadeBottom, setFadeBottom] = useState(false);
   const [indicator, setIndicator] = useState<IndicatorMetrics>({
@@ -248,7 +252,7 @@ export const AssistantQuickRail = memo(function AssistantQuickRail({
   }, [hidden, items, activeAssistantId, selectAssistant]);
 
   const scheduleShowHoverCard = useCallback(
-    (item: AssistantQuickRailItem, index: number, el: HTMLButtonElement) => {
+    (item: AssistantQuickRailItem, index: number, el: HTMLButtonElement, pinned = false) => {
       clearHoverTimers();
       const openNow = () => {
         const rect = el.getBoundingClientRect();
@@ -258,9 +262,10 @@ export const AssistantQuickRail = memo(function AssistantQuickRail({
           anchorTop: rect.top,
           anchorRight: rect.right,
           anchorHeight: rect.height,
+          pinned,
         });
       };
-      if (hoverCard) {
+      if (pinned || hoverCard) {
         openNow();
         return;
       }
@@ -273,11 +278,34 @@ export const AssistantQuickRail = memo(function AssistantQuickRail({
     clearHoverTimers();
     leaveTimerRef.current = window.setTimeout(() => {
       if (!pointerInCardRef.current) {
-        setHoverCard(null);
+        setHoverCard((prev) => (prev?.pinned ? prev : null));
         setHoveredIdx(null);
       }
     }, HOVER_LEAVE_DELAY_MS);
   }, [clearHoverTimers]);
+
+  // Dismiss a right-click pinned quick-action card on outside click or Escape.
+  useEffect(() => {
+    if (!hoverCard?.pinned) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && (hoverCardRef.current?.contains(target) || railRef.current?.contains(target))) return;
+      setHoverCard(null);
+      setHoveredIdx(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setHoverCard(null);
+        setHoveredIdx(null);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [hoverCard?.pinned]);
 
   const registerSlotRef = useCallback(
     (id: string) => (node: HTMLButtonElement | null) => {
@@ -313,6 +341,12 @@ export const AssistantQuickRail = memo(function AssistantQuickRail({
         aria-current={active ? "page" : undefined}
         aria-label={ariaLabel}
         onClick={() => selectAssistant(item)}
+        onContextMenu={(e) => {
+          if (item.kind !== "bot") return;
+          e.preventDefault();
+          setHoveredIdx(index);
+          scheduleShowHoverCard(item, index, e.currentTarget, true);
+        }}
         onMouseEnter={(e) => {
           setHoveredIdx(index);
           scheduleShowHoverCard(item, index, e.currentTarget);
@@ -516,10 +550,50 @@ export const AssistantQuickRail = memo(function AssistantQuickRail({
                   <span>查看并重试</span>
                 </button>
               ) : null}
+              {liveHoverItem.kind === "bot" ? (
+                <div className="aqr-hover-actions" data-testid="quick-rail-hover-actions">
+                  <button
+                    type="button"
+                    className="aqr-hover-action-btn"
+                    data-testid={`quick-rail-hover-profile-${liveHoverItem.id}`}
+                    aria-label={`编辑${liveHoverItem.name}的能力档案`}
+                    onClick={() => {
+                      pointerInCardRef.current = false;
+                      setHoverCard(null);
+                      if (liveHoverItem.id !== activeAssistantId) selectAssistant(liveHoverItem);
+                      requestActiveBotConfigEdit(liveHoverItem.id);
+                    }}
+                  >
+                    <ContactRound size={12.5} aria-hidden="true" />
+                    <span>档案</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="aqr-hover-action-btn is-danger"
+                    data-testid={`quick-rail-hover-delete-${liveHoverItem.id}`}
+                    aria-label={`删除${liveHoverItem.name}`}
+                    onClick={() => {
+                      pointerInCardRef.current = false;
+                      setHoverCard(null);
+                      setDeleteTarget({ id: liveHoverItem.id, name: liveHoverItem.name });
+                    }}
+                  >
+                    <Trash2 size={12.5} aria-hidden="true" />
+                    <span>删除</span>
+                  </button>
+                </div>
+              ) : null}
             </div>,
             document.body,
           )
         : null}
+      {deleteTarget ? (
+        <CollabBotDeleteModal
+          botId={deleteTarget.id}
+          botName={deleteTarget.name}
+          onClose={() => setDeleteTarget(null)}
+        />
+      ) : null}
     </>
   );
 });

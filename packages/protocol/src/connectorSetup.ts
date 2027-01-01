@@ -291,7 +291,7 @@ export const CONNECTOR_SETUP_TEMPLATES: Readonly<Record<AssistantConnectorKind, 
       secretField("token", "个人访问令牌", "填写具有最小必要权限的访问令牌"),
       urlField("接口地址（可选）", "https://api.github.com", false),
     ]),
-  email: tpl("email", "接入电子邮箱", "需要连接邮箱以读取邮件摘要或代发提醒", "vault_form",
+  email: tpl("email", "接入电子邮箱", "当前仅加密保存邮箱凭据；中继暂未内置 IMAP/SMTP 正文拉取与代发", "vault_form",
     ["读取收件箱摘要", "经确认后发送邮件"], [
       { key: "email", label: "邮箱地址", placeholder: "name@example.com", secret: false, required: true, kind: "email" },
       secretField("password", "授权码 / 应用密码", "填写邮箱专用应用密码"),

@@ -14,7 +14,7 @@ import { hasFileJumpModifier, openAgentFileTarget } from "../lib/openFileTarget"
 import { setConfig, useClientConfig } from "../lib/config";
 import { computeExactTerminalGrid, getCachedActiveTerminalPaneBox, recordActiveTerminalPaneBox, recordMeasuredTerminalCellCss } from "../lib/terminalGrid";
 import { COMPOSITION_FINALIZE_DELAY_MS, attachTerminalImeBridge, chunkTerminalInputPayload, isImeKeyEvent, patchXtermCompositionHelper, shouldResetTerminalImeOnKeyDown, type XtermCompositionHelperLike } from "../lib/terminalIme";
-import { computeVerticalCenterMarginPx, createTerminalWheelController, focusTerminalWithoutScroll, hasXtermRendererDims, isTerminalBareModifierKey, isTerminalMouseReport, isTerminalNonInputReport, isTerminalRendererReady, measureTerminalCellCss, needsTerminalBottomSnap, paintTerminalViewportImmediate, reconcileTerminalBottomSticky, resolveLiveResizeContentWidth, safeFitTerminal, safeProposeDimensions, safeResizeTerminal, snapTerminalViewportImmediate, wakeTerminalRendererImmediate } from "../lib/terminalScroll";
+import { computeVerticalCenterMarginPx, createTerminalWheelController, focusTerminalWithoutScroll, hasXtermRendererDims, isTerminalBareModifierKey, isTerminalMouseReport, isTerminalNonInputReport, isTerminalRendererReady, measureTerminalCellCss, needsTerminalBottomSnap, paintTerminalViewportImmediate, reconcileTerminalBottomSticky, resolveLiveResizeContentWidth, safeFitTerminal, safeProposeDimensions, safeRefreshXterm, safeResizeTerminal, snapTerminalViewportImmediate, wakeTerminalRendererImmediate } from "../lib/terminalScroll";
 import { shouldReportTerminalLayoutJump, trackTerminalImeEvent, trackTerminalLayoutJump, trackTerminalReveal } from "../lib/uiTelemetry";
 import { canPromoteTerminal, createTerminalBacking, createTerminalReplay, hasTerminalPixels, paintTerminalHandoff } from "../lib/terminalFrameHandoff"; import { dispatchVoiceTranscriptToTerminal } from "../lib/terminalVoiceGuard"; import { isSubpixelBoxJitter, resolveStableTerminalGrid, shouldDeferReplayReset, shouldRecoverWebglToDom, shouldSendPtyResize } from "../lib/terminalStability";
 import { formatFallbackScreenWrite, isRawTerminalSeqOutOfOrder } from "../lib/terminalSeq"; import { clampFloatingRect } from "../lib/viewportClamp";
@@ -1925,7 +1925,7 @@ export function TerminalSurface({
       }
       clearTerminalTextureAtlasSafe(term, webglRef.current);
       if (activeRef.current && (typeof document === "undefined" || !document.hidden)) {
-        term.refresh(0, Math.max(0, term.rows - 1));
+        safeRefreshXterm(term);
       } else {
         dirtyWhileInactiveRef.current = true;
       }
@@ -2239,7 +2239,7 @@ export function TerminalSurface({
           term.options.fontFamily = nextFamily;
           clearTerminalTextureAtlasSafe(term, webglRef.current);
           if (activeRef.current && (typeof document === "undefined" || !document.hidden)) {
-            term.refresh(0, Math.max(0, term.rows - 1));
+            safeRefreshXterm(term);
             syncResize(term);
             requestAnimationFrame(paintOverlays);
           } else {
@@ -5111,11 +5111,7 @@ export function TerminalSurface({
             dirtyWhileInactiveRef.current = false;
           },
           refreshFullViewport: () => {
-            try {
-              term.refresh(0, Math.max(0, term.rows - 1));
-            } catch {
-              // ignore if terminal is tearing down
-            }
+            safeRefreshXterm(term);
           },
         },
         phase0,

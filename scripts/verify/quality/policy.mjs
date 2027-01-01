@@ -1,7 +1,7 @@
 // Standalone by design: CI extracts this file from the target commit and
 // executes it BEFORE installing dependencies or executing candidate code.
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -11,10 +11,14 @@ export function git(root, ...args) {
 
 export const testPath = p => /^(?:tests\/|(?:apps|packages)\/[^/]+\/test\/|apps\/desktop\/src-tauri\/tests\/)/.test(p);
 export const harnessPath = p => p.startsWith("scripts/verify/") && p.endsWith(".mjs") ||
-  /^scripts\/verify\/(perf-budgets|anti-fake-legacy-ratchet)\.json$/.test(p);
+  /^scripts\/verify\/(perf-budgets|anti-fake-legacy-ratchet)\.json$/.test(p) ||
+  p === "scripts/verify/quality/approved-test-edits.json";
 const workflow = p => /^\.github\/workflows\/(ci|quality|release)\.yml$/.test(p);
-const POLICY = "scripts/verify/quality/policy.mjs";
+export const POLICY_PATH = "scripts/verify/quality/policy.mjs";
+const POLICY = POLICY_PATH;
+export const APPROVED_TEST_EDITS_PATH = "scripts/verify/quality/approved-test-edits.json";
 const SIZE = "scripts/verify/file-size-ratchet.json";
+const BLOB_SHA_RE = /^[0-9a-f]{40}$/;
 const packageFile = /^((?:apps|packages|plugins)\/[^/]+)\//;
 const code = /\.(?:[cm]?[jt]sx?|rs|ets|css)$/;
 export const packageTest = p => /^(?:apps|packages)\/[^/]+\/test\/[^/]+\.test\.ts$/.test(p);
@@ -53,15 +57,72 @@ function covers(root, file, pkg) {
     (spec.startsWith(".") && resolve(root, file, "..", spec).startsWith(target)));
 }
 
+export function hasPolicyOn(root, commit) {
+  return Boolean(git(root, "ls-tree", "--name-only", commit, "--", POLICY));
+}
+
+function loadApprovedTestEdits(root) {
+  const full = resolve(root, APPROVED_TEST_EDITS_PATH);
+  if (!existsSync(full)) return [];
+  const parsed = JSON.parse(readFileSync(full, "utf8"));
+  if (parsed?.version !== 1 || !Array.isArray(parsed.entries)) {
+    throw new Error(`Invalid ${APPROVED_TEST_EDITS_PATH}: expected { version: 1, entries: [] }`);
+  }
+  return parsed.entries;
+}
+
+function blobShaOrNull(root, spec) {
+  try {
+    const out = git(root, "rev-parse", "--verify", "--end-of-options", spec);
+    return BLOB_SHA_RE.test(out) ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+function diskBlobShaOrNull(root, relPath) {
+  const full = resolve(root, relPath);
+  if (!existsSync(full)) return null;
+  const out = git(root, "hash-object", "--", relPath);
+  return BLOB_SHA_RE.test(out) ? out : null;
+}
+
+function isPinnedApprovedEdit(root, base, relPath, entries) {
+  const baseBlob = blobShaOrNull(root, `${base}:${relPath}`);
+  const headBlob = diskBlobShaOrNull(root, relPath);
+  if (!baseBlob || !headBlob) return false;
+  return entries.some(entry =>
+    entry &&
+    entry.path === relPath &&
+    BLOB_SHA_RE.test(entry.baseBlob) &&
+    BLOB_SHA_RE.test(entry.headBlob) &&
+    entry.baseBlob === baseBlob &&
+    entry.headBlob === headBlob &&
+    typeof entry.reason === "string" && entry.reason.trim().length > 0 &&
+    typeof entry.auditedBy === "string" && entry.auditedBy.trim().length > 0
+  );
+}
+
 export function inspectPolicy(root, ref) {
   const base = git(root, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}");
   git(root, "merge-base", "--is-ancestor", base, "HEAD");
-  const initial = !git(root, "ls-tree", "--name-only", base, "--", POLICY);
+  const initial = !hasPolicyOn(root, base);
+  const approvedEntries = loadApprovedTestEdits(root);
   // Compare to disk, not just HEAD. Renames are deletions plus additions.
   const diff = filter => git(root, "diff", "--no-renames", "--name-only", "-z", "--diff-filter=" + filter, base, "--")
     .split("\0").filter(Boolean);
   const changed = diff("MDTUXB");
-  const violations = changed.filter(p => testPath(p) || (!initial && (harnessPath(p) || workflow(p))));
+  const approvedEdits = [];
+  const violations = changed.filter(p => {
+    if (testPath(p)) {
+      if (isPinnedApprovedEdit(root, base, p, approvedEntries)) {
+        approvedEdits.push(p);
+        return false;
+      }
+      return true;
+    }
+    return !initial && (harnessPath(p) || workflow(p));
+  });
   if (changed.includes(SIZE) && !tighter(root, base)) violations.push(SIZE);
   const pkg = JSON.parse(readFileSync(resolve(root, "package.json")));
   if (pkg.scripts?.["verify:benchmark"] !== "node scripts/verify/run-benchmarks.mjs") violations.push("package.json#verify:benchmark");
@@ -79,7 +140,7 @@ export function inspectPolicy(root, ref) {
   for (const owner of required) {
     if (!additions.some(file => covers(root, file, owner))) violations.push("missing new regression test: " + owner);
   }
-  return { base, initial, additions, revisedTests, violations, ok: violations.length === 0 };
+  return { base, initial, additions, revisedTests, approvedEdits, violations, ok: violations.length === 0 };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
