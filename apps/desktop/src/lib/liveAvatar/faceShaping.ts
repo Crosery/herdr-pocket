@@ -40,7 +40,8 @@ export function originalLayout(id: LiveAvatarBuiltinPresetId): Layout {
 }
 
 export function createMianmianRig(): Rig {
-  return { ...createDefaultLiveAvatarRig("cloud-lamb", "mianmian"), customLayout: originalLayout("cloud-lamb") };
+  const rig = createDefaultLiveAvatarRig("cloud-lamb", "mianmian");
+  return { ...rig, motion: { ...rig.motion, pointerFollow: false, autoBreath: false }, customLayout: originalLayout("cloud-lamb") };
 }
 
 export function isMianmian(rig: Rig) {

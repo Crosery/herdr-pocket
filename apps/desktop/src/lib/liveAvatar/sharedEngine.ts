@@ -29,12 +29,15 @@ import {
   type LiveAvatarPhysicsState,
 } from "./physics";
 import type { LiveAvatarLayerSpec, LiveAvatarManualOverrides } from "./types";
+import { isMianmian } from "./faceShaping";
+import { OriginalPortraitRenderer } from "./originalPortrait";
 import {
   LiveAvatarWebGLRenderer,
   type LiveAvatarRenderStats,
 } from "./webglRenderer";
 
 export const SMALL_STATIC_SLOT_MAX_PX = 48;
+type Renderer = OriginalPortraitRenderer | LiveAvatarWebGLRenderer;
 export const SHARED_OFFSCREEN_INITIAL_PX = 520;
 const FPS_REPORT_INTERVAL_MS = 450;
 
@@ -121,7 +124,7 @@ function isSlotAnimating(slot: RegisteredSlot): boolean {
 }
 
 export class SharedLiveAvatarEngine {
-  private offscreenCanvas: HTMLCanvasElement | null = null;
+  private original: OriginalPortraitRenderer | null = null;
   private renderer: LiveAvatarWebGLRenderer | null = null;
   private slots = new Map<number, RegisteredSlot>();
   private canvasToSlotId = new WeakMap<HTMLCanvasElement, number>();
@@ -185,13 +188,13 @@ export class SharedLiveAvatarEngine {
       : Date.now();
   }
 
-  private ensureRenderer(): LiveAvatarWebGLRenderer | null {
-    if (this.renderer) return this.renderer;
+  private ensureRenderer(params: LiveAvatarSlotParams): Renderer | null {
     if (typeof document === "undefined") return null;
+    if (isMianmian(params.rig)) return this.original ??= new OriginalPortraitRenderer();
+    if (this.renderer) return this.renderer;
     const offscreen = document.createElement("canvas");
     offscreen.width = SHARED_OFFSCREEN_INITIAL_PX;
     offscreen.height = SHARED_OFFSCREEN_INITIAL_PX;
-    this.offscreenCanvas = offscreen;
     this.renderer = new LiveAvatarWebGLRenderer(offscreen);
     return this.renderer;
   }
@@ -302,7 +305,7 @@ export class SharedLiveAvatarEngine {
 
   register(canvas: HTMLCanvasElement, params: LiveAvatarSlotParams): number {
     this.ensureObservers();
-    const renderer = this.ensureRenderer();
+    const renderer = this.ensureRenderer(params);
     const id = this.nextSlotId++;
     const now = this.now();
     const ctx2d = this.prepareTargetCanvas(canvas, params.backingSize);
@@ -359,8 +362,11 @@ export class SharedLiveAvatarEngine {
       slot.rectDirty = true;
     }
 
-    const renderer = this.ensureRenderer();
+    const renderer = this.ensureRenderer(nextParams);
     if (renderer && prev.layerSetKey !== nextParams.layerSetKey) {
+      // Never carry a previous drawing's recoil or head turn into a new face.
+      slot.physics = createLiveAvatarPhysicsState();
+      nextParams.onBackendChange?.(renderer.backend);
       slot.layersReady = false;
       this.loadSlotLayers(slot, renderer);
     }
@@ -378,8 +384,9 @@ export class SharedLiveAvatarEngine {
   portrait(canvas: HTMLCanvasElement | null, rig: LiveAvatarRigConfigV1, size: number): HTMLCanvasElement | null {
     const id = canvas && this.canvasToSlotId.get(canvas);
     const slot = id != null ? this.slots.get(id) : null;
-    const renderer = this.renderer;
-    if (!renderer || !slot?.layersReady || slot.params.rig !== rig) return null;
+    if (!slot?.layersReady || slot.params.rig !== rig) return null;
+    const renderer = this.ensureRenderer(slot.params);
+    if (!renderer) return null;
     const stats = renderer.getStats(slot.params.layerSetKey);
     if (!stats.loadedLayers || stats.loadedLayers !== stats.totalLayers) return null;
     const target = document.createElement("canvas");
@@ -420,7 +427,7 @@ export class SharedLiveAvatarEngine {
     this.ensureLoopState();
   }
 
-  private loadSlotLayers(slot: RegisteredSlot, renderer: LiveAvatarWebGLRenderer): void {
+  private loadSlotLayers(slot: RegisteredSlot, renderer: Renderer): void {
     const targetKey = slot.params.layerSetKey;
     void renderer
       .ensureLayerSet(targetKey, slot.params.layers, slot.params.resolveSrc)
@@ -464,9 +471,7 @@ export class SharedLiveAvatarEngine {
     return { x: nx, y: ny, active: true };
   }
 
-  private blitOffscreenToSlot(slot: RegisteredSlot, renderPx: number): void {
-    const offscreen = this.offscreenCanvas;
-    if (!offscreen) return;
+  private blitOffscreenToSlot(slot: RegisteredSlot, renderPx: number, renderer: Renderer): void {
     if (!slot.ctx2d) {
       slot.ctx2d = this.prepareTargetCanvas(slot.canvas, slot.params.backingSize);
     }
@@ -476,12 +481,12 @@ export class SharedLiveAvatarEngine {
     const targetH = slot.canvas.height;
     ctx.fillStyle = "#FFFFFF";
     ctx.fillRect(0, 0, targetW, targetH);
-    ctx.drawImage(offscreen, 0, 0, renderPx, renderPx, 0, 0, targetW, targetH);
+    ctx.drawImage(renderer.backingCanvas, 0, 0, renderPx, renderPx, 0, 0, targetW, targetH);
   }
 
-  private renderStaticSmallSlot(slot: RegisteredSlot, renderer: LiveAvatarWebGLRenderer): void {
+  private renderStaticSmallSlot(slot: RegisteredSlot, renderer: Renderer): void {
     const px = Math.max(1, Math.round(slot.params.backingSize));
-    const cacheKey = `${buildVisualSignature(slot)}|${slot.params.mood}|${slot.params.speaking ? 1 : 0}`;
+    const cacheKey = [buildVisualSignature(slot), slot.params.mood, slot.params.speaking, JSON.stringify(slot.params.overrides)].join("|");
     const cached = this.staticSnapshotCache.get(cacheKey);
     if (cached && slot.ctx2d) {
       slot.ctx2d.fillStyle = "#FFFFFF";
@@ -518,14 +523,14 @@ export class SharedLiveAvatarEngine {
       viewport: { width: px, height: px },
     });
     this.totalCompositorDraws += 1;
-    this.blitOffscreenToSlot(slot, px);
+    this.blitOffscreenToSlot(slot, px, renderer);
     slot.lastRenderedPose = pose;
     slot.lastVisualSig = buildVisualSignature(slot);
     slot.needsRender = false;
     slot.renderCount += 1;
 
     // Cache snapshot for sibling small slots (e.g. sidebar + profile badges sharing the same rig)
-    if (typeof document !== "undefined" && this.offscreenCanvas) {
+    if (typeof document !== "undefined") {
       if (this.staticSnapshotCache.size >= SharedLiveAvatarEngine.MAX_STATIC_SNAPSHOTS) {
         const firstKey = this.staticSnapshotCache.keys().next().value;
         if (firstKey) this.staticSnapshotCache.delete(firstKey);
@@ -537,15 +542,14 @@ export class SharedLiveAvatarEngine {
       if (sctx) {
         sctx.fillStyle = "#FFFFFF";
         sctx.fillRect(0, 0, px, px);
-        sctx.drawImage(this.offscreenCanvas, 0, 0, px, px, 0, 0, px, px);
+        sctx.drawImage(renderer.backingCanvas, 0, 0, px, px, 0, 0, px, px);
         this.staticSnapshotCache.set(cacheKey, snap);
       }
     }
   }
 
-  private ensureOffscreenCapacity(renderer: LiveAvatarWebGLRenderer, minPx: number): void {
-    const offscreen = this.offscreenCanvas;
-    if (!offscreen) return;
+  private ensureOffscreenCapacity(renderer: Renderer, minPx: number): void {
+    const offscreen = renderer.backingCanvas;
     if (offscreen.width < minPx || offscreen.height < minPx) {
       const next = Math.max(offscreen.width, offscreen.height, minPx);
       renderer.resize(next, next);
@@ -553,7 +557,7 @@ export class SharedLiveAvatarEngine {
   }
 
   private renderSingleSlotNow(slot: RegisteredSlot, frozen: boolean): void {
-    const renderer = this.renderer;
+    const renderer = this.ensureRenderer(slot.params);
     if (!renderer || !slot.layersReady) return;
     if (!slot.inViewport || this.pageHidden) return;
 
@@ -601,7 +605,7 @@ export class SharedLiveAvatarEngine {
       viewport: { width: renderPx, height: renderPx },
     });
     this.totalCompositorDraws += 1;
-    this.blitOffscreenToSlot(slot, renderPx);
+    this.blitOffscreenToSlot(slot, renderPx, renderer);
 
     slot.lastRenderedPose = pose;
     slot.lastVisualSig = visualSig;
@@ -697,7 +701,7 @@ export class SharedLiveAvatarEngine {
       slotCount: this.slots.size,
       animatingSlotCount,
       hasWebGL2Renderer: Boolean(this.renderer),
-      backend: this.renderer ? this.renderer.backend : "none",
+      backend: this.renderer?.backend ?? this.original?.backend ?? "none",
       totalCompositorDraws: this.totalCompositorDraws,
       rafActive: this.rafId !== null,
       pointerListenersAttached: this.pointerListenersAttached,
@@ -731,7 +735,7 @@ export class SharedLiveAvatarEngine {
     this.staticSnapshotCache.clear();
     this.renderer?.dispose();
     this.renderer = null;
-    this.offscreenCanvas = null;
+    this.original = null;
   }
 }
 

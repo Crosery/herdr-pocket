@@ -4,7 +4,7 @@ import { PocketButton } from "../components/PocketUI";
 import { openAssistantOnboardingModal, assistantConfigStore } from "../lib/assistant";
 import { openInteractiveTutorialReplay } from "../lib/tutorialReplay";
 import { markOnboardingStepCompleted } from "../lib/onboardingState";
-import { lessons, nextLesson, type LessonId } from "../lib/setupJourney";
+import { nextLesson, type LessonId } from "../lib/setupJourney";
 import { liveStore, settingsStore } from "../lib/store";
 import { AddDeviceModal } from "./DevicesView";
 
@@ -19,6 +19,10 @@ export function WorkspaceLesson({ id, move, pairedPhone, onScan }: {
   const toured = settingsStore.use(s => s.tutorialStatus === 2);
   const initialized = liveStore.use(s => s.lifecycle?.onboarding.status === "completed");
   const configured = assistantConfigStore.use(s => s.config?.onboardingCompleted);
+
+  const hasPhone = liveStore.use(s => Object.values(s.devices).some(d =>
+    d.kind === "viewer" && d.online && d.id !== settingsStore.get().deviceId && /^(?:h5-)?(?:android|ios|harmony)$/i.test(d.platform ?? "")));
+  const phoneLinked = pairedPhone || hasPhone;
 
   useEffect(() => {
     if (online && id === "computer") markOnboardingStepCompleted("connect");
@@ -41,9 +45,9 @@ export function WorkspaceLesson({ id, move, pairedPhone, onScan }: {
       test: "setup-assistant", action: initialized || configured ? "调整助理设置" : "初始化助理", run: openAssistantOnboardingModal,
     },
     phone: {
-      icon: Smartphone, done: pairedPhone, title: pairedPhone ? "手机已连接" : "把工作台带在身边",
+      icon: Smartphone, done: phoneLinked, title: phoneLinked ? "手机已连接" : "把工作台带在身边",
       description: "用手机查看进度、回复消息。也可以随时从侧栏扫码连接。",
-      test: "setup-phone", action: pairedPhone ? "再连接一部手机" : "扫码连接手机", run: onScan,
+      test: "setup-phone", action: phoneLinked ? "再连接一部手机" : "扫码连接手机", run: onScan,
     },
   }[id];
   const next = nextLesson(id);
@@ -52,20 +56,17 @@ export function WorkspaceLesson({ id, move, pairedPhone, onScan }: {
       <div className="wf-brand-hero">
         <current.icon className="wf-icon" aria-hidden />
         <div>
-          <div className="wf-count">
-            {current.done && <Check size={14} aria-label="已完成" />}
-            {lessons.indexOf(id) + 1} / {lessons.length}
-          </div>
+          {current.done && <span className="wf-complete"><Check size={14} aria-hidden />已完成</span>}
           <h2 className="wf-title">{current.title}</h2>
           <p className="wf-sub">{current.description}</p>
         </div>
       </div>
       <div className="wf-actions">
-        <PocketButton variant="primary" size="lg" data-testid={current.test} onClick={current.run}>
+        <PocketButton variant={current.done && next ? "ghost" : "primary"} size="lg" data-testid={current.test} onClick={current.run}>
           {current.action}
         </PocketButton>
-        {next && <PocketButton variant="ghost" size="lg" data-testid="setup-next" onClick={() => move(next)}>
-          {current.done ? "下一步" : "跳过这一步"}
+        {next && <PocketButton variant={current.done ? "primary" : "ghost"} size="lg" data-testid="setup-next" onClick={() => move(next)}>
+          {current.done ? "继续" : "跳过这一步"}
         </PocketButton>}
       </div>
       {addingComputer && <AddDeviceModal hostOnly open onOpenChange={setAddingComputer} />}

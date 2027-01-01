@@ -1,10 +1,10 @@
 import { useEffect, useReducer, useRef, useState, type ChangeEvent } from "react";
-import { ArrowLeft, Download, FolderInput, Redo2, RotateCcw, Undo2, Upload, X } from "lucide-react";
+import { Activity, ArrowLeft, Download, Drama, Eye, FolderInput, Palette, Redo2, RotateCcw, Scan, Smile, Sparkles, Undo2, Upload, X } from "lucide-react";
 import { parseLiveAvatarRigConfig, type LiveAvatarRigConfigV1 as Rig } from "@herdr-pocket/protocol";
 import { assetUrl } from "../lib/bridge";
 import { assistantAvatarStore, setLiveAvatarRig, type CompanionMood } from "../lib/assistantAvatarStore";
 import { isSafeRasterImageDataUrl, MAX_STORED_AVATAR_CHARS, readFileAsImageDataUrl, splitUploadedImageDataUrl } from "../lib/liveAvatar/localSplitter";
-import { studioLayers } from "../lib/liveAvatar/faceArt";
+import { MIANMIAN_PORTRAIT, studioLayers } from "../lib/liveAvatar/faceArt";
 import { isMianmian } from "../lib/liveAvatar/faceShaping";
 import { resolveLiveAvatarPresetManifest } from "../lib/liveAvatar/presets";
 import { editStudio, newStudio, resetCharacter } from "../lib/liveAvatar/studio";
@@ -27,8 +27,8 @@ type Props = {
 };
 
 const tabs = [
-  ["appearance", "造型"], ["eyes", "眼睛"], ["lips", "嘴与脸颊"], ["palette", "配色"],
-  ["expression", "表情"], ["motion", "动作"], ["layers", "构图"], ["files", "文件"],
+  ["appearance", "造型", Sparkles], ["eyes", "眼睛", Eye], ["lips", "脸部", Smile], ["palette", "配色", Palette],
+  ["expression", "表情", Drama], ["motion", "动作", Activity], ["layers", "构图", Scan], ["files", "文件", FolderInput],
 ] as const;
 type Tab = (typeof tabs)[number][0];
 
@@ -83,7 +83,7 @@ function AvatarStudio({ open, onOpenChange, onReturnToPicker }: Props) {
   const [solo, setSolo] = useState<string | null>(null);
   const [custom, setCustom] = useState<LiveAvatarCustomUploadLayers | null>(null);
   const [stats, setStats] = useState<(LiveAvatarRenderStats & { fps: number }) | null>(null);
-  const [thumb, setThumb] = useState<string | null>(null);
+  const [thumb, setThumb] = useState<{ rig: Rig; url: string } | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const stageCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -137,10 +137,12 @@ function AvatarStudio({ open, onOpenChange, onReturnToPicker }: Props) {
   useEffect(() => {
     if (!stats?.loadedLayers) return;
     const frame = requestAnimationFrame(() => {
-      setThumb(captureCompactPureWhiteSnapshot(stageCanvasRef.current));
+      const portrait = getSharedLiveAvatarEngine().portrait(stageCanvasRef.current, rig, PORTRAIT_SIZE);
+      const url = captureCompactPureWhiteSnapshot(portrait);
+      if (url) setThumb({ rig, url });
     });
     return () => cancelAnimationFrame(frame);
-  }, [custom, rig, stats?.loadedLayers, mood, speaking, overrides, hidden, solo, wireframe]);
+  }, [custom, rig, stats?.loadedLayers, stats?.totalLayers]);
 
   async function importFile(event: ChangeEvent<HTMLInputElement>, image: boolean) {
     const file = event.target.files?.[0];
@@ -219,7 +221,8 @@ function AvatarStudio({ open, onOpenChange, onReturnToPicker }: Props) {
   }
 
   const editor = { rig, edit: (next: Rig) => edit(next) };
-  const clarityPreviewSrc = thumb ?? (upload && source ? source : assetUrl(manifest.previewAsset));
+  const clarityPreviewSrc = thumb?.rig === rig ? thumb.url
+    : upload && source ? source : assetUrl(isMianmian(rig) ? MIANMIAN_PORTRAIT : manifest.previewAsset);
   const previewing = speaking || mood !== "idle" || wireframe || hidden.size || solo || Object.keys(overrides).length;
   const parts = (upload ? custom?.layers ?? [] : studioLayers(rig)).filter(l =>
     l.role !== "accessory" || (l.accessoryId && rig.appearance.accessories.includes(l.accessoryId)));
@@ -284,7 +287,7 @@ function AvatarStudio({ open, onOpenChange, onReturnToPicker }: Props) {
 
   return (
     <PocketModal open={open} onOpenChange={onOpenChange} title="动态形象工坊" subtitle="选择造型，调整五官和表情，再应用到助理头像。"
-      width={880} hideHeader className="la-studio-modal" overlayClassName="la-studio-overlay">
+      width={936} hideHeader className="la-studio-modal" overlayClassName="la-studio-overlay">
       <div className="la-studio-root" data-testid="live-avatar-diy-modal" onKeyDown={e => {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
           e.preventDefault();
@@ -292,9 +295,11 @@ function AvatarStudio({ open, onOpenChange, onReturnToPicker }: Props) {
         }
       }}>
         <header className="la-studio-topbar">
-          <PocketIconButton aria-label={onReturnToPicker ? "返回头像选择" : "返回"} data-testid="live-avatar-back-btn"
-            onClick={() => { onOpenChange(false); onReturnToPicker?.(); }}><ArrowLeft size={17} /></PocketIconButton>
-          <strong>动态形象工坊</strong>
+          <div className="la-studio-heading">
+            {onReturnToPicker && <PocketIconButton aria-label="返回头像选择" data-testid="live-avatar-back-btn"
+              onClick={() => { onOpenChange(false); onReturnToPicker(); }}><ArrowLeft size={17} /></PocketIconButton>}
+            <strong>形象工坊</strong>
+          </div>
           <PocketIconButton aria-label="关闭动态形象工坊" data-testid="live-avatar-close-btn" onClick={() => onOpenChange(false)}>
             <X size={17} />
           </PocketIconButton>
@@ -308,25 +313,29 @@ function AvatarStudio({ open, onOpenChange, onReturnToPicker }: Props) {
                 onStats={setStats} testId="live-avatar-studio-canvas" />}
             </div>
             <div className="la-stage-caption">
-              <strong>{name}</strong>
-              {previewing ? <PocketButton size="sm" variant="soft" data-testid="live-avatar-clear-preview" onClick={clearPreview}>
-                结束试演
-              </PocketButton> : <span>实时预览</span>}
-            </div>
-            <div className="la-multi-size-row" data-testid="live-avatar-multisize-preview">
-              {[22, 58, 88].map(size => <img key={size} src={clarityPreviewSrc} alt={size + "px 头像预览"} width={size} height={size} />)}
+              <div className="la-stage-name">
+                <strong>{name}</strong>
+                {previewing ? <PocketButton size="sm" variant="soft" data-testid="live-avatar-clear-preview" onClick={clearPreview}>
+                  结束试演
+                </PocketButton> : <span>应用效果</span>}
+              </div>
+              <div className="la-multi-size-row" data-testid="live-avatar-multisize-preview">
+                {/* Profile and sidebar display sizes used by the shared compositor. */}
+                {[40, 22].map(size => <img key={size} src={clarityPreviewSrc} alt={size + "px 头像预览"} width={size} height={size} />)}
+              </div>
             </div>
           </section>
           <section className="la-controls" aria-label="调整形象">
             <div className="la-studio-tabs" role="group" aria-label="编辑分类">
-              {tabs.map(([key, label]) => <PocketButton variant="ghost" size="sm" key={key}
+              {tabs.map(([key, label, Icon]) => <PocketButton variant="ghost" size="sm" key={key}
                 className="la-studio-tab" aria-pressed={tab === key} data-testid={`live-avatar-tab-${key}`}
-                onClick={() => navigate(key)}>{upload && key === "lips" ? "嘴型" : label}</PocketButton>)}
+                onClick={() => navigate(key)}><Icon aria-hidden size={17} /><span>{upload && key === "lips" ? "嘴型" : label}</span></PocketButton>)}
             </div>
             <div key={tab} className="la-studio-scroll"
-              onPointerDownCapture={e => { if ((e.target as HTMLElement).closest('[role="slider"]')) gesture.current = Symbol(); }}
+              onPointerDownCapture={e => { if ((e.target as HTMLElement).closest(".la-slider-track")) gesture.current = Symbol(); }}
               onPointerUpCapture={() => { gesture.current = undefined; }}
-              onPointerCancelCapture={() => { gesture.current = undefined; }}>
+              onPointerCancelCapture={() => { gesture.current = undefined; }}
+              onLostPointerCapture={() => { gesture.current = undefined; }}>
               {controls()}
             </div>
           </section>

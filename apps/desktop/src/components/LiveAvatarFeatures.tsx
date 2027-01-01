@@ -8,6 +8,7 @@ import { assetUrl } from "../lib/bridge";
 import {
   EYE_SHAPES, FACE_CONTROLS, LIP_SHAPES, faceSettings, sculpt, type FaceControl,
 } from "../lib/liveAvatar/faceShaping";
+import { MIANMIAN_PORTRAIT, studioLayers } from "../lib/liveAvatar/faceArt";
 import { LIVE_AVATAR_PRESET_LIST } from "../lib/liveAvatar/presets";
 import { characterOf, switchCharacter, type Character } from "../lib/liveAvatar/studio";
 import {
@@ -20,31 +21,37 @@ import { PocketButton, PocketIconButton, PocketSwitch } from "./PocketUI";
 export type Editor = { rig: Rig; edit: (rig: Rig) => void };
 
 const characters: { id: Character; name: string; previewAsset: string }[] = [
-  { id: "mianmian", name: "绵绵", previewAsset: "companions/color-xiaoyang/default.webp" },
+  { id: "mianmian", name: "绵绵", previewAsset: MIANMIAN_PORTRAIT },
   ...LIVE_AVATAR_PRESET_LIST,
 ];
 
 export function CharacterPicker({ rig, edit }: Editor) {
   const { accessories } = rig.appearance;
+  const layers = studioLayers(rig);
   return <>
     <h3>选择角色</h3>
     <div className="la-preset-grid">
       {characters.map(({ id, name, previewAsset }) => (
         <PocketButton variant="ghost" className="la-preset-card" key={id} aria-pressed={characterOf(rig) === id}
           data-testid={`live-avatar-preset-${id}`} onClick={() => edit(switchCharacter(rig, id))}>
-          <img alt="" src={assetUrl(previewAsset)} /><span>{name}</span>
+          <span className="la-card-art"><img alt="" src={assetUrl(previewAsset)} /></span>
+          <span>{name}</span>
         </PocketButton>
       ))}
     </div>
     {rig.presetId !== "custom-upload" && <>
-      <h3>头饰</h3>
-      <div className="la-chip-row">
+      <h3>配饰</h3>
+      <div className="la-preset-grid la-accessories">
         {LIVE_AVATAR_ACCESSORY_OPTIONS.map(({ id, label }) => {
           const selected = accessories.includes(id);
-          return <PocketButton key={id} variant="ghost" size="sm" className="la-option-chip" aria-pressed={selected}
+          const art = layers.find(layer => layer.accessoryId === id);
+          return <PocketButton key={id} variant="ghost" size="sm" className="la-preset-card" aria-pressed={selected}
             data-testid={`live-avatar-acc-${id}`} onClick={() => edit({
               ...rig, appearance: { ...rig.appearance, accessories: selected ? accessories.filter(a => a !== id) : [...accessories, id] },
-            })}>{label}</PocketButton>;
+            })}>
+            {art && <span className="la-card-art"><img alt="" src={assetUrl(art.asset)} /></span>}
+            <span>{label}</span>
+          </PocketButton>;
         })}
       </div>
     </>}

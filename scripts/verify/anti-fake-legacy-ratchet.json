@@ -145,7 +145,6 @@
     "apps/desktop/test/lightboxAndAttachmentTokens.test.ts",
     "apps/desktop/test/linux-clipboard-paste.test.ts",
     "apps/desktop/test/live-avatar-craft-and-gpu-perf.test.ts",
-    "apps/desktop/test/live-avatar-diy-engine-and-guardrails.test.ts",
     "apps/desktop/test/local-loopback-stability-and-autofill.test.ts",
     "apps/desktop/test/media-perf-copy-focus-regression.test.ts",
     "apps/desktop/test/memory-portrait-overflow-repro.test.ts",

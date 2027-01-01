@@ -1,9 +1,7 @@
-import { useCallback, useRef } from "react";
+import * as Slider from "@radix-ui/react-slider";
 
-/**
- * Custom Pocket-themed range slider (`role="slider"`, zero native OS range input).
- * Supports pointer drag, keyboard arrow nudging, and double-click to reset to `defaultValue`.
- */
+/** Use the same keyboard, capture and ARIA semantics throughout the studio.
+ * Range and thumb are computed from the same value by the primitive. */
 export function LiveAvatarSlider({
   label,
   value,
@@ -25,85 +23,28 @@ export function LiveAvatarSlider({
   onChange: (next: number) => void;
   testId?: string;
 }) {
-  const trackRef = useRef<HTMLDivElement>(null);
-
-  const clampAndSnap = useCallback(
-    (raw: number) => {
-      const clamped = Math.max(min, Math.min(max, raw));
-      const snapped = Math.round((clamped - min) / step) * step + min;
-      return Number(Math.max(min, Math.min(max, snapped)).toFixed(4));
-    },
-    [max, min, step],
-  );
-
-  const updateFromClientX = useCallback(
-    (clientX: number) => {
-      const rect = trackRef.current?.getBoundingClientRect();
-      if (!rect || rect.width <= 0) return;
-      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-      onChange(clampAndSnap(min + ratio * (max - min)));
-    },
-    [clampAndSnap, max, min, onChange],
-  );
-
-  const pct = max > min ? Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100)) : 0;
   const shown = formatValue ? formatValue(value) : value.toFixed(2);
-
+  const reset = () => onChange(defaultValue);
   return (
     <div className="la-slider-row" data-testid={testId}>
       <div className="la-slider-head">
         <span className="la-slider-label">{label}</span>
-        <span className="la-slider-val mono">{shown}</span>
+        <span className="la-slider-val">{shown}</span>
       </div>
-      <div
-        ref={trackRef}
-        role="slider"
-        tabIndex={0}
-        aria-label={label}
-        aria-valuemin={min}
-        aria-valuemax={max}
-        aria-valuenow={value}
-        aria-valuetext={shown}
-        title="拖动调节，双击恢复默认"
-        className="la-slider-track"
-        onDoubleClick={() => onChange(defaultValue)}
-        onPointerDown={(e) => {
-          e.preventDefault();
-          e.currentTarget.focus({ preventScroll: true });
-          try {
-            e.currentTarget.setPointerCapture?.(e.pointerId);
-          } catch {
-            // Synthetic or non-active pointer events cannot be captured; still apply value cleanly.
+      <Slider.Root className="la-slider-track" min={min} max={max} step={step}
+        value={[value]} onValueChange={([v]) => { if (v != null) onChange(v); }}
+        title="拖动调节，双击恢复默认" onDoubleClick={reset}
+        onKeyDown={event => {
+          if (event.key === "0" || event.key === "Backspace") {
+            event.preventDefault();
+            reset();
           }
-          updateFromClientX(e.clientX);
-        }}
-        onPointerMove={(e) => {
-          if ((e.buttons & 1) === 1) {
-            updateFromClientX(e.clientX);
-          }
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
-            e.preventDefault();
-            onChange(clampAndSnap(value - step));
-          } else if (e.key === "ArrowRight" || e.key === "ArrowUp") {
-            e.preventDefault();
-            onChange(clampAndSnap(value + step));
-          } else if (e.key === "Home") {
-            e.preventDefault();
-            onChange(min);
-          } else if (e.key === "End") {
-            e.preventDefault();
-            onChange(max);
-          } else if (e.key === "0" || e.key === "Backspace") {
-            e.preventDefault();
-            onChange(defaultValue);
-          }
-        }}
-      >
-        <div className="la-slider-fill" style={{ width: `${pct}%` }} />
-        <div className="la-slider-thumb" style={{ left: `${pct}%` }} />
-      </div>
+        }}>
+        <Slider.Track className="la-slider-rail">
+          <Slider.Range className="la-slider-fill" />
+        </Slider.Track>
+        <Slider.Thumb className="la-slider-thumb" aria-label={label} aria-valuetext={shown} />
+      </Slider.Root>
     </div>
   );
 }

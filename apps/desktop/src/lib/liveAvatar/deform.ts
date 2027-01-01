@@ -11,10 +11,7 @@ import type { LiveAvatarExpressionId, LiveAvatarRigConfigV1 } from "@herdr-pocke
 import type { CompanionMood } from "../assistantAvatarStore";
 import { isMianmian } from "./faceShaping";
 import type { LayerMesh } from "./mesh";
-import {
-  stepLiveAvatarPhysics,
-  type LiveAvatarPhysicsState,
-} from "./physics";
+import { stepLiveAvatarPhysics, type LiveAvatarPhysicsState } from "./physics";
 import type { LiveAvatarLayerSpec, LiveAvatarManualOverrides } from "./types";
 
 const TWO_PI = Math.PI * 2;
@@ -406,7 +403,13 @@ function resolveExpressionBaseline(
 }
 
 export function evaluateLiveAvatarPose(input: EvaluateLiveAvatarPoseInput): LiveAvatarEvaluatedPose {
-  const { rig, physics, mood, elapsedSec, dtSec, pointerX, pointerY, pointerActive, overrides, reducedMotion } = input;
+  const { rig, physics, mood, elapsedSec, dtSec, pointerX, pointerY, pointerActive, reducedMotion } = input;
+  // The single painted portrait has a fixed camera. Follow with eyes only;
+  // head turns are explicit studio gestures, never an automatic idle drift.
+  const portrait = isMianmian(rig);
+  const watch = !reducedMotion && rig.motion.pointerFollow && pointerActive;
+  const overrides = portrait ? { angleX: 0, angleY: 0, angleZ: 0, gazeX: watch ? pointerX : 0,
+    gazeY: watch ? pointerY : 0, ...input.overrides } : input.overrides;
   const speaking = Boolean(input.speaking);
   const t = Number.isFinite(elapsedSec) ? Math.max(0, elapsedSec) : 0;
   const baseScale = Number.isFinite(rig.appearance.scale) ? (rig.appearance.scale as number) : 1;
@@ -422,7 +425,7 @@ export function evaluateLiveAvatarPose(input: EvaluateLiveAvatarPoseInput): Live
   );
 
   // Keep the familiar open smile in her resting pose, not during speech or a mood override.
-  if (isMianmian(rig) && mood === "idle" && rig.appearance.defaultExpression === "idle" && !speaking) {
+  if (portrait && mood === "idle" && rig.appearance.defaultExpression === "idle" && !speaking) {
     base.mouthKind = "open";
     base.mouthOpen = 0.6;
   }
@@ -523,7 +526,7 @@ export function evaluateLiveAvatarPose(input: EvaluateLiveAvatarPoseInput): Live
   );
 
   const breath = rig.motion.autoBreath ? Math.sin(t * LIVE_BREATH_FREQ_HZ * TWO_PI) : 0;
-  const sway = rig.motion.autoBreath ? Math.sin(t * LIVE_SWAY_FREQ_HZ * TWO_PI + 0.5) : 0;
+  const sway = !portrait && rig.motion.autoBreath ? Math.sin(t * LIVE_SWAY_FREQ_HZ * TWO_PI + 0.5) : 0;
   const blink = rig.motion.autoBlink ? evaluateLiveBlink(t) : 1;
 
   const eyeOpenL = clamp01(base.eyeOpenScaleL * blink);
@@ -536,7 +539,7 @@ export function evaluateLiveAvatarPose(input: EvaluateLiveAvatarPoseInput): Live
   const eyeStarryWeight = base.eyeStarry;
   const starPulse = eyeStarryWeight > 0.01 ? 0.5 + 0.5 * Math.sin(t * 7.2) : 0;
 
-  const finalMouthOpen = clamp01(physics.mouthOpen.value);
+  const finalMouthOpen = portrait && !speaking ? targetMouthOpen : clamp01(physics.mouthOpen.value);
   let mouthKind = base.mouthKind;
   let mouthScaleX = base.mouthScaleX;
   let mouthScaleY = base.mouthScaleY;

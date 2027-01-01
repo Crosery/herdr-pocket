@@ -5,9 +5,8 @@ import {
 } from "@herdr-pocket/protocol";
 import { assistantAvatarStore, isLiveAvatarActive, setLiveAvatarDiyEnabled, setLiveAvatarRig } from "../src/lib/assistantAvatarStore.ts";
 import { registerGlobalAppearanceSyncPublisher } from "../src/lib/appearanceSyncBus.ts";
-import { buildLayerMesh } from "../src/lib/liveAvatar/mesh.ts";
-import { deformLayerMeshVertices, evaluateLiveAvatarPose } from "../src/lib/liveAvatar/deform.ts";
-import { localFaceArt, studioLayers } from "../src/lib/liveAvatar/faceArt.ts";
+import { evaluateLiveAvatarPose } from "../src/lib/liveAvatar/deform.ts";
+import { MIANMIAN_PORTRAIT, studioLayers } from "../src/lib/liveAvatar/faceArt.ts";
 import {
   FACE_CONTROLS, blushAmount, createMianmianRig, faceSettings, fittedLayerRect, sculpt, type FaceControl,
 } from "../src/lib/liveAvatar/faceShaping.ts";
@@ -49,7 +48,7 @@ test("每个五官调节轴从最小到最大都能走完协议往返，并真�
   }
 });
 
-test("绵绵的粉结、发卡、笑口和腮红使用独立图层；旧棉羊和上传图仍用各自的原始布局", () => {
+test("绵绵的粉结、发卡和笑口来自同一张原画，腮红可调；旧棉羊和上传图仍用各自的原始布局", () => {
   const rig = roundTrip(createMianmianRig());
   const idle = (rig: Rig) => evaluateLiveAvatarPose({
     rig, physics: createLiveAvatarPhysicsState(), mood: "idle",
@@ -59,10 +58,11 @@ test("绵绵的粉结、发卡、笑口和腮红使用独立图层；旧棉羊�
   assert.equal(idle(createDefaultLiveAvatarRig("cloud-lamb")).mouthKind, "closed");
   assert.equal(blushAmount(sculpt(rig, { blush: 0 })), 0);
   assert.equal(blushAmount(sculpt(rig, { blush: 100 })), 1);
-  const ornaments = studioLayers(rig).filter(l => l.role === "ribbon");
-  assert.deepEqual(ornaments.map(layer => layer.id), ["pink-bow", "violet-clip"]);
-  for (const l of ornaments) assert.ok(localFaceArt(l.asset));
+  const painted = studioLayers(rig).filter(l => l.role !== "accessory");
+  assert.deepEqual(painted.map(l => l.asset), [MIANMIAN_PORTRAIT]);
+  assert.deepEqual(painted[0]!.rect, [0, 0, 1, 1]);
   const original = switchCharacter(rig, "cloud-lamb");
+  assert.ok(studioLayers(original).every(l => l.asset !== MIANMIAN_PORTRAIT));
   assert.equal(studioLayers(original).some(l => l.role === "ribbon"), false);
   const uploaded = roundTrip({ ...rig, id: "live-rig:custom-upload", presetId: "custom-upload", customLayout: DEFAULT_CUSTOM_SPLIT_LAYOUT });
   assert.equal(sculpt(uploaded, { eyeY: 1 }), uploaded);
@@ -118,47 +118,29 @@ test("单图按存储字符预算处理：不动小图，大图压缩，超预�
   }
 });
 
-test("绵绵蝴蝶结上沿旋转后仍在贴图内，跟随光标时不撞圆形头像边缘", () => {
-  const rig = createMianmianRig();
-  const layer = studioLayers(rig).find(l => l.id === "pink-bow")!;
-  const [x, y, w, h] = layer.rect;
-  const art = LIVE_AVATAR_PRESET_LIST.find(p => p.id === rig.presetId)!;
-  // Evaluate the original cubic edges of the silk loops at their actual tilt.
-  // Include the stroke on both sides; test both the texture and composed pose.
-  const tilt = 15 * Math.PI / 180;
-  const upperEdges = [[86, 48, 47, 15, 11, -6, 7, 26], [90, 48, 125, 13, 156, 4, 161, 24]] as const;
-  const points: number[] = [];
-  const stroke = 2.4 / 2 / 512;
-  for (const edge of upperEdges) {
-    for (let i = 0; i <= 512; i++) {
-      const t = i / 512, u = 1 - t;
-      const cubic = (a: number, b: number, c: number, d: number) => u ** 3 * a + 3 * u * u * t * b + 3 * u * t * t * c + t ** 3 * d;
-      const dx = cubic(edge[0], edge[2], edge[4], edge[6]) - 85;
-      const dy = cubic(edge[1], edge[3], edge[5], edge[7]) - 70;
-      const px = (335 + dx * Math.cos(tilt) - dy * Math.sin(tilt)) / 512;
-      const py = (126 + dx * Math.sin(tilt) + dy * Math.cos(tilt)) / 512;
-      assert.ok(px - stroke > x && py - stroke > y && px + stroke < x + w && py + stroke < y + h);
-      points.push(px, py);
-    }
-  }
-  const mesh = {
-    ...buildLayerMesh(layer.rect, ...layer.grid),
-    basePositions: new Float32Array(points), vertexCount: points.length / 2, uvs: new Float32Array(points.length),
-  };
-  const positions = new Float32Array(points.length);
-  for (const pointerX of [-1, 0, 1]) for (const pointerY of [-1, 0, 1]) {
-    const pose = evaluateLiveAvatarPose({
-      rig, physics: createLiveAvatarPhysicsState(), mood: "idle", elapsedSec: 0, dtSec: 0,
-      pointerX, pointerY, pointerActive: false, reducedMotion: true,
-      overrides: { angleX: pointerX * 0.82, angleY: pointerY * 0.68, angleZ: pointerX * 0.36 },
-    });
-    deformLayerMeshVertices(mesh, layer, pose, art.headPivot, positions);
-    for (let i = 0; i < positions.length; i += 2) {
-      assert.ok(Math.hypot(positions[i]! - 0.5, positions[i + 1]! - 0.5) + stroke < 0.5);
+test("绵绵蝴蝶结、发夹及构图不随光标移动，主动开启后只有视线跟随；手动试演仍能转头", () => {
+  const base = roundTrip(createMianmianRig());
+  assert.equal(base.motion.pointerFollow, false);
+  for (const pointerFollow of [false, true]) {
+    const rig = { ...base, motion: { ...base.motion, pointerFollow } };
+    const physics = createLiveAvatarPhysicsState();
+    for (const pointerX of [-1, 0, 1]) for (const pointerY of [-1, 0, 1]) {
+      const input = {
+        rig, physics, mood: "idle" as const, pointerX, pointerY, pointerActive: true,
+        elapsedSec: 1, dtSec: 1 / 60, reducedMotion: false,
+      };
+      const pose = evaluateLiveAvatarPose(input);
+      assert.deepEqual([pose.angleX, pose.angleY, pose.angleZ, pose.sway, pose.offsetX, pose.offsetY], [0, 0, 0, 0, 0, 0]);
+      if (!pointerFollow) assert.deepEqual([pose.gazeX, pose.gazeY], [0, 0]);
+      if (pointerFollow && pointerX === -1 && pointerY === -1) {
+        assert.ok(pose.gazeX < 0 && pose.gazeY < 0);
+      }
+      const manual = evaluateLiveAvatarPose({ ...input, reducedMotion: true,
+        overrides: { angleX: pointerX, angleY: pointerY, angleZ: pointerX } });
+      assert.deepEqual([manual.angleX, manual.angleY, manual.angleZ], [pointerX, pointerY, pointerX]);
     }
   }
 });
-
 test("工坊保存：逐个模拟配额耗尽，不覆盖当前头像、原图及开关，不发布，重试一次生效", () => {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const saved = assistantAvatarStore.get();

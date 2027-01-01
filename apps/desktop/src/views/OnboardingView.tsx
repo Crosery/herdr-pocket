@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, Link2, Server } from "lucide-react";
+import { ArrowLeft, ArrowRight } from "lucide-react";
 import { readOfficialRelayUrl, type PairResponse } from "@herdr-pocket/protocol";
 import { modalStackStore, PocketButton } from "../components/PocketUI";
 import { ProductBrandAvatar } from "../components/ProductBrandAvatar";
@@ -7,9 +7,10 @@ import { ConnectRelayPanel } from "../components/ConnectRelayPanel";
 import { OfficialServerLoginCard } from "../components/OfficialServerLoginCard";
 import { PairPhonePanel } from "../components/PairPhoneModal";
 import { settingsStore, updateSettings } from "../lib/store";
-import { firstLesson, previousLesson, type LessonId } from "../lib/setupJourney";
+import { firstLesson, lessons, previousLesson, type LessonId } from "../lib/setupJourney";
 import { markOnboardingStepCompleted } from "../lib/onboardingState";
 import { QuickRelayGuide } from "./QuickRelayGuide";
+import { SetupChoices } from "./SetupChoices";
 import { WorkspaceLesson } from "./WorkspaceLesson";
 import "../styles/welcome.css";
 
@@ -110,62 +111,36 @@ export function OnboardingView({
         );
       case "welcome":
       case "self":
-        return (
-          <>
-            <div className="wf-brand-hero" data-testid="onboarding-hero">
-              {entry === "welcome" ? (
-                <ProductBrandAvatar size={76} testId={frame ? "onboarding-hero-brand-avatar" : "onboarding-product-brand-avatar"} />
-              ) : <Server className="wf-icon" aria-hidden />}
-              <div>
-                <h2 className="wf-title">{entry === "welcome" ? "欢迎使用 Atmamis" : "连接自己的服务器"}</h2>
-                <p className="wf-sub">{entry === "welcome" ? "在电脑上安排任务，用手机跟进进度。" : "第一次搭建，还是已经有了邀请？"}</p>
-                {entry === "welcome" && initialError && <p className="wf-sub" role="alert">上次连接未能恢复，请重新连接。</p>}
-              </div>
-            </div>
-            <div className="wf-actions">
-              {official && entry === "welcome" ? (
-                <>
-                  <PocketButton variant="primary" size="lg" data-testid="onboarding-official-btn" onClick={() => go("official")}>
-                    登录官方服务 <ArrowRight size={16} aria-hidden />
-                  </PocketButton>
-                  <PocketButton variant="soft" size="lg" data-testid="onboarding-connect-relay-btn" onClick={() => go("self")}>
-                    自建或连接已有服务器
-                  </PocketButton>
-                </>
-              ) : (
-                <>
-                  <PocketButton variant="primary" size="lg" data-testid="onboarding-quick-start" onClick={() => go("quick")}>
-                    快速初始化 <ArrowRight size={16} aria-hidden />
-                  </PocketButton>
-                  <PocketButton variant="soft" size="lg" data-testid="onboarding-existing" onClick={() => go("relay")}>
-                    <Link2 size={16} aria-hidden /> 使用邀请链接或配对码
-                  </PocketButton>
-                </>
-              )}
-            </div>
-          </>
-        );
+        return <SetupChoices official={Boolean(official && entry === "welcome")} go={go}
+          initialError={entry === "welcome" ? initialError : null} />;
     }
   }
 
   return (
     <div className="wf-root" role="dialog" aria-modal={overlay || frame} aria-label="新手引导"
       data-testid="onboarding-dialog" data-step={step}>
-      <header className="wf-head" data-tauri-drag-region="deep" />
-      <div className="wf-body" key={scan ? "scan" : step}>
-        <main className="wf-card" tabIndex={-1} ref={page} aria-label="上手指南">
-          {(canBack || lesson) && (
-            <nav className="wf-nav" aria-label="引导导航">
-              {canBack && <PocketButton variant="ghost" className="wf-text-btn" data-testid="onboarding-back" onClick={back}>
-                <ArrowLeft size={15} aria-hidden /> 返回
-              </PocketButton>}
-              {lesson && <PocketButton variant="ghost" className="wf-text-btn wf-enter" data-testid="setup-enter" onClick={finish}>
-                进入工作台 <ArrowRight size={15} aria-hidden />
-              </PocketButton>}
-            </nav>
-          )}
-          {body()}
-        </main>
+      <div className="wf-head" data-tauri-drag-region="deep" />
+      <div className="wf-body">
+        <div className="wf-panel">
+          <nav className="wf-nav" aria-label="引导导航">
+            {canBack ? <PocketButton variant="ghost" className="wf-text-btn" data-testid="onboarding-back" onClick={back}>
+              <ArrowLeft size={15} aria-hidden /> 返回
+            </PocketButton> : <span className="wf-wordmark">
+              <ProductBrandAvatar size={30} testId={frame ? "onboarding-hero-brand-avatar" : "onboarding-product-brand-avatar"} />
+              Atmamis
+            </span>}
+            {lesson && <PocketButton variant="ghost" className="wf-text-btn wf-enter" data-testid="setup-enter" onClick={finish}>
+              进入工作台 <ArrowRight size={15} aria-hidden />
+            </PocketButton>}
+          </nav>
+          {lesson && <div className="wf-progress" role="progressbar" aria-label="上手进度"
+            aria-valuemin={1} aria-valuenow={lessons.indexOf(lesson) + 1} aria-valuemax={lessons.length}>
+            {lessons.map(id => <span key={id} className={id === lesson ? "current" : undefined} />)}
+          </div>}
+          <main className="wf-card" key={scan ? "scan" : step} tabIndex={-1} ref={page} aria-label="上手指南">
+            {body()}
+          </main>
+        </div>
       </div>
     </div>
   );

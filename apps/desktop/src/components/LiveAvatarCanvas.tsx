@@ -11,7 +11,7 @@ import type { LiveAvatarRigConfigV1 } from "@herdr-pocket/protocol";
 import { assetUrl } from "../lib/bridge";
 import type { CompanionMood } from "../lib/assistantAvatarStore";
 import { splitUploadedImageDataUrl } from "../lib/liveAvatar/localSplitter";
-import { localFaceArt, studioLayers } from "../lib/liveAvatar/faceArt";
+import { localFaceArt, MIANMIAN_PORTRAIT, studioLayers } from "../lib/liveAvatar/faceArt";
 import { isMianmian } from "../lib/liveAvatar/faceShaping";
 import { resolveLiveAvatarPresetManifest } from "../lib/liveAvatar/presets";
 import {
@@ -128,7 +128,7 @@ export const LiveAvatarCanvas = memo(function LiveAvatarCanvas({
       }
       const local = localFaceArt(asset);
       if (local) return local;
-      if (!asset.startsWith("live-rigs/") || asset.includes("..")) {
+      if (asset !== MIANMIAN_PORTRAIT && (!asset.startsWith("live-rigs/") || asset.includes(".."))) {
         return "";
       }
       return assetUrl(asset);

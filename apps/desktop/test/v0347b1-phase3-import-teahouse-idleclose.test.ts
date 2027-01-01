@@ -468,7 +468,12 @@ describe("P3-3 Deliverable 1: Brand-pure read-only local workspace importer", ()
         React.createElement(OnboardingView, { frame: true, onClose: () => {} }),
       ),
     );
-    assert.match(onboardHtml, /欢迎使用 Atmamis/);
+    // Verify the two available connection paths, not the greeting used above them.
+    assert.match(onboardHtml, /Atmamis/);
+    const choices = [...onboardHtml.matchAll(/<button[^>]*data-testid="onboarding-([^"]+)"/g)]
+      .map(match => match[1]).sort();
+    assert.deepEqual(choices, choices.includes("official-btn")
+      ? ["connect-relay-btn", "official-btn"] : ["existing", "quick-start"]);
     assert.doesNotMatch(onboardHtml, /更多选项|导入本机工作区|onboarding-workspace-import-btn/);
     const machines = renderToStaticMarkup(
       React.createElement(ToastProvider, null, React.createElement(MachinesGraduatedSection)),

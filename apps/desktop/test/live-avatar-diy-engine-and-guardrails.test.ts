@@ -327,31 +327,113 @@ describe("Experimental Live Avatar DIY Studio — immutability, zero-footprint &
     assert.equal(rgba[(16 * w + 16) * 4 + 3], 255);
   });
 
-  test("QA-R1 regression: Dark-mode active pills use var(--on-primary), 2x2 IO grid & live clarity previews wired", () => {
-    const css = readFileSync(resolve(DESKTOP_ROOT, "src/styles/live-avatar.css"), "utf8");
-    const modalTsx = readFileSync(resolve(DESKTOP_ROOT, "src/components/LiveAvatarDiyModal.tsx"), "utf8");
+  test("QA-R1 regression: Dark-mode active pills use var(--on-primary), 2x2 IO grid & live clarity previews wired", async t => {
+    // Exercise the shipped dialog with the global polish stylesheet. Counting
+    // CSS declarations cannot detect a later rule overriding the button ink.
+    const { runRendererProbe } = await import("./_v0347Renderer.mjs");
+    const entry = String.raw`
+      import { createElement } from "react";
+      import { createRoot } from "react-dom/client";
+      import { LiveAvatarDiyModal } from "/src/components/LiveAvatarDiyModal.tsx";
+      import "/src/styles/tokens.css";
+      import "/src/styles/app.css";
+      import "/src/styles/live-avatar.css";
+      import "/src/styles/shell.css";
+      import "/src/styles/ui-flagship-polish.css";
 
-    // Every block with `background: var(--primary)` must NEVER pair with hardcoded white ink;
-    // every text-bearing primary pill/badge block must explicitly use `color: var(--on-primary)`.
-    const blocks = css.split("}");
-    let primaryTextBlocks = 0;
-    for (const block of blocks) {
-      if (/background\s*:\s*var\(--primary\)/.test(block)) {
-        assert.doesNotMatch(block, /(?:^|[\s;])color\s*:\s*#(?:fff|ffffff)\b/i, `primary block uses hardcoded white ink:\n${block}`);
-        if (/(?:^|[\s;])color\s*:/.test(block)) {
-          primaryTextBlocks += 1;
-          assert.match(block, /(?:^|[\s;])color\s*:\s*var\(--on-primary\)/, `primary pill block missing var(--on-primary):\n${block}`);
-        }
+      const get = id => document.querySelector('[data-testid="live-avatar-' + id + '"]');
+      const thumbs = () => [...get("multisize-preview").querySelectorAll("img")];
+      const ready = () => thumbs().every(img => img.complete && img.naturalWidth > 0 && img.src.startsWith("data:image/"));
+      const rect = node => node.getBoundingClientRect();
+      const hit = node => {
+        const r = rect(node);
+        return node.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+      };
+      const token = name => {
+        const sample = document.createElement("span");
+        sample.style.color = "var(--" + name + ")";
+        document.body.append(sample);
+        const color = getComputedStyle(sample).color;
+        sample.remove();
+        return color;
+      };
+      let prior;
+      window.run = {
+        get, ready,
+        edit() {
+          prior = thumbs()[0].src;
+          get("acc-glasses").click();
+        },
+        changed: () => ready() && thumbs().every(img => img.src !== prior),
+        async inspect(theme) {
+          document.documentElement.dataset.theme = theme;
+          const root = get("diy-modal");
+          // Await actual entrance/colour transitions, not a machine-dependent timer.
+          await new Promise(resolve => requestAnimationFrame(() => resolve()));
+          await Promise.allSettled(document.getAnimations()
+            .filter(anim => anim.effect?.getComputedTiming().iterations !== Infinity)
+            .map(anim => anim.finished));
+          const controls = [...root.querySelectorAll("button")];
+          const primary = controls.filter(el => getComputedStyle(el).backgroundColor === token("primary"));
+          const dialog = root.closest('[role="dialog"]');
+          const bounds = rect(dialog);
+          const content = rect(root);
+          return {
+            covers: ["Top", "Right", "Bottom", "Left"].every(side =>
+              Math.abs(bounds[side.toLowerCase()] - content[side.toLowerCase()]) <= parseFloat(getComputedStyle(dialog)["border" + side + "Width"]) + 1),
+            saveIsPrimary: primary.includes(get("save-btn")),
+            readable: primary.every(el => getComputedStyle(el).color === token("on-primary")),
+            selected: controls.some(el => el.getAttribute("aria-pressed") === "true" && hit(el)),
+            sizes: thumbs().map(el => rect(el).width),
+          };
+        },
+        files() {
+          const buttons = ["upload-single", "import-json", "export-png", "export-json"].map(id => get(id + "-btn"));
+          const [a,b,c,d] = buttons.map(rect);
+          return {
+            accessible: buttons.every(node => hit(node) && !node.disabled && node.textContent.trim()),
+            labels: buttons.map(el => el.textContent.trim()),
+            aligned: a.left === c.left && b.left === d.left && a.top === b.top && c.top === d.top && a.right <= b.left && a.bottom <= c.top,
+          };
+        },
+      };
+      createRoot(document.getElementById("test")).render(createElement(LiveAvatarDiyModal, {open:true, onOpenChange() {}}));
+    `;
+    await runRendererProbe(t, {entry, entries: ["src/components/LiveAvatarDiyModal.tsx"]}, async page => {
+      await page.setViewport(960, 720);
+      await page.waitFor('run.get("save-btn")?.disabled === false && run.ready()');
+      for (const theme of ["dark", "light"]) {
+        assert.deepEqual(await page.evalJson(`run.inspect("${theme}")`), {
+          covers: true, saveIsPrimary: true, readable: true, selected: true, sizes: [40, 22],
+        }, theme);
       }
-    }
-    assert.ok(primaryTextBlocks >= 4, `expected >= 4 primary pill/badge CSS blocks with var(--on-primary), found ${primaryTextBlocks}`);
-
-    // Clean 2x2 IO button grid & accurate labels
-    assert.match(css, /\.la-io-row\s*\{[^}]*display\s*:\s*grid[^}]*grid-template-columns\s*:\s*repeat\(2,/s);
-    assert.match(modalTsx, /<span>导入参数<\/span>/);
-    assert.match(modalTsx, /<span>导出 JSON<\/span>/);
-    assert.match(modalTsx, /captureCompactPureWhiteSnapshot\(stageCanvasRef\.current\)/);
-    assert.match(modalTsx, /src=\{clarityPreviewSrc\}/);
+      await page.evalJson("run.edit(); true");
+      await page.waitFor("run.changed()");
+      await page.evalJson('run.get("tab-lips").click(); true');
+      await page.waitFor('run.get("slider-cheekY") != null');
+      assert.equal(await page.evalJson(`[...document.querySelectorAll('[role="slider"]')].every(el => {
+        const r = el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+      })`), true, "all face controls reachable above the footer");
+      await page.evalJson('run.get("tab-files").click(); true');
+      await page.waitFor('run.get("export-json-btn") != null');
+      const files = await page.evalJson("run.files()");
+      assert.ok(files.accessible && files.aligned);
+      assert.match(files.labels[1], /导入.*参数/);
+      assert.match(files.labels[3], /导出.*JSON/i);
+      // A tall narrow window should use its available height instead of cutting
+      // through the accessory row at the landscape dialog's height cap.
+      await page.setViewport(390, 844);
+      await page.evalJson('run.get("tab-appearance").click(); true');
+      await page.waitFor('run.get("acc-glasses") != null');
+      assert.equal(await page.evalJson(`[...document.querySelectorAll('[data-testid^="live-avatar-acc-"]')].every(el => {
+        const r = el.getBoundingClientRect();
+        return r.bottom <= run.get("save-btn").getBoundingClientRect().top &&
+          el.contains(document.elementFromPoint(r.x + r.width/2, r.bottom - 1));
+      })`), true, "accessories fit above actions");
+      assert.deepEqual(page.pageErrors, []);
+      assert.deepEqual(page.consoleErrors, []);
+    });
   });
 
   test("QA-R1 regression: single-image upload strictly enforces <= 10 MB cap and raster-only MIME/data-URL", async () => {
