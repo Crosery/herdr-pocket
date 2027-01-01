@@ -53,21 +53,26 @@ export interface MobileDecodedPortalStreamFrame {
 }
 
 /**
- * Augments a `"portal"` stream subscription's params with transport metadata and
- * `relayBinary: true` when routed through a binary-capable Relay.
+ * Augments a `"portal"` stream subscription's params with transport metadata,
+ * `relayBinary` negotiation (explicitly clearing stale binary flags on legacy Relays),
+ * and optional `keyframe: true` on rehome/reconnect so first frames never stall.
  */
 export function augmentMobilePortalStreamParams(
   rawParams: unknown,
   via: { kind: string } | undefined,
   relaySupportsBinary: boolean,
+  forceKeyframe = false,
 ): unknown {
   if (!rawParams || typeof rawParams !== "object" || Array.isArray(rawParams)) {
     return rawParams;
   }
   const base = rawParams as Record<string, unknown>;
+  const keyframePatch = forceKeyframe ? { keyframe: true } : {};
   if (via) {
     return {
       ...base,
+      relayBinary: false,
+      ...keyframePatch,
       transport: via.kind === "local" ? "local" : "p2p",
     };
   }
@@ -78,11 +83,15 @@ export function augmentMobilePortalStreamParams(
       ...base,
       binaryFrames: true,
       relayBinary: true,
+      ...keyframePatch,
       transport: "relay",
     };
   }
   return {
     ...base,
+    binaryFrames: false,
+    relayBinary: false,
+    ...keyframePatch,
     transport: "relay",
   };
 }

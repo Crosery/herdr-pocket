@@ -17,8 +17,14 @@ export const MOBILE_PORTAL_FAST_FIRST_FRAME_QUALITY = 60;
 /** Bounded retry delay (ms) if no visual frame has arrived after opening a mobile Remote Desktop portal. */
 export const MOBILE_PORTAL_FIRST_FRAME_RETRY_MS = 1_200;
 
+/** Second bounded retry delay (ms) forcing Relay/keyframe recovery well before the 4s freeze banner. */
+export const MOBILE_PORTAL_SECOND_FRAME_RETRY_MS = 2_400;
+
 /** Watchdog ceiling (ms) to release a silently wedged `<Image>` decode slot in `PortalFrameStage`. */
 export const MOBILE_STAGE_DECODE_WATCHDOG_MS = 2_000;
+
+/** UDP loss rate ceiling above which a WebRTC link is no longer protected from long-RPC timeout eviction. */
+const MOBILE_WEBRTC_LONG_RPC_LOSS_CEILING = 0.02;
 
 export interface MobileInitialCaptureConfigInput {
   hasFrame: boolean;
@@ -47,30 +53,42 @@ export function resolveMobileInitialCaptureConfig(input: MobileInitialCaptureCon
 
 export interface MobilePortalFastHydrationOptions {
   hasFrame: () => boolean;
-  capture: (fastFirstFrame: boolean) => void;
+  capture: (fastFirstFrame: boolean, opts?: { force?: boolean }) => void;
   subscribeStream: () => () => void;
+  onRequestKeyframe?: () => void;
+  onFirstFrameStalled?: () => void;
   retryDelayMs?: number;
+  secondRetryDelayMs?: number;
 }
 
 /**
  * Runs parallel fast first-frame capture + live stream subscription on mobile portal open,
- * plus a single bounded hydration retry if no frame rendered within `MOBILE_PORTAL_FIRST_FRAME_RETRY_MS`.
+ * plus a bounded 2-stage recovery ladder (1.2s forced capture + keyframe, 2.4s Relay fallback
+ * + keyframe) so a wedged WebRTC or initial capture never leaves the viewer blank for 6s.
  */
 export function startMobilePortalFastHydration(opts: MobilePortalFastHydrationOptions): () => void {
   opts.capture(true);
   const unsub = opts.subscribeStream();
   const retryMs = opts.retryDelayMs ?? MOBILE_PORTAL_FIRST_FRAME_RETRY_MS;
+  const secondRetryMs = opts.secondRetryDelayMs ?? Math.max(retryMs + 800, MOBILE_PORTAL_SECOND_FRAME_RETRY_MS);
   let retryTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
     retryTimer = null;
     if (!opts.hasFrame()) {
-      opts.capture(false);
+      opts.onRequestKeyframe?.();
+      opts.capture(false, { force: true });
     }
   }, retryMs);
-  return () => {
-    if (retryTimer !== null) {
-      clearTimeout(retryTimer);
-      retryTimer = null;
+  let secondTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+    secondTimer = null;
+    if (!opts.hasFrame()) {
+      opts.onFirstFrameStalled?.();
+      opts.onRequestKeyframe?.();
+      opts.capture(false, { force: true });
     }
+  }, secondRetryMs);
+  return () => {
+    if (retryTimer !== null) { clearTimeout(retryTimer); retryTimer = null; }
+    if (secondTimer !== null) { clearTimeout(secondTimer); secondTimer = null; }
     unsub();
   };
 }
@@ -146,20 +164,39 @@ export interface MobileWsLongRpcDeferInput {
   missedPongLimit: number;
   staleBidirectional: boolean;
   isLongServerMethod: boolean;
+  /** Optional WebRTC link health flags so healthy P2P links are never degraded by slow host RPCs. */
+  burstProbeFailed?: boolean;
+  udpLossRate?: number;
 }
 
 /**
  * Mirrors Desktop's healthy local/LAN WS direct-link guard on mobile: an open non-WebRTC direct
  * WS link (`local`, `lan-p2p`, `vpn-p2p`) with fresh bidirectional liveness and `missedPongs < limit`
- * must NOT be evicted because a heavy backend read RPC (`browser.status`, `session.events`, `cu.status`)
- * or passive read-receipt (`agent.seen`) timed out.
+ * must NOT be evicted because a heavy backend read RPC (`browser.status`, `session.events`, `cu.status`,
+ * `accounts.list`) or passive read-receipt (`agent.seen`) timed out.
  */
 export function shouldDeferMobileWsLongRpcEviction(input: MobileWsLongRpcDeferInput): boolean {
   if (input.kind === "webrtc-p2p" || input.kind === "native-udp-p2p") {
     return false;
   }
-  const deferrable = input.isLongServerMethod || input.method === "agent.seen" || input.method === "cu.status";
+  const deferrable = input.isLongServerMethod || input.method === "agent.seen" || input.method === "cu.status" || input.method === "accounts.list";
   if (!input.wsOpen || !deferrable) return false;
+  if (input.staleBidirectional || input.missedPongs >= input.missedPongLimit) return false;
+  return true;
+}
+
+/**
+ * Protects BOTH healthy non-WebRTC WS links AND healthy low-loss WebRTC P2P links from being
+ * degraded or stall-evicted when a heavy host-side RPC (`accounts.list`, `host.quotas`,
+ * `session.events`, etc.) times out due to host-side external probes rather than transport loss.
+ */
+export function shouldDeferMobileLongRpcEviction(input: MobileWsLongRpcDeferInput): boolean {
+  if (shouldDeferMobileWsLongRpcEviction(input)) return true;
+  if (input.kind !== "webrtc-p2p") return false;
+  const deferrable = input.isLongServerMethod || input.method === "accounts.list" || input.method === "agent.seen";
+  if (!input.wsOpen || !deferrable) return false;
+  if (input.burstProbeFailed) return false;
+  if (typeof input.udpLossRate === "number" && input.udpLossRate > MOBILE_WEBRTC_LONG_RPC_LOSS_CEILING) return false;
   if (input.staleBidirectional || input.missedPongs >= input.missedPongLimit) return false;
   return true;
 }

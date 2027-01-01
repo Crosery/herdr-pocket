@@ -15,7 +15,7 @@ import {
 import type { MobileRtc, MobileRtcIceStats } from "./mobileRtc";
 import { runMobileWebRtcBurstProbe, type MobileRtcGetFileOptions, type MobileRtcGetFileRequest, type MobileRtcGetFileResult, type MobileRtcPutFileOptions, type MobileRtcPutFileSource } from "./mobileRtcFileTransfer.ts";
 import { decodeMobileRelayBinaryPackets } from "./mobileRelayBinaryPortal.ts";
-import { shouldDeferMobileWsLongRpcEviction } from "./mobilePortalFastStart.ts";
+import { shouldDeferMobileLongRpcEviction } from "./mobilePortalFastStart.ts";
 import { classifyDirectAddr, resolveMobileDirectKeepaliveConfig, resolveMobileMeshProviderFromOffer } from "./mobileNetbirdP2p.ts";
 export { classifyDirectAddr };
 const fmtMsOrNa = (v: number | null | undefined): string => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? `${Math.round(v)}ms` : "n/a");
@@ -220,7 +220,7 @@ export const MOBILE_WEBRTC_BURST_PROBE_PERCENTILE = 0.95;
 export const MOBILE_WEBRTC_LONG_SERVER_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "agent.create", "tools.update", "sessions.resume", "cu.act", "cu.install", "cu.setup", "cu.doctor",
   "session.events", "session.children", "sessions.list", "sessions.search", "sessions.read", "sessions.usage",
-  "agent.usage", "agent.runtime", "host.metrics", "host.quotas", "host.usage", "agent.models", "agent.commands",
+  "agent.usage", "agent.runtime", "host.metrics", "host.quotas", "host.usage", "accounts.list", "accounts.capture", "accounts.switch", "agent.models", "agent.commands",
   "spaces.list", "browser.status", "browser.act", "browser.run", "browser.net", "portal.frame", "files.read", "files.readChunk", "git.status", "git.diff", "git.log",
 ]);
 
@@ -930,7 +930,7 @@ export class DirectLink {
         this.pending.delete(id);
         const timerThrottled = wakeExtended;
         const staleBidirectional = !timerThrottled && firedAt - this.lastBidirectionalRxAt > PING_EVERY_MS + PONG_WAIT_MS;
-        if (shouldDeferMobileWsLongRpcEviction({ kind: this.kind, method, wsOpen: this.open, missedPongs: this.missedPongs, missedPongLimit: MISSED_PONG_LIMIT, staleBidirectional, isLongServerMethod: MOBILE_WEBRTC_LONG_SERVER_METHODS.has(method) })) {
+        if (shouldDeferMobileLongRpcEviction({ kind: this.kind, method, wsOpen: this.open, missedPongs: this.missedPongs, missedPongLimit: MISSED_PONG_LIMIT, staleBidirectional, isLongServerMethod: MOBILE_WEBRTC_LONG_SERVER_METHODS.has(method), burstProbeFailed: this.burstProbeFailed, udpLossRate: this.udpLossRate })) {
           reject(new DirectError("timeout", "电脑那边没有及时回应", true, timerThrottled || undefined));
           this.ping();
           return;

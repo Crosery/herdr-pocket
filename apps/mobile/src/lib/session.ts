@@ -45,6 +45,16 @@ export async function completePairing(serverInput: string, code: string, name: s
   const res = await pairDevice(server, code, name.trim() || defaultDeviceName(), Platform.OS, previous?.server === server ? previous.token : undefined);
   const { server: linkedServer, deviceId: linkedDevice } = useSettings.getState();
   const restart = pairingMustRestartLink({ server: linkedServer, deviceId: linkedDevice }, { server, deviceId: res.device.id });
+  const { getMobileServerProfilesManager } = await import("./mobileServerProfiles");
+  const profiles = getMobileServerProfilesManager();
+  if (previous) {
+    await profiles.archiveProfile({
+      server: previous.server,
+      deviceId: previous.deviceId,
+      deviceName: useSettings.getState().deviceName,
+      token: previous.token,
+    }).catch(() => undefined);
+  }
   // Close the old socket first, so revoking the old registration is not read as "授权失效".
   stopLink();
   await saveToken(res.token);
@@ -54,15 +64,23 @@ export async function completePairing(serverInput: string, code: string, name: s
     deviceName: res.device.name,
     ...(isMockServer(server) ? {} : { lastServer: server }),
   });
+  if (!isMockServer(server)) {
+    await profiles.archiveProfile({ server, deviceId: res.device.id, deviceName: res.device.name, token: res.token }).catch(() => undefined);
+  }
   // Same server and device id: useRelayLink sees no change, so open the new token's link here.
   if (restart) startLink(server, isMockServer(server) ? "mock-token" : res.token);
-  if (previous && previous.deviceId !== res.device.id) void forget(previous);
+  // Only revoke when re-pairing the SAME server with a new deviceId; switching to a different server preserves old server registration for 1-tap return.
+  if (previous && previous.server === server && previous.deviceId !== res.device.id) void forget(previous);
 }
 
 export async function signOut(): Promise<void> {
   const previous = await currentRegistration();
   stopLink();
   runMobileDeliverySignOutCleanups();
+  if (previous) {
+    const { getMobileServerProfilesManager } = await import("./mobileServerProfiles");
+    await getMobileServerProfilesManager().removeProfile(previous.server, { allowActive: true }).catch(() => undefined);
+  }
   await forget(previous);
   await clearToken();
   useSettings.getState().signOut();

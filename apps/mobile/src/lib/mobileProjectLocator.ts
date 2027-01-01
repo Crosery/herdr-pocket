@@ -276,16 +276,12 @@ export function isAgentUnreadDone(agent: Agent, online = true): boolean {
 }
 
 /**
- * True when an online non-shell agent represents a completed turn — either unviewed
- * (`status === "done"`) or previously viewed (`status === "idle" && lastTurnDone === true`).
+ * True when an online non-shell agent has an unviewed completed turn (`status === "done"`).
+ * Aligned with Desktop `ShellSidebar.tsx`: once viewed (`status === "idle"`), opening the
+ * session clears `"done"` immediately instead of sticking in "已完成" forever.
  */
 export function isAgentCompleted(agent: Agent, online = true): boolean {
-  if (!online) return false;
-  const ext = agent as AgentWithCompletion;
-  if (ext.isShell || ext.dormant || ext.exitedToShell || ext.errored) return false;
-  const st = resolveStatus(agent);
-  if (st === "done") return true;
-  return st === "idle" && ext.lastTurnDone === true;
+  return isAgentUnreadDone(agent, online);
 }
 
 /**
@@ -303,8 +299,8 @@ export function compareCompletedAgents(a: Agent, b: Agent): number {
  * Unified V3 session triage partition:
  * - `needsYou`: online non-shell blocked agents (recent first)
  * - `working`: online working agents (including idle parents with active subagents)
- * - `done`: completed agents (`status === "done"` or `idle && lastTurnDone`), unread first
- * - `rest`: remaining online idle & offline agents
+ * - `done`: unviewed completed agents (`status === "done"`), most recent first
+ * - `rest`: remaining online idle (including viewed `idle` turns) & offline agents
  */
 export function partitionSessionsTriageCore(
   agents: readonly Agent[],
@@ -654,7 +650,7 @@ export function groupAgentsByHostSpace(
   );
 }
 
-/** Builds status-grouped Classic Agents sections (completed includes unread `done` + `lastTurnDone`). */
+/** Builds status-grouped Classic Agents sections (only unviewed `status === "done"` enters `已完成`). */
 export function buildClassicAgentStatusSections(input: {
   agents: readonly Agent[];
   totalInScope: number;

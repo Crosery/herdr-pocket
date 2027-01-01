@@ -766,6 +766,7 @@ export function onAssistantMemoriesFrame(f: Extract<ServerFrame, { type: "assist
   } else {
     useAssistantConfig.setState({ memoriesStale: true });
   }
+  void import("./mobileUnifiedMemories").then((m) => { const c = m.getMobileUnifiedMemoryClient(); if (c.useStore.getState().serverBacked) void c.load(c.useStore.getState().assistantId); }).catch(() => undefined);
 }
 
 /** The socket came back: anything may have changed while it was down. */

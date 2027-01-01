@@ -7,7 +7,7 @@
  * Kept free of React Native runtime imports so every helper is directly unit-testable in Node.
  */
 import type { AgentStatus } from "@herdr-pocket/protocol";
-import { ensureReadable } from "./ansi";
+import { ensureReadable } from "./ansi.ts";
 
 export type MobileServerMode = "lan" | "cloudflare" | "relay" | "demo" | "none";
 
@@ -228,6 +228,8 @@ function readableOnBg(fg: string, bg: string): string {
 /**
  * Resolves the semantic status key for an agent row, prioritizing offline and errored
  * states before `blocked` / `working` / `done` / `idle` so crashed agents never appear blue or black.
+ * Aligned with Desktop `ShellSidebar.tsx`: ONLY unread `status === "done"` shows `"done"`;
+ * viewed sessions (`status === "idle"`, even with `lastTurnDone: true`) remain `"idle"`.
  */
 export function resolveMobileAgentStatusKey(
   agent: { status: AgentStatus; errored?: boolean; subagentsWorking?: number; isShell?: boolean; lastTurnDone?: boolean },
@@ -237,7 +239,6 @@ export function resolveMobileAgentStatusKey(
   if (agent.errored) return "error";
   if (agent.status === "blocked") return "blocked";
   if (agent.status === "working" || (agent.subagentsWorking ?? 0) > 0) return "working";
-  if (agent.status === "idle" && !agent.isShell && agent.lastTurnDone === true) return "done";
   return agent.status;
 }
 

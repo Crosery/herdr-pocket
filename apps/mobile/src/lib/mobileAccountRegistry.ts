@@ -203,7 +203,12 @@ export function useMobileAccountRegistry(
   const [loading, setLoading] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
-  const [fence] = useState(() => ({ listGen: 0, hostGen: {} as Record<string, number> }));
+  const [fence] = useState(() => ({
+    listGen: 0,
+    hostGen: {} as Record<string, number>,
+    inFlightKey: null as string | null,
+    inFlightPromise: null as Promise<void> | null,
+  }));
 
   const hostsSig = useMemo(
     () => onlineHosts.map((h) => `${h.id}:${h.name}`).join("|"),
@@ -217,45 +222,60 @@ export function useMobileAccountRegistry(
         setAccountsByHost({});
         return;
       }
+      if (!forceRefresh && fence.inFlightPromise && fence.inFlightKey === hostsSig) {
+        return fence.inFlightPromise;
+      }
       const reqListGen = ++fence.listGen;
       const hostGenBefore: Record<string, number> = {};
       for (const host of onlineHosts) hostGenBefore[host.id] = fence.hostGen[host.id] ?? 0;
       setLoading(true);
-      try {
-        const settled = await Promise.allSettled(
-          onlineHosts.map(async (host) => {
-            const res: AccountsListResult = await call(
-              host.id,
-              "accounts.list",
-              forceRefresh ? { forceRefresh: true } : {},
-              MOBILE_ACCOUNTS_RPC_TIMEOUT_MS,
-            );
-            const list = (Array.isArray(res?.accounts) ? res.accounts : []).map((a) => ({
-              ...a,
-              hostId: a.hostId || host.id,
-              hostName: a.hostName || host.name,
-            }));
-            return { hostId: host.id, list };
-          }),
-        );
-        const next: Record<string, RegisteredAccountView[]> = {};
-        for (const item of settled) {
-          if (item.status === "fulfilled") {
-            const hid = item.value.hostId;
-            if (fence.listGen !== reqListGen || (fence.hostGen[hid] ?? 0) !== (hostGenBefore[hid] ?? 0)) {
-              continue;
+      let run!: Promise<void>;
+      run = (async () => {
+        try {
+          const settled = await Promise.allSettled(
+            onlineHosts.map(async (host) => {
+              const res: AccountsListResult = await call(
+                host.id,
+                "accounts.list",
+                forceRefresh ? { forceRefresh: true } : {},
+                MOBILE_ACCOUNTS_RPC_TIMEOUT_MS,
+              );
+              const list = (Array.isArray(res?.accounts) ? res.accounts : []).map((a) => ({
+                ...a,
+                hostId: a.hostId || host.id,
+                hostName: a.hostName || host.name,
+              }));
+              return { hostId: host.id, list };
+            }),
+          );
+          const next: Record<string, RegisteredAccountView[]> = {};
+          for (const item of settled) {
+            if (item.status === "fulfilled") {
+              const hid = item.value.hostId;
+              if (fence.listGen !== reqListGen || (fence.hostGen[hid] ?? 0) !== (hostGenBefore[hid] ?? 0)) {
+                continue;
+              }
+              next[hid] = item.value.list;
             }
-            next[hid] = item.value.list;
+          }
+          if (Object.keys(next).length > 0) {
+            setAccountsByHost((prev) => ({ ...prev, ...next }));
+          }
+        } finally {
+          if (fence.listGen === reqListGen) setLoading(false);
+          if (fence.inFlightPromise === run) {
+            fence.inFlightPromise = null;
+            fence.inFlightKey = null;
           }
         }
-        if (Object.keys(next).length > 0) {
-          setAccountsByHost((prev) => ({ ...prev, ...next }));
-        }
-      } finally {
-        if (fence.listGen === reqListGen) setLoading(false);
+      })();
+      if (!forceRefresh) {
+        fence.inFlightKey = hostsSig;
+        fence.inFlightPromise = run;
       }
+      return run;
     },
-    [fence, onlineHosts],
+    [fence, hostsSig, onlineHosts],
   );
 
   useEffect(() => {

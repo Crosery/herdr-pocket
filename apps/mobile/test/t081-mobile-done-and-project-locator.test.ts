@@ -442,21 +442,20 @@ function buildRealistic76Fixture(): {
 }
 
 describe("T-081B: First-Class Completed Status & 2-Tap Project Locator (76 sessions / 23 projects)", () => {
-  test("1. Classic & V3 restore first-class 「已完成」 status for both unread done and idle+lastTurnDone", () => {
+  test("1. Classic & V3 keep unread 「已完成」 strictly for status===done and transition viewed idle+lastTurnDone to 空闲", () => {
     const fixture = buildRealistic76Fixture();
     const isOnline = (a: Agent) => Boolean(fixture.devices[a.deviceId]?.online);
     const triaged = v3HubMod.partitionSessionsTriage(fixture.all, isOnline);
 
     assert.equal(triaged.needsYou.length, 1);
     assert.equal(triaged.working.length, 2);
-    assert.equal(triaged.done.length, 15, "all 15 completed sessions (6 unread + 9 lastTurnDone) must enter V3 done section");
-    // All 6 unread `status === "done"` must precede all 9 `lastTurnDone` items!
-    const unreadPrefix = triaged.done.slice(0, 6);
-    const viewedSuffix = triaged.done.slice(6);
-    assert.ok(unreadPrefix.every((a) => a.status === "done"), "unread done must sort strictly before viewed lastTurnDone");
-    assert.ok(viewedSuffix.every((a) => a.status === "idle" && (a as ExtendedAgent).lastTurnDone === true));
+    assert.equal(triaged.done.length, 6, "only the 6 unread status==='done' sessions enter V3 done section (viewed idle+lastTurnDone moves to rest/idle)");
+    assert.ok(triaged.done.every((a) => a.status === "done"), "done section contains strictly unread status==='done' agents");
+    const viewedIdle = fixture.all.filter((a) => a.status === "idle" && (a as ExtendedAgent).lastTurnDone === true);
+    assert.equal(viewedIdle.length, 9);
+    assert.ok(viewedIdle.every((a) => triaged.rest.some((r) => r.key === a.key)), "viewed idle+lastTurnDone must live in rest, not done");
 
-    // Real compiled V3 Hub renders `已完成 · 15` between `运行中` and `其他会话`
+    // Real compiled V3 Hub renders `已完成 · 6` between `运行中` and `其他会话`
     env.palette = tokensMod.makePalette(false);
     env.devices = fixture.devices;
     env.agentsByHost = fixture.agentsByHost;
@@ -468,30 +467,34 @@ describe("T-081B: First-Class Completed Status & 2-Tap Project Locator (76 sessi
     const v3Text = collectText(v3Tree);
     assert.equal(EMOJI_RE.test(v3Text), false, "V3 hub must contain zero emoji");
     assert.ok(v3Text.includes("运行中 · 2"));
-    assert.ok(v3Text.includes("已完成 · 15"));
-    assert.ok(v3Text.indexOf("运行中 · 2") < v3Text.indexOf("已完成 · 15"));
-    assert.ok(v3Text.indexOf("已完成 · 15") < v3Text.indexOf("其他会话"));
+    assert.ok(v3Text.includes("已完成 · 6"));
+    assert.ok(v3Text.indexOf("运行中 · 2") < v3Text.indexOf("已完成 · 6"));
+    assert.ok(v3Text.indexOf("已完成 · 6") < v3Text.indexOf("其他会话"));
 
-    // Real compiled Classic AgentsHub renders `[已完成 15]` filter pill and filters strictly to 15 completed agents
+    // Real compiled Classic AgentsHub renders `[已完成 6]` filter pill and filters strictly to 6 unread done agents
     reactHost.reset();
     let classicTree = reactHost.render(classicAgentsMod.default, {});
     const donePill = findNodes(classicTree, (n) => n.props.testID === "mobile-agents-filter-done")[0];
-    assert.ok(donePill, "Classic filter strip must expose [已完成 15] pill");
-    assert.ok(collectText([donePill]).includes("已完成") && collectText([donePill]).includes("15"));
+    assert.ok(donePill, "Classic filter strip must expose [已完成 6] pill");
+    assert.ok(collectText([donePill]).includes("已完成") && collectText([donePill]).includes("6"));
     (donePill.props.onPress as () => void)();
     classicTree = reactHost.render(classicAgentsMod.default, {});
     const completedRows = findNodes(classicTree, (n) => n.props.testID === "agent-row-completed-pill");
-    assert.equal(completedRows.length, 9, "all 9 idle+lastTurnDone rows must show explicit 已完成 pill (never 空闲)");
+    assert.equal(completedRows.length, 0, "viewed idle+lastTurnDone rows must not stick as completed pills");
 
-    // Row-level check: idle + lastTurnDone renders "已完成", NEVER "空闲" in both AgentRow and MobileSessionRow
-    const readDoneAgent = viewedSuffix[0]!;
+    // Row-level check: unread done renders "已完成", while viewed idle+lastTurnDone renders "空闲" (never stuck in 已完成)
+    const unreadDoneAgent = triaged.done[0]!;
+    const unreadRowText = collectText(reactHost.render(agentsCompMod.AgentRow, { agent: unreadDoneAgent, offline: false }));
+    assert.ok(unreadRowText.includes("已完成"));
+
+    const readDoneAgent = viewedIdle[0]!;
     const agentRowTree = reactHost.render(agentsCompMod.AgentRow, { agent: readDoneAgent, offline: false });
     const agentRowText = collectText(agentRowTree);
-    assert.ok(agentRowText.includes("已完成"));
-    assert.equal(agentRowText.includes("空闲"), false);
+    assert.equal(findNodes(agentRowTree, (n) => n.props.testID === "agent-row-completed-pill").length, 0, "viewed idle+lastTurnDone must not render completed pill");
+    assert.ok(agentRowText.includes("空闲"), "viewed idle+lastTurnDone status pill must transition to 空闲");
 
     const v3RowTree = reactHost.render(sessionRowMod.MobileSessionRow, {
-      agent: readDoneAgent,
+      agent: unreadDoneAgent,
       online: true,
       palette: tokensMod.makePalette(true),
       onPress: () => {},
@@ -814,7 +817,7 @@ describe("T-081B: First-Class Completed Status & 2-Tap Project Locator (76 sessi
       "h-home": makeDevice("h-home", "家里Mac", true),
     };
     const workWorking = makeAgent("p-w1", { deviceId: "h-work", status: "working", title: "公司运行中", where: "VOD开发 / 1", updatedAt: 90_000 });
-    const workDone = makeAgent("p-w2", { deviceId: "h-work", status: "idle", lastTurnDone: true, title: "公司已完成项", where: "VOD开发 / 2", updatedAt: 88_000 });
+    const workDone = makeAgent("p-w2", { deviceId: "h-work", status: "done", title: "公司已完成项", where: "VOD开发 / 2", updatedAt: 88_000 });
     const homeDone = makeAgent("p-h1", { deviceId: "h-home", status: "done", title: "家里已完成项", where: "VOD开发 / 1", updatedAt: 92_000 });
 
     env.palette = tokensMod.makePalette(false);

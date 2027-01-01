@@ -120,11 +120,15 @@ export interface MobileOfficialServerCardProps {
 async function defaultActivateEnrolledDevice(enrolled: MobileOAuthDeviceEnrollment, serverUrl: string): Promise<void> {
   const { server: prevServer, deviceId: prevDeviceId } = useSettings.getState();
   const restart = pairingMustRestartLink({ server: prevServer, deviceId: prevDeviceId }, { server: serverUrl, deviceId: enrolled.device.id });
+  const { getMobileServerProfilesManager } = await import("../lib/mobileServerProfiles");
+  const profiles = getMobileServerProfilesManager();
+  await profiles.archiveActiveProfile().catch(() => undefined);
   const { startLink, stopLink } = await import("../lib/relay");
   stopLink();
   const { saveToken } = await import("../lib/auth");
   await saveToken(enrolled.token);
   useSettings.getState().set({ server: serverUrl, deviceId: enrolled.device.id, deviceName: enrolled.device.name, lastServer: serverUrl });
+  await profiles.archiveProfile({ server: serverUrl, deviceId: enrolled.device.id, deviceName: enrolled.device.name, token: enrolled.token }).catch(() => undefined);
   if (restart) startLink(serverUrl, enrolled.token);
 }
 
