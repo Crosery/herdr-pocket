@@ -125,7 +125,13 @@ export function resolveAssistantTurnAuthority(input: TurnAuthorityInput): Capabi
     input.occasion === "goal_background" ||
     input.occasion === "background_review";
   const hasSignedViewerSession = latestUser ? isVerifiedOwnerDirectItem(latestUser) : false;
-  const hasViewerOrigin = !origin || (origin.channel === "app" && origin.chatType === "dm" && !origin.sender);
+  // Paired desktop/mobile viewer items record `origin: { channel: "app", chatType: "dm", sender: device.name, direction: "inbound" }`
+  // (system / external / tea / synthetic wakes are already rejected above).
+  const hasViewerOrigin =
+    !origin ||
+    (origin.channel === "app" &&
+      origin.chatType === "dm" &&
+      (origin.direction === undefined || origin.direction === "inbound"));
   const verifiedOwner = !isSyntheticWake && (input.occasion === "call" || hasSignedViewerSession || hasViewerOrigin);
 
   return {

@@ -32,6 +32,7 @@ import { ConnectorSetupCard } from "../components/ConnectorSetupCard";
 import { AssistantPluginSetupCard, readPluginSetupCard } from "../components/AssistantPluginSetupCard";
 import { AssistantInlineExtras, AssistantInlineProseNotice, AssistantOriginChip, formatOriginMicroIndicator, isInlineProseNotice } from "../components/AssistantInlineProseNotice";
 import { timelineNotice } from "../lib/assistantInlineProse";
+import { sanitizeAssistantBubbleText } from "../lib/assistantProseSanitizer";
 import { isStopReceipt, STOP_RECEIPT_TEXT } from "../lib/assistantStopReceipt";
 import { AssistantInlineProjectProxyReceipt } from "../components/AssistantProjectProxyCard";
 import {
@@ -2644,10 +2645,11 @@ const AssistantProseBody = memo(function AssistantProseBody({
 }: {
   text: string; streaming: boolean; streamKey: string; onOpenFile?: (target: string) => void;
 }) {
-  const { displayedText, isAnimating } = useSmoothStreamText(text, streaming, { streamKey });
+  const safeText = useMemo(() => sanitizeAssistantBubbleText(text, { streaming }), [text, streaming]);
+  const { displayedText, isAnimating } = useSmoothStreamText(safeText, streaming, { streamKey });
   const splitCacheRef = useRef<{ text: string; splitIndex: number; stable: string; tail: string }>({ text: "", splitIndex: 0, stable: "", tail: "" });
   const split = useMemo(() => {
-    const src = firstReplyFrame(displayedText, text);
+    const src = firstReplyFrame(displayedText, safeText);
     const prev = splitCacheRef.current;
     if (prev.text === src) return prev;
     let next: { splitIndex: number; stable: string; tail: string };
@@ -2660,7 +2662,7 @@ const AssistantProseBody = memo(function AssistantProseBody({
     const cached = { text: src, ...next };
     splitCacheRef.current = cached;
     return cached;
-  }, [displayedText, text]);
+  }, [displayedText, safeText]);
   const showCaret = streaming || isAnimating;
   return (
     <div className={`t3-assistant-body asst-prose-body${showCaret ? " is-streaming" : ""}`} data-streaming={showCaret ? "true" : undefined}>
@@ -2684,13 +2686,12 @@ export const AssistantBubble = memo(function AssistantBubble({
   const copyTimerRef = useRef<number | null>(null);
   useEffect(() => () => { if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current); }, []);
   const handleCopyReply = useCallback(() => {
-    const clean = (item.text ?? "").trim();
+    const clean = sanitizeAssistantBubbleText(item.text ?? "").trim();
     if (!clean) return;
     void copyToClipboard(clean);
     setCopiedReply(true);
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    const REPLY_COPY_FEEDBACK_MS = 1600;
-    copyTimerRef.current = window.setTimeout(() => { setCopiedReply(false); copyTimerRef.current = null; }, REPLY_COPY_FEEDBACK_MS);
+    copyTimerRef.current = window.setTimeout(() => { setCopiedReply(false); copyTimerRef.current = null; }, 1600);
   }, [item.text]);
   const handleOpenFile = useCallback(
     (rawTarget: string) => openAssistantNoticeFile(rawTarget, item.notice?.agent ?? item.action?.agent),
@@ -2711,8 +2712,8 @@ export const AssistantBubble = memo(function AssistantBubble({
   }, [item.attachments, server, attachmentCacheEpoch]);
   const isUser = item.role === "user";
   const displayUserText = useMemo(
-    () => (isUser ? stripRedundantChannelPrefix(item.text || "", item.origin) : item.text || ""),
-    [isUser, item.origin, item.text],
+    () => (isUser ? stripRedundantChannelPrefix(item.text || "", item.origin) : sanitizeAssistantBubbleText(item.text || "", { streaming: Boolean(item.streaming) })),
+    [isUser, item.origin, item.streaming, item.text],
   );
   const originMicroLabel = useMemo(
     () => formatOriginMicroIndicator(item.origin, isUser ? "user" : "assistant"),
@@ -2894,7 +2895,7 @@ export const AssistantBubble = memo(function AssistantBubble({
     !isUser &&
       (item.thinking?.trim() || (item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0),
   );
-  const hasText = Boolean((isUser ? displayUserText : item.text)?.trim());
+  const hasText = Boolean(displayUserText.trim());
   const receiptOnly = isStopReceipt(item);
   const streamingText = activeTurn && Boolean(item.streaming) && hasText;
   const pluginSetupCard = !isUser ? readPluginSetupCard(item) : undefined;
@@ -2917,16 +2918,9 @@ export const AssistantBubble = memo(function AssistantBubble({
           {isUser ? (
             <div style={{ whiteSpace: "pre-wrap" }}>{displayUserText}</div>
           ) : streamingText ? (
-            <AssistantProseBody
-              text={item.text || ""}
-              streaming={true}
-              streamKey={`asst:${item.id}`}
-              onOpenFile={handleOpenFile}
-            />
+            <AssistantProseBody text={displayUserText} streaming={true} streamKey={`asst:${item.id}`} onOpenFile={handleOpenFile} />
           ) : (
-            <div className="asst-prose-body">
-              <RichMarkdown text={item.text || "本次回复未完成"} onOpenFile={handleOpenFile} />
-            </div>
+            <div className="asst-prose-body"><RichMarkdown text={displayUserText || "本次回复未完成"} onOpenFile={handleOpenFile} /></div>
           )}
         </div>
       ) : null}
