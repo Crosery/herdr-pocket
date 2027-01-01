@@ -16,6 +16,7 @@
     "verify:nightly": "node scripts/verify/nightly.mjs",
     "verify:perf": "node scripts/verify/perf.mjs",
     "verify:scorecard": "node scripts/verify/product-scorecard.mjs",
+    "benchmark:assistant-im": "node scripts/verify/assistant-im-live.mjs",
     "verify:benchmark": "node scripts/verify/run-benchmarks.mjs",
     "benchmark:assistant": "node scripts/verify/assistant-long-horizon-benchmark.mjs",
     "benchmark:tasks": "node scripts/verify/task-completion-benchmark.mjs"

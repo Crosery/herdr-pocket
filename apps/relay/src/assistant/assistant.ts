@@ -3084,12 +3084,12 @@ export class Assistant {
           ? this.createAcpLlmForSession("assistant:phone:" + partitionId, { permissionModeOverride:"ask", fallbackLlm:this.llm })
           : this.llm;
         if (!llm) throw new Error("phone_model_unavailable");
-        const phoneCaps = isOwnerDm ? this.capabilities.createPhoneAdapter(resolveAssistantTurnAuthority({
+        const createCapabilities = isOwnerDm ? () => this.capabilities.createPhoneAdapter(resolveAssistantTurnAuthority({
           occasion: "text", origin: turnOrigin, senderRole: req.senderRole, userQuery: cleanBody,
           askFirst: this.confirmMode() === "always", isExternalPartition: false, items: this.items,
         })) : undefined;
         return await draftPhoneReply({
-          assistantName:this.name, llm, origin:turnOrigin, boundary, partitionId, signal, team, capabilities: phoneCaps, maxTokens:TEXT_MAX_OUTPUT_TOKENS,
+          assistantName:this.name, llm, origin:turnOrigin, boundary, partitionId, signal, team, createCapabilities, maxTokens:TEXT_MAX_OUTPUT_TOKENS,
         });
       } catch (err) {
         if (signal.aborted || this.closed) return "";
