@@ -2154,7 +2154,7 @@ export function TerminalSurface({
       else requestPromotion();
       flushPtyResize(term);
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-      trackTerminalReveal(now - mountStartedAt, mode);
+      if (activeRef.current && (typeof document === "undefined" || !document.hidden)) trackTerminalReveal(now - mountStartedAt, mode);
     };
     const replay = createTerminalReplay(term, () => webglRef.current, fallbackToDom);
     const markWebglInactive = () => {

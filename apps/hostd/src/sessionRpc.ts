@@ -71,6 +71,8 @@ interface HeadFlightEntry {
   lineage?: LineageGrant;
   /** Set ONLY when superseded by a newer revision for the exact same owner/session (never on wedged-timeout eviction). */
   supersededBy?: HeadFlightEntry;
+  /** Set when a same-revision flight is evicted solely because it exceeded `maxJoinAgeMs`. */
+  sameRevEvicted?: boolean;
 }
 
 /** Each read is pinned to one process, root and clear generation. Joined viewers
@@ -200,6 +202,8 @@ export class SessionRpcReader {
       (!exactPrior!.lineage || exactPrior!.lineage());
     if (isRevisionAdvance) {
       exactPrior!.supersededBy = entry;
+    } else if (exactPrior && exactPrior.revision === revision && exactPrior.projectionRev === projectionRev && (!exactPrior.lineage || exactPrior.lineage())) {
+      exactPrior.sameRevEvicted = true;
     }
     this.heads.set(id, entry);
     const fullPage = await flight;
@@ -292,8 +296,8 @@ export class SessionRpcReader {
     }
     const handed = await handoffIfSuperseded();
     if (handed) return handed;
-    checkFlight();
-    return this.finish(target, page, params.sub, Boolean(cursor) || revision !== this.source.revision(key), limit, revision, projectionRev);
+    if (!headEntry?.sameRevEvicted) checkFlight();
+    return this.finish(target, page, params.sub, Boolean(cursor) || Boolean(headEntry?.sameRevEvicted) || revision !== this.source.revision(key), limit, revision, projectionRev);
   }
 
   private async replacement(target: SessionTarget, limit: number, checkFlight: () => void, projectionRev: number): Promise<Page> {

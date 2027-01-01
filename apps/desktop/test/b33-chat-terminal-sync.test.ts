@@ -80,3 +80,18 @@ test("b33: AgentsView reads boundaryTs on session_cleared, evicts SWR ghosts saf
   assert.match(agentsSrc, /wasHydratedFromSwr\s*&&\s*!responseCooldown/, "AgentsView must guard SWR replacement against cooldown errors");
   assert.match(relaySrc, /this\.subs\.delete\(f\.id\);\s*this\.streamCursors\.delete\(f\.id\);/, "relay must clean streamCursors on permanent stream_open errors");
 });
+
+test("b33-r2: TerminalSurface guards trackTerminalReveal against hidden/inactive stale timestamps and AgentsView backfills compact underfill", () => {
+  const termSrc = readFileSync(resolve(import.meta.dirname, "../src/components/TerminalSurface.tsx"), "utf8");
+  const agentsSrc = readFileSync(resolve(import.meta.dirname, "../src/views/AgentsView.tsx"), "utf8");
+  assert.match(
+    termSrc,
+    /if\s*\(activeRef\.current\s*&&\s*\(typeof document === "undefined" \|\| !document\.hidden\)\)\s*trackTerminalReveal/,
+    "TerminalSurface must not emit stale reveal warnings for hidden/inactive terminals",
+  );
+  assert.match(
+    agentsSrc,
+    /foldedRowsLenRef\.current\s*<=\s*6\s*&&\s*eventsLenRef\.current\s*<\s*400/,
+    "AgentsView underfilled_with_more must allow compact-mode backfill when <=6 rows & <400 events",
+  );
+});

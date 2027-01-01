@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import type { Agent, ClientFrame, ConvEvent } from "@herdr-pocket/protocol";
-import { Host } from "../src/host.ts";
+import { Host, classifyRpcHandlerError } from "../src/host.ts";
+import { SessionRpcReader } from "../src/sessionRpc.ts";
+import { sessionOwner } from "../src/sessionReadPolicy.ts";
+import { SessionDropGraceTracker } from "../src/sessionStreamGrace.ts";
 import { argvSessionId } from "../src/sessionhint.ts";
 import { UnifloAdapter, type UnifloSession } from "../src/uniflo.ts";
 
@@ -172,4 +175,92 @@ test("b33: argvSessionId normalizes pi and claude-code binary aliases", () => {
   assert.equal(argvSessionId(["pi-coding-agent", "--resume", id]), id);
   assert.equal(argvSessionId(["pi-cli", `-r`, id]), id);
   assert.equal(argvSessionId(["claude-code", "attach", id]), id);
+});
+
+test("b33-r2: reconcileStreams grants bounded grace window on transient sessionKey drop without clearedAt", async (t) => {
+  const a1 = makeAgent({ sessionKey: S1, programPid: 4200 });
+  const { h, frames } = createHostFixture(t, a1);
+  h["sessionDropGrace"] = new SessionDropGraceTracker(5_000);
+
+  h["handleStreamSubscribe"](
+    { type: "stream_subscribe", stream: "session", id: "sub-grace", from: "viewer", params: { agent: a1.key } },
+    (f) => frames.push(f),
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  frames.length = 0;
+
+  // Transient Uniflo hiccup drops sessionKey while PID is alive and not exited to shell.
+  const dropped = makeAgent({ sessionKey: undefined, programPid: 4200 });
+  h["agents"] = [dropped];
+  h["reconcileStreams"]([a1], [dropped]);
+  assert.equal(frames.filter((f) => f.type === "stream_open" && Boolean(f.error)).length, 0, "transient drop must not kill stream with not_found");
+  assert.equal(frames.filter((f) => f.type === "stream_event" && (f.event as { kind?: string })?.kind === "stale").length, 1, "first grace tick must emit single stale notice");
+
+  // Second tick inside grace emits no duplicate stale.
+  h["reconcileStreams"]([dropped], [dropped]);
+  assert.equal(frames.filter((f) => f.type === "stream_event" && (f.event as { kind?: string })?.kind === "stale").length, 1, "grace must not spam stale notices");
+
+  // Recovery within grace emits alive and rebinds in place without false session_cleared.
+  h["agents"] = [a1];
+  h["reconcileStreams"]([dropped], [a1]);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(frames.some((f) => f.type === "stream_event" && (f.event as { kind?: string })?.kind === "alive"), "grace recovery must emit alive");
+  assert.equal(frames.filter((f) => f.type === "stream_event" && (f.event as { kind?: string })?.kind === "session_cleared").length, 0, "grace recovery must not emit false session_cleared");
+  assert.ok(frames.some((f) => f.type === "stream_event" && (f.event as { kind?: string })?.kind === "session_replace"), "grace recovery must rebind via session_replace");
+});
+
+test("b33-r2: SessionDropGraceTracker expires cleanly past grace deadline", () => {
+  const tracker = new SessionDropGraceTracker(1_000);
+  assert.deepEqual(tracker.check("s1", 100), { action: "grace", first: true, elapsedMs: 0 });
+  assert.deepEqual(tracker.check("s1", 600), { action: "grace", first: false, elapsedMs: 500 });
+  assert.deepEqual(tracker.check("s1", 1_100), { action: "expire", elapsedMs: 1_000 });
+  assert.equal(tracker.has("s1"), false);
+});
+
+test("b33-r2: SessionRpcReader lets same-revision slow-evicted head succeed cleanly instead of conflict storm", async () => {
+  let nowMs = 1_000;
+  let calls = 0;
+  let releaseFirst!: () => void;
+  let releaseSecond!: () => void;
+  const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+  const secondGate = new Promise<void>((r) => { releaseSecond = r; });
+  const owner = makeAgent({ sessionKey: S1, programPid: 4200 });
+
+  const reader = new SessionRpcReader({
+    target: async () => ({ agent: owner, owner: sessionOwner(owner), key: S1 }),
+    current: () => owner,
+    revision: () => 1,
+    isLive: () => true,
+    read: async (key) => {
+      const idx = ++calls;
+      if (idx === 1) await firstGate;
+      else await secondGate;
+      return { events: [makeEvent(key, `ev-${idx}`, `msg-${idx}`)], more: false, nextBefore: null };
+    },
+    observe: () => {},
+    project: (ev) => [ev],
+    missing: () => {},
+  }, { maxJoinAgeMs: 100, now: () => nowMs });
+
+  const p1 = reader.events({ agent: owner.key, limit: 80 });
+  await new Promise((r) => setTimeout(r, 10));
+  // Advance past maxJoinAgeMs so p2 evicts p1 at the exact same revision.
+  nowMs += 500;
+  const p2 = reader.events({ agent: owner.key, limit: 80 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(calls, 2);
+
+  releaseFirst();
+  releaseSecond();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.events[0]?.id, "ev-1", "same-revision evicted slow read must not throw spurious conflict");
+  assert.equal(r2.events[0]?.id, "ev-2", "replacement read must return its fresh page");
+});
+
+test("b33-r2: classifyRpcHandlerError maps plain timeout and AbortError messages to code='timeout'", () => {
+  assert.equal(classifyRpcHandlerError(new Error("Request timed out after 15000ms")).code, "timeout");
+  const abortErr = new Error("aborted");
+  abortErr.name = "AbortError";
+  assert.equal(classifyRpcHandlerError(abortErr).code, "timeout");
+  assert.equal(classifyRpcHandlerError(new Error("unexpected crash")).code, "internal");
 });

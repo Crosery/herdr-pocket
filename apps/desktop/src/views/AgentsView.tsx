@@ -3248,7 +3248,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         scrollEl.scrollTop = computeClampedBottomScrollTop(scrollEl.scrollHeight, scrollEl.clientHeight);
         prevScrollTopRef.current = scrollEl.scrollTop;
       }
-    } else if (gap?.anomaly === "underfilled_with_more" && olderCursorRef.current === committedOlderCursorRef.current && shouldAutoFillOlderHistory({ visible: visibleRef.current, activeMode, hasActiveSub: activeSubRef.current, isPlainShellChat: isPlainShellChatRef.current, initialPositioned: initialPositionedRef.current, olderCursor: olderCursorRef.current, loadingOlder: loadingOlderRef.current, inFlight: inFlightCursorRef.current !== null, loadOlderError: loadOlderErrorRef.current, clientHeight: scrollEl.clientHeight, scrollHeight: scrollEl.scrollHeight, autoFillCount: autoFillCountRef.current, loadedEventCount: eventsLenRef.current, visibleRowCount: foldedRowsLenRef.current })) {
+    } else if (gap?.anomaly === "underfilled_with_more" && olderCursorRef.current === committedOlderCursorRef.current && shouldAutoFillOlderHistory({ visible: visibleRef.current, activeMode, hasActiveSub: activeSubRef.current, isPlainShellChat: isPlainShellChatRef.current, initialPositioned: initialPositionedRef.current, olderCursor: olderCursorRef.current, loadingOlder: loadingOlderRef.current, inFlight: inFlightCursorRef.current !== null, loadOlderError: loadOlderErrorRef.current, clientHeight: scrollEl.clientHeight, scrollHeight: scrollEl.scrollHeight, autoFillCount: autoFillCountRef.current, loadedEventCount: eventsLenRef.current, visibleRowCount: foldedRowsLenRef.current, maxAutoFillCount: autoFillCountRef.current < 3 || foldedRowsLenRef.current <= 3 || (foldedRowsLenRef.current <= 6 && eventsLenRef.current < 400) ? CHAT_AUTO_FILL_MAX_ROUNDS : 3 })) {
       autoFillCountRef.current += 1;
       void loadOlderEventsRef.current({ autoFill: true });
     }
@@ -3338,7 +3338,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         syncReadingPosition(el, true);
       }
     }
-    if (shouldAutoFillOlderHistory({ visible, activeMode, hasActiveSub: Boolean(activeSub), isPlainShellChat, initialPositioned: initialPositionedRef.current, olderCursor: olderCursorRef.current ?? olderCursor, loadingOlder: loadingOlder || loadingOlderRef.current, inFlight: inFlightCursorRef.current !== null, loadOlderError, clientHeight: el.clientHeight, scrollHeight: el.scrollHeight, autoFillCount: autoFillCountRef.current, loadedEventCount: eventsLenRef.current, visibleRowCount: foldedRows.length, maxAutoFillCount: autoFillCountRef.current < 3 || foldedRows.length <= 3 ? CHAT_AUTO_FILL_MAX_ROUNDS : 3 })) {
+    if (shouldAutoFillOlderHistory({ visible, activeMode, hasActiveSub: Boolean(activeSub), isPlainShellChat, initialPositioned: initialPositionedRef.current, olderCursor: olderCursorRef.current ?? olderCursor, loadingOlder: loadingOlder || loadingOlderRef.current, inFlight: inFlightCursorRef.current !== null, loadOlderError, clientHeight: el.clientHeight, scrollHeight: el.scrollHeight, autoFillCount: autoFillCountRef.current, loadedEventCount: eventsLenRef.current, visibleRowCount: foldedRows.length, maxAutoFillCount: autoFillCountRef.current < 3 || foldedRows.length <= 3 || (foldedRows.length <= 6 && eventsLenRef.current < 400) ? CHAT_AUTO_FILL_MAX_ROUNDS : 3 })) {
       autoFillCountRef.current += 1;
       void loadOlderEvents({ autoFill: true });
     } else if (initialPositionedRef.current && hasAnyRows && !loadingOlder) {
