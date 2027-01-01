@@ -3070,26 +3070,23 @@ export async function setTutorialStatus(next: TutorialStatus, opts?: { reset?: b
   await pushTutorialStatusToServer(target, Boolean(opts?.reset));
 }
 
-export async function applyAuthenticatedPairResponse(serverInput: string, res: PairResponse): Promise<void> {
-  const server = normalizeServer(serverInput);
-  if (!server) throw new RelayError("bad_request", "请填写服务器地址");
+export interface ServerPairTransitionMeta { isOfficial?: boolean; label?: string; account?: { kind: "official" | "self_hosted_default"; label: string; provider?: "google" | "github" }; }
+type ServerProfileTransitionHook = (ctx: { prevServer: string | null; prevToken: string | null; prevDeviceId: string | null; prevDeviceName: string; nextServer: string; nextPair: PairResponse; meta?: ServerPairTransitionMeta }) => void;
+let serverProfileTransitionHook: ServerProfileTransitionHook | null = null; let serverProfileSignOutHook: ((server: string | null) => void) | null = null;
+export function registerServerProfileTransitionHook(fn: ServerProfileTransitionHook): void { serverProfileTransitionHook = fn; }
+export function registerServerProfileSignOutHook(fn: (server: string | null) => void): void { serverProfileSignOutHook = fn; }
+export async function applyAuthenticatedPairResponse(serverInput: string, res: PairResponse, meta?: ServerPairTransitionMeta): Promise<void> {
+  const server = normalizeServer(serverInput); if (!server) throw new RelayError("bad_request", "请填写服务器地址");
   (pairWithLocalHost as { _gen?: number })._gen = ((pairWithLocalHost as { _gen?: number })._gen ?? 0) + 1;
   const curSettings = settingsStore.get();
-  const mockTarget = isMockServer(server);
-  const leavingMock = !mockTarget && isMockServer(curSettings.server);
+  serverProfileTransitionHook?.({ prevServer: curSettings.server, prevToken: currentToken, prevDeviceId: curSettings.deviceId, prevDeviceName: curSettings.deviceName, nextServer: server, nextPair: res, meta });
+  const mockTarget = isMockServer(server), leavingMock = !mockTarget && isMockServer(curSettings.server);
   const safeLast = mockTarget ? (isMockServer(curSettings.lastServer) ? null : curSettings.lastServer) : server;
   await saveSession({ server, token: res.token, deviceId: res.device.id, deviceName: res.device.name, lastServer: safeLast ?? undefined });
-  const mergedTutorial = res.tutorialStatus !== undefined
-    ? (leavingMock ? normalizeTutorialStatus(res.tutorialStatus) : mergeTutorialStatus(curSettings.tutorialStatus, res.tutorialStatus))
-    : (leavingMock ? 0 : curSettings.tutorialStatus);
-  updateSettings({
-    server, deviceId: res.device.id, deviceName: res.device.name,
-    ...(mergedTutorial !== curSettings.tutorialStatus ? { tutorialStatus: mergedTutorial } : {}),
-    ...(mockTarget ? (isMockServer(curSettings.lastServer) ? { lastServer: null } : {}) : { lastServer: server }),
-  });
+  const mergedTutorial = res.tutorialStatus !== undefined ? (leavingMock ? normalizeTutorialStatus(res.tutorialStatus) : mergeTutorialStatus(curSettings.tutorialStatus, res.tutorialStatus)) : (leavingMock ? 0 : curSettings.tutorialStatus);
+  updateSettings({ server, deviceId: res.device.id, deviceName: res.device.name, ...(mergedTutorial !== curSettings.tutorialStatus ? { tutorialStatus: mergedTutorial } : {}), ...(mockTarget ? (isMockServer(curSettings.lastServer) ? { lastServer: null } : {}) : { lastServer: server }) });
   if (res.tutorialStatus !== undefined || mockTarget) liveStore.set({ tutorialServerSynced: true });
-  if (res.lifecycle) applyServerLifecycleState(res.lifecycle);
-  else if (mockTarget) liveStore.set({ lifecycle: mockApi.getLifecycle(), lifecycleServerSynced: true, lifecycleLegacyFallback: false });
+  if (res.lifecycle) applyServerLifecycleState(res.lifecycle); else if (mockTarget) liveStore.set({ lifecycle: mockApi.getLifecycle(), lifecycleServerSynced: true, lifecycleLegacyFallback: false });
   startRelayLink(server, res.token);
 }
 
@@ -3194,6 +3191,7 @@ export async function signOut(): Promise<void> {
   clearSoundEventGateScope(normalizeSoundGateScope(server, deviceId));
   resetUiStateSyncSession();
   if (server && !wasMock && token && deviceId) void revokeDevice(server, token, deviceId).catch(() => {});
+  serverProfileSignOutHook?.(wasMock ? null : server);
   await clearSession();
   updateSettings({
     server: null, deviceId: null, hostFilter: null,

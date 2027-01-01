@@ -263,6 +263,10 @@ export async function clearSession(): Promise<void> {
   await clearVaultSession();
 }
 
+export const loadDesktopServerProfiles = (): Promise<string | null> => isTauri() ? tauriInvoke<string | null>("load_server_profiles").catch(() => null) : Promise.resolve(null);
+export const saveDesktopServerProfiles = (payload: string): Promise<void> => isTauri() ? tauriInvoke<void>("save_server_profiles", { payload }).catch(() => undefined) : Promise.resolve();
+export const clearDesktopServerProfiles = (): Promise<void> => isTauri() ? tauriInvoke<void>("clear_server_profiles").catch(() => undefined) : Promise.resolve();
+
 export async function getHostdStatus(): Promise<HostdLocalStatus | null> {
   if (!isTauri()) return null;
   try {

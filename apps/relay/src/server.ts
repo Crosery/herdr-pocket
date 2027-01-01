@@ -106,7 +106,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { VERSION } from "@herdr-pocket/update";
 import { Store, type PairCodeRow } from "./store.ts";
-import { authenticateDeviceBearerOnly, authenticateRequest, sameViewer, canMutateTeaFederationConfig, readHttpBody as readBody, readHttpJson as readJson, safeEqual, toLegacyAuth } from "./httpAuth.ts";
+import { authenticateDeviceBearerOnly, authenticateRequest, sameViewer, canMutateTeaFederationConfig, readHttpBody as readBody, readHttpJson as readJson, safeEqual, toLegacyAuth } from "./httpAuth.ts"; import { handleWorkspaceMigrationHttp } from "./workspaceMigration.ts";
 import { StreamTicketStore, handleStreamTicketRequest, selectWsSubprotocol, streamEndpointForPath, type StreamTicketEndpoint } from "./streamTickets.ts";
 import { normalizeTelemetryPlatform, resolvePersistedDevicePlatform } from "./telemetryPersistence.ts";
 import { OfficialServerController, type OfficialServerOptions } from "./officialServerController.ts"; import { OPAQUE_TENANT_DENIAL_MESSAGE, TenantAccessGuard } from "./tenantAccessGuard.ts"; import type { TenantId } from "./tenantIsolation.ts";
@@ -388,12 +388,12 @@ interface Pending {
 }
 
 /** Calls that change something on a computer: logged even when they work. Typing keystrokes and "seen" marks are not. */
-const MUTATING = new Set(["workspace.importSpaces", "workspace.undoImport", "terminal.closeIfIdle", "agent.operatorMessage", "agent.peerMessage", "terminal.send", "terminal.keys", "agent.create", "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill", "herdr.command", "herdr.doc.set", "sessions.resume", "session.wake", "restore.resume", "restore.dismiss", "restore.settings.set", "subagent.send", "session.rewind", "tools.update", "tools.setAutoUpdate", "browser.act", "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install", "cu.setup", "cu.setEnabled", "cu.setWindowMoveConsent", "assistant.service.register", "assistant.service.restart", "assistant.service.stop"]);
-const OWNER_OPERATIONS = new Set<RpcMethod>(["workspace.discoverImportable", "workspace.importSpaces", "workspace.undoImport", "terminal.closeIfIdle"]);
+const MUTATING = new Set(["host.migrateServer", "workspace.importSpaces", "workspace.undoImport", "terminal.closeIfIdle", "agent.operatorMessage", "agent.peerMessage", "terminal.send", "terminal.keys", "agent.create", "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill", "herdr.command", "herdr.doc.set", "sessions.resume", "session.wake", "restore.resume", "restore.dismiss", "restore.settings.set", "subagent.send", "session.rewind", "tools.update", "tools.setAutoUpdate", "browser.act", "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install", "cu.setup", "cu.setEnabled", "cu.setWindowMoveConsent", "assistant.service.register", "assistant.service.restart", "assistant.service.stop"]);
+const OWNER_OPERATIONS = new Set<RpcMethod>(["host.migrateServer", "workspace.discoverImportable", "workspace.importSpaces", "workspace.undoImport", "terminal.closeIfIdle"]);
 const VIEWER_ONLY_RPC = new Set([...OWNER_OPERATIONS, "cu.install", "cu.setup", "cu.setEnabled", "cu.setWindowMoveConsent", "cu.takeover", "cu.resume", "cu.stop", "tools.setAutoUpdate", "assistant.service.list", "assistant.service.register", "assistant.service.restart", "assistant.service.logs", "assistant.service.stop"]);
 /** Calls that may run longer than the usual RPC timeout: a new agent's first task is typed in once its program is up (hostd waits up to 45 s). */
 const SLOW_RPC_MS: Partial<Record<string, number>> = {
-  "agent.create": 100_000,
+  "agent.create": 100_000, "host.migrateServer": 45_000,
   "agent.btw": 65_000,
   "restore.resume": 60_000,
   "tools.update": 180_000,
@@ -2475,6 +2475,7 @@ export class Relay {
       return;
     }
 
+    if (await handleWorkspaceMigrationHttp({ req, res, path, url, auth, authenticate: () => this.authenticate(req, url), isMultiTenant: this.tenantGuard.isEnforced(), sourceServer: this.publicUrl(req), memoryMesh: this.memoryMesh, memoStore: this.memoStore, workspace: this.workspace, config: this.config, assistant: this.assistant, reconfigure: (by, reason) => this.reconfigure("config", by, reason), broadcastMemoryRevision: (revision, by) => this.toViewers({ type: "assistant_memories", revision, by }), broadcastWorkspaceVersion: (version) => this.toViewers({ type: "assistant_workspace", version }), readJson, sendJson, sendError })) return;
     if (path === "/v1/assistant" || path.startsWith("/v1/assistant/")) {
       // Short-lived HMAC-signed ticket access for native Mobile `<video>`/`<audio>` playback without
       // putting viewer Bearer tokens in URLs. Every other `/v1/assistant/*` path requires Bearer auth.

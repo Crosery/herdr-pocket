@@ -43,6 +43,7 @@ pub mod qos;
 mod redact;
 mod relaylog;
 mod resources;
+mod server_profiles;
 mod tea_keys; mod traffic_lights; pub(crate) mod trial_isolation;
 pub mod updater;
 pub mod updater_prune;
@@ -1200,6 +1201,9 @@ pub fn run() {
             load_auth,
             save_auth,
             clear_auth,
+            server_profiles::load_server_profiles,
+            server_profiles::save_server_profiles,
+            server_profiles::clear_server_profiles,
             hostd_status,
             upgrade_local_hostd,
             hostd_local_pair_code,
