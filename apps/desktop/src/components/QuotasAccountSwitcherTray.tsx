@@ -96,10 +96,10 @@ export function QuotasAccountSwitcherTray({
       data-managed-provider={managedProvider}
     >
       <div className="sf-quota-switcher-head">
-        <span className="sf-quota-switcher-title">本机账号池（{orderedAccounts.length}）</span>
+        <span className="sf-quota-switcher-title">账号列表</span>
         <span className="sf-quota-switcher-hint" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-          <ShieldCheck size={11} aria-hidden="true" />
-          <span>凭据仅存本机 · 按设备隔离</span>
+          <ShieldCheck size={10.5} aria-hidden="true" />
+          <span>仅存本机 · 按设备隔离</span>
         </span>
       </div>
       <div className="sf-quota-switcher-list">
@@ -151,17 +151,17 @@ export function QuotasAccountSwitcherTray({
                   <div className="sf-quota-switcher-info">
                     <div className="sf-quota-switcher-main">
                       {visualState === "active" ? (
-                        <PocketBadge tone="mint">当前</PocketBadge>
+                        <span className="sf-quota-state-dot is-active" title="当前账号" aria-label="当前" />
                       ) : visualState === "expired" ? (
-                        <PocketBadge tone="blush">已过期</PocketBadge>
+                        <span className="sf-quota-state-dot is-expired" title="已过期" aria-label="已过期" />
                       ) : visualState === "cooldown" ? (
-                        <PocketBadge tone="neutral">冷却中</PocketBadge>
+                        <span className="sf-quota-state-dot is-cooldown" title="冷却中" aria-label="冷却中" />
                       ) : (
-                        <PocketBadge tone="neutral">待命</PocketBadge>
+                        <span className="sf-quota-state-dot is-standby" title="待命" aria-label="待命" />
                       )}
                       {showHostBadge && displayHostName ? (
-                        <span className="sf-quota-host-chip" data-testid="quotas-account-host-chip" title={`归属设备：${displayHostName}`}>
-                          <Monitor size={11} aria-hidden="true" />
+                        <span className="sf-quota-host-summary" data-testid="quotas-account-host-chip" title={`归属设备：${displayHostName}`}>
+                          <Monitor size={10} aria-hidden="true" />
                           <span className="truncate">{displayHostName}</span>
                         </span>
                       ) : null}
@@ -184,9 +184,9 @@ export function QuotasAccountSwitcherTray({
                         <span className="sf-quota-switcher-label truncate" title={acct.label}>{acct.label}</span>
                       )}
                       {acct.maskedEmail && acct.maskedEmail !== acct.label ? (
-                        <span className="sf-quota-meta-pill mono truncate" title={acct.maskedEmail}>{acct.maskedEmail}</span>
+                        <span className="sf-quota-meta-sub mono truncate" title={acct.maskedEmail}>{acct.maskedEmail}</span>
                       ) : null}
-                      {acct.plan ? <span className="sf-quota-plan-pill">{acct.plan}</span> : null}
+                      {acct.plan ? <span className="sf-quota-plan-text">{acct.plan}</span> : null}
                       {recommendedAccountId && acct.id === recommendedAccountId && !acct.isActive ? (
                         <PocketBadge tone="mint" data-testid="quotas-best-standby-badge">
                           <Sparkles size={10} aria-hidden="true" />
@@ -194,7 +194,7 @@ export function QuotasAccountSwitcherTray({
                         </PocketBadge>
                       ) : null}
                       {isPausedAuto && !acct.isActive ? (
-                        <span className="pk-badge neutral" data-testid="quotas-paused-auto-badge">已暂停自动切换</span>
+                        <span className="sf-quota-plan-text" data-testid="quotas-paused-auto-badge">已暂停自动</span>
                       ) : null}
                     </div>
                     <div className="sf-quota-switcher-sub">
@@ -206,10 +206,10 @@ export function QuotasAccountSwitcherTray({
                           />
                         </span>
                       ) : null}
-                      <PocketBadge tone={display.badgeTone} className="mono num">{display.badgeLabel}</PocketBadge>
+                      <span className={`sf-quota-row-metric tone-${display.badgeTone} mono num`}>{display.badgeLabel}</span>
                       {display.resetCountdownLabel ? (
                         <span className="sf-quota-switcher-countdown mono">
-                          <Clock size={11} aria-hidden="true" />
+                          <Clock size={10} aria-hidden="true" />
                           <span>{display.resetCountdownLabel}</span>
                         </span>
                       ) : null}
