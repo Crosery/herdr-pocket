@@ -41,6 +41,7 @@ import { ChatDisplayModeControl, TextScaleStepper } from "./settings/FramePanes"
 import "../styles/welcome.css";
 import { native } from "../lib/native";
 import { voiceReady } from "../lib/onboarding";
+import { markOnboardingStepCompleted } from "../lib/onboardingState";
 import { settingsStore, updateSettings } from "../lib/store";
 import { logger } from "../lib/log";
 
@@ -148,6 +149,18 @@ export function OnboardingView({
   }, [step]);
 
   useEffect(() => {
+    if (local?.configured && local?.running !== false) {
+      markOnboardingStepCompleted("connect");
+    }
+  }, [local?.configured, local?.running]);
+
+  useEffect(() => {
+    if (phoneName) {
+      markOnboardingStepCompleted("phone");
+    }
+  }, [phoneName]);
+
+  useEffect(() => {
     setPhoneName(null);
   }, [server]);
 
@@ -184,10 +197,12 @@ export function OnboardingView({
   }, [directRelay, go, idx, step]);
 
   const finish = useCallback(() => {
+    markOnboardingStepCompleted("workspace");
+    if (phoneName) markOnboardingStepCompleted("phone");
     updateSettings({ onboarding: "done" });
     logger.info("onboarding", `finished; skipped: ${[...skipped].join(", ") || "none"}`);
     onClose(true);
-  }, [onClose, skipped]);
+  }, [onClose, phoneName, skipped]);
 
   const skipToWorkbench = useCallback(() => {
     updateSettings({ onboarding: "done" });

@@ -2761,7 +2761,7 @@ html[data-app-focused="false"] .asst-think-media-video,
 .asst-avatar-picker-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 2300;
+  z-index: var(--z-modal, 2400);
   display: grid;
   place-items: center;
   padding: 20px;

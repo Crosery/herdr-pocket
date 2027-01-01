@@ -609,7 +609,7 @@ html[data-platform="linux-webkit"] .v3-spinner::after {
 .v3-block-spaces {
   flex: 0 1 auto;
   min-height: 84px;
-  max-height: 42%;
+  max-height: 36%;
 }
 
 .v3-block-spaces.has-ratio {
@@ -711,7 +711,8 @@ html[data-platform="linux-webkit"] .v3-spinner::after {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 2px 8px 10px;
+  padding: 2px 8px 12px;
+  scroll-padding-bottom: 12px;
 }
 
 .v3-block-agents .v3-block-head {
@@ -726,7 +727,9 @@ html[data-platform="linux-webkit"] .v3-spinner::after {
   --agent-gutter: 8px;
   padding-inline: var(--agent-gutter);
   padding-top: 0;
+  padding-bottom: 12px;
   scroll-padding-top: 32px;
+  scroll-padding-bottom: 12px;
   overscroll-behavior-y: contain;
 }
 
@@ -1514,10 +1517,29 @@ button.v3-row {
 }
 
 .v3-agent.has-sub {
-  min-height: 44px;
+  min-height: 40px;
   align-items: flex-start;
-  padding-top: 6px;
-  padding-bottom: 6px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.v3-agent.is-dormant {
+  opacity: 0.78;
+}
+
+.v3-agent.is-dormant.has-sub {
+  min-height: 36px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+
+.v3-agent.is-dormant .v3-agent-body {
+  gap: 1px;
+}
+
+.v3-agent.is-dormant:hover,
+.v3-agent.is-dormant.selected {
+  opacity: 1;
 }
 
 .v3-agent.has-sub > .vendor-icon {

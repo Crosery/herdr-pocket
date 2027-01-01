@@ -1,0 +1,70 @@
+import { MessageSquare, Terminal } from "lucide-react";
+import "../styles/onboarding-unified.css";
+
+export type ChatTerminalMode = "chat" | "term";
+
+export interface ChatTerminalModeSwitchProps {
+  mode: ChatTerminalMode;
+  onChange: (next: ChatTerminalMode) => void;
+  disabled?: boolean;
+  shortcutLabel?: string;
+  testId?: string;
+}
+
+/**
+ * Compact `对话 | 终端` segmented pill with unmistakable active state
+ * and shortcut tooltip, replacing ambiguous single opposite-only icons.
+ */
+export function ChatTerminalModeSwitch({
+  mode,
+  onChange,
+  disabled = false,
+  shortcutLabel = "⌘E",
+  testId = "chat-term-mode-switch",
+}: ChatTerminalModeSwitchProps) {
+  const tip = `切换对话 / 终端（${shortcutLabel}）`;
+
+  return (
+    <div
+      className="ctms-pill"
+      role="tablist"
+      aria-label="对话与终端模式切换"
+      title={tip}
+      data-testid={testId}
+      data-mode={mode}
+    >
+      <button
+        type="button"
+        role="tab"
+        aria-selected={mode === "chat"}
+        aria-pressed={mode === "chat"}
+        disabled={disabled}
+        className={`ctms-btn${mode === "chat" ? " is-active" : ""}`}
+        title={mode === "chat" ? `当前：对话模式（${shortcutLabel} 切换终端）` : `切换到对话模式（${shortcutLabel}）`}
+        data-testid={`${testId}-chat`}
+        onClick={() => {
+          if (mode !== "chat") onChange("chat");
+        }}
+      >
+        <MessageSquare size={12} aria-hidden="true" />
+        <span>对话</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={mode === "term"}
+        aria-pressed={mode === "term"}
+        disabled={disabled}
+        className={`ctms-btn${mode === "term" ? " is-active" : ""}`}
+        title={mode === "term" ? `当前：终端模式（${shortcutLabel} 切换对话）` : `切换到终端模式（${shortcutLabel}）`}
+        data-testid={`${testId}-term`}
+        onClick={() => {
+          if (mode !== "term") onChange("term");
+        }}
+      >
+        <Terminal size={12} aria-hidden="true" />
+        <span>终端</span>
+      </button>
+    </div>
+  );
+}
