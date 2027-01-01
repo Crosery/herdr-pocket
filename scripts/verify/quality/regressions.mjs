@@ -74,7 +74,7 @@ export function finishRegression(result, stdout, termination) {
   return { ...result, ...evidence };
 }
 
-async function runFile(file, loader) {
+export async function runRegressionFile(file, loader) {
   const args = buildBugTestNodeArgs({ file, loader });
   args.splice(-1, 0, "--test-reporter=" + new URL("./suite-reporter.mjs", import.meta.url).href);
   const start = performance.now();
@@ -118,7 +118,7 @@ export async function runRegressions(progress = () => {}, added = []) {
       const needsDesktop = file.startsWith("apps/desktop/test/") ||
         file === "tests/bugs/v0313-range-media-filter-bugs.test.ts";
       const loader = needsDesktop ? "./apps/desktop/test/_loader.mjs" : loaders.get(file);
-      const run = await runFile(file, loader);
+      const run = await runRegressionFile(file, loader);
       if (!run.ok) progress("FAIL " + file + " " + (run.error || JSON.stringify(run.counts) || "no evidence"));
       return run;
     }, exclusive);

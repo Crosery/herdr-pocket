@@ -128,12 +128,23 @@ Follow this sequence when implementing a bug fix:
 
 ---
 
+### User journeys, not implementation snapshots
+
+A regression test should distinguish a broken task from a redesign. Prefer accessible actions and stable semantic identifiers; verify the effect on the intended object, persisted data, focus and recovery. Keep exact values only for actual requirements such as wire formats, permissions and existing performance budgets. Never change production behavior just to match a selector or an incomplete fake.
+
+- Splitting right: start with an existing session, use the visible action or its menu equivalent, verify a distinct live terminal to its right on the same host, return from another tab and check input focus. A search field must not lose focus. Cover full tabs, stale anchors, duplicate replies and ambiguous timeouts separately.
+- First use and migration: distinguish a new installation from a saved connection. Check explicit consent, the selected data at the source boundary and recovery on error. Never use a live account for CI.
+- Settings: additional experiments, copy and grouping are open to change. Check that existing toggles still persist and retired duplicate actions do not reappear.
+
+For an authorized test migration, record the protected outcome, demonstrate a harmless change still passes, and inject a fault that must fail. Keep the previous regression in force until the replacement can detect it. Report missing fixtures, skipped cases and untested device paths separately from passing behavior.
+
 ## 4. Unified Command Reference
 
 All root verification commands delegate to zero-dependency Node ESM scripts under `scripts/verify/` so local runs, AI agents, and GitHub Actions execute identical steps.
 
 | Command | Script | What It Runs | Typical Use |
 | --- | --- | --- | --- |
+| `pnpm verify:essentials` | scripts/verify/essentials.mjs | Fast feedback on split, shortcuts, session recovery, mobile chat, first use, settings, avatar and data transfer; requires Chromium and rejects skips. Not a release verdict. |
 | `pnpm verify:fast` | `scripts/verify/fast.mjs` | L1+L2 gate: root `pnpm typecheck`, workspace package tests (`protocol`, `update`, `relay`, `hostd`), `apps/desktop` typecheck + TS tests, `apps/desktop/src-tauri` `cargo test`, `apps/mobile` typecheck + tests | Run on every change during development |
 | `pnpm verify:pr` | `scripts/verify/pr.mjs` | Full PR gate: `fast.mjs`, `tests/contracts/*.test.ts`, `tests/guardrails/*.test.ts`, blocking `tests/bugs/*-bugs.test.ts`, `test-guard.mjs`, `hygiene.mjs`, plus optional desktop/Harmony builds | Run before opening or merging a PR |
 | `pnpm verify:guard` | `scripts/verify/test-guard.mjs` | Diff audit blocking unauthorized edits/deletions of protected test paths | Run before commit and in PR CI |

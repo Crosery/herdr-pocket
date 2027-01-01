@@ -41,7 +41,6 @@ registerHooks({
 });
 
 const DESKTOP_ROOT = resolve(import.meta.dirname, "..");
-const MOBILE_ROOT = resolve(import.meta.dirname, "../../mobile");
 const EMOJI_RE = /\p{Extended_Pictographic}/u;
 
 const { GUIDED_TOUR_STOPS } = await import("../src/lib/guidedTour.ts");
@@ -346,13 +345,98 @@ describe("Deliverable 6: ChatTerminalModeSwitch & viewportClamp", () => {
     );
   });
 
-  test("MobileUnifiedOnboarding enforces zero emoji and max 2 empty-state chips", () => {
-    const mobileSrc = readFileSync(
-      resolve(MOBILE_ROOT, "src/components/MobileUnifiedOnboarding.tsx"),
-      "utf8",
-    );
-    assert.equal(EMOJI_RE.test(mobileSrc), false);
-    assert.match(mobileSrc, /secondaryChips\.slice\(0,\s*2\)/);
-    assert.match(mobileSrc, /稍后再说/);
+  test("MobileUnifiedOnboarding enforces zero emoji and max 2 empty-state chips", async (t) => {
+    // Desktop CI installs only desktop dependencies. Share its compiler/runtime
+    // with the mobile hook host, not desktop UI or a second React installation.
+    const mobileRoot = new URL("../../mobile/", import.meta.url).href;
+    const modules = new Map([
+      ["typescript", import.meta.resolve("typescript")],
+      ["react-dom/server", import.meta.resolve("react-dom/server")],
+    ]);
+    const hooks = registerHooks({
+      resolve(specifier, context, nextResolve) {
+        const url = context.parentURL?.startsWith(mobileRoot) && modules.get(specifier);
+        return url ? { url, shortCircuit: true } : nextResolve(specifier, context);
+      },
+    });
+    t.after(() => hooks.deregister());
+    const { collectText, createInteractiveReactHost, createVirtualReactHostSource, createVirtualJsxRuntimeSource, findNodes } =
+      await import("../../mobile/test/_tsxRenderHelper.mjs");
+    const host = createInteractiveReactHost();
+    const hostKey = "__mobileOnboardingPolishHost";
+    const globals = globalThis as Record<string, unknown>;
+    globals[hostKey] = host;
+    t.after(() => { host.reset(); delete globals[hostKey]; });
+    for (const [name, source] of Object.entries({
+      react: createVirtualReactHostSource(hostKey),
+      "react/jsx-runtime": createVirtualJsxRuntimeSource(),
+      "@expo/vector-icons": "export const Ionicons = () => null;",
+      "react-native": 'export const View = "View", Text = "Text", Pressable = "Pressable", StyleSheet = { create: s => s };',
+    })) modules.set(name, "data:text/javascript," + encodeURIComponent(source));
+    const { MobileUnifiedOnboarding, MobileEmptyStateCard } = await import("../../mobile/src/components/MobileUnifiedOnboarding.tsx");
+
+    type Tree = ReturnType<typeof host.render>;
+    function press(tree: Tree, id: string) {
+      const matches = findNodes(tree, n => n.tag === "Pressable" && n.props.testID === id);
+      assert.equal(matches.length, 1, id);
+      const button = matches[0]!;
+      assert.ok(collectText(button.children).trim(), id + " needs a label");
+      assert.ok(!button.props.disabled && typeof button.props.onPress === "function", id);
+      button.props.onPress();
+    }
+    const events: string[] = [];
+    const props = {
+      onCompleteStep: (id: string) => events.push("done:" + id),
+      onConnectHost: () => events.push("connect"),
+      onStartBlankChat: () => events.push("chat"),
+      onFinish: () => events.push("finish"),
+      onLater: () => events.push("later"),
+    };
+    function step(id: string) {
+      const tree = host.render(MobileUnifiedOnboarding, props);
+      assert.doesNotMatch(collectText(tree), EMOJI_RE);
+      const selected = findNodes(tree, n => n.props.accessibilityRole === "tab" &&
+        (n.props.accessibilityState as { selected?: boolean })?.selected === true);
+      assert.deepEqual(selected.map(n => n.props.testID), ["mobile-uof-step-" + id]);
+      assert.equal(findNodes(tree, n => n.props.testID === "mobile-uof-back-btn").length, id === "connect" ? 0 : 1);
+      return tree;
+    }
+    press(step("connect"), "mobile-uof-skip-btn");
+    press(step("workspace"), "mobile-uof-skip-btn");
+    press(step("phone"), "mobile-uof-back-btn");
+    press(step("workspace"), "mobile-uof-back-btn");
+    assert.deepEqual(events, [], "skipping and going back must not complete steps");
+    press(step("connect"), "mobile-uof-connect-btn");
+    press(step("workspace"), "mobile-uof-workspace-btn");
+    press(step("phone"), "mobile-uof-skip-btn");
+    assert.deepEqual(events, ["done:connect", "connect", "done:workspace", "chat", "later"]);
+    host.reset();
+    events.length = 0;
+    press(step("connect"), "mobile-uof-step-phone");
+    press(step("phone"), "mobile-uof-step-connect");
+    press(step("connect"), "mobile-uof-next-btn");
+    press(step("workspace"), "mobile-uof-next-btn");
+    press(step("phone"), "mobile-uof-next-btn");
+    assert.deepEqual(events, ["finish"]);
+    host.reset();
+    const fallback = host.render(MobileUnifiedOnboarding, { ...props, initialStep: "phone", onLater: undefined });
+    press(fallback, "mobile-uof-skip-btn");
+    assert.deepEqual(events, ["finish", "finish"]);
+
+    const choices = ["connect", "import", "browse"];
+    for (let count = 0; count <= choices.length; count++) {
+      const pressed: string[] = [];
+      const secondaryChips = choices.slice(0, count).map(id => ({ id, label: id, onPress: () => pressed.push(id) }));
+      const tree = host.render(MobileEmptyStateCard, {
+        title: "还没有对话", description: "选择一个入口", primaryLabel: "新建对话",
+        onPrimaryPress: () => pressed.push("primary"), secondaryChips,
+      });
+      assert.doesNotMatch(collectText(tree), EMOJI_RE);
+      const expected = choices.slice(0, Math.min(count, 2));
+      assert.equal(findNodes(tree, n => n.tag === "Pressable").length, 1 + expected.length);
+      press(tree, "mobile-empty-primary-btn");
+      for (const id of expected) press(tree, "mobile-empty-chip-" + id);
+      assert.deepEqual(pressed, ["primary", ...expected]);
+    }
   });
 });

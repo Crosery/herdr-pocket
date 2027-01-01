@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { nextVisibleAttention, canInterruptFocused } from "../src/lib/interactionScope.ts";
+import { nextLesson, previousLesson } from "../src/lib/setupJourney.ts";
 import { matchedViewer, installerRelay } from "../src/lib/onboarding.ts";
 const read = (name: string) => readFileSync(new URL("../src/" + name, import.meta.url), "utf8");
 test("the visible attention queue never falls back to a hidden category or stale peek", () => {
@@ -32,5 +33,7 @@ test("only this invitation can complete the phone step, including a returning vi
     assert.equal(installerRelay(bad), null);
   assert.equal(installerRelay("https://relay.example.org/base/"), "https://relay.example.org/base");
   assert.doesNotMatch(read("components/PairPhoneModal.tsx"), /30 分钟/);
-  assert.match(read("views/OnboardingView.tsx"), /稍后可在侧栏扫码连接/);
+  assert.equal(nextLesson("assistant"), "phone");
+  assert.equal(previousLesson("phone"), "assistant");
+  assert.equal(nextLesson("phone"), undefined);
 });

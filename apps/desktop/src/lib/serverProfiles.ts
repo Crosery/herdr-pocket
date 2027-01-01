@@ -7,6 +7,7 @@
  */
 import {
   isManagedOfficialServerUrl, normalizeMigrationTargetServerUrl,
+  isWorkspaceMigrationSelection, isFullWorkspaceSelection, selectWorkspaceMigrationData,
   WORKSPACE_MIGRATION_BUNDLE_PATH, WORKSPACE_MIGRATION_IMPORT_PATH,
   type Device, type HostMigrateServerParams, type HostMigrateServerResult,
   type WorkspaceMigrationBundle, type WorkspaceMigrationImportOptions, type WorkspaceMigrationImportResult,
@@ -169,6 +170,14 @@ export async function switchToServerProfile(serverInput: string): Promise<Server
   const server = normalizeServer(serverInput);
   const target = serverProfilesStore.get().profiles.find((p) => p.server === server);
   if (!target) throw new Error("未找到对应的服务器档案");
+  const before = settingsStore.get();
+  const active = getActiveToken();
+  // Never replace a valid connection with an expired or unreachable saved credential.
+  await fetchServerProfileHosts(server, target.token);
+  if (before.server !== settingsStore.get().server || active !== getActiveToken() ||
+      !serverProfilesStore.get().profiles.some((p) => p.server === server && p.token === target.token)) {
+    throw new Error("服务器档案已变化，请重新选择");
+  }
   const meta: ServerPairTransitionMeta = { isOfficial: target.mode === "official", label: target.label, account: target.account };
   await applyAuthenticatedPairResponse(target.server, {
     token: target.token,
@@ -184,7 +193,7 @@ export async function fetchServerProfileHosts(serverInput: string, token: string
     .filter((d) => d.kind === "host")
     .map((d) => ({ id: d.id, name: d.name, platform: d.platform, online: d.online, version: d.version, lastSeenAt: d.lastSeenAt }))
     .sort((a, b) => Number(b.online) - Number(a.online) || b.lastSeenAt - a.lastSeenAt);
-  setPersisted((prev) => ({ ...prev, profiles: prev.profiles.map((p) => (p.server === server ? { ...p, lastKnownHosts: hosts } : p)) }));
+  setPersisted((prev) => ({ ...prev, profiles: prev.profiles.map((p) => (p.server === server && p.token === token ? { ...p, lastKnownHosts: hosts } : p)) }));
   return hosts;
 }
 
@@ -223,13 +232,54 @@ export async function invokeRemoteHostMigrate(
 
 export type HostMigrationStatus = "idle" | "pairing" | "migrating" | "done" | "queued_offline" | "rolled_back" | "failed";
 
+export function officialMigrationEndpoint(server: string): boolean {
+  return isManagedOfficialServerUrl(server) || isSavedOfficialServerProfile(server);
+}
+
+async function transferWorkspace(
+  source: string, sourceToken: string, target: string, targetToken: string, options?: WorkspaceMigrationImportOptions,
+): Promise<WorkspaceMigrationImportResult> {
+  if (!isWorkspaceMigrationSelection(options)) throw new Error("请明确选择要迁入的内容");
+  const selection = { ...options };
+  if (officialMigrationEndpoint(target)) selection.providers = false;
+  if (!selection.providers || officialMigrationEndpoint(source)) selection.includeSecrets = false;
+  if (!isWorkspaceMigrationSelection(selection)) throw new Error("当前目标不支持所选内容");
+  const all = isFullWorkspaceSelection(selection);
+  const path = WORKSPACE_MIGRATION_BUNDLE_PATH + (selection.includeSecrets ? "?includeSecrets=1" : "");
+  const exported = await restRequest<WorkspaceMigrationBundle>(source, path, {
+    token: sourceToken, timeoutMs: 20_000, redirect: "error",
+    ...(!all ? { method: "POST", body: JSON.stringify(selection) } : {}),
+  }).catch((err: unknown) => {
+    const status = (err as { httpStatus?: number } | null)?.httpStatus;
+    if (!all && (status === 404 || status === 405)) {
+      throw new Error("来源服务器不支持按选项导出，请升级来源服务器后重试。不会改为全量上传。");
+    }
+    throw err;
+  });
+  const bundle = selectWorkspaceMigrationData(exported, selection);
+  return restRequest<WorkspaceMigrationImportResult>(target, WORKSPACE_MIGRATION_IMPORT_PATH, {
+    method: "POST", token: targetToken, timeoutMs: 25_000, redirect: "error",
+    body: JSON.stringify({ bundle, options: selection }),
+  });
+}
+
 export async function runOneClickServerMigration(opts: {
   sourceServer: string; sourceToken: string; targetServer: string; targetToken: string; targetLabel?: string;
   hosts: SavedServerHostSnapshot[]; includeWorkspace: boolean; workspaceOptions?: WorkspaceMigrationImportOptions;
   onHostStatus?: (hostId: string, status: HostMigrationStatus, detail?: string) => void;
 }): Promise<{ migrated: number; queuedOffline: number; failed: number; workspace?: WorkspaceMigrationImportResult; workspaceError?: string }> {
-  const targetNorm = normalizeMigrationTargetServerUrl(opts.targetServer) ?? normalizeServer(opts.targetServer);
+  const targetNorm = normalizeMigrationTargetServerUrl(opts.targetServer);
   let migrated = 0, queuedOffline = 0, failed = 0;
+  if (!targetNorm || targetNorm === normalizeServer(opts.sourceServer)) throw new Error("请选择其他可信的 HTTPS 目标服务器");
+  let workspace: WorkspaceMigrationImportResult | undefined;
+  if (opts.includeWorkspace) {
+    try {
+      workspace = await transferWorkspace(opts.sourceServer, opts.sourceToken, targetNorm, opts.targetToken, opts.workspaceOptions);
+    } catch (err) {
+      // Older sources must not cause an implicit full export or a partial host cutover.
+      return { migrated, queuedOffline, failed, workspaceError: err instanceof Error ? err.message : String(err) };
+    }
+  }
   for (const h of opts.hosts.filter((x) => !x.online)) {
     queuePendingOfflineHost({ sourceServer: opts.sourceServer, targetServer: targetNorm, hostId: h.id, hostName: h.name, platform: h.platform });
     opts.onHostStatus?.(h.id, "queued_offline", "已加入待迁入列表，上线后可一键补迁");
@@ -242,7 +292,7 @@ export async function runOneClickServerMigration(opts: {
       opts.onHostStatus?.(h.id, "migrating", "正在原子切换服务器连接…");
       await invokeRemoteHostMigrate(opts.sourceServer, opts.sourceToken, h.id, { targetServer: targetNorm, pairCode: pair.code, targetLabel: opts.targetLabel });
       removePendingOfflineHost(`${normalizeServer(opts.sourceServer)}\0${targetNorm}\0${h.id}`);
-      opts.onHostStatus?.(h.id, "done", "已无感迁入，运行中会话零中断");
+      opts.onHostStatus?.(h.id, "done", "电脑已切换到目标服务器");
       migrated += 1;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -250,15 +300,5 @@ export async function runOneClickServerMigration(opts: {
       failed += 1;
     }
   }));
-  let workspace: WorkspaceMigrationImportResult | undefined, workspaceError: string | undefined;
-  if (opts.includeWorkspace) {
-    try {
-      const qs = opts.workspaceOptions?.includeSecrets ? "?includeSecrets=1" : "";
-      const bundle = await restRequest<WorkspaceMigrationBundle>(opts.sourceServer, `${WORKSPACE_MIGRATION_BUNDLE_PATH}${qs}`, { token: opts.sourceToken, timeoutMs: 20_000 });
-      workspace = await restRequest<WorkspaceMigrationImportResult>(targetNorm, WORKSPACE_MIGRATION_IMPORT_PATH, {
-        method: "POST", token: opts.targetToken, timeoutMs: 25_000, body: JSON.stringify({ bundle, options: opts.workspaceOptions ?? {} }),
-      });
-    } catch (err) { workspaceError = err instanceof Error ? err.message : String(err); }
-  }
-  return { migrated, queuedOffline, failed, workspace, workspaceError };
+  return { migrated, queuedOffline, failed, workspace };
 }

@@ -2,13 +2,13 @@ import { useCallback, useEffect, useState } from "react";
 import type { PairResponse } from "@herdr-pocket/protocol";
 import { firstRunOverlayScopeKey, markFirstRunAutoOverlayHandled } from "../lib/firstRunOverlayCoordinator";
 import { liveStore, settingsStore } from "../lib/store";
-import { introductionDecision, pendingEnrollment } from "../lib/setupJourney";
+import { firstLesson, introductionDecision, nextLesson, pendingEnrollment, type LessonId } from "../lib/setupJourney";
 import { isMockServer } from "../lib/mock";
 import { setTutorialStatus } from "../lib/relay";
 import { closeInteractiveTutorialReplay } from "../lib/tutorialReplay";
 
 // Landing on a restored assistant tab is not an explicit first visit.
-// A checklist action opens the manual modal without needing this latch.
+// An explicit lesson opens the manual modal without needing this latch.
 export function useAssistantVisit(scope: string | null, inAssistant: boolean, blocked: boolean) {
   const [armed, setArmed] = useState<string | null>(null);
   useEffect(() => {
@@ -20,7 +20,7 @@ export function useAssistantVisit(scope: string | null, inAssistant: boolean, bl
 }
 
 type Enrollment = NonNullable<ReturnType<typeof pendingEnrollment>>;
-type Guide = { step: "start" | "welcome"; scope: string | null; first?: boolean };
+type Guide = { step: LessonId | "welcome"; scope: string | null; first?: boolean };
 type Pending = { scope: string; progress: Enrollment };
 
 // Only an explicit, successful enrollment can schedule an introduction. Restoring
@@ -52,18 +52,26 @@ export function useWorkspaceGuide(scope: string | null) {
     } : undefined);
     if (decision === "wait") return;
     setPending(null);
-    if (decision === "show") setGuide({ step: "start", scope, first: true });
+    if (decision === "show") setGuide({ step: firstLesson, scope, first: true });
   }, [scope, guide, pending, synced, onboarding]);
 
   const reopen = useCallback(() => {
     const { server, deviceId } = settingsStore.get();
-    setGuide({ step: server ? "start" : "welcome", scope: firstRunOverlayScopeKey(server, deviceId) });
+    setGuide({ step: server ? firstLesson : "welcome", scope: firstRunOverlayScopeKey(server, deviceId) });
   }, []);
+
+  function changeLesson(step: LessonId) {
+    setGuide(current => current && current.scope === scope ? { ...current, step } : current);
+  }
 
   function endTour(mode: "auto" | "replay", completed: boolean) {
     const demo = isMockServer(settingsStore.get().server);
     if (mode === "replay") {
       if (guide?.first && completed && !demo) void setTutorialStatus(2);
+      if (guide?.step === "workbench" && completed) {
+        const after = nextLesson(guide.step);
+        if (after) changeLesson(after);
+      }
       closeInteractiveTutorialReplay();
       return;
     }
@@ -75,6 +83,7 @@ export function useWorkspaceGuide(scope: string | null) {
     guide: guide?.scope === scope ? guide : null,
     pending: !!pending,
     reopen,
+    changeLesson,
     close: () => setGuide(null),
     showPairingSteps,
     endTour,

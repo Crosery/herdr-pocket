@@ -83,7 +83,7 @@ export function buildSettingsNavGroups(
           id: "look",
           title: "外观",
           subtitle: "主题、图标、状态样式、字号与布局",
-          keys: `主题 浅色 暗色 图标 文件图标 状态 样式 指示器 皮肤 字号 字体 终端 侧边栏 小窗 轮次刻度 空间组合 免确认 空闲关闭 theme icon status indicator skin font ${lookSettings(isDesktop)}`,
+          keys: `主题 浅色 暗色 图标 文件图标 状态 样式 指示器 皮肤 字号 字体 终端 侧边栏 小窗 悬浮轮次刻度导航 空间组合 space group 免确认 空闲关闭 theme icon status indicator skin font ${lookSettings(isDesktop)}`,
           icon: Palette,
         },
         {
@@ -109,7 +109,7 @@ export function buildSettingsNavGroups(
           id: "machines",
           title: "电脑与中继",
           subtitle: "本机服务、远程桌面、手机配对与空间同步",
-          keys: "重启 自动恢复 自动继续 中断 运行中会话 恢复范围 主机 设备 扫码 空间同步 迁移 中转 服务器 relay host cli atma hrp skill 命令行 技能 工作区导入 蜂群 dsh",
+          keys: "重启 自动恢复 自动继续 中断 运行中会话 恢复范围 主机 设备 扫码 空间同步 迁移 中转 服务器 relay host cli hrp skill 命令行 技能 工作区导入 Atma 自动跨会话协作 工蜂群 swarm DeepSeek Harness dsh-tui",
           icon: Server,
         },
         {
@@ -149,7 +149,7 @@ export function buildSettingsNavGroups(
           id: "plugins",
           title: "扩展市场",
           subtitle: "主题、图标与插件",
-          keys: "插件中心 扩展 插件 主题 图标 文件图标 配色 商店 Herdr Uniflo 浏览器 Webhook 飞书 行动链 action-chain 快决策 决策模型 基准 Gruvbox Catppuccin Material Seti Symbols extension plugin theme icon",
+          keys: "插件中心 扩展 插件 主题 图标 文件图标 配色 商店 Herdr Uniflo AI 浏览器 ai-browser OpenCU 跨端桌面操控 computer-use Webhook 飞书 行动链 action-chain 快决策 决策模型 基准 Gruvbox Catppuccin Material Seti Symbols extension plugin theme icon",
           icon: Blocks,
         },
       ],
@@ -182,7 +182,7 @@ export function buildSettingsNavGroups(
           id: "experimental",
           title: "实验性功能",
           subtitle: "动态形象工坊与伙伴",
-          keys: "实验 atma hrp 协作 自动 skill 跨会话 蜂群 swarm dsh-tui space group 空间组合 动态形象 工坊 头像 伙伴 茶会 teahouse 加密 群聊 experimental",
+          keys: "实验 动态形象 工坊 头像 伙伴 茶会 teahouse 加密 群聊 experimental",
           icon: FlaskConical,
         },
         {

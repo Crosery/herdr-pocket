@@ -4,6 +4,7 @@ import {
   type LiveAvatarRigConfigV1,
 } from "@herdr-pocket/protocol";
 import { createStore } from "./store";
+import { MAX_STORED_AVATAR_CHARS, persistAvatarChanges } from "./liveAvatar/storage";
 import { emitLocalAppearanceChange } from "./appearanceSyncBus";
 
 export type CompanionExpression = "idle" | "listening" | "thinking" | "happy" | "alert";
@@ -240,7 +241,7 @@ export function normalizeLegacyAvatarId(raw?: string | null): string {
 function isSafeImageDataUrl(raw: unknown): raw is string {
   if (typeof raw !== "string") return false;
   const s = raw.trim();
-  if (!s || s.length > 350_000) return false;
+  if (!s || s.length > MAX_STORED_AVATAR_CHARS) return false;
   return /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(s);
 }
 
@@ -463,27 +464,22 @@ export function setLiveAvatarRig(
   rig: LiveAvatarRigConfigV1 | null,
   opts?: AssistantAppearanceMutationOptions & {
     activate?: boolean;
+    saveFromStudio?: boolean;
     snapshotDataUrl?: string | null;
     customSourceDataUrl?: string | null;
   },
 ): LiveAvatarRigConfigV1 | null {
   const normalized = rig === null ? null : (normalizeLiveAvatarRigConfig(rig) ?? null);
-  if (rig !== null && normalized === null) return assistantAvatarStore.get().liveAvatarRig;
+  const studio = opts?.saveFromStudio === true;
   const prevState = assistantAvatarStore.get();
-  const nextSnapshot =
-    opts?.snapshotDataUrl !== undefined
-      ? isSafeImageDataUrl(opts.snapshotDataUrl)
-        ? opts.snapshotDataUrl.trim()
-        : null
-      : prevState.liveAvatarSnapshotDataUrl;
-  const nextCustomSrc =
-    opts?.customSourceDataUrl !== undefined
-      ? isSafeImageDataUrl(opts.customSourceDataUrl)
-        ? opts.customSourceDataUrl.trim()
-        : null
-      : prevState.liveAvatarCustomSourceDataUrl;
-
-  const shouldActivate = Boolean(opts?.activate && normalized);
+  if (studio && (!normalized || !isSafeImageDataUrl(opts.snapshotDataUrl) ||
+    (normalized.presetId === "custom-upload" && !isSafeImageDataUrl(opts.customSourceDataUrl)))) return null;
+  if (rig !== null && normalized === null) return prevState.liveAvatarRig;
+  const image = (value: string | null | undefined, fallback: string | null) =>
+    value === undefined ? fallback : isSafeImageDataUrl(value) ? value.trim() : null;
+  const nextSnapshot = image(opts?.snapshotDataUrl, prevState.liveAvatarSnapshotDataUrl);
+  const nextCustomSrc = image(opts?.customSourceDataUrl, prevState.liveAvatarCustomSourceDataUrl);
+  const shouldActivate = Boolean((studio || opts?.activate) && normalized);
   const nextAvatarId = shouldActivate
     ? normalized!.id
     : normalized === null && isLiveAvatarId(prevState.avatarId)
@@ -493,31 +489,27 @@ export function setLiveAvatarRig(
   const rigChanged = JSON.stringify(prevState.liveAvatarRig) !== JSON.stringify(normalized);
   const idChanged = prevState.avatarId !== nextAvatarId;
 
+  const enable = studio && !prevState.liveAvatarDiyEnabled;
+  const writes: [string, string | null][] = [[LIVE_AVATAR_RIG_STORAGE_KEY, normalized && JSON.stringify(normalized)]];
+  if (nextSnapshot || opts?.snapshotDataUrl !== undefined) writes.push([LIVE_AVATAR_SNAPSHOT_STORAGE_KEY, nextSnapshot]);
+  if (nextCustomSrc || opts?.customSourceDataUrl !== undefined) writes.push([LIVE_AVATAR_CUSTOM_SRC_STORAGE_KEY, nextCustomSrc]);
+  if (idChanged || studio) writes.push([STORAGE_KEY, nextAvatarId]);
+  if (studio) writes.push([LIVE_AVATAR_DIY_ENABLED_KEY, "1"]);
+  if (!persistAvatarChanges(writes, studio) && (studio || !opts?.fromRemote)) return null;
+
   assistantAvatarStore.set((prev) => ({
     ...prev,
+    liveAvatarDiyEnabled: studio || prev.liveAvatarDiyEnabled,
     liveAvatarRig: normalized,
     avatarId: nextAvatarId,
     liveAvatarSnapshotDataUrl: nextSnapshot,
     liveAvatarCustomSourceDataUrl: nextCustomSrc,
   }));
 
-  try {
-    if (typeof localStorage !== "undefined") {
-      if (normalized) localStorage.setItem(LIVE_AVATAR_RIG_STORAGE_KEY, JSON.stringify(normalized));
-      else localStorage.removeItem(LIVE_AVATAR_RIG_STORAGE_KEY);
-      if (nextSnapshot) localStorage.setItem(LIVE_AVATAR_SNAPSHOT_STORAGE_KEY, nextSnapshot);
-      else if (opts?.snapshotDataUrl !== undefined) localStorage.removeItem(LIVE_AVATAR_SNAPSHOT_STORAGE_KEY);
-      if (nextCustomSrc) localStorage.setItem(LIVE_AVATAR_CUSTOM_SRC_STORAGE_KEY, nextCustomSrc);
-      else if (opts?.customSourceDataUrl !== undefined) localStorage.removeItem(LIVE_AVATAR_CUSTOM_SRC_STORAGE_KEY);
-      if (idChanged) localStorage.setItem(STORAGE_KEY, nextAvatarId);
-    }
-  } catch {
-    // ignore storage errors
-  }
-
-  if (!opts?.fromRemote && (rigChanged || idChanged)) {
+  if (!opts?.fromRemote && (rigChanged || idChanged || enable)) {
     emitLocalAppearanceChange(
       {
+        ...(enable ? { liveAvatarDiyEnabled: true } : {}),
         ...(rigChanged ? { liveAvatarRig: normalized } : {}),
         ...(idChanged ? { avatarId: nextAvatarId } : {}),
       },

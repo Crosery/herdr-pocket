@@ -11,6 +11,8 @@ import type { LiveAvatarRigConfigV1 } from "@herdr-pocket/protocol";
 import { assetUrl } from "../lib/bridge";
 import type { CompanionMood } from "../lib/assistantAvatarStore";
 import { splitUploadedImageDataUrl } from "../lib/liveAvatar/localSplitter";
+import { localFaceArt, studioLayers } from "../lib/liveAvatar/faceArt";
+import { isMianmian } from "../lib/liveAvatar/faceShaping";
 import { resolveLiveAvatarPresetManifest } from "../lib/liveAvatar/presets";
 import {
   getSharedLiveAvatarEngine,
@@ -106,15 +108,16 @@ export const LiveAvatarCanvas = memo(function LiveAvatarCanvas({
     if (rig.presetId === "custom-upload" && effectiveCustomLayers) {
       return effectiveCustomLayers.layers;
     }
-    return manifest.layers;
-  }, [effectiveCustomLayers, manifest.layers, rig.presetId]);
+    return studioLayers(rig);
+  }, [effectiveCustomLayers, rig]);
 
   const layerSetKey = useMemo(() => {
     if (rig.presetId === "custom-upload" && effectiveCustomLayers) {
       return buildCustomLayerSetKey(effectiveCustomLayers);
     }
-    return `preset:${manifest.id}`;
-  }, [effectiveCustomLayers, manifest.id, rig.presetId]);
+    const variant = isMianmian(rig) ? ":mianmian" : rig.customLayout ? ":face" : "";
+    return `preset:${manifest.id}${variant}`;
+  }, [effectiveCustomLayers, manifest.id, rig]);
 
   const resolveLayerSrc = useCallback(
     (asset: string) => {
@@ -123,6 +126,8 @@ export const LiveAvatarCanvas = memo(function LiveAvatarCanvas({
         const dataUrl = effectiveCustomLayers.layerDataUrls[key] ?? "";
         return /^data:image\/(?:png|webp|jpeg);base64,/i.test(dataUrl) ? dataUrl : "";
       }
+      const local = localFaceArt(asset);
+      if (local) return local;
       if (!asset.startsWith("live-rigs/") || asset.includes("..")) {
         return "";
       }
@@ -221,6 +226,7 @@ export const LiveAvatarCanvas = memo(function LiveAvatarCanvas({
       data-live-avatar-bg="#FFFFFF"
       data-live-avatar-backend={backend}
       data-live-avatar-preset={rig.presetId}
+      data-live-avatar-id={rig.id}
       onPointerDown={handlePointerDown}
     >
       <canvas

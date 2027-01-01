@@ -9,6 +9,7 @@ import { parseHcPeerEnvelope, type SubSession, type SwarmHiveOverview } from "@h
 
 registerHooks({
   load(url, context, nextLoad) {
+    if (url.endsWith(".css")) return { format: "module", source: "export default '';", shortCircuit: true };
     if (!url.endsWith(".tsx")) return nextLoad(url, context);
     const { outputText } = ts.transpileModule(readFileSync(new URL(url), "utf8"), {
       compilerOptions: {
@@ -227,7 +228,7 @@ describe("Wave C: Assistant Sources store & UI layout/freeze/guardrail invariant
     assert.equal(assistantSourcesStore.get().sources.some((s) => s.id === qq.id), false);
   });
 
-  test("regression invariants: tab gap, 3-button mode-switch, large HTML copy bypass, non-retry auto-resume, zero :has() & Emoji", () => {
+  test("regression invariants: tab gap, 3-button mode-switch, large HTML copy bypass, non-retry auto-resume, zero :has() & Emoji", async () => {
     const shellCss = readFileSync(new URL("../src/styles/shell.css", import.meta.url), "utf8");
     assert.match(shellCss, /\.v3-tab-scroll\s*\{[^}]*flex:\s*0 1 auto;/, "tabs scroll must hug tabs so + button sits beside last tab");
     assert.match(shellCss, /\.v3-tabs-drag-gap\s*\{[^}]*flex:\s*1 1 28px;/, "drag gap must absorb whitespace after + button");
@@ -259,11 +260,38 @@ describe("Wave C: Assistant Sources store & UI layout/freeze/guardrail invariant
     assert.match(pipSrc, /session-portal-ego-dot/, "PiP phase pill must render compact status dot + short label");
     assert.match(appCss, /@container portal-card \(max-width:\s*240px\)/, "PiP header must stay single-row at normal 260-440px widths");
 
-    const expSrc = readFileSync(new URL("../src/views/settings/ExperimentalPane.tsx", import.meta.url), "utf8");
-    assert.match(expSrc, /exp-ai-browser-switch/);
-    assert.match(expSrc, /exp-chat-turn-rail-switch/);
-    assert.match(expSrc, /exp-opencu-switch/);
-    assert.match(expSrc, /exp-space-groups-switch/);
+    const { ExperimentalPane } = await import("../src/views/settings/ExperimentalPane.tsx");
+    const { LookPane } = await import("../src/views/settings/FramePanes.tsx");
+    const { PluginsPane } = await import("../src/views/settings/PluginsPane.tsx");
+    const { clientConfigStore } = await import("../src/lib/config.ts");
+    const { parseClientConfig } = await import("@herdr-pocket/protocol");
+    const previous = clientConfigStore.get();
+    try {
+      // Existing opt-ins must appear as enabled installed plugins, not as duplicate lab controls.
+      const { config, problems } = parseClientConfig({
+        experimental: { chatTurnRail: false, spaceGroups: true },
+        plugins: { aiBrowser: true, computerUse: true },
+      });
+      assert.deepEqual(problems, []);
+      clientConfigStore.set({ config });
+      const labs = renderToStaticMarkup(createElement(ExperimentalPane));
+      assert.doesNotMatch(labs, /exp-(ai-browser|chat-turn-rail|opencu|space-groups|graduated)-/);
+      const look = renderToStaticMarkup(createElement(LookPane));
+      for (const [id, checked] of [["look-chat-turn-rail-switch", false], ["look-space-groups-switch", true]]) {
+        const button = look.match(/<button\b[^>]+>/g)?.find(tag => tag.includes(`data-testid="${id}"`));
+        assert.ok(button?.includes(`aria-checked="${checked}"`), String(id));
+      }
+      const installed = renderToStaticMarkup(createElement(PluginsPane, { initialTab: "installed" }));
+      const cards = installed.match(/<article\b[^>]*>[\s\S]*?<\/article>/g) ?? [];
+      for (const id of ["sdk-plugin-card-browser", "ext-plugin-card-computer-use"]) {
+        const card = cards.find(entry => entry.includes(`data-testid="${id}"`));
+        assert.ok(card, id);
+        assert.match(card, /<button\b[^>]*role="switch"[^>]*aria-checked="true"/, id);
+        assert.match(card, /<button\b[^>]*class="mkt-card-open-hit"/, id);
+      }
+    } finally {
+      clientConfigStore.set(previous);
+    }
 
     const waveCFiles = [
       "../src/lib/spaceGroupsStore.ts",

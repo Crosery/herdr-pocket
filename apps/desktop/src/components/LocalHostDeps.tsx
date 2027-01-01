@@ -1,6 +1,6 @@
 import { installerRelay } from "../lib/onboarding";
 import { Copy, RefreshCw } from "lucide-react";
-import { RELEASE_REPO } from "@herdr-pocket/protocol";
+import { isPairCode, RELEASE_REPO } from "@herdr-pocket/protocol";
 import { copyToClipboard, detectPlatform, type HostdLocalStatus, type LocalDep } from "../lib/bridge";
 import { localDepDisplayName } from "../lib/hrpOptional";
 import { PocketBadge, PocketButton, useToast } from "./PocketUI";
@@ -13,13 +13,13 @@ const DEPS: Record<LocalDep["id"], { what: string; missing: string }> = {
 };
 
 /** The one-line host installer from the README, for this computer's platform. */
-export function installHostCommand(server?: string): string | null {
+export function installHostCommand(server?: string, code?: string): string | null {
   const relay = installerRelay(server);
-  if (!relay) return null;
+  if (!relay || (code !== undefined && !isPairCode(code))) return null;
   const raw = `https://raw.githubusercontent.com/${RELEASE_REPO}/main/scripts`;
   return detectPlatform() === "windows"
-    ? `& ([scriptblock]::Create((irm ${raw}/install-host.ps1))) -Server ${relay}`
-    : `curl -fsSL ${raw}/install-host.sh | bash -s -- --server ${relay}`;
+    ? `& ([scriptblock]::Create((irm ${raw}/install-host.ps1))) -Server ${relay}${code ? " -Code " + code : ""}`
+    : `curl -fsSL ${raw}/install-host.sh | bash -s -- --server ${relay}${code ? " --code " + code : ""}`;
 }
 
 function depState(dep: LocalDep, status: HostdLocalStatus): { tone: "mint" | "warn" | "blush" | "neutral"; label: string; note: string } {

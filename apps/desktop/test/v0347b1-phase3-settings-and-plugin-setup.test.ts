@@ -5,7 +5,7 @@
  *    - MachinesGraduatedSection inside MachinesPane (`hrpAutoCollab`, `swarmHiveView`, `dshTuiAdapter`,
  *      and `pocket:open-workspace-import` CustomEvent dispatch)
  *    - ExperimentalPane primary section strictly 2 real experimental cards (`exp-card-live-avatar-diy`,
- *      `exp-card-tea-house`) + default-collapsed compatibility disclosure preserving all 7 graduated testids
+ *      `exp-card-tea-house`); all 7 graduated preferences belong to their formal controls only
  *    - SettingsFrame search keyword routing & ExperimentalPane subtitle
  * 2. PluginsPane single-source-of-truth workflow bindings (ZERO fake localStorage switches, ZERO hardcoded 30,
  *    ZERO `.pk-badge` inside plugin cards, honest `builtin-readonly` state resolution)
@@ -84,6 +84,7 @@ const { MachinesGraduatedSection, OPEN_WORKSPACE_IMPORT_EVENT } = await import(
 );
 const { ExperimentalPane } = await import("../src/views/settings/ExperimentalPane.tsx");
 const { SETTINGS_ITEMS } = await import("../src/views/settings/SettingsFrame.tsx");
+const { buildSettingsNavGroups, filterSettingsNavGroups } = await import("../src/views/settings/settingsGroups.ts");
 const { LookPane } = await import("../src/views/settings/FramePanes.tsx");
 const {
   AGENT_WORKFLOW_PLUGINS,
@@ -406,50 +407,49 @@ describe("v0.3.47-beta.1 Phase 3 (Track P3-2): Settings Graduation, Real Workflo
       const html = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(ExperimentalPane)));
       assertCleanHtml("ExperimentalPane", html);
 
-      // Primary section contains strictly ONLY 2 experimental cards
-      const primaryStart = html.indexOf('data-testid="exp-primary-cards"');
-      const foldStart = html.indexOf('<details class="exp-graduated-fold"');
-      assert.ok(primaryStart > 0 && foldStart > primaryStart);
-      const primarySlice = html.slice(primaryStart, foldStart);
-      assert.equal((primarySlice.match(/class="sf-net-card"/g) ?? []).length, 2);
-      assert.ok(primarySlice.includes('data-testid="exp-live-avatar-diy-switch"'));
-      assert.ok(primarySlice.includes('data-testid="exp-tea-house-switch"'));
-      assert.equal(primarySlice.includes("exp-ai-browser-switch"), false);
-      assert.equal(primarySlice.includes("exp-opencu-switch"), false);
-
-      // Collapsed compatibility disclosure preserves ALL 7 graduated switches sharing real keys
-      const foldTag = html.match(/<details[^>]*class="exp-graduated-fold"[^>]*>/)?.[0] ?? "";
-      assert.ok(foldTag.length > 0);
-      assert.equal(/\bopen\b/.test(foldTag), false, "Graduated compatibility disclosure must default collapsed");
-      const foldSlice = html.slice(foldStart);
-      assert.ok(foldSlice.includes("已转正的内置能力 · 已迁至正式设置（兼容开关）"));
-      for (const tid of [
-        "exp-ai-browser-switch",
-        "exp-chat-turn-rail-switch",
-        "exp-opencu-switch",
-        "exp-space-groups-switch",
-        "exp-hrp-auto-collab-switch",
-        "exp-swarm-hive-switch",
-        "exp-dsh-tui-switch",
-      ]) {
-        assert.ok(foldSlice.includes(`data-testid="${tid}"`), `Expected compatibility switch ${tid}`);
+      // Even collapsed content is part of the rendered markup. No duplicate controls may survive.
+      const switches = [...html.matchAll(/data-testid="(exp-[^"]+-switch)"/g)].map(match => match[1]);
+      for (const id of ["exp-live-avatar-diy-switch", "exp-tea-house-switch"]) {
+        assert.equal(switches.filter(value => value === id).length, 1, id);
       }
-      // Single source of truth: swarmHiveView=false reflected in ExperimentalPane switch
-      const swarmSwitchTag = foldSlice.match(/<button\b[^>]*data-testid="exp-swarm-hive-switch"[^>]*>/)?.[0] ?? "";
-      assert.ok(swarmSwitchTag.includes('aria-checked="false"'));
+      assert.doesNotMatch(html, /exp-graduated|兼容开关|已迁至正式设置|exp-hrp-sync-btn/);
+
+      // The original preference survives the move and still changes in both directions.
+      const machines = mountStatefulComponent(MachinesGraduatedSection, {});
+      try {
+        const swarm = () => machines.find(el => el.props["data-testid"] === "machines-swarm-hive-switch")!;
+        assert.equal(swarm().props.checked, false);
+        for (const enabled of [true, false]) {
+          (swarm().props.onCheckedChange as (enabled: boolean) => void)(enabled);
+          await waitUntil(() => clientConfigStore.get().config.experimental.swarmHiveView === enabled, "swarm toggle");
+          machines.render();
+          assert.equal(swarm().props.checked, enabled);
+        }
+      } finally {
+        machines.unmount();
+      }
 
       // SettingsFrame search keywords & subtitle updates
       const lookItem = SETTINGS_ITEMS.find((i) => i.id === "look")!;
       const machinesItem = SETTINGS_ITEMS.find((i) => i.id === "machines")!;
       const expItem = SETTINGS_ITEMS.find((i) => i.id === "experimental")!;
-      for (const kw of ["轮次刻度", "空间组合", "免确认", "空闲关闭"]) {
-        assert.ok(lookItem.keys.includes(kw), `look nav keys missing "${kw}"`);
-      }
-      for (const kw of ["工作区导入", "蜂群", "dsh"]) {
-        assert.ok(machinesItem.keys.includes(kw), `machines nav keys missing "${kw}"`);
+      const pluginsItem = SETTINGS_ITEMS.find((i) => i.id === "plugins")!;
+      const groups = buildSettingsNavGroups();
+      for (const [item, terms] of [
+        [lookItem, ["轮次刻度", "空间组合", "免确认", "空闲关闭"]],
+        [machinesItem, ["工作区导入", "跨会话协作", "蜂群", "dsh", "dsh-tui"]],
+        [pluginsItem, ["AI 浏览器", "OpenCU"]],
+      ] as const) {
+        for (const term of terms) {
+          assert.ok(item.keys.includes(term), term);
+          const results = filterSettingsNavGroups(groups, term).flatMap(group => group.items.map(row => row.id));
+          assert.ok(results.includes(item.id), term);
+          assert.ok(!results.includes(expItem.id), term);
+        }
       }
       assert.equal(expItem.subtitle, "动态形象工坊与伙伴");
     } finally {
+      await setConfig("experimental.swarmHiveView", prevClient.config.experimental.swarmHiveView);
       clientConfigStore.set(prevClient);
     }
   });

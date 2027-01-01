@@ -3,8 +3,8 @@
  * - Right-edge DeepSeek-style clickable ChatTurnRail (0px text overlap, pointer-events:none preview, jump)
  * - Separated Copy + Rewind action pills & user-select:text on UserRow
  * - Compact single-line alert pill + `订阅 | 花费` switcher + bespoke API Spend Heat-Grid & Project Map
- * - All 4 interactive PocketSwitch controls in ExperimentalPane
- * - Streamlined QuotasPane with 4 KPI cards & SpendOverviewPanel in Light and Dark themes
+ * - All 4 interactive PocketSwitch controls in their formal Machines and Look panes
+ * - Streamlined QuotasPane with 4 KPI values & SpendOverviewPanel in Light and Dark themes
  * - Strict ui-component-rules.md compliance (0 native <select>, 0 native checkboxes, 0 Emoji, 0 page errors)
  */
 import assert from "node:assert/strict";
@@ -285,41 +285,43 @@ describe("V326-BETA2-CHROME: TurnRail v2, Copy+Rewind, 4 Experimental Switches &
 
       // 1. Wait for status quota chip, open mock Antigravity Swarm agent (`t6`) via real mouse click, verify Swarm Hive Bar + <hc> Peer Bubble + TurnRail v2 + Copy/Rewind
       await waitFor(`Boolean(document.querySelector('[data-testid="status-quota-chip"]'))`, "status-quota-chip");
-      await waitFor(
-        `[...document.querySelectorAll('.v3-agent')].some((a) => (a.textContent || '').includes('动态思考等级'))`,
-        "sidebar Antigravity agent t6",
-      );
-      const t6Pt = await evalVal<{ x: number; y: number } | null>(`(() => {
-        const el = [...document.querySelectorAll('.v3-agent')].find((a) => (a.textContent || '').includes('动态思考等级'));
-        if (!el) return null;
-        el.scrollIntoView({ block: 'nearest' });
+      // Each retained tab remembers its own focused pane, even when inert. Only the
+      // active tab and its visible chat layer can provide evidence for this click.
+      const t6 = '.v3-agent[data-agent-key="dev-mac/hc:t6"]';
+      const focused = ".v3-tab-layer.is-active .v3-pane.is-focused";
+      const chat = `${focused} .chat-pane-layer.is-active`;
+      const t6Pt = await waitFor<{ x: number; y: number }>(`(() => {
+        const el = document.querySelector('${t6}');
+        if (!el?.textContent.includes('动态思考等级')) return null;
+        el.scrollIntoView({ block: 'nearest', behavior: 'instant' });
         const r = el.getBoundingClientRect();
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-      })()`);
-      assert.ok(t6Pt, "Antigravity agent t6 row must have visible rect");
+        const x = r.left + r.width / 2, y = r.top + r.height / 2;
+        return r.width && r.height && el.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+      })()`, "sidebar Antigravity agent t6 row must have an unobstructed center");
       await cdp("Input.dispatchMouseEvent", { type: "mousePressed", x: t6Pt.x, y: t6Pt.y, button: "left", clickCount: 1 });
       await cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: t6Pt.x, y: t6Pt.y, button: "left", clickCount: 1 });
       await waitFor(
-        `(document.querySelector('.v3-pane.is-focused .v3-pane-name')?.textContent || '').includes('动态思考等级')`,
+        `Boolean(document.querySelector('${t6}.selected')) &&
+          (document.querySelector('${focused} .v3-pane-name')?.textContent || '').includes('动态思考等级')`,
         "focused pane switched to Antigravity t6",
       );
       await evalVal(`(() => {
-        const pane = document.querySelector('.v3-pane.is-focused');
-        if (pane?.querySelector('.chat-scroll')) return 'already-chat';
+        const pane = document.querySelector('${focused}');
+        if (pane?.querySelector('.chat-pane-layer.is-active')) return 'already-chat';
         pane?.querySelector('button[aria-label="切换到对话视图"]')?.click();
         return 'clicked-chat';
       })()`);
-      await waitFor(`Boolean(document.querySelector('.v3-pane.is-focused .chat-scroll'))`, "focused chat-scroll container");
-      await waitFor(`document.querySelectorAll('.v3-pane.is-focused .chat-turn-tick').length >= 3`, "clickable turn rail ticks");
-      await waitFor(`document.querySelectorAll('.v3-pane.is-focused .peer-row').length >= 1`, "left peer bubble from <hc> envelope");
+      await waitFor(`Boolean(document.querySelector('${chat} .chat-scroll'))`, "focused chat-scroll container");
+      await waitFor(`document.querySelectorAll('${chat} .chat-turn-tick').length >= 3`, "clickable turn rail ticks");
+      await waitFor(`document.querySelectorAll('${chat} .peer-row').length >= 1`, "left peer bubble from <hc> envelope");
       // Per explicit UX feedback (image-12.png), Antigravity Swarm renders as a clean list-native tree in the sidebar
       // and unified roster in the inspector — NEVER an ugly yellow top-of-chat banner strip.
-      const hasLegacyYellowBar = await evalVal<boolean>(`Boolean(document.querySelector('.v3-pane.is-focused [data-testid="chat-swarm-hive-bar"]'))`);
+      const hasLegacyYellowBar = await evalVal<boolean>(`Boolean(document.querySelector('${focused} [data-testid="chat-swarm-hive-bar"]'))`);
       assert.equal(hasLegacyYellowBar, false, "top-of-chat yellow Swarm bar must NOT exist");
-      await waitFor(`Boolean(document.querySelector('[data-testid="sidebar-swarm-toggle"]'))`, "list-native Sidebar Swarm toggle");
+      await waitFor(`Boolean(document.querySelector('${t6} [data-testid="sidebar-swarm-toggle"]'))`, "list-native Sidebar Swarm toggle");
 
       // Verify raw `<hc` tag never leaked into rendered chat text
-      const hasRawHcTag = await evalVal<boolean>(`(document.querySelector('.v3-pane.is-focused .chat-scroll')?.textContent || '').includes('<hc ')`);
+      const hasRawHcTag = await evalVal<boolean>(`document.querySelector('${chat} .chat-scroll').textContent.includes('<hc ')`);
       assert.equal(hasRawHcTag, false, "raw <hc from=...> tag must be stripped when rendered as left peer bubble");
 
       const chatAudit = await evalVal<{
@@ -332,14 +334,15 @@ describe("V326-BETA2-CHROME: TurnRail v2, Copy+Rewind, 4 Experimental Switches &
         userSelectText: boolean;
         firstTickCenter: { x: number; y: number } | null;
       }>(`(() => {
-        const rail = document.querySelector('[data-testid="chat-turn-rail"]');
-        const scroller = document.querySelector('.chat-scroll');
-        const ticks = [...document.querySelectorAll('.chat-turn-tick')];
+        const layer = document.querySelector('${chat}');
+        const rail = layer.querySelector('[data-testid="chat-turn-rail"]');
+        const scroller = layer.querySelector('.chat-scroll');
+        const ticks = [...layer.querySelectorAll('.chat-turn-tick')];
         const railRect = rail ? rail.getBoundingClientRect() : null;
         const scrollerRect = scroller ? scroller.getBoundingClientRect() : null;
         let overlapCount = 0;
         if (railRect) {
-          const textEls = [...document.querySelectorAll('.chat-scroll .bubble, .chat-scroll .peer-row')];
+          const textEls = [...scroller.querySelectorAll('.bubble, .peer-row')];
           for (const el of textEls) {
             const r = el.getBoundingClientRect();
             if (r.width <= 0 || r.height <= 0) continue;
@@ -350,14 +353,14 @@ describe("V326-BETA2-CHROME: TurnRail v2, Copy+Rewind, 4 Experimental Switches &
         }
         const firstTick = ticks[0];
         const ft = firstTick ? firstTick.getBoundingClientRect() : null;
-        const userBubble = document.querySelector('.bubble-row.user .bubble.user');
+        const userBubble = scroller.querySelector('.bubble-row.user .bubble.user');
         return {
           tickCount: ticks.length,
           allButtons: ticks.every((t) => t.tagName === 'BUTTON'),
           railOnRight: Boolean(railRect && scrollerRect && railRect.left > scrollerRect.left + scrollerRect.width * 0.7),
           overlapCount,
-          copyBtnCount: document.querySelectorAll('[aria-label="复制消息"]').length,
-          rewindBtnCount: document.querySelectorAll('[aria-label="回退到此处"]').length,
+          copyBtnCount: scroller.querySelectorAll('[aria-label="复制消息"]').length,
+          rewindBtnCount: scroller.querySelectorAll('[aria-label="回退到此处"]').length,
           userSelectText: userBubble ? getComputedStyle(userBubble).userSelect === 'text' : false,
           firstTickCenter: ft ? { x: ft.left + ft.width / 2, y: ft.top + ft.height / 2 } : null,
         };
@@ -368,6 +371,7 @@ describe("V326-BETA2-CHROME: TurnRail v2, Copy+Rewind, 4 Experimental Switches &
       assert.equal(chatAudit.railOnRight, true, "turn rail must sit cleanly on the right edge");
       assert.equal(chatAudit.overlapCount, 0, "turn rail must NEVER overlap chat bubbles");
       assert.ok(chatAudit.copyBtnCount >= 1, "UserRow must render Copy button");
+      assert.ok(chatAudit.rewindBtnCount >= 1, "UserRow must render Rewind button");
       assert.equal(chatAudit.userSelectText, true, "UserRow bubble text must be user-select: text");
 
       // Hover first tick to verify single gliding pointer-events:none preview card
@@ -377,9 +381,9 @@ describe("V326-BETA2-CHROME: TurnRail v2, Copy+Rewind, 4 Experimental Switches &
           x: chatAudit.firstTickCenter.x,
           y: chatAudit.firstTickCenter.y,
         });
-        await waitFor(`Boolean(document.querySelector('[data-testid="chat-turn-preview"]'))`, "chat-turn-preview");
+        await waitFor(`Boolean(document.querySelector('${chat} [data-testid="chat-turn-preview"]'))`, "chat-turn-preview");
         const previewCheck = await evalVal<{ pointerEvents: string; textLen: number }>(`(() => {
-          const p = document.querySelector('[data-testid="chat-turn-preview"]');
+          const p = document.querySelector('${chat} [data-testid="chat-turn-preview"]');
           if (!p) return null;
           return { pointerEvents: getComputedStyle(p).pointerEvents, textLen: (p.textContent || '').trim().length };
         })()`);
@@ -435,7 +439,7 @@ describe("V326-BETA2-CHROME: TurnRail v2, Copy+Rewind, 4 Experimental Switches &
       await waitFor(`Boolean(document.querySelector('[data-testid="quotas-spend-panel"]'))`, "quotas spend panel");
 
       const quotasAudit = await evalVal<{
-        kpiCount: number;
+        kpis: string[];
         heatCells: number;
         projectTiles: number;
         nativeControls: number;
@@ -444,59 +448,70 @@ describe("V326-BETA2-CHROME: TurnRail v2, Copy+Rewind, 4 Experimental Switches &
         const pane = document.querySelector('[data-testid="quotas-pane"]');
         const text = pane ? pane.textContent || '' : '';
         return {
-          kpiCount: document.querySelectorAll('[data-testid="quotas-kpi-grid"] .sf-quotas-kpi').length,
-          heatCells: document.querySelectorAll('[data-testid="quotas-spend-panel"] .spend-heat-cell').length,
-          projectTiles: document.querySelectorAll('[data-testid="quotas-spend-panel"] .spend-tile').length,
+          kpis: [...pane.querySelectorAll('[data-testid="quotas-kpi-grid"] > :not([aria-hidden="true"])')]
+            .filter(el => el.getClientRects().length)
+            .map(el => el.innerText.trim()),
+          heatCells: pane.querySelectorAll('[data-testid="quotas-spend-panel"] .spend-heat-cell').length,
+          projectTiles: pane.querySelectorAll('[data-testid="quotas-spend-panel"] .spend-tile').length,
           nativeControls: pane ? pane.querySelectorAll('select, input[type="checkbox"]').length : 0,
           hasEmoji: ${EMOJI_RE.toString()}.test(text),
         };
       })()`);
-      assert.equal(quotasAudit.kpiCount, 4, "QuotasPane must keep 4 KPI cards");
+      // The summary now shares a line with sync status. Require all four distinct
+      // counts from the full demo, not separators or a fifth status label.
+      const metrics = quotasAudit.kpis.map(value => /^\d+\s*(台在线|账号|窗口|项预警)$/.exec(value)?.[1]).filter(Boolean);
+      assert.deepEqual(metrics, ["台在线", "账号", "窗口", "项预警"], `QuotasPane KPIs: ${quotasAudit.kpis.join(" | ")}`);
       assert.ok(quotasAudit.heatCells >= 7, "QuotasPane must render spend heat-grid cells");
       assert.ok(quotasAudit.projectTiles >= 2, "QuotasPane must render project spend tiles");
       assert.equal(quotasAudit.nativeControls, 0, "QuotasPane must have 0 native controls");
       assert.equal(quotasAudit.hasEmoji, false, "QuotasPane must have 0 emoji");
       await snap("beta2-04-quotas-pane-light.png");
 
-      // 4. Switch to Settings -> ExperimentalPane and verify all 4 interactive switches
-      await evalVal(`(() => {
-        const btns = [...document.querySelectorAll('button')];
-        const exp = btns.find((b) => (b.textContent || '').includes('实验性功能'));
-        exp?.click();
-        return Boolean(exp);
-      })()`);
-      await waitFor(`Boolean(document.querySelector('[data-testid="experimental-settings-pane"]'))`, "experimental pane");
-
-      const expSwitches = await evalVal<Record<string, string | null>>(`(() => {
-        const ids = [
-          'exp-hrp-auto-collab-switch',
-          'exp-swarm-hive-switch',
-          'exp-dsh-tui-switch',
-          'exp-chat-turn-rail-switch',
-        ];
-        const out = {};
-        for (const id of ids) {
-          const el = document.querySelector('[data-testid="' + id + '"]');
-          out[id] = el ? el.getAttribute('aria-checked') : null;
+      // 4. Keep the four default-on controls bound to their original saved preferences.
+      const openSection = async (section: "machines" | "look" | "experimental") => {
+        await evalVal(`document.querySelector('.sf-nav-item[data-section="${section}"]').click()`);
+        await waitFor(`Boolean(document.querySelector('.sf-nav-item[data-section="${section}"][aria-current="page"]'))`, section);
+      };
+      const groups = [
+        ["machines", [
+          ["machines-hrp-auto-collab-switch", "hrpAutoCollab"],
+          ["machines-swarm-hive-switch", "swarmHiveView"],
+          ["machines-dsh-tui-switch", "dshTuiAdapter"],
+        ]],
+        ["look", [["look-chat-turn-rail-switch", "chatTurnRail"]]],
+      ] as const;
+      for (const [section, switches] of groups) {
+        await openSection(section);
+        for (const [id, key] of switches) {
+          const button = `document.querySelector('.sf-body button[role="switch"][data-testid="${id}"]:enabled')`;
+          await waitFor(`Boolean(${button})`, id);
+          assert.equal(await evalVal(`${button}.getAttribute("aria-checked")`), "true", id);
+          for (const enabled of [false, true]) {
+            const point = await waitFor<{ x: number; y: number }>(`(() => {
+              const el = ${button};
+              if (!el) return null;
+              el.scrollIntoView({ block: "center", behavior: "instant" });
+              const r = el.getBoundingClientRect();
+              const x = r.left + r.width / 2, y = r.top + r.height / 2;
+              return el.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+            })()`, id + " unobstructed center");
+            for (const type of ["mousePressed", "mouseReleased"]) {
+              await cdp("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+            }
+            await waitFor(`${button}?.getAttribute("aria-checked") === "${enabled}" &&
+              JSON.parse(localStorage.getItem("herdr-pocket-client-config") || "{}").experimental?.${key} === ${enabled}`,
+              id + " persisted " + enabled);
+          }
         }
-        return out;
-      })()`);
-      assert.equal(expSwitches["exp-hrp-auto-collab-switch"], "true");
-      assert.equal(expSwitches["exp-swarm-hive-switch"], "true");
-      assert.equal(expSwitches["exp-dsh-tui-switch"], "true");
-      assert.equal(expSwitches["exp-chat-turn-rail-switch"], "true");
-
-      // Toggle turn rail switch off and back on
-      await evalVal(`document.querySelector('[data-testid="exp-chat-turn-rail-switch"]')?.click()`);
-      await waitFor(
-        `document.querySelector('[data-testid="exp-chat-turn-rail-switch"]')?.getAttribute('aria-checked') === 'false'`,
-        "turn rail switch off",
-      );
-      await evalVal(`document.querySelector('[data-testid="exp-chat-turn-rail-switch"]')?.click()`);
-      await waitFor(
-        `document.querySelector('[data-testid="exp-chat-turn-rail-switch"]')?.getAttribute('aria-checked') === 'true'`,
-        "turn rail switch back on",
-      );
+      }
+      await openSection("experimental");
+      const pane = `document.querySelector('[data-testid="experimental-settings-pane"]')`;
+      await waitFor(`Boolean(${pane})`, "experimental pane");
+      const switches = await evalVal<string[]>(`Array.from(${pane}.querySelectorAll('[role="switch"]'), el => el.dataset.testid)`);
+      for (const id of ["exp-live-avatar-diy-switch", "exp-tea-house-switch"]) {
+        assert.equal(switches.filter(value => value === id).length, 1, id);
+      }
+      assert.equal(await evalVal(`Boolean(${pane}.querySelector('[data-testid="exp-graduated-fold"]'))`), false);
       await snap("beta2-05-experimental-light.png");
 
       // 5. Switch back to QuotasPane in Dark mode and capture screenshot

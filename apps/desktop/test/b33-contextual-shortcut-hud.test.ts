@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
-import { resolve } from "node:path";
 import { describe, test } from "node:test";
+import { runRendererProbe } from "./_v0347Renderer.mjs";
 import ts from "typescript";
 import {
   detectActiveShortcutSurface,
@@ -17,7 +17,9 @@ import {
 
 registerHooks({
   load(url, context, nextLoad) {
-    if (url.endsWith(".css")) return { format: "module", source: "export default '';", shortCircuit: true };
+    if (url.endsWith(".css") || /\.(?:png|webp|svg|jpg|jpeg|gif|ico|woff2?|ttf)$/.test(url)) {
+      return { format: "module", source: "export default '';", shortCircuit: true };
+    }
     if (!url.endsWith(".tsx")) return nextLoad(url, context);
     const { outputText } = ts.transpileModule(readFileSync(new URL(url), "utf8"), {
       compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
@@ -25,15 +27,64 @@ registerHooks({
     return { format: "module", source: outputText, shortCircuit: true };
   },
 });
-
 const { buildChordHudModel, buildContextualChordHudModel } = await import("../src/shell/ModifierChordHud.tsx");
-
-const DESKTOP_ROOT = resolve(import.meta.dirname, "..");
 const EMOJI_RE = /\p{Extended_Pictographic}/u;
 
-function readDesktop(rel: string): string {
-  return readFileSync(resolve(DESKTOP_ROOT, rel), "utf8");
-}
+const entry = `
+import { createElement as h } from "react";
+import { createRoot } from "react-dom/client";
+import "/src/styles/tokens.css";
+import "/src/styles/app.css";
+import "/src/styles/shell.css";
+const policy = document.createElement("meta");
+policy.httpEquiv = "Content-Security-Policy";
+policy.content = "default-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'";
+document.head.append(policy);
+const platform = sessionStorage.getItem("platform") || "MacIntel";
+Object.defineProperties(navigator, { platform: {value:platform}, userAgent: {value: platform} });
+window.__TAURI_INTERNALS__ = {};
+await import("/src/lib/contextualShortcutHints.ts");
+delete window.__TAURI_INTERNALS__;
+const { AssistantQuickRail } = await import("/src/components/AssistantQuickRail.tsx");
+const { ModifierChordHud } = await import("/src/shell/ModifierChordHud.tsx");
+const root = createRoot(document.getElementById("test"));
+const slot = () => document.querySelector('[data-testid^=quick-rail-item-]');
+const hud = () => document.querySelector('.v3-chord-hud');
+const sheet = () => document.querySelector('[data-testid=modifier-chord-sheet]');
+const hints = () => [...document.querySelectorAll('.v3-pane-actions .v3-spatial-hint')];
+window.run = {
+  platform,
+  show(surface, chord = "Mod") {
+    document.documentElement.dataset.shortcutHints = chord || "";
+    root.render(h("div", {className:"v3-stage-surface"},
+      h("section", {className:"v3-assistant-stage"}, h(AssistantQuickRail)),
+      h("div", {className:"v3-pane-actions"},
+        h("button", {className:"v3-icon-btn has-hint"},
+          h("span", {className:"v3-spatial-hint", "data-chord":"Mod+Alt", "data-wide-mod":"1"}, "1"))),
+      h(ModifierChordHud, {surfaceOverride:surface, chordOverride:chord})
+    ));
+  },
+  rail() {
+    const button = slot();
+    const rect = button.getBoundingClientRect();
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    return {x, y, hit:button.contains(document.elementFromPoint(x,y)), label:button.getAttribute("aria-label")};
+  },
+  check() {
+    const root = getComputedStyle(document.documentElement);
+    const panels = [hud(), sheet()];
+    return {
+      shown:panels.every(el => el?.getBoundingClientRect().height > 0 && el.textContent.trim()),
+      stack:panels.every(el => getComputedStyle(el).zIndex === root.getPropertyValue("--z-tour").trim()),
+      clickThrough:panels.every(el => getComputedStyle(el).pointerEvents === "none"),
+      blurred:getComputedStyle(sheet().firstElementChild).backdropFilter.includes("blur("),
+      hints:hints().filter(el => el.getClientRects().length > 0).length,
+      contained:[".v3-stage-surface",".v3-assistant-stage"].every(sel =>
+        ["hidden","clip"].includes(getComputedStyle(document.querySelector(sel)).overflowY)),
+    };
+  }
+};
+`;
 
 describe("Round 2: Context-aware Hold-Command HUD & native platform keycaps", () => {
   test("formatAltChord and formatAltShiftChord render native macOS Option glyphs and Windows/Linux Alt+", () => {
@@ -45,14 +96,6 @@ describe("Round 2: Context-aware Hold-Command HUD & native platform keycaps", ()
     assert.equal(formatAltShiftChord("K", true), "⌥⇧K");
     assert.equal(formatAltShiftChord("K", false), "Alt+Shift+K");
     assert.equal(formatAltChord("  ", true), "");
-  });
-
-  test("AssistantQuickRail uses formatAltChord instead of hardcoded Alt+ strings", () => {
-    const railSrc = readDesktop("src/components/AssistantQuickRail.tsx");
-    assert.match(railSrc, /formatAltChord\(String\(index \+ 1\)\)/);
-    assert.match(railSrc, /formatAltChord\(String\(hoverCard\.index \+ 1\)\)/);
-    assert.doesNotMatch(railSrc, /`Alt\+\$\{/);
-    assert.doesNotMatch(railSrc, />Alt\+\{/);
   });
 
   test("detectActiveShortcutSurface resolves all 8 surfaces deterministically", () => {
@@ -138,13 +181,38 @@ describe("Round 2: Context-aware Hold-Command HUD & native platform keycaps", ()
     assert.ok(full.exactTotalCount >= buildContextualChordHudModel("Mod", "settings", true).exactTotalCount);
   });
 
-  test("shell.css stacks chord HUD on --z-tour, gates spatial hints on assistant/settings/usage, and seals stage bottom overflow", () => {
-    const css = readDesktop("src/styles/shell.css");
-    assert.match(css, /\.v3-chord-sheet\s*\{[^}]*z-index:\s*var\(--z-tour,\s*3000\);/);
-    assert.match(css, /\.v3-chord-hud\s*\{[^}]*z-index:\s*var\(--z-tour,\s*3000\);/);
-    assert.match(css, /\.v3-chord-sheet-card\s*\{[^}]*backdrop-filter:\s*blur\(18px\)/);
-    assert.match(css, /data-active-surface="assistant"/);
-    assert.match(css, /\.v3-assistant-stage\s*\{[^}]*overflow:\s*hidden;/);
-    assert.match(css, /\.v3-stage-surface\s*\{[^}]*overflow:\s*hidden;/);
+  test("AssistantQuickRail shows platform keycaps on the slot and hover card; the HUD floats without blocking input or leaking workspace hints", async (t) => {
+    await runRendererProbe(t, {
+      entry, entries: ["src/shell/ModifierChordHud.tsx", "src/components/AssistantQuickRail.tsx"],
+    }, async page => {
+      for (const platform of ["MacIntel", "Win32", "Linux"]) {
+        if (platform !== "MacIntel") {
+          await page.evalJson(`sessionStorage.setItem("platform", ${JSON.stringify(platform)})`);
+          await page.send("Page.reload");
+          await page.waitFor(`window.run?.platform === ${JSON.stringify(platform)}`);
+        }
+        await page.evalJson('run.show("assistant", null)');
+        await page.waitFor('document.querySelector("[data-testid^=quick-rail-item-]")');
+        const { x, y, hit, label } = await page.evalJson("run.rail()");
+        assert.ok(hit, platform + ": shortcut slot occluded");
+        const expected = formatAltChord("1", platform === "MacIntel");
+        assert.ok(label.includes(expected), label);
+        assert.equal(EMOJI_RE.test(label), false);
+        if (platform === "MacIntel") assert.equal(label.includes("Alt+1"), false);
+        await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+        await page.waitFor('document.querySelector("[data-testid=quick-rail-hover-kbd]")');
+        assert.equal(await page.evalJson('document.querySelector("[data-testid=quick-rail-hover-kbd]").textContent'), expected);
+
+        for (const surface of ["workspace-chat", "assistant", "settings", "usage", "workspace-terminal"] as const) {
+          await page.evalJson(`run.show("${surface}")`);
+          await page.waitFor(`document.documentElement.dataset.activeSurface === "${surface}" && document.querySelector(".v3-chord-hud")?.dataset.surface === "${surface}"`);
+          const state = await page.evalJson("run.check()");
+          assert.ok(state.shown && state.stack && state.clickThrough && state.blurred && state.contained, JSON.stringify(state));
+          assert.equal(state.hints > 0, shouldShowWorkspaceSpatialBadges(surface), surface);
+        }
+        await page.evalJson('run.show("assistant", null)');
+        await page.waitFor('!document.querySelector(".v3-chord-hud, .v3-chord-sheet")');
+      }
+    });
   });
 });

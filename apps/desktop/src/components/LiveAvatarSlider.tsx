@@ -69,6 +69,7 @@ export function LiveAvatarSlider({
         onDoubleClick={() => onChange(defaultValue)}
         onPointerDown={(e) => {
           e.preventDefault();
+          e.currentTarget.focus({ preventScroll: true });
           try {
             e.currentTarget.setPointerCapture?.(e.pointerId);
           } catch {

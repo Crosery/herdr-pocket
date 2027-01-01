@@ -162,6 +162,49 @@ export interface WorkspaceMigrationImportOptions {
   includeSecrets?: boolean;
 }
 
+/** Partial exports use POST on the bundle route. Older GET-only relays reject it
+ * instead of silently treating an unknown filter as permission to export everything. */
+export type WorkspaceMigrationSelection = Required<WorkspaceMigrationImportOptions>;
+const WORKSPACE_BUCKETS = ["memories", "memos", "tasks", "collabBots", "preferences", "providers"] as const;
+export function isWorkspaceMigrationSelection(value: unknown): value is WorkspaceMigrationSelection {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const o = value as Record<string, unknown>;
+  return Object.keys(o).length === WORKSPACE_BUCKETS.length + 1 &&
+    WORKSPACE_BUCKETS.every((key) => typeof o[key] === "boolean") && WORKSPACE_BUCKETS.some((key) => o[key]) &&
+    typeof o.includeSecrets === "boolean" && (!o.includeSecrets || o.providers === true);
+}
+
+export function isFullWorkspaceSelection(selection: WorkspaceMigrationSelection): boolean {
+  return WORKSPACE_BUCKETS.every((key) => selection[key]);
+}
+
+/** Apply at the source before serialization and again before sending to the destination. */
+export function selectWorkspaceMigrationData(
+  bundle: WorkspaceMigrationBundle, selection: WorkspaceMigrationSelection,
+): WorkspaceMigrationBundle {
+  const includeKeys = selection.providers && selection.includeSecrets && bundle.includesSecrets === true;
+  const assistantPreferences: WorkspaceMigrationAssistantPreferences = selection.preferences ? { ...bundle.assistantPreferences } : {};
+  if (!selection.providers) {
+    delete assistantPreferences.models;
+    if (assistantPreferences.subAssistant) {
+      assistantPreferences.subAssistant = { ...assistantPreferences.subAssistant };
+      delete assistantPreferences.subAssistant.model;
+    }
+  }
+  return {
+    schemaVersion: bundle.schemaVersion, exportedAt: bundle.exportedAt,
+    includesSecrets: includeKeys,
+    memories: selection.memories ? bundle.memories : [],
+    memos: selection.memos ? bundle.memos : [],
+    tasks: selection.tasks ? bundle.tasks : [],
+    collabBots: !selection.collabBots ? [] : selection.providers ? bundle.collabBots :
+      bundle.collabBots.map(({ providerId: _provider, model: _model, ...bot }) => bot),
+    assistantPreferences,
+    providers: selection.providers ? (bundle.providers ?? []).map(({ apiKey, ...p }) =>
+      includeKeys && apiKey ? { ...p, apiKey } : p) : [],
+  };
+}
+
 export interface WorkspaceMigrationBucketCount {
   added: number;
   updated: number;

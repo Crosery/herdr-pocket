@@ -63,8 +63,7 @@ import { allAgents, applyThemeAttribute, liveStore, settingsStore, spacedTitle, 
 import { useEnergyAttributes, useViewportTier } from "./lib/layout";
 import { clientConfigStore, startClientConfig } from "./lib/config";
 import { autoCookieSync, collectLocalAiPortalCookieSyncCandidates, installAutoCookieUserActivityTracker } from "./lib/autoCookieSync";
-import { demoQuestion } from "./lib/onboarding";
-import { openAgentTab, setWorkbenchMode, shellStore, tabLeaves } from "./shell/shellStore"; import { reconcileMobileTabAndWorkbenchMode } from "./shell/standaloneTasksNav";
+import { setWorkbenchMode, shellStore, tabLeaves } from "./shell/shellStore"; import { reconcileMobileTabAndWorkbenchMode } from "./shell/standaloneTasksNav";
 import { assistantPageOnboardingStore, markAssistantPageOnboardingSeen, resetAssistantPageOnboardingSeen, shouldAutoOpenAssistantPageFirstEntry } from "./lib/assistantPageOnboardingState";
 import { bindTransientToastNavigationSync } from "./lib/overlayStore";
 import { assistantPhoneStore } from "./lib/assistantPhoneState";
@@ -284,7 +283,7 @@ function PocketAppShell() {
   const autoLoginEpochRef = useRef(0);
   const overlayCoord = useSyncExternalStore(subscribeFirstRunOverlay, getFirstRunOverlaySnapshot, getFirstRunOverlaySnapshot);
   const overlayScopeKey = firstRunOverlayScopeKey(server, deviceId);
-  const { guide, pending, reopen, close: closeGuide, showPairingSteps, endTour } = useWorkspaceGuide(overlayScopeKey);
+  const { guide, pending, reopen, changeLesson, close: closeGuide, showPairingSteps, endTour } = useWorkspaceGuide(overlayScopeKey);
   const prevOverlayScopeRef = useRef<string | null>(overlayScopeKey);
   const mobileRef = useRef(mobileLayout);
   mobileRef.current = mobileLayout;
@@ -957,14 +956,6 @@ function PocketAppShell() {
   }, [reopen]);
   const handleCloseCmd = useCallback(() => setCmdOpen(false), []);
 
-  const openDemoQuestion = () => {
-    setFirstGuideClosed(false);
-    const key = demoQuestion(isMockServer(settingsStore.get().server), allAgents(liveStore.get().agents));
-    if (!key) return;
-    if (mobileLayout) openAgent(key);
-    else openAgentTab(key, "chat", { trigger: "attention" });
-  };
-
   if (boot === "loading") {
     return (
       <div className="boot-screen">
@@ -1037,11 +1028,10 @@ function PocketAppShell() {
   const firstGuide = !server && !guide ? (
     <OnboardingView
       key={autoError ?? "guide"}
-      onDemo={openDemoQuestion}
       onPaired={showPairingSteps}
       overlay={!mobileLayout}
       frame={!mobileLayout}
-      initialStep={autoError ? "relay" : "welcome"}
+      initialStep="welcome"
       initialError={autoError}
       onClose={() => {
         setAutoError(null);
@@ -1130,7 +1120,7 @@ function PocketAppShell() {
       ) : null}
       {guide && !activeAssistantOnboardingMode && !activeTutorialMode ? (
         <OnboardingView
-          onDemo={openDemoQuestion}
+          onLessonChange={changeLesson}
           overlay
           frame={!mobileLayout}
           initialStep={guide.step}

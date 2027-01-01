@@ -131,7 +131,7 @@ import {
   type PaletteFileHit,
 } from "./paletteAgents";
 import { computeWorkspaceTopology, getAgentPlacement } from "./sidebarTopology";
-import { flushHostNow, pullHostDocNow, registerPendingSplitPlacement, registerPendingTabPlacement, syncHostNow, useHerdrDocSync } from "./herdrDocSync";
+import { flushHostNow, pullHostDocNow, registerPendingTabPlacement, useHerdrDocSync } from "./herdrDocSync";
 import { ModifierChordHud } from "./ModifierChordHud";
 import { Palette, type PaletteItem } from "./Palette";
 const ShortcutHelpModal = lazy(() => import("./ShortcutHelpModal").then((m) => ({ default: m.ShortcutHelpModal })));
@@ -169,7 +169,6 @@ import {
   setPaneAgentMode,
   setSelectedSpace,
   shellStore,
-  splitTabPane,
   swapPaneDirection,
   tabLeaves,
   toggleBrowserHub,
@@ -180,6 +179,7 @@ import {
   visibleTabsForSpace,
   type SplitDirection,
 } from "./shellStore";
+import { noSplitTarget, placeTerminalSplit, reserveTerminalSplit, splitAnchorHost, uncertainSplit, type SplitTarget } from "./terminalSplit";
 import { IS_MAC, matchShortcut } from "./shortcuts";
 import { isBlockingModalDialogOpen, isNonRepeatableShortcut, scheduleDeferredFocusRestore } from "./shortcutGuards";
 import { registerStandaloneTasksHost } from "./standaloneTasksNav";
@@ -1217,6 +1217,7 @@ export const DesktopShell = memo(function DesktopShell({
   const [addComputer, setAddComputer] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const inflightSpawnsRef = useRef(0);
+  const reservedSplits = useRef(new Map<string, number>());
   const spawnSeqRef = useRef(0);
   const latestActivatedSpawnSeqRef = useRef(0);
   const paletteFocusRestoreRef = useRef<(() => void) | null>(null);
@@ -1463,11 +1464,11 @@ export const DesktopShell = memo(function DesktopShell({
     async (
       preferredHost: string | null = null,
       preferredSpace: string | null = null,
-      splitTarget?: { tabId: string; paneId: string | null; direction: SplitDirection },
+      splitTarget?: SplitTarget,
     ) => {
-      if (inflightSpawnsRef.current >= MAX_INFLIGHT_SPAWNS) {
-        return;
-      }
+      if (inflightSpawnsRef.current >= MAX_INFLIGHT_SPAWNS) return toast("正在新建多个终端，请完成后重试。", true);
+      const release = splitTarget && reserveTerminalSplit(splitTarget, reservedSplits.current);
+      if (typeof release === "string") return toast(release, true);
       const mySpawnSeq = ++spawnSeqRef.current;
       inflightSpawnsRef.current += 1;
       try {
@@ -1501,30 +1502,23 @@ export const DesktopShell = memo(function DesktopShell({
 
       const localHostId = isTauri() ? localHostIdStore.get() || (await refreshLocalHostIdFast()) : null;
 
-      const hostId =
+      const anchorHost = splitTarget && splitAnchorHost(activeAgent?.deviceId, targetAgentKey, targetTab?.docHostId);
+      if (anchorHost && anchorHost !== localHostId && !isOnlineHost(anchorHost)) return toast("当前窗格的电脑已离线，未在其他电脑上创建终端。", true);
+      const hostId = anchorHost ??
         (isOnlineHost(preferredHost) ? preferredHost : null) ??
-        (splitTarget
-          ? (isOnlineHost(activeAgent?.deviceId) ? activeAgent!.deviceId : null) ??
-            (isOnlineHost(selHost) ? selHost : null)
-          : (isOnlineHost(selHost) ? selHost : null) ??
-            (isOnlineHost(activeAgent?.deviceId) ? activeAgent!.deviceId : null)) ??
+        (isOnlineHost(selHost) ? selHost : null) ??
+        (isOnlineHost(activeAgent?.deviceId) ? activeAgent.deviceId : null) ??
         Object.values(devs).find((d) => d.kind === "host" && d.online)?.id ??
         (isTauri() && localHostId ? localHostId : undefined);
 
-      if (!hostId) {
-        toast("当前没有在线的电脑，无法新建终端", true);
-        return;
-      }
+      if (!hostId) return toast("当前没有在线的电脑，无法新建终端", true);
 
       const hostSpacesList = liveStore.get().spaces[hostId] ?? [];
       const targetSpaceKey = targetContent && "spaceKey" in targetContent ? targetContent.spaceKey : null;
       const spawnResolution = resolveSpawnSpaceTarget({
         hostId, hostSpacesList, splitTarget: Boolean(splitTarget), preferredSpace, selHost, selSpace, activeAgent, targetTab, targetSpaceKey,
       });
-      if (spawnResolution.blockedReason !== null) {
-        toast(spawnResolution.blockedReason, true);
-        return;
-      }
+      if (spawnResolution.blockedReason !== null) return toast(spawnResolution.blockedReason, true);
       const { spaceName, matchedSpace: matchedKnownSpace } = spawnResolution;
 
       const folder =
@@ -1539,65 +1533,44 @@ export const DesktopShell = memo(function DesktopShell({
         localIdHint?: string,
         docMeta?: { spaceId?: string; tabId?: string },
       ) => {
-        if (splitTarget && targetTab) {
-          const termId = localIdHint || key.slice(`${hostId}/hc:`.length);
-          if (!newPaneId && termId) {
-            registerPendingSplitPlacement(hostId, {
-              terminalId: termId,
-              agentKey: key,
-              targetTabId: targetTab.id,
-              ...(targetTab.docTabId ? { targetDocTabId: targetTab.docTabId } : {}),
-              anchorPaneId: targetLeaf?.id ?? splitTarget.paneId,
-              direction: splitTarget.direction,
-            });
+        const termId = localIdHint || key.slice(`${hostId}/hc:`.length);
+        if (splitTarget) {
+          if (placeTerminalSplit(splitTarget, hostId, key, termId, newPaneId)) return;
+          toast("原窗格已变化，新终端已保留在单独的标签中。");
+        }
+        const shouldActivate = !splitTarget && mySpawnSeq >= latestActivatedSpawnSeqRef.current;
+        if (shouldActivate) latestActivatedSpawnSeqRef.current = mySpawnSeq;
+        if (shouldActivate && resolvedSpaceName) {
+          const targetSpaceKey = `${hostId}\u0000${resolvedSpaceName}`;
+          if (shellStore.get().selectedSpace !== targetSpaceKey) {
+            setSelectedSpace(targetSpaceKey, lookup, liveStore.get().spaces);
           }
-          splitTabPane(
-            targetTab.id,
-            targetLeaf?.id ?? splitTarget.paneId,
-            splitTarget.direction,
-            { kind: "agent", agentKey: key, mode: "term" },
-            { ...(newPaneId ? { newPaneId } : {}), dedupeOtherTabs: true },
-          );
-          if (newPaneId) {
-            void syncHostNow(hostId);
-          } else {
-            void flushHostNow(hostId);
-          }
-        } else {
-          const shouldActivate = mySpawnSeq >= latestActivatedSpawnSeqRef.current;
-          if (shouldActivate) latestActivatedSpawnSeqRef.current = mySpawnSeq;
-          if (shouldActivate && resolvedSpaceName) {
-            const targetSpaceKey = `${hostId}\u0000${resolvedSpaceName}`;
-            if (shellStore.get().selectedSpace !== targetSpaceKey) {
-              setSelectedSpace(targetSpaceKey, lookup, liveStore.get().spaces);
-            }
-          }
-          const termId = localIdHint || key.slice(`${hostId}/hc:`.length);
-          if (termId) {
-            registerPendingTabPlacement(hostId, {
-              terminalId: termId,
-              agentKey: key,
-              ...(docMeta?.spaceId ? { docSpaceId: docMeta.spaceId } : {}),
-              ...(resolvedSpaceName !== undefined ? { docSpaceName: resolvedSpaceName } : {}),
-              ...(docMeta?.tabId ? { docTabId: docMeta.tabId } : {}),
-              mode: "term",
-            });
-          }
-          openAgentTab(key, "term", {
-            followSpace: shouldActivate,
-            activate: shouldActivate,
-            ...(docMeta?.spaceId
-              ? {
-                  docMeta: {
-                    docHostId: hostId,
-                    docSpaceId: docMeta.spaceId,
-                    docSpaceName: resolvedSpaceName ?? "",
-                    ...(docMeta.tabId ? { docTabId: docMeta.tabId } : {}),
-                  },
-                }
-              : {}),
+        }
+        if (termId) {
+          registerPendingTabPlacement(hostId, {
+            terminalId: termId,
+            agentKey: key,
+            ...(docMeta?.spaceId ? { docSpaceId: docMeta.spaceId } : {}),
+            ...(resolvedSpaceName !== undefined ? { docSpaceName: resolvedSpaceName } : {}),
+            ...(docMeta?.tabId ? { docTabId: docMeta.tabId } : {}),
+            mode: "term",
           });
         }
+        openAgentTab(key, "term", {
+          ...(splitTarget ? { trigger: "auto" as const } : {}),
+          followSpace: shouldActivate,
+          activate: shouldActivate,
+          ...(docMeta?.spaceId
+            ? {
+                docMeta: {
+                  docHostId: hostId,
+                  docSpaceId: docMeta.spaceId,
+                  docSpaceName: resolvedSpaceName ?? "",
+                  ...(docMeta.tabId ? { docTabId: docMeta.tabId } : {}),
+                },
+              }
+            : {}),
+        });
       };
 
       const addOptimisticShell = (
@@ -1665,6 +1638,7 @@ export const DesktopShell = memo(function DesktopShell({
           !targetLeaf.id.startsWith("p-"),
       );
       if (canUseHerdrPaneSplit && splitTarget && targetTab && targetLeaf) {
+        let createdRemotely = false;
         try {
           const splitRpcT0 = typeof performance !== "undefined" ? performance.now() : Date.now();
           const cmdRes = await rpcCall(
@@ -1679,6 +1653,7 @@ export const DesktopShell = memo(function DesktopShell({
           const payload = (cmdRes?.result ?? {}) as { terminal?: unknown; pane?: unknown };
           const rawTerm = typeof payload.terminal === "string" ? payload.terminal.trim() : "";
           if (rawTerm) {
+            createdRemotely = true;
             const termId = rawTerm.includes("/") ? rawTerm.split("/").pop()! : rawTerm;
             const key = `${hostId}/hc:${termId}`;
             const newPaneId = typeof payload.pane === "string" && payload.pane.trim() ? payload.pane.trim() : undefined;
@@ -1695,12 +1670,19 @@ export const DesktopShell = memo(function DesktopShell({
             refreshHostSpaces(hostId);
             return;
           }
-        } catch {
-          // Herdr.app window may be closed on that computer; fall through cleanly to direct hc/agent.create below.
+          throw Object.assign(new Error("未收到新终端编号"), { uncertain: true });
+        } catch (error) {
+          if (uncertainSplit(error, createdRemotely)) {
+            failCmdTTrace(cmdTTraceId, "split_unconfirmed");
+            void pullHostDocNow(hostId);
+            return toast("分屏结果待确认，正在刷新布局。未重复创建终端。", true);
+          }
+          // A rejected pane command can fall through to direct agent creation.
         }
       }
       const tryLocalShellCreate = async (): Promise<boolean> => {
         if (!isLocalDesktop) return false;
+        let createdLocally = false;
         try {
           const localT0 = typeof performance !== "undefined" ? performance.now() : Date.now();
           const resolvedFolder = folder;
@@ -1719,6 +1701,7 @@ export const DesktopShell = memo(function DesktopShell({
             spaceId: spaceId || undefined,
             tabId: splitTarget ? targetTab?.docTabId : localDocTabId,
           });
+          createdLocally = true;
           const key = `${hostId}/hc:${created.terminal}`;
           const localRpcMs = (typeof performance !== "undefined" ? performance.now() : Date.now()) - localT0;
           addOptimisticShell(key, created.terminal, spaceName || undefined, created.cwd || resolvedFolder || undefined);
@@ -1737,8 +1720,12 @@ export const DesktopShell = memo(function DesktopShell({
           }
           window.setTimeout(() => refreshHostSpaces(hostId), 600);
           return true;
-        } catch {
-          return false;
+        } catch (err) {
+          if (!uncertainSplit(err, createdLocally)) return false;
+          failCmdTTrace(cmdTTraceId, "local_placement_unconfirmed");
+          void pullHostDocNow(hostId);
+          toast("正在核对本机终端，请勿重复创建。", true);
+          return true;
         }
       };
 
@@ -1874,11 +1861,12 @@ export const DesktopShell = memo(function DesktopShell({
           if (pendingTab) closeTab(pendingTab.id);
           removePendingShell();
         }
-        if (isLocalDesktop && (await tryLocalShellCreate())) return;
+        if (!splitTarget && isLocalDesktop && (await tryLocalShellCreate())) return;
         failCmdTTrace(cmdTTraceId, (e as Error)?.message || "create_failed");
         toast((e as Error).message, true);
       }
       } finally {
+        release?.();
         inflightSpawnsRef.current = Math.max(0, inflightSpawnsRef.current - 1);
       }
     },
@@ -1888,9 +1876,10 @@ export const DesktopShell = memo(function DesktopShell({
   const splitFocusedTerminal = useCallback(
     (direction: SplitDirection) => {
       const ref = currentFocusedPane();
-      void spawnTerminalNow(null, null, ref ? { tabId: ref.tab.id, paneId: ref.paneId, direction } : undefined);
+      if (!ref) return toast(noSplitTarget, true);
+      void spawnTerminalNow(null, null, { tabId: ref.tab.id, paneId: ref.paneId, direction });
     },
-    [spawnTerminalNow],
+    [spawnTerminalNow, toast],
   );
 
   const jumpUrgentAgent = useCallback(() => {

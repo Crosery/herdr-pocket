@@ -9,6 +9,7 @@
  */
 import type { LiveAvatarExpressionId, LiveAvatarRigConfigV1 } from "@herdr-pocket/protocol";
 import type { CompanionMood } from "../assistantAvatarStore";
+import { isMianmian } from "./faceShaping";
 import type { LayerMesh } from "./mesh";
 import {
   stepLiveAvatarPhysics,
@@ -420,6 +421,12 @@ export function evaluateLiveAvatarPose(input: EvaluateLiveAvatarPoseInput): Live
     Boolean(reducedMotion),
   );
 
+  // Keep the familiar open smile in her resting pose, not during speech or a mood override.
+  if (isMianmian(rig) && mood === "idle" && rig.appearance.defaultExpression === "idle" && !speaking) {
+    base.mouthKind = "open";
+    base.mouthOpen = 0.6;
+  }
+
   if (reducedMotion) {
     const manualMouth = overrides?.mouthOpen;
     const finalMouthOpen = clamp01(manualMouth ?? base.mouthOpen);
@@ -613,7 +620,7 @@ export function deformLayerMeshVertices(
   const isBackHair = layer.role === "back_hair";
   const isEarL = layer.role === "ear_l";
   const isEarR = layer.role === "ear_r";
-  const isAccessory = layer.role === "accessory";
+  const isAccessory = layer.role === "accessory" || layer.role === "ribbon";
   const isStarry = layer.role === "eye_starry";
   const isIris = layer.role === "eye_l_iris" || layer.role === "eye_r_iris" || isStarry;
   const isHighlight = layer.role === "eye_l_highlight" || layer.role === "eye_r_highlight";

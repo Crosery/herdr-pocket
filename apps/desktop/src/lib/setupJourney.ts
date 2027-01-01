@@ -24,3 +24,17 @@ export function introductionDecision(pair: Progress, welcome?: Progress): "wait"
   if (!welcome) return "wait";
   return welcome.tutorialStatus === 0 && welcome.lifecycle?.onboarding ? "show" : "resume";
 }
+
+// The same order drives progress, Back and forward navigation. Skipping a
+// lesson changes the cursor, never the server's completion record.
+export const lessons = ["computer", "workbench", "assistant", "phone"] as const;
+export type LessonId = typeof lessons[number];
+export const firstLesson = lessons[0];
+
+export function previousLesson(id: LessonId): LessonId | undefined {
+  return lessons[lessons.indexOf(id) - 1];
+}
+
+export function nextLesson(id: LessonId): LessonId | undefined {
+  return lessons[lessons.indexOf(id) + 1];
+}

@@ -9,6 +9,7 @@
     "test": "pnpm -r test",
     "relay": "pnpm --filter @herdr-pocket/relay start",
     "hostd": "pnpm --filter @herdr-pocket/hostd start",
+    "verify:essentials": "node scripts/verify/essentials.mjs",
     "verify:fast": "node scripts/verify/fast.mjs",
     "verify:hardcoding": "node scripts/verify/hardcoding.mjs",
     "verify:architecture": "node scripts/verify/architecture.mjs",

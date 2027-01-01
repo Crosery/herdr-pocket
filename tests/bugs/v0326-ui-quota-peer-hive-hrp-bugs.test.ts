@@ -4,7 +4,7 @@
  *   Narrow 860x640, and Mobile 390x844:
  *   - Multi-window bottom-left status quota chip (`5h` + `周`, 2 QuotaMicroRing SVGs, 0 clipping)
  *   - Remaining-first quota popover with pace ticks, inside viewport bounds
- *   - Settings 「实验性功能」 pane with default-on `HRP 自动跨会话协作` PocketSwitch toggle
+ *   - Settings 「电脑与中继」 default-on automatic collaboration switch, no duplicate in 「实验性功能」
  *   - Mobile Settings 「实验性功能」 sub-pane parity at 390x844
  *   - Strict `ui-component-rules.md` DOM checks (0 native <select>, 0 native checkboxes, 0 Emoji)
  * - Design blueprint `docs/design/v0326-ui-craft-blueprint.html` in Light & Dark modes.
@@ -380,7 +380,7 @@ describe("V326-CHROME-01: Real Headless Chrome multi-resolution Light/Dark & Mob
       assert.ok(popSnap.barCount >= 3, `Expected >=3 quota bars in popover, got ${popSnap.barCount}`);
       assert.ok(popSnap.paceCount >= 1, `Expected >=1 pace tick in popover, got ${popSnap.paceCount}`);
 
-      // Open Settings -> click Experimental section -> verify default-on HRP Auto-Collab switch
+      // Experimental contains only opt-ins. The HRP switch now belongs to Machines.
       await clickSelector('[data-testid="quota-popover-open-settings"]');
       await waitForExpr(`Boolean(document.querySelector('[data-section="experimental"]'))`, 5_000, "Settings experimental nav item");
       await clickSelector('[data-section="experimental"]');
@@ -388,8 +388,16 @@ describe("V326-CHROME-01: Real Headless Chrome multi-resolution Light/Dark & Mob
       await settle();
       await captureShot("02-desktop-light-experimental");
 
+      const auditLabs = async () => {
+        const pane = 'document.querySelector(\'[data-testid="experimental-settings-pane"]\')';
+        const switches = await evalVal<string[]>(`Array.from(${pane}.querySelectorAll('[role="switch"]'), el => el.dataset.testid)`);
+        for (const id of ["exp-live-avatar-diy-switch", "exp-tea-house-switch"]) {
+          assert.equal(switches.filter(value => value === id).length, 1, id);
+        }
+        assert.equal(await evalVal(`Boolean(${pane}.querySelector('[data-testid="exp-graduated-fold"], [data-testid="exp-hrp-sync-btn"]'))`), false);
+      };
+      await auditLabs();
       const expSnap = await evalVal<{
-        checked: string | null;
         nativeSelects: number;
         nativeCheckboxes: number;
         scrollW: number;
@@ -397,9 +405,7 @@ describe("V326-CHROME-01: Real Headless Chrome multi-resolution Light/Dark & Mob
         text: string;
       }>(`(() => {
         const pane = document.querySelector('[data-testid="experimental-settings-pane"]');
-        const sw = pane.querySelector('[data-testid="exp-hrp-auto-collab-switch"]');
         return {
-          checked: sw?.getAttribute('aria-checked') ?? null,
           nativeSelects: pane.querySelectorAll('select').length,
           nativeCheckboxes: pane.querySelectorAll('input[type="checkbox"]').length,
           scrollW: pane.scrollWidth,
@@ -407,17 +413,24 @@ describe("V326-CHROME-01: Real Headless Chrome multi-resolution Light/Dark & Mob
           text: (pane.textContent || '').trim(),
         };
       })()`);
-      assert.equal(expSnap.checked, "true", "experimental.hrpAutoCollab must default to checked=true");
       assert.equal(expSnap.nativeSelects, 0);
       assert.equal(expSnap.nativeCheckboxes, 0);
       assert.ok(expSnap.scrollW <= expSnap.clientW + 2, `ExperimentalPane overflow: ${expSnap.scrollW} > ${expSnap.clientW}`);
       assert.equal(EMOJI_RE.test(expSnap.text), false, "ExperimentalPane must contain zero emoji");
 
-      // Toggle switch off then back on to prove real interactive state persistence
-      await clickSelector('[data-testid="exp-hrp-auto-collab-switch"]');
-      await waitForExpr(`document.querySelector('[data-testid="exp-hrp-auto-collab-switch"]')?.getAttribute('aria-checked') === 'false'`, 4_000, "switch toggled off");
-      await clickSelector('[data-testid="exp-hrp-auto-collab-switch"]');
-      await waitForExpr(`document.querySelector('[data-testid="exp-hrp-auto-collab-switch"]')?.getAttribute('aria-checked') === 'true'`, 4_000, "switch toggled back on");
+      await clickSelector('[data-section="machines"]');
+      const autoCollab = '[data-testid="machines-graduated-section"] button[role="switch"][data-testid="machines-hrp-auto-collab-switch"]';
+      const current = `document.querySelector(${JSON.stringify(autoCollab)})?.getAttribute("aria-checked")`;
+      await waitForExpr(`Boolean(${current})`);
+      assert.equal(await evalVal(current), "true", "experimental.hrpAutoCollab must default to checked=true");
+      for (const enabled of [false, true]) {
+        await settle();
+        await clickSelector(autoCollab);
+        await waitForExpr(`${current} === "${enabled}" && JSON.parse(localStorage.getItem("herdr-pocket-client-config") || "{}").experimental?.hrpAutoCollab === ${enabled}`);
+      }
+      await clickSelector('[data-section="experimental"]');
+      await waitForExpr(`Boolean(document.querySelector('[data-testid="experimental-settings-pane"]'))`);
+      await auditLabs();
 
       // 2. Desktop Dark 1440x900
       await evalVal(`document.documentElement.dataset.theme = "dark"`);
@@ -454,13 +467,16 @@ describe("V326-CHROME-01: Real Headless Chrome multi-resolution Light/Dark & Mob
       await resize(390, 844, true);
       await cdp("Page.navigate", { url: baseUrl });
       await cdp("Page.bringToFront");
-      await waitForExpr(`Boolean(document.querySelector('.mp-shell [data-tour="mp-tab-settings"]'))`, 8_000, "mobile shell mounted");
+      // The single phone layout exposes Settings through More → Settings → Labs.
+      for (const id of ["mp-exp-tab-more", "phone-more-settings", "phone-setting-labs"]) {
+        const selector = `[data-testid="${id}"]`;
+        await waitForExpr(`Boolean(document.querySelector(${JSON.stringify(selector)}))`);
+        await settle();
+        await clickSelector(selector);
+      }
+      await waitForExpr(`Boolean(document.querySelector('[data-testid="experimental-settings-pane"]'))`);
       await settle();
-      await clickSelector('[data-tour="mp-tab-settings"]');
-      await waitForExpr(`Boolean(document.querySelector('[data-testid="mobile-settings-experimental"]'))`, 5_000, "mobile experimental row");
-      await clickSelector('[data-testid="mobile-settings-experimental"]');
-      await waitForExpr(`Boolean(document.querySelector('[data-testid="experimental-settings-pane"]'))`, 5_000, "mobile experimental pane");
-      await settle();
+      await auditLabs();
       await captureShot("05-mobile-390-experimental");
 
       const mobOverflow = await evalVal<{ scrollW: number; clientW: number }>(`(() => {

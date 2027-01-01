@@ -2854,8 +2854,7 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
   .v3-pane-right {
     gap: 3px;
   }
-  .v3-act-secondary,
-  .v3-act-split {
+  .v3-act-secondary {
     display: none;
   }
   .v3-act-more {
@@ -2889,6 +2888,9 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
 }
 
 @container panehead (max-width: 420px) {
+  /* Use the same compact breakpoint as the pane tools. A normal two-pane
+     workspace retains direct split buttons; tight columns use the pane menu. */
+  .v3-act-split { display: none; }
   .v3-pane-head .v3-pane-quota-chip,
   .v3-act-zoom,
   .port-pill-extra,

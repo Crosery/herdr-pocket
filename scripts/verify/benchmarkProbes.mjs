@@ -13,6 +13,7 @@ import {
   REPO_ROOT,
   WORKSPACE_RESOLVE_HOOK_IMPORT,
   buildWorkspaceTestEnv,
+  toNodeImportSpecifier,
 } from "./lib.mjs";
 import { collectSuiteEvidence } from "./quality/suite-evidence.mjs";
 import { runDesktopChromeProbe } from "./scorecard/chromeProbe.mjs";
@@ -75,6 +76,11 @@ export function runScenarioSuiteCheck(rootDir, checkSpec) {
   if (checkSpec.mode === "script") {
     nodeArgs.push(absFile);
   } else {
+    // Match package CI and the regression runner. Resolve each revision's own
+    // loader so the reference cannot accidentally execute candidate modules.
+    if (relative(rootDir, absFile).split(sep).join("/").startsWith("apps/desktop/test/")) {
+      nodeArgs.push("--import", toNodeImportSpecifier("./apps/desktop/test/_loader.mjs", rootDir));
+    }
     nodeArgs.push("--test", "--test-concurrency=2", "--test-reporter", SUITE_REPORTER);
     if (checkSpec.testNamePattern) {
       nodeArgs.push("--test-name-pattern", checkSpec.testNamePattern);

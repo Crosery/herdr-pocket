@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowRightLeft, CheckCircle2, Cloud, Laptop, RefreshCw, Server, ShieldCheck, Trash2, Wifi } from "lucide-react";
 import {
   fetchServerProfileHosts,
+  officialMigrationEndpoint,
   queuePendingOfflineHost,
   removePendingOfflineHost,
   removeServerProfile,
@@ -18,6 +19,7 @@ import { getActiveToken, normalizeServer } from "../lib/relay";
 import { liveStore, settingsStore } from "../lib/store";
 import { classifyServerMode } from "../shell/ShellSidebar";
 import { PocketBadge, PocketButton, PocketCheckbox, PocketIconButton, PocketSelect, useToast } from "./PocketUI";
+import { OfficialServerLoginCard } from "./OfficialServerLoginCard";
 
 const HOST_STATUS_LABEL: Record<HostMigrationStatus, { text: string; tone: "mint" | "sky" | "lav" | "warn" | "pink" | "neutral" }> = {
   idle: { text: "待迁入", tone: "neutral" },
@@ -33,6 +35,17 @@ function ServerModeIcon({ mode }: { mode: string }) {
   if (mode === "official" || mode === "cloudflare") return <Cloud size={14} aria-hidden />;
   if (mode === "lan") return <Wifi size={14} aria-hidden />;
   return <Server size={14} aria-hidden />;
+}
+
+/** Both settings surfaces use a separate confirmation after account authorization.
+ * Keep first-run enrollment independent and reset selections on any server switch. */
+export function ServerSettingsAccess({ server, accountShareSlot }: { server: string | null; accountShareSlot?: ReactNode }) {
+  return (
+    <>
+      <OfficialServerLoginCard server={server} autoConnectOnSignIn={false} />
+      <ServerMigrationPanel key={server} accountShareSlot={accountShareSlot} />
+    </>
+  );
 }
 
 export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: ReactNode }) {
@@ -65,12 +78,14 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
   const [includeTasks, setIncludeTasks] = useState(true);
   const [includeCollabBots, setIncludeCollabBots] = useState(true);
   const [includePreferences, setIncludePreferences] = useState(true);
+  const [includeProviders, setIncludeProviders] = useState(true);
   const [includeSecrets, setIncludeSecrets] = useState(false);
   const [switchingServer, setSwitchingServer] = useState<string | null>(null);
   const [migrating, setMigrating] = useState(false);
   const [retryingOfflineId, setRetryingOfflineId] = useState<string | null>(null);
   const [hostStatus, setHostStatus] = useState<Record<string, { status: HostMigrationStatus; detail?: string }>>({});
   const [resultSummary, setResultSummary] = useState("");
+  const [workspaceProblem, setWorkspaceProblem] = useState(false);
 
   const activeSource = useMemo(
     () => otherProfiles.find((p) => p.server === sourceServer) ?? otherProfiles[0] ?? null,
@@ -78,8 +93,18 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
   );
   const activeSourceServer = activeSource?.server ?? "";
   const activeSourceToken = activeSource?.token ?? "";
+  const targetOfficial = officialMigrationEndpoint(currentServer);
+  const sourceOfficial = officialMigrationEndpoint(activeSourceServer);
+  const providers = !targetOfficial && includeProviders;
+  const allowSecrets = providers && !sourceOfficial;
+  const probeGeneration = useRef(0);
+  const busy = Boolean(switchingServer || migrating || retryingOfflineId);
 
   useEffect(() => {
+    setIncludeSecrets(false);
+    setHostStatus({});
+    setResultSummary("");
+    setWorkspaceProblem(false);
     if (!activeSourceServer) { setSourceServer(""); setHosts([]); return; }
     if (sourceServer !== activeSourceServer) setSourceServer(activeSourceServer);
     const initial = serverProfilesStore.get().profiles.find((p) => p.server === activeSourceServer)?.lastKnownHosts ?? [];
@@ -87,13 +112,15 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
     const nextSel: Record<string, boolean> = {};
     for (const h of initial) nextSel[h.id] = true;
     setSelectedHostIds(nextSel);
-  }, [activeSourceServer, sourceServer]);
+  }, [activeSourceServer, activeSourceToken, sourceServer]);
 
   const refreshSourceHosts = useCallback(async (silent = false) => {
     if (!activeSourceServer || !activeSourceToken) return;
+    const generation = ++probeGeneration.current;
     setProbingSource(true);
     try {
       const fresh = await fetchServerProfileHosts(activeSourceServer, activeSourceToken);
+      if (generation !== probeGeneration.current) return;
       setHosts(fresh);
       setSelectedHostIds((prev) => {
         const next: Record<string, boolean> = {};
@@ -102,16 +129,17 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
       });
       if (!silent) toast(`已刷新来源服务器：检测到 ${fresh.length} 台电脑`);
     } catch {
-      if (!silent) toast("来源服务器暂时不可达，已展示最近缓存电脑列表", true);
-    } finally { setProbingSource(false); }
+      if (!silent && generation === probeGeneration.current) toast("来源服务器暂时不可达，已展示最近缓存电脑列表", true);
+    } finally { if (generation === probeGeneration.current) setProbingSource(false); }
   }, [activeSourceServer, activeSourceToken, toast]);
 
   useEffect(() => {
     if (activeSourceServer && currentServer) void refreshSourceHosts(true);
+    return () => { probeGeneration.current++; };
   }, [activeSourceServer, currentServer, refreshSourceHosts]);
 
   const handleSwitchProfile = async (targetServer: string) => {
-    if (switchingServer || migrating) return;
+    if (busy) return;
     setSwitchingServer(targetServer);
     try {
       const prof = await switchToServerProfile(targetServer);
@@ -122,13 +150,15 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
   };
 
   const handleMigrateAll = async () => {
-    const targetToken = getActiveToken();
-    if (!activeSource || !currentServer || !targetToken || migrating) return;
+    const targetToken = getActiveToken(currentServer);
+    if (!activeSource || !currentServer || !targetToken || busy || probingSource) return;
+    if (normalizeServer(settingsStore.get().server ?? "") !== currentServer) return;
     const pickedHosts = hosts.filter((h) => selectedHostIds[h.id] !== false);
-    const includeWorkspace = includeMemories || includeTasks || includeCollabBots || includePreferences;
+    const includeWorkspace = includeMemories || includeTasks || includeCollabBots || includePreferences || providers;
     if (pickedHosts.length === 0 && !includeWorkspace) { toast("请至少勾选一台电脑或一项工作区数据", true); return; }
     setMigrating(true);
     setResultSummary("");
+    setWorkspaceProblem(false);
     try {
       const res = await runOneClickServerMigration({
         sourceServer: activeSource.server, sourceToken: activeSource.token,
@@ -136,28 +166,37 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
         hosts: pickedHosts, includeWorkspace,
         workspaceOptions: {
           memories: includeMemories, memos: includeMemories, tasks: includeTasks,
-          collabBots: includeCollabBots, preferences: includePreferences, providers: includePreferences, includeSecrets,
+          collabBots: includeCollabBots, preferences: includePreferences, providers, includeSecrets: allowSecrets && includeSecrets,
         },
         onHostStatus: (hostId, status, detail) => setHostStatus((prev) => ({ ...prev, [hostId]: { status, detail } })),
       });
       const parts: string[] = [];
       if (res.migrated > 0) parts.push(`已无感迁入 ${res.migrated} 台在线电脑`);
       if (res.queuedOffline > 0) parts.push(`${res.queuedOffline} 台离线电脑已加入待迁入列表`);
-      if (res.failed > 0) parts.push(`${res.failed} 台未迁入（已保护原连接）`);
+      if (res.failed > 0) parts.push(`${res.failed} 台未确认迁入，请刷新后核对`);
       if (res.workspace) {
         const c = res.workspace.counts;
-        parts.push(`数据合并：记忆 +${c.memories.added + c.memos.added}、任务 +${c.tasks.added}、协作助理 +${c.collabBots.added}`);
-      } else if (res.workspaceError) parts.push(`工作区数据未导入：${res.workspaceError}`);
+        const groups = [c.memories, c.memos, c.tasks, c.collabBots, c.providers];
+        const total = (key: "added" | "updated" | "skipped") => groups.reduce((sum, row) => sum + row[key], 0);
+        parts.push(`数据新增 ${total("added")}、更新 ${total("updated")}、跳过 ${total("skipped")}`);
+        if (includePreferences) parts.push(c.preferencesUpdated ? "已更新偏好" : "保留目标偏好");
+        if (res.workspace.warnings.length) parts.push(res.workspace.warnings.join("；"));
+      } else if (res.workspaceError) {
+        setWorkspaceProblem(true);
+        parts.push(`工作区未确认迁入，电脑连接未更改：${res.workspaceError}`);
+      }
       const line = parts.join(" · ") || "迁入流程已完成";
       setResultSummary(line);
-      toast(line, res.failed > 0 || Boolean(res.workspaceError));
-    } finally { setMigrating(false); }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "迁入未完成，请核对后重试";
+      setResultSummary(message);
+    } finally { setMigrating(false); setIncludeSecrets(false); }
   };
 
   const handleRetryPendingOffline = async (item: PendingOfflineHostMigration) => {
-    const targetToken = getActiveToken();
+    const targetToken = getActiveToken(item.targetServer);
     const sourceProf = profiles.find((p) => p.server === item.sourceServer);
-    if (!targetToken || !sourceProf || retryingOfflineId) return;
+    if (!targetToken || !sourceProf || busy || normalizeServer(settingsStore.get().server ?? "") !== item.targetServer) return;
     setRetryingOfflineId(item.id);
     try {
       const fresh = await fetchServerProfileHosts(sourceProf.server, sourceProf.token);
@@ -188,6 +227,7 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
             <div className="sf-mig-head-title"><ArrowRightLeft size={14} aria-hidden /><span>服务器档案与一键切换</span></div>
             <PocketBadge tone="neutral">{profiles.length} 个档案</PocketBadge>
           </div>
+          <div className="sf-mig-desc">切换只更改本机连接。旧服可用且凭证有效时，可在这里切回；已迁入的电脑和数据不会随之还原。</div>
           <div className="sf-mig-list">
             {profiles.map((prof) => {
               const active = prof.server === currentServer;
@@ -211,10 +251,10 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
                   </div>
                   {!active ? (
                     <div className="sf-mig-row-actions">
-                      <PocketButton size="sm" variant="soft" disabled={Boolean(switchingServer) || migrating} data-testid="switch-server-profile-btn" data-profile-server={prof.server} onClick={() => void handleSwitchProfile(prof.server)}>
+                      <PocketButton size="sm" variant="soft" disabled={busy} data-testid="switch-server-profile-btn" data-profile-server={prof.server} onClick={() => void handleSwitchProfile(prof.server)}>
                         <span>{switching ? "切换中…" : "一键切换"}</span>
                       </PocketButton>
-                      <PocketIconButton size="sm" tooltip="移除此档案" onClick={() => removeServerProfile(prof.server)}>
+                      <PocketIconButton size="sm" disabled={busy} tooltip="移除此档案" onClick={() => removeServerProfile(prof.server)}>
                         <Trash2 size={13} />
                       </PocketIconButton>
                     </div>
@@ -227,12 +267,12 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
       ) : null}
 
       {currentServer && activeSource ? (
-        <section className="sf-net-card sf-mig-card is-highlight" data-testid="server-migration-panel" aria-label="一键无感迁入当前服务器">
+        <section className="sf-net-card sf-mig-card is-highlight" data-testid="server-migration-panel" aria-label="迁入电脑与工作区">
           <div className="sf-mig-head">
-            <div className="sf-mig-head-title"><ShieldCheck size={15} aria-hidden /><span>一键无感迁入当前服务器</span></div>
+            <div className="sf-mig-head-title"><ShieldCheck size={15} aria-hidden /><span>迁入电脑与工作区</span></div>
             <div className="sf-mig-head-tools">
               {otherProfiles.length > 1 ? (
-                <PocketSelect size="sm" ariaLabel="选择来源服务器" value={activeSource.server} onValueChange={setSourceServer} options={otherProfiles.map((p) => ({ value: p.server, label: `${p.label}（${p.account.label}）` }))} />
+                <PocketSelect size="sm" disabled={busy} ariaLabel="选择来源服务器" value={activeSource.server} onValueChange={setSourceServer} options={otherProfiles.map((p) => ({ value: p.server, label: `${p.label}（${p.account.label}）` }))} />
               ) : (
                 <PocketBadge tone="neutral">来源：{activeSource.label}</PocketBadge>
               )}
@@ -241,7 +281,8 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
               </PocketButton>
             </div>
           </div>
-          <div className="sf-mig-desc">自动在当前服务器签发一次性配对码并原地切换在线电脑，运行中任务零中断、失败自动回滚；离线电脑自动记入待迁入列表。</div>
+          <div className="sf-mig-desc mono wrap-anywhere" data-testid="migration-direction">{activeSource.server} → {currentServer}</div>
+          <div className="sf-mig-desc">复制所选数据，保留来源及目标较新的记录，不含会话记录或账号凭证。所选在线电脑会改连目标，离线电脑需上线后补迁。</div>
           {hosts.length > 0 ? (
             <div className="sf-mig-list" data-testid="migration-host-list">
               {hosts.map((h) => {
@@ -264,21 +305,39 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
               })}
             </div>
           ) : (
-            <div className="sf-mig-desc">来源服务器暂未检测到电脑，仍可一键合并记忆、任务与协作助理。</div>
+            <div className="sf-mig-desc">{probingSource ? "正在查找来源电脑…" : "暂无来源电脑，仍可迁入所选数据。"}</div>
           )}
           <div className="sf-mig-options" data-testid="migration-data-options">
             <label className="sf-mig-check-item"><PocketCheckbox checked={includeMemories} onCheckedChange={setIncludeMemories} disabled={migrating} ariaLabel="迁入记忆与备忘录" /><span>记忆与备忘录</span></label>
             <label className="sf-mig-check-item"><PocketCheckbox checked={includeTasks} onCheckedChange={setIncludeTasks} disabled={migrating} ariaLabel="迁入日历任务" /><span>日历任务</span></label>
             <label className="sf-mig-check-item"><PocketCheckbox checked={includeCollabBots} onCheckedChange={setIncludeCollabBots} disabled={migrating} ariaLabel="迁入协作助理" /><span>协作助理</span></label>
             <label className="sf-mig-check-item"><PocketCheckbox checked={includePreferences} onCheckedChange={setIncludePreferences} disabled={migrating} ariaLabel="迁入助理偏好" /><span>助理偏好</span></label>
-            <label className="sf-mig-check-item"><PocketCheckbox checked={includeSecrets} onCheckedChange={setIncludeSecrets} disabled={migrating} ariaLabel="同时迁入模型服务商密钥" /><span>模型服务商密钥（敏感 · 可选）</span></label>
+            {!targetOfficial ? <label className="sf-mig-check-item"><PocketCheckbox checked={providers} onCheckedChange={(v) => { setIncludeProviders(v); setIncludeSecrets(false); }} disabled={busy} ariaLabel="迁入模型服务商设置" /><span>模型服务商设置</span></label> : null}
+            {allowSecrets ? <label className="sf-mig-check-item"><PocketCheckbox checked={includeSecrets} onCheckedChange={setIncludeSecrets} disabled={busy} ariaLabel="同时迁入模型服务商密钥" /><span>模型服务商密钥（敏感 · 可选）</span></label> : null}
           </div>
+          {targetOfficial ? <div className="sf-mig-desc" data-testid="migration-provider-policy">官方节点不接收模型服务商设置和密钥，请在目标单独设置。</div> : null}
+          {allowSecrets && includeSecrets ? <div role="alert" className="inline-alert">服务商密钥将一并复制到目标服务器。请确认你信任该服务器。</div> : null}
           <div className="sf-mig-footer">
-            <PocketButton size="sm" variant="primary" disabled={migrating || !currentOnline} data-testid="run-one-click-migration-btn" onClick={() => void handleMigrateAll()}>
-              <CheckCircle2 size={14} /><span>{migrating ? "正在无感迁入…" : "一键无感迁入当前服务器"}</span>
+            <PocketButton size="sm" variant="primary" disabled={busy || probingSource || !currentOnline} data-testid="run-one-click-migration-btn" onClick={() => void handleMigrateAll()}>
+              <CheckCircle2 size={14} /><span>{migrating ? "正在迁入…" : "授权并迁入所选内容"}</span>
             </PocketButton>
-            {resultSummary ? <span className="sf-mig-summary" role="status" data-testid="migration-result-summary">{resultSummary}</span> : null}
+            {resultSummary ? <span className="sf-mig-summary wrap-anywhere" role="status" data-testid="migration-result-summary">{resultSummary}</span> : null}
           </div>
+          {workspaceProblem ? (
+            <div className="sf-mig-footer">
+              <PocketButton size="sm" variant="soft" disabled={busy} data-testid="migration-return-source" onClick={() => void handleSwitchProfile(activeSource.server)}>
+                <ArrowRightLeft size={14} /><span>切回来源服务器</span>
+              </PocketButton>
+              {hosts.length ? (
+                <PocketButton size="sm" variant="ghost" disabled={busy} data-testid="migration-select-hosts-only" onClick={() => {
+                  setIncludeMemories(false); setIncludeTasks(false); setIncludeCollabBots(false);
+                  setIncludePreferences(false); setIncludeProviders(false); setIncludeSecrets(false);
+                  setResultSummary("已取消全部数据选项。请核对电脑列表，再授权迁入。");
+                  setWorkspaceProblem(false);
+                }}>改为仅迁电脑</PocketButton>
+              ) : null}
+            </div>
+          ) : null}
         </section>
       ) : null}
 
@@ -296,7 +355,7 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
                   <div className="sf-mig-row-meta mono truncate">来源：{item.sourceServer.replace(/^https?:\/\//i, "")}</div>
                 </div>
                 <div className="sf-mig-row-actions">
-                  <PocketButton size="sm" variant="soft" disabled={retryingOfflineId === item.id || !currentOnline} data-testid="retry-offline-migration-btn" onClick={() => void handleRetryPendingOffline(item)}>
+                  <PocketButton size="sm" variant="soft" disabled={busy || !currentOnline} data-testid="retry-offline-migration-btn" onClick={() => void handleRetryPendingOffline(item)}>
                     <span>{retryingOfflineId === item.id ? "检查中…" : "上线补迁"}</span>
                   </PocketButton>
                   <PocketIconButton size="sm" tooltip="移除待迁入记录" onClick={() => removePendingOfflineHost(item.id)}><Trash2 size={13} /></PocketIconButton>

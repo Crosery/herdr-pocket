@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { resolve } from "node:path";
 import { describe, it } from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import {
   parseHcPeerEnvelope,
@@ -202,15 +204,36 @@ describe("v0.3.26-beta.2: Desktop + Mobile <hc> fallback, TurnRail v2, Usage Lab
     assert.equal(formatSpendUsd(0.004), "$0.004");
   });
 
-  it("source guardrails: zero native controls, zero :has(, all 4 switches, Copy+Rewind & right-gutter rail", () => {
+  it("source guardrails: zero native controls, zero :has(, all 4 switches, Copy+Rewind & right-gutter rail", async () => {
     const expSrc = readFileSync(resolve(DESKTOP_ROOT, "src/views/settings/ExperimentalPane.tsx"), "utf8");
-    for (const id of [
-      "exp-hrp-auto-collab-switch",
-      "exp-swarm-hive-switch",
-      "exp-dsh-tui-switch",
-      "exp-chat-turn-rail-switch",
-    ]) {
-      assert.ok(expSrc.includes(id), `ExperimentalPane missing interactive switch ${id}`);
+    const { ExperimentalPane } = await import("../src/views/settings/ExperimentalPane.tsx");
+    const { MachinesGraduatedSection } = await import("../src/views/settings/MachinesGraduatedSection.tsx");
+    const { LookGraduatedControls } = await import("../src/views/settings/LookGraduatedControls.tsx");
+    const { clientConfigStore, setConfig } = await import("../src/lib/config.ts");
+    const previous = clientConfigStore.get();
+    const controls = [
+      [MachinesGraduatedSection, "machines-hrp-auto-collab-switch", "hrpAutoCollab"],
+      [MachinesGraduatedSection, "machines-swarm-hive-switch", "swarmHiveView"],
+      [MachinesGraduatedSection, "machines-dsh-tui-switch", "dshTuiAdapter"],
+      [LookGraduatedControls, "look-chat-turn-rail-switch", "chatTurnRail"],
+    ] as const;
+    try {
+      for (const [Section, id, key] of controls) {
+        for (const enabled of [false, true]) {
+          await setConfig(`experimental.${key}`, enabled);
+          const buttons = renderToStaticMarkup(createElement(Section)).match(/<button\b[^>]+>/g) ?? [];
+          const toggle = buttons.find(tag => tag.includes(`data-testid="${id}"`));
+          assert.ok(toggle, id);
+          assert.match(toggle, /role="switch"/);
+          assert.ok(toggle.includes(`aria-checked="${enabled}"`), key);
+          assert.doesNotMatch(toggle, /\sdisabled\b/);
+        }
+      }
+      const experimental = renderToStaticMarkup(createElement(ExperimentalPane));
+      assert.doesNotMatch(experimental, /exp-(hrp|swarm|dsh|chat-turn|graduated)-/);
+    } finally {
+      for (const [, , key] of controls) await setConfig(`experimental.${key}`, previous.config.experimental[key]);
+      clientConfigStore.set(previous);
     }
 
     const railSrc = readFileSync(resolve(DESKTOP_ROOT, "src/components/ChatTurnRail.tsx"), "utf8");

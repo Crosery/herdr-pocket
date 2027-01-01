@@ -7,21 +7,17 @@ import { runRendererProbe } from "./_v0347Renderer.mjs";
 const entry = `
 import { createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
 import "/src/styles/tokens.css";
 import "/src/styles/app.css";
 import "/src/styles/welcome.css";
 import "/src/styles/entry-polish.css";
 
-let statusRead = false;
 const requests = [];
 window.__POCKET_OFFICIAL_RELAY_URL__ = "";
 window.__TAURI_INTERNALS__ = {
   async invoke(cmd) {
-    if (cmd === "hostd_status") {
-      statusRead = true;
-      return { configured: false, running: false };
-    }
-    return null;
+    return cmd === "hostd_status" ? { configured: false, running: false } : null;
   },
 };
 window.fetch = async (url, init = {}) => {
@@ -42,15 +38,14 @@ let generation = 0;
 let closed = false;
 window.run = {
   mount(theme) {
-    statusRead = false;
     closed = false;
     document.documentElement.dataset.theme = theme;
     updateSettings({ server: null, lastServer: null, deviceId: null, onboarding: "new", theme });
-    root.render(createElement(ToastProvider, { key: ++generation },
-      createElement(OnboardingView, { frame: true, onClose: () => { closed = true; } })));
+    flushSync(() => root.render(createElement(ToastProvider, { key: ++generation },
+      createElement(OnboardingView, { frame: true, onClose: () => { closed = true; } }))));
   },
   by, requests,
-  ready: () => statusRead && visible(by("onboarding-connect-relay-btn")),
+  step: () => dialog()?.dataset.step,
   signedOut: () => !closed && !settingsStore.get().server && !settingsStore.get().deviceId,
   text: () => dialog().innerText,
   shown: id => visible(by(id)),
@@ -75,15 +70,13 @@ window.run = {
 };
 `;
 
-test("未登录桌面首屏只给出连接、演示与更多；邀请和手动配对不串用隐藏草稿，错误后可返回", async (t) => {
+test("未登录且无官方服务时首屏只有快速初始化与已有连接；邀请和手动配对不串用隐藏草稿，错误后可返回", async (t) => {
   await runRendererProbe(t, {
     entry,
     entries: ["src/views/OnboardingView.tsx", "src/components/ConnectRelayPanel.tsx"],
   }, async (page) => {
-    const connect = "onboarding-connect-relay-btn";
-    const demo = "onboarding-demo-btn";
-    const more = "onboarding-more";
-    const workspace = "onboarding-workspace-import-btn";
+    const quick = "onboarding-quick-start";
+    const existing = "onboarding-existing";
     const invite = "onboarding-invite";
     const server = "connect-server-input";
     const code = "onboarding-code";
@@ -119,11 +112,13 @@ test("未登录桌面首屏只给出连接、演示与更多；邀请和手动�
       assert.doesNotMatch(await page.evalJson("run.text()"), /Google|GitHub/i);
     };
     const welcome = async () => {
-      await page.waitFor("run.ready()");
+      await page.waitFor('run.step() === "welcome" && run.shown("onboarding-existing")');
       await fields();
-      assert.deepEqual(await page.evalJson('run.ids("button, summary, a[href]")'), [connect, demo, more].sort());
-      for (const id of [connect, demo, more]) assert.ok((await point(id)).enabled);
-      assert.equal(await page.evalJson(`run.shown("${workspace}")`), false);
+      const actions = await page.evalJson('run.ids("button, summary, a[href], [role=button]")');
+      for (const obsolete of ["onboarding-more", "onboarding-demo-btn", "onboarding-commands"]) assert.ok(!actions.includes(obsolete));
+      for (const id of [quick, existing]) assert.ok((await point(id)).enabled);
+      assert.match(await page.evalJson(`run.by("${quick}").innerText`), /初始化|自建|搭建|部署|启动/);
+      assert.doesNotMatch(await page.evalJson("run.text()"), /稍后设置|更多选项|演示|导入/);
       assert.ok(await page.evalJson("run.signedOut()"));
     };
     const rejectPair = async (address: string, value: string, via: "typed" | "link") => {
@@ -151,28 +146,40 @@ test("未登录桌面首屏只给出连接、演示与更多；邀请和手动�
         await page.send("Emulation.setDeviceMetricsOverride", { width, height, mobile: false, deviceScaleFactor: 1 });
         await page.evalJson(`run.mount("${theme}")`);
         await welcome();
-        await click(more);
-        await page.waitFor(`run.shown("${workspace}")`);
-        assert.ok((await point(workspace)).enabled);
-        await click(more);
+        await click(quick);
+        await page.waitFor('run.step() === "quick"');
+        await fields();
+        for (const id of ["onboarding-quick-copy", "onboarding-commands", "onboarding-quick-continue"]) {
+          assert.ok((await point(id)).enabled);
+        }
+        await click("onboarding-back");
         await welcome();
 
-        await click(connect);
-        await page.waitFor(`run.shown("${invite}")`);
+        await click(existing);
+        await page.waitFor(`run.step() === "relay" && run.shown("${invite}")`);
+        assert.equal(await page.evalJson('run.shown("onboarding-quick-copy")'), false);
         await fields(invite);
         await fill(invite, relay + "/p/" + linkCode);
         await rejectPair(relay, linkCode, "link");
-        await rejectIncompleteInvite("这不是邀请链接");
+        const malformed = "这不是邀请链接";
+        await rejectIncompleteInvite(malformed);
 
         await click("onboarding-use-code");
         await fields(server, code);
+        assert.equal(await page.evalJson("run.error()"), "");
+        assert.deepEqual(await page.evalJson(`[run.by("${server}").value, run.by("${code}").value]`), ["", ""]);
         await fill(server, typedRelay);
         await fill(code, typedCode);
         await rejectPair(typedRelay, typedCode, "typed");
         await click("onboarding-use-invite");
         await fields(invite);
+        assert.equal(await page.evalJson("run.error()"), "");
+        assert.equal(await page.evalJson(`run.by("${invite}").value`), malformed);
         // A valid bare code is not a complete invite: never borrow the hidden server.
         await rejectIncompleteInvite(linkCode);
+        await click("onboarding-use-code");
+        await fields(server, code);
+        assert.deepEqual(await page.evalJson(`[run.by("${server}").value, run.by("${code}").value]`), [typedRelay, typedCode]);
         await click("onboarding-back");
         await welcome();
         assert.deepEqual(await page.evalJson("run.requests"), expected);

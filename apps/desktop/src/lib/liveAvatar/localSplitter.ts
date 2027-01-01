@@ -8,6 +8,8 @@
  * 4. Multi-layer slicing into deformable live layers (back_hair, body_collar, face_base,
  *    eye_l/r sclera+iris, mouth_smile, front_hair) that immediately animate on pure #FFFFFF white.
  */
+import { MAX_STORED_AVATAR_CHARS } from "./storage";
+export { MAX_STORED_AVATAR_CHARS };
 import type { LiveAvatarCustomLayoutV1 } from "@herdr-pocket/protocol";
 import type { LiveAvatarCustomUploadLayers, LiveAvatarLayerSpec } from "./types";
 
@@ -24,6 +26,18 @@ export function isSafeRasterImageDataUrl(raw: unknown): raw is string {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > MAX_LIVE_AVATAR_DATA_URL_CHARS) return false;
   return ALLOWED_RASTER_DATA_URL_RE.test(trimmed);
+}
+
+export function storableAvatarSource(source: string, canvas: Pick<HTMLCanvasElement, "toDataURL">): string {
+  if (!isSafeRasterImageDataUrl(source)) throw new Error("原图格式不受支持。");
+  if (source.length <= MAX_STORED_AVATAR_CHARS) return source;
+  // Encode exactly the 512px studio crop before the splitter clears background
+  // pixels. Use the same WebP quality as the saved white-background portrait.
+  const encoded = canvas.toDataURL("image/webp", 0.88);
+  if (!isSafeRasterImageDataUrl(encoded) || encoded.length > MAX_STORED_AVATAR_CHARS) {
+    throw new Error("图片压缩后仍超出头像存储上限，请换一张更小的图片。原作未更改。");
+  }
+  return encoded;
 }
 
 export function validateLiveAvatarUploadFile(
@@ -381,6 +395,12 @@ export async function splitUploadedImageDataUrl(
         const sx = Math.max(0, ((img.naturalWidth || img.width) - minSide) / 2);
         const sy = Math.max(0, ((img.naturalHeight || img.height) - minSide) / 2);
         ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, SPLIT_CANVAS_SIZE, SPLIT_CANVAS_SIZE);
+        const stored = storableAvatarSource(sourceDataUrl, canvas);
+        if (stored !== sourceDataUrl) {
+          // Preview and subsequent app launches must split identical bytes.
+          resolve(splitUploadedImageDataUrl(stored, overrideLayout));
+          return;
+        }
         const imgData = ctx.getImageData(0, 0, SPLIT_CANVAS_SIZE, SPLIT_CANVAS_SIZE);
         removeSolidEdgeBackground(imgData.data, SPLIT_CANVAS_SIZE, SPLIT_CANVAS_SIZE);
         ctx.putImageData(imgData, 0, 0);

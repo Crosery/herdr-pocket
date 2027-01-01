@@ -121,6 +121,7 @@ const React = await import("react");
 const { renderToStaticMarkup } = await import("react-dom/server");
 const { ToastProvider } = await import("../src/components/PocketUI.tsx");
 const { WorkspaceImportModal } = await import("../src/components/WorkspaceImportModal.tsx");
+const { MachinesGraduatedSection } = await import("../src/views/settings/MachinesGraduatedSection.tsx");
 const { OnboardingView } = await import("../src/views/OnboardingView.tsx");
 const { TeaHouseFullStage, TeaHouseModals } = await import("../src/components/TeaHouseSurface.tsx");
 const {
@@ -457,8 +458,9 @@ describe("P3-3 Deliverable 1: Brand-pure read-only local workspace importer", ()
     assert.deepEqual(scanBrandText("apps/desktop/src/components/WorkspaceImportModal.tsx", modalHtml), []);
     assert.equal(/\p{Extended_Pictographic}/u.test(modalHtml), false);
 
-    // OnboardingView exposes subtle neutral 1-click entry button
+    // Import is a workspace action, not a server connection method.
     closeWorkspaceImportModal();
+    settingsStore.set({ ...INITIAL_SETTINGS, server: null });
     const onboardHtml = renderToStaticMarkup(
       React.createElement(
         ToastProvider,
@@ -466,8 +468,13 @@ describe("P3-3 Deliverable 1: Brand-pure read-only local workspace importer", ()
         React.createElement(OnboardingView, { frame: true, onClose: () => {} }),
       ),
     );
-    assert.ok(onboardHtml.includes('data-testid="onboarding-workspace-import-btn"'));
-    assert.ok(onboardHtml.includes("导入本机工作区"));
+    assert.match(onboardHtml, /欢迎使用 Atmamis/);
+    assert.doesNotMatch(onboardHtml, /更多选项|导入本机工作区|onboarding-workspace-import-btn/);
+    const machines = renderToStaticMarkup(
+      React.createElement(ToastProvider, null, React.createElement(MachinesGraduatedSection)),
+    );
+    assert.ok(machines.includes('data-testid="machines-import-workspace-btn"'));
+    assert.ok(machines.includes("从本机已有工作区导入"));
     assert.deepEqual(scanBrandText("apps/desktop/src/views/OnboardingView.tsx", onboardHtml), []);
   });
 });

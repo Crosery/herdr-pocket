@@ -12,6 +12,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   WORKSPACE_MIGRATION_BUNDLE_PATH, WORKSPACE_MIGRATION_IMPORT_PATH, WORKSPACE_MIGRATION_SCHEMA_VERSION,
+  isWorkspaceMigrationSelection, selectWorkspaceMigrationData,
   type AssistantConfigChange, type AssistantSettings, type Device, type ProviderPatch, type RpcErrorCode,
   type WorkspaceMigrationBucketCount, type WorkspaceMigrationBundle, type WorkspaceMigrationCollabBotEntry,
   type WorkspaceMigrationImportOptions, type WorkspaceMigrationImportResult, type WorkspaceMigrationMemoEntry,
@@ -300,10 +301,22 @@ export async function handleWorkspaceMigrationHttp(deps: WorkspaceMigrationDeps)
   try {
     deps.res.setHeader("Cache-Control", "no-store");
     if (deps.path === WORKSPACE_MIGRATION_BUNDLE_PATH) {
-      if (deps.req.method !== "GET") { deps.sendError(deps.res, 405, "bad_request", "method not allowed"); return true; }
+      if (deps.req.method !== "GET" && deps.req.method !== "POST") { deps.sendError(deps.res, 405, "bad_request", "method not allowed"); return true; }
       const flag = deps.url.searchParams.get("includeSecrets");
       const wantSecrets = flag === "1" || flag === "true";
       if (deps.isMultiTenant && wantSecrets) { deps.sendError(deps.res, 403, "forbidden", "多租户官方中继禁止导出明文服务商密钥"); return true; }
+      if (deps.req.method === "POST") {
+        const selection = await deps.readJson(deps.req, MAX_MIGRATION_BODY_BYTES);
+        if (!isWorkspaceMigrationSelection(selection) || selection.includeSecrets !== wantSecrets) {
+          deps.sendError(deps.res, 400, "bad_request", "请明确选择迁移范围和密钥授权"); return true;
+        }
+        const current = deps.authenticate();
+        if (!isOwnerViewer(current) || current.id !== deps.auth.id) {
+          deps.sendError(deps.res, 403, "forbidden", "设备权限已失效"); return true;
+        }
+        const bundle = exportWorkspaceMigrationBundle(deps, { includeSecrets: wantSecrets });
+        deps.sendJson(deps.res, 200, selectWorkspaceMigrationData(bundle, selection)); return true;
+      }
       deps.sendJson(deps.res, 200, exportWorkspaceMigrationBundle(deps, { includeSecrets: wantSecrets })); return true;
     }
     if (deps.req.method !== "POST") { deps.sendError(deps.res, 405, "bad_request", "method not allowed"); return true; }

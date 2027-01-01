@@ -198,6 +198,8 @@ function buildBrowserProbeEntry() {
   return `
 import { createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
+import "/src/styles/tokens.css";
 import "/src/styles/app.css";
 import "/src/styles/welcome.css";
 import "/src/styles/entry-polish.css";
@@ -328,6 +330,9 @@ function hitCheck(selector) {
     height: Math.round(r.height),
     inViewport: r.width > 0 && r.height > 0 && r.left >= -1 && r.right <= vw + 1 && r.top >= -1 && r.bottom <= vh + 1,
     hitSelf: Boolean(hit && (hit === el || el.contains(hit))),
+    cursor: getComputedStyle(el).cursor,
+    enabled: !el.matches(':disabled, [aria-disabled="true"]'),
+    cx, cy,
   };
 }
 
@@ -338,7 +343,7 @@ window.run = {
   mountOnboarding() {
     officialServerAuth.cancel();
     updateSettings({ server: null, deviceId: null, onboarding: "new" });
-    root.render(createElement(ToastProvider, { key: ++mountSeq }, createElement(OnboardingView, { frame: true, onClose: () => {} })));
+    flushSync(() => root.render(createElement(ToastProvider, { key: ++mountSeq }, createElement(OnboardingView, { frame: true, onClose: () => {} }))));
   },
   mountH5Connect() {
     officialServerAuth.cancel();
@@ -410,6 +415,26 @@ describe("b32 real Headless Chromium onboarding, H5 & already-bound switch accep
         ],
       },
       async (page) => {
+        const selector = (id: string) => JSON.stringify(`[data-testid="${id}"]`);
+        const has = (id: string) => `!!document.querySelector(${selector(id)})`;
+        const probeCount = () => page.evalJson('window.run.state().calls.filter(url => url.endsWith("/v1/auth/providers")).length');
+        const tap = async (id: string) => {
+          await page.waitFor(has(id));
+          const el = await page.evalJson(`window.run.hitCheck(${selector(id)})`);
+          assert.ok(el.found && el.inViewport && el.hitSelf && el.enabled, "Unreachable button: " + id);
+          assert.equal(el.cursor, "pointer", id);
+          const point = { x: el.cx, y: el.cy };
+          await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+          await page.send("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", clickCount: 1 });
+          await page.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", clickCount: 1 });
+        };
+        const unauthenticated = async () => {
+          const { bodyText } = await page.evalJson("window.run.state()");
+          assert.doesNotMatch(bodyText, /更多选项|稍后设置/);
+          assert.doesNotMatch(bodyText, /\bHerdr\s+Pocket\b/i);
+          assert.doesNotMatch(bodyText, /\p{Extended_Pictographic}/u);
+        };
+
         // 1. Desktop OnboardingView across Light/Dark × Wide (1280×800) & Narrow (640×760)
         for (const [vw, vh] of [[1280, 800], [640, 760]] as const) {
           await page.send("Emulation.setDeviceMetricsOverride", {
@@ -420,31 +445,61 @@ describe("b32 real Headless Chromium onboarding, H5 & already-bound switch accep
           });
           for (const theme of ["light", "dark"] as const) {
             await page.evalJson(`window.run.setTheme(${JSON.stringify(theme)})`);
+            const before = await probeCount();
             await page.evalJson("window.run.mountOnboarding()");
-            await page.waitFor('document.querySelector("[data-testid=\\"official-login-github\\"]")');
-
-            const badge = await page.evalJson('window.run.hitCheck("[data-testid=\\"official-hk-node-badge\\"]")');
-            const gh = await page.evalJson('window.run.hitCheck("[data-testid=\\"official-login-github\\"]")');
-            const gg = await page.evalJson('window.run.hitCheck("[data-testid=\\"official-login-google\\"]")');
-            const selfBtn = await page.evalJson('window.run.hitCheck("[data-testid=\\"onboarding-connect-relay-btn\\"]")');
-
-            assert.equal(badge.found, true);
-            assert.ok(badge.text.includes(OFFICIAL_RELAY_REGION_BADGE), `expected HK badge, got ${badge.text}`);
-            assert.equal(gh.found, true);
-            assert.equal(gh.text, "使用 GitHub 登录");
-            assert.equal(gh.inViewport, true, `GitHub button clipped at ${vw}x${vh} ${theme}`);
-            assert.equal(gh.hitSelf, true, `GitHub button occluded at ${vw}x${vh} ${theme}`);
-            assert.equal(gg.found, true);
-            assert.equal(gg.text, "使用 Google 登录");
-            assert.equal(gg.inViewport, true, `Google button clipped at ${vw}x${vh} ${theme}`);
-            assert.equal(gg.hitSelf, true, `Google button occluded at ${vw}x${vh} ${theme}`);
+            await page.waitFor(has("onboarding-official-btn"));
+            await unauthenticated();
+            const options = await page.evalJson(`[...document.querySelectorAll('[data-testid="onboarding-dialog"] button')].map(b => b.dataset.testid).sort()`);
+            for (const choice of ["onboarding-connect-relay-btn", "onboarding-official-btn"]) assert.ok(options.includes(choice));
+            assert.ok(!options.some(id => ["onboarding-more", "onboarding-demo-btn", "onboarding-commands", "onboarding-existing"].includes(id)));
+            assert.equal(await page.evalJson(has("official-server-login")), false, "official provider probe must be opt-in");
+            assert.equal(await probeCount(), before);
+            const selfBtn = await page.evalJson(`window.run.hitCheck(${selector("onboarding-connect-relay-btn")})`);
             assert.equal(selfBtn.found, true);
             assert.equal(selfBtn.inViewport, true);
             assert.equal(selfBtn.hitSelf, true);
 
+            await tap("onboarding-connect-relay-btn");
+            await page.waitFor(has("onboarding-quick-start"));
+            await unauthenticated();
+            assert.equal(await page.evalJson(has("official-server-login")), false);
+            assert.equal(await page.evalJson(has("onboarding-official-btn")), false);
+            assert.equal(await probeCount(), before, "self-hosting must not probe official providers");
+            await tap("onboarding-back");
+            await page.waitFor(has("onboarding-connect-relay-btn"));
+            assert.equal(await page.evalJson(has("onboarding-quick-start")), false);
+            await tap("onboarding-official-btn");
+            await page.waitFor(has("official-login-github"));
+            await unauthenticated();
+            assert.equal(await probeCount(), before + 1);
+            assert.equal(await page.evalJson(has("onboarding-connect-relay-btn")), false);
+            assert.equal(await page.evalJson(has("onboarding-quick-start")), false);
+
+            const badge = await page.evalJson('window.run.hitCheck("[data-testid=\\"official-hk-node-badge\\"]")');
+            const gh = await page.evalJson('window.run.hitCheck("[data-testid=\\"official-login-github\\"]")');
+            const gg = await page.evalJson('window.run.hitCheck("[data-testid=\\"official-login-google\\"]")');
+
+            assert.equal(badge.found, true);
+            assert.ok(badge.text.includes(OFFICIAL_RELAY_REGION_BADGE), `expected HK badge, got ${badge.text}`);
+            assert.equal(gh.found, true);
+            assert.match(gh.text, /GitHub/i);
+            assert.equal(gh.inViewport, true, `GitHub button clipped at ${vw}x${vh} ${theme}`);
+            assert.equal(gh.hitSelf, true, `GitHub button occluded at ${vw}x${vh} ${theme}`);
+            assert.equal(gg.found, true);
+            assert.match(gg.text, /Google/i);
+            assert.equal(gg.inViewport, true, `Google button clipped at ${vw}x${vh} ${theme}`);
+            assert.equal(gg.hitSelf, true, `Google button occluded at ${vw}x${vh} ${theme}`);
+            assert.equal(gg.cursor, "pointer");
+            assert.equal(gh.cursor, "pointer");
+            assert.equal(gg.enabled && gh.enabled, true);
+
             const st = await page.evalJson("window.run.state()");
             assert.equal(/\bHerdr\s+Pocket\b/i.test(st.bodyText), false, "zero Herdr Pocket in onboarding UI");
             assert.equal(/\p{Extended_Pictographic}/u.test(st.bodyText), false, "zero Emoji in onboarding UI");
+            await tap("onboarding-back");
+            await page.waitFor(has("onboarding-official-btn"));
+            assert.equal(await page.evalJson(has("official-server-login")), false);
+            assert.equal(await probeCount(), before + 1);
           }
         }
 

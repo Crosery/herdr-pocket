@@ -395,11 +395,34 @@ export function RemoveDeviceDialog({ device, onClose }: { device: Device | null;
   );
 }
 
-export function AddDeviceModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
+export function AddDeviceModal({ open, onOpenChange, hostOnly = false }: { open: boolean; hostOnly?: boolean; onOpenChange: (v: boolean) => void }) {
   const toast = useToast();
   const [kind, setKind] = useState<DeviceKind>("host");
   const { server, pair, qr: qrUrl, loading, error, issue, expired, remaining } = useInvitation(kind, open);
   const hostCmd = installHostCommand(server ?? undefined);
+
+  if (hostOnly) {
+    const command = pair && server && installHostCommand(server, pair.code);
+    const available = command && !expired && pair && Number.isFinite(pair.expiresAt);
+    return (
+      <PocketModal open={open} onOpenChange={onOpenChange} title="接入电脑" dataTour="add-device-modal">
+        <div className="stack">
+          <p>在要接入的电脑上打开终端，粘贴安装命令并回车。已有连接的电脑请先确认是否要改用当前服务器。</p>
+          <div className="muted" role="status">
+            {loading ? "正在准备一次性配对码…" : error || (command ? "命令含一次性配对码，请勿转发。"+remaining : "当前连接无法生成安装命令。")}
+          </div>
+          <PocketButton variant="primary" disabled={!available} data-testid="setup-host-copy" onClick={async () => {
+            if (!available || !command || !pair || pair.expiresAt <= Date.now()) return;
+            const copied = await copyToClipboard(command).catch(() => false);
+            toast(copied ? "已复制，请在目标电脑运行" : "无法复制，请检查剪贴板权限", !copied);
+          }}>
+            <Copy size={15} aria-hidden /> 复制安装命令
+          </PocketButton>
+          {!loading && <PocketButton variant="ghost" onClick={issue}>{available ? "换一个配对码" : "重新获取"}</PocketButton>}
+        </div>
+      </PocketModal>
+    );
+  }
 
   return (
     <PocketModal open={open} onOpenChange={onOpenChange} title="添加新设备" subtitle="选择新设备类型，使用二维码或命令行接入" width={480} dataTour="add-device-modal">

@@ -61,6 +61,8 @@ window.migrationLog = {
   migratedHostIds: [],
   bundleQueryStrings: [],
   importCalls: 0,
+  exports: [],
+  imports: [],
   offlineCameOnline: false,
 };
 
@@ -90,7 +92,8 @@ window.fetch = async (input, init = {}) => {
       link: u.origin + "/p/MIGR-100" + window.migrationLog.pairCodesIssued,
     });
   }
-  if (u.pathname === WORKSPACE_MIGRATION_BUNDLE_PATH && method === "GET") {
+  if (u.pathname === WORKSPACE_MIGRATION_BUNDLE_PATH && (method === "GET" || method === "POST")) {
+    window.migrationLog.exports.push({ source: u.origin === SELF_HOSTED_URL, method, selection: init.body ? JSON.parse(init.body) : null });
     window.migrationLog.bundleQueryStrings.push(u.search);
     return Response.json({
       schemaVersion: 1,
@@ -107,6 +110,9 @@ window.fetch = async (input, init = {}) => {
   }
   if (u.pathname === WORKSPACE_MIGRATION_IMPORT_PATH && method === "POST") {
     window.migrationLog.importCalls += 1;
+    const { bundle, options } = JSON.parse(init.body);
+    window.migrationLog.imports.push({ target: u.origin !== SELF_HOSTED_URL, options, providers: bundle.providers, secrets: bundle.includesSecrets,
+      tasks: bundle.tasks.map(t => t.id), memories: bundle.memories.map(m => m.id) });
     return Response.json({
       ok: true,
       schemaVersion: 1,
@@ -150,6 +156,8 @@ async function seedAndMount(theme) {
   window.migrationLog.migratedHostIds = [];
   window.migrationLog.bundleQueryStrings = [];
   window.migrationLog.importCalls = 0;
+  window.migrationLog.exports = [];
+  window.migrationLog.imports = [];
   window.migrationLog.offlineCameOnline = false;
 
   upsertServerProfile({
@@ -192,12 +200,20 @@ async function seedAndMount(theme) {
   flushSync(() => {
     root.render(
       h(ToastProvider, null,
-        h("div", { className: "settings-frame", style: { width: "100%", maxWidth: 960, margin: "0 auto", padding: "18px 20px", boxSizing: "border-box" } },
-          h(MachinesPane, {
-            onConnectRelay: () => {},
-            onPairPhone: () => {},
-            onAddComputer: () => {},
-          }),
+        h("div", { className: "settings-frame", "data-narrow-view": "detail" },
+          h("nav", { className: "sf-nav" }, h("div", { className: "sf-title" }, "设置")),
+          h("div", { className: "sf-main" },
+            h("div", { className: "sf-main-head" }, h("span", { className: "sf-main-head-title" }, "电脑与中继")),
+            h("div", { className: "sf-body tinted", role: "region", tabIndex: -1 },
+              h("div", { className: "sf-page sf-page-enter" },
+                h(MachinesPane, {
+                  onConnectRelay: () => {},
+                  onPairPhone: () => {},
+                  onAddComputer: () => {},
+                }),
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -214,7 +230,7 @@ function auditLayout(rootSelector = ".settings-frame") {
 
   // Audit all server/migration cards, buttons, badges, checkboxes, and disclosure toggle.
   const scope = [
-    ...container.querySelectorAll('[data-testid="current-server-card"], [data-testid="server-migration-root"], [data-testid="self-hosted-deploy-disclosure"]'),
+    ...container.querySelectorAll('[data-testid="current-server-card"], [data-testid="official-server-login"], [data-testid="server-migration-root"], [data-testid="self-hosted-deploy-disclosure"]'),
   ];
   const squashed = [];
   const clipped = [];
@@ -222,31 +238,61 @@ function auditLayout(rootSelector = ".settings-frame") {
 
   const interactiveSelector = 'button, [role="checkbox"], [role="combobox"], .sf-mig-profile-row, .sf-mig-host-row, .sf-deploy-toggle';
   const checked = new Set();
+  const originalScroll = new Map();
+  const controlSelector = 'button, [role="checkbox"], [role="combobox"]';
+  let controls = 0;
   for (const s of scope) {
     for (const el of [s, ...s.querySelectorAll(interactiveSelector)]) {
       if (checked.has(el)) continue;
       checked.add(el);
-      const r = el.getBoundingClientRect();
-      if (r.width === 0 || r.height === 0) continue;
+      let r = el.getBoundingClientRect();
       const cs = getComputedStyle(el);
-      if (cs.visibility === "hidden" || cs.display === "none") continue;
+      if (!el.getClientRects().length || cs.visibility === "hidden" || cs.display === "none") continue;
       if (r.left < -1 || r.right > vw + 1) {
         clipped.push({ tag: el.tagName, testid: el.getAttribute("data-testid"), left: r.left, right: r.right, vw });
+      }
+      if (el.matches(controlSelector)) {
+        // A DOMRect inside the browser window can still be outside the settings
+        // scrollport. Bring every control into reach, including initially off-screen rows.
+        for (let p = el.parentElement; p; p = p.parentElement) {
+          if (!originalScroll.has(p)) originalScroll.set(p, [p.scrollLeft, p.scrollTop]);
+        }
+        el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+        r = el.getBoundingClientRect();
+        let left = 0, top = 0, right = vw, bottom = vh;
+        for (let p = el.parentElement; p; p = p.parentElement) {
+          const style = getComputedStyle(p);
+          const bounds = p.getBoundingClientRect();
+          if (style.overflowX !== "visible") {
+            left = Math.max(left, bounds.left); right = Math.min(right, bounds.right);
+          }
+          if (style.overflowY !== "visible") {
+            top = Math.max(top, bounds.top); bottom = Math.min(bottom, bounds.bottom);
+          }
+        }
+        if (!r.width || !r.height || r.left < left || r.right > right || r.top < top || r.bottom > bottom) {
+          clipped.push({ testid: el.dataset.testid, text: el.textContent.slice(0,40), actual: r.toJSON(), left, right, top, bottom });
+        }
+        controls++;
       }
       if (el.scrollHeight > el.clientHeight + 2 && cs.overflowY !== "auto" && cs.overflowY !== "scroll") {
         squashed.push({ tag: el.tagName, testid: el.getAttribute("data-testid"), text: (el.textContent || "").slice(0, 40), scrollH: el.scrollHeight, clientH: el.clientHeight });
       }
-      if (el.matches('button, [role="checkbox"]') && r.top >= 0 && r.bottom <= vh && r.left >= 0 && r.right <= vw) {
+      if (el.matches(controlSelector)) {
         const cx = r.left + r.width / 2;
         const cy = r.top + r.height / 2;
         const hit = document.elementFromPoint(cx, cy);
         if (!hit || (hit !== el && !el.contains(hit))) {
-          occluded.push({ tag: el.tagName, testid: el.getAttribute("data-testid"), text: (el.textContent || "").slice(0, 30), hitTag: hit?.tagName });
+          occluded.push({ tag: el.tagName, testid: el.getAttribute("data-testid"), text: (el.textContent || "").slice(0, 30), hitTag: hit?.tagName, hitClass: hit?.className, hitParent: hit?.parentElement?.className, cy });
         }
       }
     }
   }
-  return { nativeControls, hasEmoji, clipped, squashed, occluded };
+  for (const [el,[left,top]] of originalScroll) {
+    if (el.scrollLeft !== left || el.scrollTop !== top) el.scrollTo({left,top,behavior:"instant"});
+  }
+  const restored = [...originalScroll].every(([el,[left,top]])=>el.scrollLeft===left && el.scrollTop===top);
+  return { nativeControls, hasEmoji, clipped, squashed, occluded, controls, restored };
 }
 
 async function testWsAndSecurityHardening() {
@@ -406,6 +452,7 @@ test("B-33 real Chromium E2E: official node label, collapsible deploy guide, 1-c
 
           // Audit expanded state layout before collapsing back
           const expandedAudit = await page.evalJson("window.run.auditLayout()");
+          assert.ok(expandedAudit.controls > 0 && expandedAudit.restored, `${ctx}: scrolled all expanded controls and restored offsets`);
           assert.equal(expandedAudit.nativeControls, 0, `${ctx}: 0 native controls`);
           assert.equal(expandedAudit.hasEmoji, false, `${ctx}: 0 emoji`);
           assert.deepEqual(expandedAudit.clipped, [], `${ctx}: 0 horizontal clipping (expanded)`);
@@ -429,6 +476,9 @@ test("B-33 real Chromium E2E: official node label, collapsible deploy guide, 1-c
           assert.equal(logAfter.migratedHostIds[0].hostId, "host-online");
           assert.equal(logAfter.bundleQueryStrings[0], "", `${ctx}: secrets must NOT be requested by default`);
           assert.equal(logAfter.importCalls, 1);
+          const selection = { memories: true, memos: true, tasks: true, collabBots: true, preferences: true, providers: false, includeSecrets: false };
+          assert.deepEqual(logAfter.exports, [{ source: true, method: "POST", selection }], `${ctx}: source must filter before sending to an official target`);
+          assert.deepEqual(logAfter.imports, [{ target: true, options: selection, providers: [], secrets: false, tasks: ["t1"], memories: ["m1"] }]);
 
           // 4. Offline host comes online -> click「上线补迁」-> migrates cleanly and clears pending queue!
           await page.evalJson("window.run.setOfflineCameOnline(true)");
@@ -440,11 +490,13 @@ test("B-33 real Chromium E2E: official node label, collapsible deploy guide, 1-c
 
           // 5. Audit post-migration layout
           const postAudit = await page.evalJson("window.run.auditLayout()");
+          assert.ok(postAudit.controls > 0 && postAudit.restored, `${ctx}: scrolled all post-migration controls and restored offsets`);
           assert.equal(postAudit.nativeControls, 0);
           assert.equal(postAudit.hasEmoji, false);
           assert.deepEqual(postAudit.clipped, [], `${ctx}: 0 horizontal clipping (post-migration)`);
           assert.deepEqual(postAudit.squashed, [], `${ctx}: 0 vertical squashing (post-migration)`);
           assert.deepEqual(postAudit.occluded, [], `${ctx}: 0 occlusion (post-migration)`);
+          t.diagnostic(`${ctx}: ${expandedAudit.controls} expanded, ${postAudit.controls} post-migration controls: bounds, center hits, scroll restoration passed`);
 
           // 6. One-click profile switch to saved self-hosted profile (zero re-pairing!)
           await page.evalJson('window.run.click("[data-testid=\\"switch-server-profile-btn\\"]")');

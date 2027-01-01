@@ -152,8 +152,10 @@ export function OfficialServerLoginCard({
     hasRealConnected && activeServer && normalizeServer(connected!) === normalizeServer(activeServer),
   );
   const isSwitchingFromOther = Boolean(hasRealConnected && !alreadyOnTarget);
+  const confirmInSettings = hasRealConnected && autoConnectOnSignIn === false;
   const canOfferQuickSwitch = Boolean(
     !fixedServer &&
+      !(confirmInSettings && account) &&
       !switchingToOfficial &&
       configuredOfficial &&
       !isSameOfficialRelayServer(server ?? connected, configuredOfficial),
@@ -218,6 +220,7 @@ export function OfficialServerLoginCard({
     const snap = auth.snapshot();
     if (busy || snap.phase !== "signedIn") return;
     const curServer = settingsStore.get().server;
+    if (confirmInSettings && (curServer !== connected || (lockedAddress && snap.server !== lockedAddress))) return;
     const sameServer = Boolean(
       curServer && !isMockServer(curServer) && normalizeServer(curServer) === normalizeServer(snap.server),
     );
@@ -228,6 +231,7 @@ export function OfficialServerLoginCard({
     try {
       const result = await auth.enrollViewer(owner, deviceName?.trim() || defaultDeviceName(), async (target, pair) => {
         if (!mounted.current) throw new Error();
+        if (confirmInSettings && settingsStore.get().server !== curServer) throw new Error();
         await applyAuthenticatedPairResponse(target, pair, {
           isOfficial: isFixedOfficial || Boolean(configuredOfficial && isSameOfficialRelayServer(target, configuredOfficial)),
           account: { kind: "official", label: snap.account.name, provider: snap.account.provider },
@@ -243,7 +247,7 @@ export function OfficialServerLoginCard({
         setAction(null);
       }
     }
-  }, [busy, deviceName, onConnected, onConnecting, owner]);
+  }, [busy, confirmInSettings, connected, deviceName, lockedAddress, onConnected, onConnecting, owner]);
 
   useEffect(() => {
     const prev = previousPhaseRef.current;
@@ -294,7 +298,7 @@ export function OfficialServerLoginCard({
         ? "正在切换…"
         : "正在连接…"
       : isSwitchingFromOther
-        ? "一键切用官方香港服务器"
+        ? confirmInSettings ? "确认切换本机连接" : "一键切用官方香港服务器"
         : isFixedOfficial
           ? "连接此设备到官方服务器"
           : "连接此设备";
@@ -310,9 +314,9 @@ export function OfficialServerLoginCard({
       : view.phase === "starting"
         ? `正在前往 ${providerName[view.provider]} 授权页…`
         : view.phase === "waiting"
-          ? `请在弹出的 ${providerName[view.provider]} 页面完成授权，完成后将自动返回接入`
+          ? `请在弹出的 ${providerName[view.provider]} 页面完成授权，${confirmInSettings ? "返回后再确认是否切换" : "完成后将自动返回接入"}`
           : view.phase === "checking"
-            ? "正在核验身份并签发本机加密连接…"
+            ? confirmInSettings ? "正在核验账号，当前连接不变…" : "正在核验身份并签发本机加密连接…"
             : "";
 
   return (
@@ -388,7 +392,9 @@ export function OfficialServerLoginCard({
           <div className="grow min-w-0">
             <div className="official-quick-switch-title">{OFFICIAL_RELAY_DISPLAY_NAME}</div>
             <div className="faint" style={{ fontSize: "calc(12px * var(--ts, 1))" }}>
-              自建用户也可一键登录切用香港高速节点，端到端加密密钥仅留本机。
+              {confirmInSettings
+                ? "登录不会更换连接。确认切换后，再选择要迁入的电脑和数据；可从档案切回自建服务器。"
+                : "自建用户也可一键登录切用香港高速节点，端到端加密密钥仅留本机。"}
             </div>
           </div>
           <PocketButton
@@ -403,7 +409,7 @@ export function OfficialServerLoginCard({
             }}
           >
             <Cloud size={14} />
-            一键切用官方香港服务器
+            {confirmInSettings ? "登录官方账号" : "一键切用官方香港服务器"}
           </PocketButton>
         </div>
       ) : null}
@@ -421,7 +427,7 @@ export function OfficialServerLoginCard({
                 <ShieldCheck size={14} aria-hidden="true" className="official-trust-icon" />
                 <span>
                   {isSwitchingFromOther
-                    ? "连接官方高速节点 · 登录后自动签发本机凭证并切换"
+                    ? confirmInSettings ? "只授权登录，不切换连接、不迁移数据" : "连接官方高速节点 · 登录后自动签发本机凭证并切换"
                     : "连接官方高速节点 · 端到端加密，密钥仅留本机"}
                 </span>
               </div>
@@ -476,7 +482,7 @@ export function OfficialServerLoginCard({
           {view.phase === "idle" && isFixedOfficial ? (
             <div className="official-retry-bar">
               <span className="muted" style={{ fontSize: "calc(12.5px * var(--ts, 1))" }}>
-                {message ? "官方节点暂时未响应，点击重试或展开下方使用自建服务器。" : "准备就绪，点击检测 Google 与 GitHub 登录方式。"}
+                {message ? "官方节点暂时未响应，请重试。" : "准备就绪，点击检测 Google 与 GitHub 登录方式。"}
               </span>
               <PocketButton
                 type="button"
@@ -556,6 +562,7 @@ export function OfficialServerLoginCard({
                 <div className="row wrap" style={{ gap: 6, alignItems: "center" }}>
                   <ShieldCheck size={16} aria-hidden="true" />
                   <strong>{account.name} · 已登录</strong>
+                  {confirmInSettings && isSwitchingFromOther ? <span dir="ltr" className="mono wrap-anywhere">{activeServer}</span> : null}
                   {alreadyOnTarget ? (
                     <span data-testid="official-connected-badge">
                       <PocketBadge tone="mint">
@@ -578,7 +585,9 @@ export function OfficialServerLoginCard({
                   {alreadyOnTarget
                     ? "账号与设备独立管理，退出账号不断开连接"
                     : isSwitchingFromOther
-                      ? "点击下方按钮为本机签发凭证并切用高速节点"
+                      ? confirmInSettings
+                        ? "仍在使用原服务器。确认后仅切换本机，不迁移电脑或数据；可从服务器档案切回。"
+                        : "点击下方按钮为本机签发凭证并切用高速节点"
                       : "点击下方按钮即可为本机签发加密连接凭证"}
                 </div>
               </div>

@@ -15,6 +15,8 @@ export type LiveAvatarLayerRole =
   | "ear_r"
   | "body_collar"
   | "face_base"
+  | "ribbon"
+  | "cheek"
   | "eye_l_sclera"
   | "eye_r_sclera"
   | "eye_l_iris"

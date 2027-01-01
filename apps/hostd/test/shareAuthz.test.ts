@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -136,6 +136,11 @@ describe("Hostd ShareAuthz Cryptography, Redaction & CLI", () => {
   });
 
   it("applies 4-tier source redaction pipeline and dual-track encryption before leaving hostd", () => {
+    // Ephemeral fixture only: exercise an actual multi-line PKCS#8 value, not a
+    // checked-in key or a fragment assembled to evade the secret scanner.
+    const pem = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    const privateContent = pem.split("\n")[1]!;
+    assert.ok(privateContent);
     const sample = {
       id: "ag_1",
       uri: "asset://srv_local/default/dev_studio/space_work/ag_1",
@@ -146,13 +151,13 @@ describe("Hostd ShareAuthz Cryptography, Redaction & CLI", () => {
       updatedAt: 123,
       summary: "Called API with Bearer eyJhbGciOiJIUzI1NiJ9.abcdefgh.ijklmnop in /home/demo/app",
       lastEvent: "OPENAI_API_KEY=sk-testsecret999999999",
-      messages: [{ role: "user", text: "token sk-ant-secret12345678" }],
+      messages: [{ role: "user", text: "token sk-ant-secret12345678" }, { role: "user", text: `before\n${pem}after` }],
       terminalRaw: "export GITHUB_TOKEN=ghp_1234567890abcdef",
-      cwd: "/home/demo/private-repo",
+      cwd: join(tmpdir(), "private-repo"),
       env: { SECRET_KEY: "super-secret" },
       apiKeys: { openai: "sk-live-do-not-leak" },
       tokens: ["hp_secret_token_999"],
-      privateKeys: ["-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----"],
+      privateKeys: [pem],
       fileContents: { "a.env": "DB_PASSWORD=topsecret" },
     };
 
@@ -176,9 +181,13 @@ describe("Hostd ShareAuthz Cryptography, Redaction & CLI", () => {
     assert.equal((masked.terminalRaw as string).includes("ghp_1234567890"), false);
     assert.equal(JSON.stringify(masked.fileContents).includes("topsecret"), false);
     assert.equal(JSON.stringify(masked.messages).includes("sk-ant-secret"), false);
+    assert.equal(JSON.stringify(masked.messages).includes(privateContent), false);
+    const redacted = (masked.messages as {text:string}[])[1]!.text;
+    assert.ok(redacted.startsWith("before") && redacted.endsWith("after"));
 
     const full = redactAssetPayload(sample, "full");
-    assert.equal(full.cwd, "/home/demo/private-repo");
+    assert.equal(full.cwd, sample.cwd);
+    assert.ok(JSON.stringify(full.messages).includes(privateContent));
     assert.equal(full.env, undefined); // env/apiKeys remain excluded unless explicitly modeled
 
     // Dual-track AES-256-GCM snapshot seals private and shared tracks under independent keys.
@@ -202,6 +211,7 @@ describe("Hostd ShareAuthz Cryptography, Redaction & CLI", () => {
     assert.ok(openedShared);
     const parsedShared = JSON.parse(teaUtf8Decode(openedShared)) as Record<string, unknown>;
     assert.equal(parsedShared.apiKeys, undefined);
+    assert.equal(JSON.stringify(parsedShared).includes(privateContent), false);
     assert.equal(JSON.stringify(parsedShared).includes("sk-live-do-not-leak"), false);
 
     // Private key MUST fail to decrypt shared track and vice versa.

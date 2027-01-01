@@ -45,6 +45,8 @@ import {
   HIGHLIGHT_EXTRA_PARALLAX,
   type LiveAvatarEvaluatedPose,
 } from "./deform";
+import { blushAmount, fittedLayerRect } from "./faceShaping";
+import { fallbackArtwork } from "./faceArt";
 import { buildLayerMesh, extractAlphaMaskFromSource, type LayerMesh } from "./mesh";
 import type { LiveAvatarLayerRole, LiveAvatarLayerSpec } from "./types";
 
@@ -73,6 +75,7 @@ function roleToShaderKind(role: LiveAvatarLayerRole): number {
     case "ear_l":
     case "ear_r":
       return ROLE_EAR;
+    case "ribbon":
     case "accessory":
       return ROLE_ACCESSORY;
     case "eye_l_iris":
@@ -104,6 +107,7 @@ uniform vec4 uFrameA; // (yaw, pitch, headRoll, depth)
 uniform vec4 uFrameB; // (headPivotX, headPivotY, scale, bodyBobY)
 uniform vec4 uFrameC; // (bodySwayX, offsetX, offsetY, extraOffsetX)
 uniform vec4 uFrameD; // (extraOffsetY, breath, roleKind, eyeSideSign)
+uniform vec4 uRest;  // measured source rect; uRect is the edited rect
 uniform vec4 uRect;   // (rx, ry, rw, rh)
 uniform vec4 uPartA;  // (pivotX, pivotY, earAngle, hairFlexX)
 uniform vec4 uPartB;  // (hairFlexY, gazeShiftX, gazeShiftY, eyeOpen)
@@ -135,8 +139,9 @@ vec2 computeDeformedPos(vec2 basePos, vec2 uv) {
   float cx = rx + rw * 0.5;
   float cy = ry + rh * 0.5;
 
-  float x = basePos.x;
-  float y = basePos.y;
+  vec2 adjusted = basePos + (uRect.xy - uRest.xy) + uv * (uRect.zw - uRest.zw);
+  float x = adjusted.x;
+  float y = adjusted.y;
   float u = uv.x;
   float v = uv.y;
 
@@ -361,6 +366,7 @@ interface DeformUniformLocations {
   uFrameB: WebGLUniformLocation | null;
   uFrameC: WebGLUniformLocation | null;
   uFrameD: WebGLUniformLocation | null;
+  uRest: WebGLUniformLocation | null;
   uRect: WebGLUniformLocation | null;
   uPartA: WebGLUniformLocation | null;
   uPartB: WebGLUniformLocation | null;
@@ -446,6 +452,7 @@ function queryDeformUniforms(gl: WebGL2RenderingContext, prog: WebGLProgram): De
     uFrameB: gl.getUniformLocation(prog, "uFrameB"),
     uFrameC: gl.getUniformLocation(prog, "uFrameC"),
     uFrameD: gl.getUniformLocation(prog, "uFrameD"),
+    uRest: gl.getUniformLocation(prog, "uRest"),
     uRect: gl.getUniformLocation(prog, "uRect"),
     uPartA: gl.getUniformLocation(prog, "uPartA"),
     uPartB: gl.getUniformLocation(prog, "uPartB"),
@@ -466,6 +473,7 @@ function resolveLayerAlpha(
   rig: LiveAvatarRigConfigV1,
   pose: LiveAvatarEvaluatedPose,
 ): LayerAlphaResolution {
+  if (spec.role === "cheek") return { alpha: blushAmount(rig), sideMaskL: 1, sideMaskR: 1 };
   if (spec.role === "accessory") {
     const on = Boolean(spec.accessoryId && rig.appearance.accessories.includes(spec.accessoryId));
     return { alpha: on ? 1 : 0, sideMaskL: 1, sideMaskR: 1 };
@@ -484,34 +492,16 @@ function resolveLayerAlpha(
     const m = Math.max(starL, starR);
     return { alpha: m > 0.005 ? 1 : 0, sideMaskL: starL, sideMaskR: starR };
   }
-  if (
-    spec.role === "eye_l_sclera" ||
-    spec.role === "eye_l_iris" ||
-    spec.role === "eye_l_highlight" ||
-    spec.role === "eye_l_lashes"
-  ) {
-    const smileFade = Math.max(0, 1 - pose.eyeSmileL * 1.15);
-    if (spec.role === "eye_l_lashes") {
-      return { alpha: smileFade * (pose.eyeOpenL > 0.05 ? 1 : 0), sideMaskL: 1, sideMaskR: 1 };
-    }
-    return { alpha: smileFade * (pose.eyeOpenL > 0.08 ? 1 : 0), sideMaskL: 1, sideMaskR: 1 };
+  if (spec.role.startsWith("eye_l_") || spec.role.startsWith("eye_r_")) {
+    const left = spec.role.startsWith("eye_l_");
+    const smileFade = Math.max(0, 1 - (left ? pose.eyeSmileL : pose.eyeSmileR) * 1.15);
+    const open = left ? pose.eyeOpenL : pose.eyeOpenR;
+    const cutoff = spec.role.endsWith("_lashes") ? 0.05 : 0.08;
+    return { alpha: open > cutoff ? smileFade : 0, sideMaskL: 1, sideMaskR: 1 };
   }
-  if (
-    spec.role === "eye_r_sclera" ||
-    spec.role === "eye_r_iris" ||
-    spec.role === "eye_r_highlight" ||
-    spec.role === "eye_r_lashes"
-  ) {
-    const smileFade = Math.max(0, 1 - pose.eyeSmileR * 1.15);
-    if (spec.role === "eye_r_lashes") {
-      return { alpha: smileFade * (pose.eyeOpenR > 0.05 ? 1 : 0), sideMaskL: 1, sideMaskR: 1 };
-    }
-    return { alpha: smileFade * (pose.eyeOpenR > 0.08 ? 1 : 0), sideMaskL: 1, sideMaskR: 1 };
+  if (spec.role.startsWith("mouth_")) {
+    return { alpha: spec.role === "mouth_" + pose.mouthKind ? 1 : 0, sideMaskL: 1, sideMaskR: 1 };
   }
-  if (spec.role === "mouth_closed") return { alpha: pose.mouthKind === "closed" ? 1 : 0, sideMaskL: 1, sideMaskR: 1 };
-  if (spec.role === "mouth_smile") return { alpha: pose.mouthKind === "smile" ? 1 : 0, sideMaskL: 1, sideMaskR: 1 };
-  if (spec.role === "mouth_open") return { alpha: pose.mouthKind === "open" ? 1 : 0, sideMaskL: 1, sideMaskR: 1 };
-  if (spec.role === "mouth_o") return { alpha: pose.mouthKind === "o" ? 1 : 0, sideMaskL: 1, sideMaskR: 1 };
   return { alpha: 1, sideMaskL: 1, sideMaskR: 1 };
 }
 
@@ -519,8 +509,7 @@ function uploadDeformUniforms(
   gl: WebGL2RenderingContext,
   loc: DeformUniformLocations,
   entry: CompiledLayerGpu,
-  pose: LiveAvatarEvaluatedPose,
-  headPivot: [number, number],
+  { pose, headPivot, rig }: LiveAvatarRenderOptions,
   extraOffsetX: number,
   extraOffsetY: number,
 ): void {
@@ -546,7 +535,7 @@ function uploadDeformUniforms(
   const bodySwayX = pose.sway * 0.005 * (isBody ? 0.3 : 1.0);
   const eyeSideSign = spec.eyeSide === "L" ? -1 : spec.eyeSide === "R" ? 1 : 0;
 
-  const [rx, ry, rw, rh] = entry.mesh.rect;
+  const [rx, ry, rw, rh] = fittedLayerRect(rig, spec);
   const earPivotX = spec.pivot?.[0] ?? (rx + rw * 0.5);
   const earPivotY = spec.pivot?.[1] ?? (ry + rh * 0.75);
   const earAngle = isEarL
@@ -572,6 +561,7 @@ function uploadDeformUniforms(
   gl.uniform4f(loc.uFrameB, headPivot[0], headPivot[1], pose.scale, bodyBobY);
   gl.uniform4f(loc.uFrameC, bodySwayX, pose.offsetX, pose.offsetY, extraOffsetX);
   gl.uniform4f(loc.uFrameD, extraOffsetY, pose.breath, roleKind, eyeSideSign);
+  gl.uniform4f(loc.uRest, ...entry.mesh.rect);
   gl.uniform4f(loc.uRect, rx, ry, rw, rh);
   gl.uniform4f(loc.uPartA, earPivotX, earPivotY, earAngle, hairFlexX);
   gl.uniform4f(loc.uPartB, hairFlexY, gazeShiftX, gazeShiftY, eyeOpen);
@@ -952,7 +942,7 @@ export class LiveAvatarWebGLRenderer {
       shadowPass = false,
     ) => {
       if (!entry.loaded || !entry.texture || !entry.vao) return;
-      uploadDeformUniforms(gl, u, entry, opts.pose, opts.headPivot, extraDx, extraDy);
+      uploadDeformUniforms(gl, u, entry, opts, extraDx, extraDy);
 
       const tintRgb =
         entry.spec.tintGroup === "hair"
@@ -1058,7 +1048,7 @@ export class LiveAvatarWebGLRenderer {
         if (!entry.loaded || !entry.wireVao || !this.isLayerVisible(entry.spec, opts)) continue;
         const { alpha, sideMaskL, sideMaskR } = resolveLayerAlpha(entry.spec, opts.rig, opts.pose);
         if (alpha <= 0.01 || (sideMaskL <= 0.01 && sideMaskR <= 0.01)) continue;
-        uploadDeformUniforms(gl, this.wireUniforms, entry, opts.pose, opts.headPivot, 0, 0);
+        uploadDeformUniforms(gl, this.wireUniforms, entry, opts, 0, 0);
         gl.bindVertexArray(entry.wireVao);
         gl.drawElements(gl.LINES, entry.mesh.wireIndices.length, gl.UNSIGNED_SHORT, 0);
         gl.bindVertexArray(null);
@@ -1088,7 +1078,8 @@ export class LiveAvatarWebGLRenderer {
       if (!entry.loaded || !this.isLayerVisible(entry.spec, opts)) continue;
       const { alpha, sideMaskL, sideMaskR } = resolveLayerAlpha(entry.spec, opts.rig, pose);
       if (alpha <= 0.01 || (sideMaskL <= 0.01 && sideMaskR <= 0.01)) continue;
-      const [rx, ry, rw, rh] = entry.spec.rect;
+      const [rx, ry, rw, rh] = fittedLayerRect(opts.rig, entry.spec);
+      const artwork = fallbackArtwork(entry.image, entry.spec.tintGroup, opts.rig);
       const cx = (rx + rw * 0.5) * w;
       const cy = (ry + rh * 0.5) * h;
       const isBody = entry.spec.role === "body_collar";
@@ -1144,14 +1135,14 @@ export class LiveAvatarWebGLRenderer {
         const imgH = entry.image.naturalHeight;
         if (sideMaskL > 0.01) {
           ctx.globalAlpha = alpha * sideMaskL;
-          ctx.drawImage(entry.image, 0, 0, imgHalfW, imgH, -halfW, -drawH / 2, halfW, drawH);
+          ctx.drawImage(artwork, 0, 0, imgHalfW, imgH, -halfW, -drawH / 2, halfW, drawH);
         }
         if (sideMaskR > 0.01) {
           ctx.globalAlpha = alpha * sideMaskR;
-          ctx.drawImage(entry.image, imgHalfW, 0, imgHalfW, imgH, 0, -drawH / 2, halfW, drawH);
+          ctx.drawImage(artwork, imgHalfW, 0, imgHalfW, imgH, 0, -drawH / 2, halfW, drawH);
         }
       } else {
-        ctx.drawImage(entry.image, (-rw * w) / 2, (-rh * h) / 2, rw * w, rh * h);
+        ctx.drawImage(artwork, (-rw * w) / 2, (-rh * h) / 2, rw * w, rh * h);
       }
       ctx.restore();
     }

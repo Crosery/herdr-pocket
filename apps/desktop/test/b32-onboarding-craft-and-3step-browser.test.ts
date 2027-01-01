@@ -7,19 +7,21 @@
  *   1. Official 4-color Google G SVG & GitHub Octocat SVG render visibly inside buttons.
  *   2. Zero clipping, elementFromPoint zero occlusion, zero horizontal overflow, zero errors.
  *   3. Real OAuth click -> waiting state -> callback -> automatic transition to Post-Login
- *      3-Step Light Onboarding (1. Connect computer / copy `atma up`, 2. First space/chat,
- *      3. Scan QR to pair phone + always-available "跳过进入工作台").
+ *      standalone tasks (computer, workbench, assistant, phone) with a reversible
+ *      path, on-demand QR and "进入工作台" on every page; copy the quick-start command.
  *   4. OAuth failure & 1-click retry recovery flow.
  *   5. Zero Emoji, zero "Herdr Pocket", zero external brand names.
  */
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { quickRelaySetup } from "../src/lib/quickRelaySetup.ts";
 import { runRendererProbe } from "./_v0347Renderer.mjs";
 
 function buildCraftProbeEntry() {
   return `
 import { createElement } from "react";
 import { createRoot } from "react-dom/client";
+import "/src/styles/tokens.css";
 import "/src/styles/app.css";
 import "/src/styles/welcome.css";
 import "/src/styles/entry-polish.css";
@@ -35,6 +37,16 @@ const futureExp = Date.now() + 600_000;
 let failProvidersOnce = false;
 let closedWith = null;
 const copiedTexts = [];
+let providerRequests = 0;
+const pairKinds = [];
+
+// Enrolling the viewer starts a background socket. Keep it offline; do not
+// simulate a connected computer or allow the probe to open a real relay link.
+window.WebSocket = class extends EventTarget {
+  static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
+  readyState = WebSocket.CONNECTING;
+  close() { this.readyState = WebSocket.CLOSED; }
+};
 
 Object.defineProperty(navigator, "clipboard", {
   configurable: true,
@@ -52,9 +64,10 @@ window.open = () => ({
   close() { this.closed = true; },
 });
 
-window.fetch = async (input) => {
+window.fetch = async (input, init) => {
   const url = String(input);
   if (url === OFFICIAL + "/v1/auth/providers") {
+    providerRequests++;
     if (failProvidersOnce) {
       failProvidersOnce = false;
       return new Response("upstream unavailable", { status: 503 });
@@ -112,6 +125,13 @@ window.fetch = async (input) => {
       },
     }, { status: 201 });
   }
+  if (url === OFFICIAL + "/v1/pair/codes") {
+    const { kind } = JSON.parse(init?.body ?? "{}");
+    pairKinds.push(kind);
+    if (init?.method !== "POST" || !["host", "viewer"].includes(kind)) throw new Error("unexpected pairing request");
+    const code = kind === "host" ? "HOST-1234" : "PHONE-1234";
+    return Response.json({ code, link: OFFICIAL + "/p/" + code, expiresAt: futureExp });
+  }
   return new Response("not found", { status: 404 });
 };
 
@@ -140,6 +160,9 @@ function inspectElement(selector) {
     height: Math.round(r.height),
     inViewport: r.width > 0 && r.height > 0 && r.left >= -1 && r.right <= window.innerWidth + 1 && r.top >= -1 && r.bottom <= window.innerHeight + 1,
     hitSelf: Boolean(hit && (hit === el || el.contains(hit))),
+    cursor: getComputedStyle(el).cursor,
+    enabled: !el.matches(':disabled, [aria-disabled="true"]'),
+    cx, cy,
   };
 }
 
@@ -220,6 +243,8 @@ window.run = {
       phase: officialServerAuth.snapshot().phase,
       closedWith,
       copiedTexts: [...copiedTexts],
+      pairKinds: [...pairKinds],
+      providerRequests,
       bodyText: document.body.textContent || "",
     };
   },
@@ -227,8 +252,8 @@ window.run = {
 `;
 }
 
-describe("b32 onboarding craft, Google/GitHub brand SVGs & 3-step post-login flow (real Chromium)", () => {
-  test("Wide/Narrow/H5 x Light/Dark render official Google G & GitHub Octocat SVGs with zero clipping/occlusion and complete 3-step onboarding + retry flow", async (t) => {
+describe("b32 onboarding craft, Google/GitHub brand SVGs & 4-step post-login flow (real Chromium)", () => {
+  test("Wide/Narrow/H5 x Light/Dark render official Google G & GitHub Octocat SVGs with zero clipping/occlusion and complete 4-step onboarding + retry flow", async (t) => {
     await runRendererProbe(
       t,
       {
@@ -240,14 +265,49 @@ describe("b32 onboarding craft, Google/GitHub brand SVGs & 3-step post-login flo
         ],
       },
       async (page) => {
+        const byId = (id: string) => `[data-testid="${id}"]`;
+        const query = (selector: string) => `document.querySelector(${JSON.stringify(selector)})`;
+        const has = (id: string) => `!!${query(byId(id))}`;
+        const button = async (id: string) => {
+          const selector = id.startsWith("[") ? id : byId(id);
+          await page.waitFor(query(selector));
+          const el = await page.evalJson(`window.run.inspectElement(${JSON.stringify(selector)})`);
+          assert.equal(el.found, true, id);
+          assert.equal(el.inViewport, true, id + " clipped");
+          assert.equal(el.hitSelf, true, id + " occluded");
+          assert.equal(el.enabled, true, id + " disabled");
+          assert.equal(el.cursor, "pointer", id);
+          return el;
+        };
+        const tap = async (id: string) => {
+          const { cx: x, cy: y } = await button(id);
+          await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+          for (const type of ["mousePressed", "mouseReleased"]) {
+            await page.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+          }
+        };
+        const probeCount = () => page.evalJson("window.run.state().providerRequests");
+        const checkWelcome = async () => {
+          await page.waitFor(has("onboarding-official-btn"));
+          assert.equal(await page.evalJson(has("official-server-login")), false);
+          assert.equal(await page.evalJson(has("onboarding-value-prop")), false);
+          assert.doesNotMatch(await page.evalJson("window.run.state().bodyText"), /更多选项|稍后设置/);
+          assert.equal(await page.evalJson("window.run.overflowPx()"), 0);
+        };
+
         // 1. Wide (1440x900) & Narrow (640x760) Desktop Onboarding across Light & Dark
         for (const [vw, vh] of [[1440, 900], [640, 760]] as const) {
           await page.send("Emulation.setDeviceMetricsOverride", { width: vw, height: vh, deviceScaleFactor: 1, mobile: false });
           for (const theme of ["light", "dark"] as const) {
             await page.evalJson(`window.run.setTheme(${JSON.stringify(theme)})`);
+            const before = await probeCount();
             await page.evalJson("window.run.mountOnboarding(true)");
+            await checkWelcome();
+            assert.equal(await probeCount(), before);
+            await tap("onboarding-official-btn");
             await page.waitFor('document.querySelector("[data-testid=\\"official-login-google\\"]")');
 
+            assert.equal(await probeCount(), before + 1);
             const ggBtn = await page.evalJson('window.run.inspectElement("[data-testid=\\"official-login-google\\"]")');
             const ghBtn = await page.evalJson('window.run.inspectElement("[data-testid=\\"official-login-github\\"]")');
             const ggIcon = await page.evalJson('window.run.inspectSvg("[data-testid=\\"official-icon-google\\"]")');
@@ -291,52 +351,100 @@ describe("b32 onboarding craft, Google/GitHub brand SVGs & 3-step post-login flo
           assert.equal(overflow, 0, `H5 horizontal overflow in ${theme}`);
         }
 
-        // 3. OAuth failure & 1-click retry recovery
+        // 3. Copy the actual quick-start command without touching the OS clipboard or running it.
         await page.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
         await page.evalJson('window.run.setTheme("light")');
         await page.evalJson("window.run.setFailProvidersOnce(true)");
         await page.evalJson("window.run.mountOnboarding(true)");
-        await page.waitFor('document.querySelector("[data-testid=\\"official-probe\\"]")');
-        await page.evalJson('window.run.click("[data-testid=\\"official-probe\\"]")');
-        await page.waitFor('document.querySelector("[data-testid=\\"official-login-google\\"]")');
+        await checkWelcome();
+        const before = await probeCount();
+        await tap("onboarding-connect-relay-btn");
+        await tap("onboarding-quick-start");
+        await tap("onboarding-quick-copy");
+        await page.waitFor(`${query(byId("onboarding-quick-copy"))}?.innerText.includes("已复制")`);
+        const copied = await page.evalJson("window.run.state().copiedTexts");
+        assert.deepEqual(copied, [quickRelaySetup().command]);
+        assert.ok(copied[0].includes("--tunnel quick"));
+        assert.doesNotMatch(await page.evalJson("window.run.state().bodyText"), /更多选项|稍后设置/);
+        await tap("onboarding-back");
+        await page.waitFor(has("onboarding-quick-start"));
+        assert.equal(await page.evalJson(has("onboarding-quick-copy")), false);
+        await tap("onboarding-back");
+        await checkWelcome();
+        assert.equal(await probeCount(), before);
 
-        // 4. Full Google OAuth flow -> automatic post-login 3-step lightweight onboarding!
-        await page.evalJson('window.run.click("[data-testid=\\"official-login-google\\"]")');
+        // 4. OAuth failure & 1-click retry recovery.
+        await tap("onboarding-official-btn");
+        await page.waitFor(`window.run.state().providerRequests === ${before + 1} && window.run.state().phase === "idle" && ${has("official-probe")}`);
+        assert.equal(await page.evalJson(has("official-login-google")), false);
+        await tap("official-probe");
+        await page.waitFor(has("official-login-google"));
+        assert.equal(await probeCount(), before + 2);
+
+        // 5. Full Google OAuth flow -> automatic post-login tasks.
+        await tap("official-login-google");
         await page.waitFor('document.querySelector("[data-testid=\\"official-oauth-status\\"]") && window.run.state().phase === "waiting"');
         await page.evalJson("window.run.deliverGoogleCallback()");
 
-        // Automatically lands on Step 1: Connect your computer (atma up + 1-click copy)
-        await page.waitFor('document.querySelector("[data-testid=\\"onboarding-step-computer\\"]")');
-        const stepBar = await page.evalJson('window.run.inspectElement("[data-testid=\\"onboarding-3step-bar\\"]")');
-        assert.equal(stepBar.found, true);
-        assert.ok(stepBar.text.includes("连接电脑") && stepBar.text.includes("开启空间") && stepBar.text.includes("扫码连手机"));
+        const steps = [
+          ["computer", "setup-computer"],
+          ["workbench", "setup-tour"],
+          ["assistant", "setup-assistant"],
+          ["phone", "setup-phone"],
+        ] as const;
+        const tasks = steps.map(([, id]) => byId(id)).join(",");
+        const checkPage = async (index: number) => {
+          const [name, action] = steps[index];
+          await page.waitFor(query(`${byId("onboarding-dialog")}[data-step="${name}"]`));
+          const actions = await page.evalJson(`[...document.querySelectorAll(${JSON.stringify(tasks)})].map(el => el.dataset.testid)`);
+          assert.deepEqual(actions, [action]);
+          await button(action);
+          assert.equal(await page.evalJson(has("setup-next")), index < steps.length - 1);
+          assert.equal(await page.evalJson(has("onboarding-back")), index > 0);
+          assert.match((await button("setup-enter")).text, /工作台/);
+          assert.equal(await page.evalJson("window.run.overflowPx()"), 0);
+          assert.equal(await page.evalJson(has("onboarding-step-phone")), false);
+          assert.equal(await page.evalJson("window.run.state().closedWith"), null);
+        };
+        await checkPage(0);
+        assert.deepEqual(await page.evalJson("window.run.state().pairKinds"), []);
+        await tap("setup-computer");
+        const modal = '[data-tour="add-device-modal"]';
+        await page.waitFor(query(modal));
+        const hostPrompt = await page.evalJson(`${query(modal)}.innerText`);
+        assert.match(hostPrompt, /电脑/);
+        assert.doesNotMatch(hostPrompt, /选择新设备类型|接入手机/);
+        assert.equal(await page.evalJson(`!!${query(modal + " .segmented")}`), false);
+        await page.waitFor(query(byId("setup-host-copy") + ":enabled"));
+        assert.match((await button("setup-host-copy")).text, /复制|拷贝/);
+        await tap("setup-host-copy");
+        await page.waitFor("window.run.state().copiedTexts.length === 2");
+        const [, hostCommand] = await page.evalJson("window.run.state().copiedTexts");
+        assert.ok(hostCommand.includes("install-host.") && hostCommand.includes("HOST-1234"));
+        assert.deepEqual(await page.evalJson("window.run.state().pairKinds"), ["host"]);
+        await tap(modal + ' [aria-label="关闭"]');
+        await page.waitFor("!" + query(modal));
+        await checkPage(0);
 
-        const copyBtn = await page.evalJson('window.run.inspectElement("[data-testid=\\"onboarding-copy-atma-up\\"]")');
-        assert.equal(copyBtn.found, true);
-        assert.equal(copyBtn.inViewport, true);
-        assert.equal(copyBtn.hitSelf, true);
-        await page.evalJson('window.run.click("[data-testid=\\"onboarding-copy-atma-up\\"]")');
-        await page.waitFor('window.run.state().copiedTexts.includes("atma up")');
-
-        // Step 2: Open first space or chat
-        await page.evalJson('window.run.click("[data-testid=\\"onboarding-next-step\\"]")');
-        await page.waitFor('document.querySelector("[data-testid=\\"onboarding-step-workspace\\"]")');
-        const openChatBtn = await page.evalJson('window.run.inspectElement("[data-testid=\\"onboarding-open-first-chat\\"]")');
-        assert.equal(openChatBtn.found, true);
-        assert.equal(openChatBtn.inViewport, true);
-        assert.equal(openChatBtn.hitSelf, true);
-
-        // Step 3: Scan QR to pair phone + always-available "跳过进入工作台"
-        await page.evalJson('window.run.click("[data-testid=\\"onboarding-next-step\\"]")');
-        await page.waitFor('document.querySelector("[data-testid=\\"onboarding-step-phone\\"]")');
-        const skipBtn = await page.evalJson('window.run.inspectElement("[data-testid=\\"onboarding-skip-to-workbench\\"]")');
-        assert.equal(skipBtn.found, true);
-        assert.equal(skipBtn.inViewport, true);
-        assert.equal(skipBtn.hitSelf, true);
-        await page.evalJson('window.run.click("[data-testid=\\"onboarding-skip-to-workbench\\"]")');
+        for (let index = 1; index < steps.length; index++) {
+          await tap("setup-next");
+          await checkPage(index);
+          await tap("onboarding-back");
+          await checkPage(index - 1);
+          await tap("setup-next");
+          await checkPage(index);
+        }
+        assert.deepEqual(await page.evalJson("window.run.state().pairKinds"), ["host"], "phone QR must be opt-in");
+        await tap("setup-phone");
+        const qr = byId("onboarding-step-phone") + ' img[alt="手机配对二维码"]';
+        await page.waitFor(`${query(qr)}?.naturalWidth > 0`);
+        assert.deepEqual(await page.evalJson("window.run.state().pairKinds"), ["host", "viewer"]);
+        await tap("setup-enter");
+        await page.waitFor("window.run.state().closedWith === true");
 
         const finalState = await page.evalJson("window.run.state()");
         assert.equal(finalState.onboarding, "done");
+        assert.equal(finalState.deviceId, "dev_craft_viewer");
         assert.equal(finalState.closedWith, true);
         assert.equal(finalState.server, "https://cloud.atmamis.app");
         assert.equal(/\bHerdr\s+Pocket\b/i.test(finalState.bodyText), false);

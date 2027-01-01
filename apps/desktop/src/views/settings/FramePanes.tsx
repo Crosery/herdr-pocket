@@ -6,8 +6,7 @@ import { VendorIcon } from "../../components/MascotAndVendor";
 import { HostMetricsDetailPanel, HostMetricsSummaryStrip, useHostMetricsPoller, type HostMetricsEntry } from "../../components/HostMetricsPanel";
 import { PortalViewerModal } from "../../components/PortalViewerModal";
 import { PocketBadge, PocketButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "../../components/PocketUI";
-import { OfficialServerLoginCard } from "../../components/OfficialServerLoginCard";
-import { ServerMigrationPanel } from "../../components/ServerMigrationPanel";
+import { ServerSettingsAccess } from "../../components/ServerMigrationPanel";
 import { AssetSharePanel } from "../../components/assetShare/AssetSharePanel";
 import { LocalHostDeps } from "../../components/LocalHostDeps";
 import { HrpCliSection } from "../../components/HrpCliSection";
@@ -1701,8 +1700,7 @@ export function MachinesPane({
           {real ? <PocketButton size="sm" variant="ghost" onClick={async () => { const ok = await copyToClipboard(server!); toast(ok ? "服务器地址已复制" : "复制失败", !ok); }}><Copy size={13} /><span>复制地址</span></PocketButton> : null}
         </div>
       </div>
-      <ServerMigrationPanel accountShareSlot={<AssetSharePanel />} />
-      <OfficialServerLoginCard server={server} />
+      <ServerSettingsAccess server={server} accountShareSlot={<AssetSharePanel />} />
       <H5IdentityLockSection />
 
       <div className="sf-deploy-disclosure" data-testid="self-hosted-deploy-disclosure">

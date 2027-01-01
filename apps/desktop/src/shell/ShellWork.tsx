@@ -35,6 +35,7 @@ import {
 } from "../components/SessionRecoveryModal";
 const PortalViewerModal = lazy(() => import("../components/PortalViewerModal").then((m) => ({ default: m.PortalViewerModal })));
 import { TabCloseGuardedRow } from "./TabCloseGuardedRow";
+import { handOffTerminalTabClick } from "./tabTerminalFocus";
 import { StatusQuotaStrip } from "../components/StatusQuotaStrip";
 import { StatusRightTelemetry } from "../components/StatusRightTelemetry";
 import { ChatTerminalModeSwitch } from "../components/ChatTerminalModeSwitch";
@@ -727,9 +728,7 @@ function contentTitle(content: PaneContent, agent: Agent | undefined, connecting
 }
 
 const TabChip = memo(function TabChip({
-  tab,
-  index,
-  total,
+  tab, index, total,
   active,
   hasSpaceFilter,
   isRenaming,
@@ -866,12 +865,13 @@ const TabChip = memo(function TabChip({
                         : primaryContent.url
       }
       onMouseDown={(e) => {
-        if (e.button !== 0 || isRenaming) return;
-        if ((e.target as HTMLElement | null)?.closest(".v3-tab-x")) return;
+        if (e.button !== 0 || isRenaming || (e.target as HTMLElement | null)?.closest(".v3-tab-x")) return;
         setActiveTab(tab.id, { trigger: "click" });
       }}
-      onClick={() => {
-        if (!isRenaming) setActiveTab(tab.id, { trigger: "click" });
+      onClick={(e) => {
+        if (isRenaming) return;
+        setActiveTab(tab.id, { trigger: "click" });
+        handOffTerminalTabClick(e, overlayStore.get().open);
       }}
       onDoubleClick={(e) => {
         if ((e.target as HTMLElement | null)?.closest(".v3-tab-x")) return;

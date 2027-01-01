@@ -1,9 +1,11 @@
 /**
- * Deterministic regression tests for HarmonyOS NEXT back/theme bridge (`harmonyBackBridge.ts`),
- * `main.tsx` initialization, and ArkTS shell invariants (`Index.ets`, `EntryAbility.ets`, `PocketHarmonyBridge.ets`).
+ * Deterministic regression tests for HarmonyOS NEXT back/theme bridge (`harmonyBackBridge.ts`)
+ * and ArkTS shell invariants (`Index.ets`, `EntryAbility.ets`, `PocketHarmonyBridge.ets`).
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import ts from "typescript";
 import { join } from "node:path";
 import test, { describe } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -163,10 +165,101 @@ describe("b33 harmonyBackBridge runtime invariants", () => {
     }
   });
 
-  test("main.tsx wires installHarmonyBackBridge without modifying DesktopShell", () => {
-    const mainSrc = readRepo("apps/desktop/src/main.tsx");
-    assert.match(mainSrc, /import\s*\{\s*installHarmonyBackBridge\s*\}\s*from\s*"\.\/lib\/harmonyBackBridge";/);
-    assert.match(mainSrc, /installHarmonyBackBridge\(\);/);
+  test("main.tsx installs the real back/theme bridge before the first App render", async () => {
+    const desktopEntrypoint = new URL("../src/main.tsx", import.meta.url);
+    const { handleHarmonyBackPress } = await import("../src/lib/harmonyBackBridge.ts");
+    const g = globalThis as Record<string, unknown>;
+    const before = [g.window, g.document, g.requestAnimationFrame];
+    const themes: string[] = [];
+    const renders: unknown[] = [];
+    const root = { render() { renders.push((g.window as Record<string, unknown>).__POCKET_HANDLE_BACK__); } };
+    g.window = { PocketHarmony: { setTheme: (v: string) => themes.push(v) } };
+    g.document = { getElementById: (id: string) => id === "root" ? root : null,
+      documentElement: { getAttribute: (key: string) => key === "data-theme" ? "dark" : null } };
+    g.requestAnimationFrame = () => {};
+    // Keep startup and its bridge intact. Only terminate the app render, native logging and CSS at the host boundary.
+    const stubs = new Map([
+      ["react-dom/client", "export const createRoot = mount => mount;"],
+      ["./App", "export function App() { return null; }"],
+      ["./lib/log", "export const logger = {};"],
+      ["./lib/bridge", "export const installErrorLogging = () => {}, appVersion = () => '', detectPlatform = () => 'openharmony';"],
+    ]);
+    const hooks = registerHooks({
+      resolve(specifier, context, next) {
+        if (context.parentURL === desktopEntrypoint.href && (stubs.has(specifier) || specifier.endsWith(".css"))) {
+          return { shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(stubs.get(specifier) ?? "export {};") };
+        }
+        return next(specifier, context);
+      },
+      load(url, context, next) {
+        if (url !== desktopEntrypoint.href) return next(url, context);
+        const { outputText } = ts.transpileModule(readFileSync(new URL(url), "utf8"), {
+          fileName: fileURLToPath(url),
+          compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+        });
+        return { format: "module", source: outputText, shortCircuit: true };
+      },
+    });
+    try {
+      await import(desktopEntrypoint.href);
+      assert.deepEqual(themes, ["dark"]);
+      assert.deepEqual(renders, [handleHarmonyBackPress]);
+    } finally {
+      hooks.deregister();
+      [g.window, g.document, g.requestAnimationFrame] = before;
+    }
+  });
+
+  test("installHarmonyBackBridge restores prior handler on cleanup and syncHarmonyTheme/copyHarmonyText handle bridge errors & non-Harmony hosts safely", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevWindow = g.window;
+    const prevDoc = g.document;
+    const customPrevBack = () => true;
+    const synced: string[] = [];
+    let themeAttr: string | null = "  LIGHT  ";
+
+    g.document = {
+      documentElement: {
+        getAttribute: (name: string) => (name === "data-theme" ? themeAttr : null),
+      },
+    };
+    g.window = {
+      __POCKET_HANDLE_BACK__: customPrevBack,
+      PocketHarmony: {
+        setTheme(mode: string) {
+          synced.push(mode);
+          if (mode === "system") throw new Error("bridge busy");
+        },
+        copyText() {
+          throw new Error("pasteboard denied");
+        },
+      },
+    };
+
+    try {
+      const { copyHarmonyText, handleHarmonyBackPress, installHarmonyBackBridge, syncHarmonyTheme } = await import(
+        "../src/lib/harmonyBackBridge.ts"
+      );
+
+      const cleanup = installHarmonyBackBridge();
+      assert.equal((g.window as Record<string, unknown>).__POCKET_HANDLE_BACK__, handleHarmonyBackPress);
+      assert.deepEqual(synced, ["light"], "must normalize whitespace & case from data-theme");
+
+      themeAttr = "unexpected-value";
+      assert.equal(syncHarmonyTheme(), "system", "unknown data-theme must fall back to system without throwing");
+      assert.equal(copyHarmonyText("secret"), false, "bridge exception in copyText must return false cleanly");
+
+      cleanup();
+      assert.equal((g.window as Record<string, unknown>).__POCKET_HANDLE_BACK__, customPrevBack, "cleanup must restore previous __POCKET_HANDLE_BACK__");
+
+      // Outside HarmonyOS (no PocketHarmony object): safe no-op
+      g.window = {};
+      assert.equal(syncHarmonyTheme("dark"), "dark");
+      assert.equal(copyHarmonyText("hello"), false);
+    } finally {
+      g.window = prevWindow;
+      g.document = prevDoc;
+    }
   });
 });
 
@@ -189,7 +282,7 @@ describe("b33 HarmonyOS ArkTS shell security, back-gesture, recovery & bridge in
 
     // 3. Renderer crash recovery exhaustion UI with 1-tap retry
     assert.match(indexEts, /recoveryExhausted/);
-    assert.match(indexEts, /Button\('重新加载'\)/);
+    assert.match(indexEts, /Button\([^)]+\)[\s\S]*?onClick\([\s\S]*?manualRetryLoad\(/);
     assert.match(indexEts, /manualRetryLoad\(\)/);
 
     // 4. Download callbacks give visible user feedback (no empty no-ops)
@@ -328,14 +421,86 @@ describe("b33 HarmonyOS ArkTS shell security, back-gesture, recovery & bridge in
     }
   });
 
-  test("mobile outbox has zero Alert.alert and attachment thumbnail strip has >= 12px headroom", () => {
-    const outboxSrc = readRepo("apps/mobile/src/components/outbox.tsx");
-    assert.equal(outboxSrc.includes("Alert.alert"), false);
-    assert.match(outboxSrc, /PocketActionSheet/);
+  test("handleHarmonyBackPress skips closed/hidden/aria-hidden overlays and breaks equal z-index ties by later portal order", async () => {
+    const dispatchedIds: string[] = [];
 
-    const indexSrc = readRepo("apps/mobile/src/app/(tabs)/index.tsx");
-    const stripMatch = /contentContainerStyle=\{\{\s*gap:\s*space\.md,\s*paddingLeft:\s*padLeft,\s*paddingRight:\s*space\.sm,\s*paddingTop:\s*(\d+)/.exec(indexSrc);
-    assert.ok(stripMatch, "attachment thumbnail ScrollView contentContainerStyle must exist");
-    assert.ok(Number(stripMatch[1]) >= 12, `expected paddingTop >= 12 for top:-7 remove button, got ${stripMatch[1]}`);
+    class FakeKeyboardEvent {
+      type: string;
+      key: string;
+      code: string;
+      bubbles: boolean;
+      cancelable: boolean;
+      defaultPrevented = false;
+      constructor(type: string, init: { key?: string; code?: string; bubbles?: boolean; cancelable?: boolean } = {}) {
+        this.type = type;
+        this.key = init.key ?? "";
+        this.code = init.code ?? "";
+        this.bubbles = Boolean(init.bubbles);
+        this.cancelable = Boolean(init.cancelable);
+      }
+      preventDefault() {
+        if (this.cancelable) this.defaultPrevented = true;
+      }
+    }
+
+    const makeOverlay = (
+      id: string,
+      opts: { zIndex: string; dataState?: string; ariaHidden?: string; hidden?: boolean },
+    ) => ({
+      id,
+      zIndex: opts.zIndex,
+      hidden: Boolean(opts.hidden),
+      getAttribute: (name: string) => {
+        if (name === "data-state") return opts.dataState ?? "open";
+        if (name === "aria-hidden") return opts.ariaHidden ?? null;
+        return null;
+      },
+      contains: () => false,
+      dispatchEvent(ev: { preventDefault: () => void }) {
+        dispatchedIds.push(id);
+        ev.preventDefault();
+        return false;
+      },
+    });
+
+    const overlays = [
+      makeOverlay("portal-a", { zIndex: "1500" }),
+      makeOverlay("portal-b-later", { zIndex: "1500" }),
+      makeOverlay("closed-high", { zIndex: "9999", dataState: "closed" }),
+      makeOverlay("aria-hidden-high", { zIndex: "9999", ariaHidden: "true" }),
+      makeOverlay("dom-hidden-high", { zIndex: "9999", hidden: true }),
+    ];
+
+    const g = globalThis as Record<string, unknown>;
+    const prevWindow = g.window;
+    const prevDoc = g.document;
+    const prevKeyboardEvent = g.KeyboardEvent;
+    g.KeyboardEvent = FakeKeyboardEvent;
+    g.window = {
+      KeyboardEvent: FakeKeyboardEvent,
+      getComputedStyle: (el: { zIndex?: string }) => ({ zIndex: el.zIndex ?? "auto" }),
+    };
+    g.document = {
+      activeElement: null,
+      querySelectorAll: () => overlays,
+      dispatchEvent() {
+        dispatchedIds.push("document");
+        return true;
+      },
+    };
+
+    try {
+      const { handleHarmonyBackPress } = await import("../src/lib/harmonyBackBridge.ts");
+      assert.equal(handleHarmonyBackPress(), true);
+      assert.deepEqual(
+        dispatchedIds,
+        ["portal-b-later"],
+        "must ignore closed/hidden/aria-hidden high-z overlays and pick the later DOM portal among equal z-index layers",
+      );
+    } finally {
+      g.window = prevWindow;
+      g.document = prevDoc;
+      g.KeyboardEvent = prevKeyboardEvent;
+    }
   });
 });

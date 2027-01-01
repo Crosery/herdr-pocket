@@ -77,6 +77,7 @@ interface RegisteredSlot {
   rectDirty: boolean;
   layersReady: boolean;
   layersVersion: number;
+  layoutSignature: string;
   lastRenderedPose: LiveAvatarEvaluatedPose | null;
   lastVisualSig: string;
   startMs: number;
@@ -100,6 +101,8 @@ function buildVisualSignature(slot: RegisteredSlot): string {
     rig.appearance.irisTintHex ?? "",
     accKey,
     rig.appearance.defaultExpression,
+    rig.appearance.scale, rig.appearance.offsetX, rig.appearance.offsetY,
+    slot.layoutSignature,
     hidKey,
     soloLayerId ?? "",
     showWireframe ? "w1" : "w0",
@@ -315,6 +318,7 @@ export class SharedLiveAvatarEngine {
       rectDirty: true,
       layersReady: false,
       layersVersion: 0,
+      layoutSignature: JSON.stringify(params.rig.customLayout) ?? "",
       lastRenderedPose: null,
       lastVisualSig: "",
       startMs: now,
@@ -346,6 +350,9 @@ export class SharedLiveAvatarEngine {
     if (!slot) return;
     const prev = slot.params;
     slot.params = nextParams;
+    if (prev.rig.customLayout !== nextParams.rig.customLayout) {
+      slot.layoutSignature = JSON.stringify(nextParams.rig.customLayout) ?? "";
+    }
 
     if (prev.backingSize !== nextParams.backingSize) {
       slot.ctx2d = this.prepareTargetCanvas(slot.canvas, nextParams.backingSize);
@@ -365,6 +372,27 @@ export class SharedLiveAvatarEngine {
       this.renderSingleSlotNow(slot, true);
     }
     this.ensureLoopState();
+  }
+
+  /** Capture the actual resting portrait, not a temporary wink, hidden part or mesh overlay. */
+  portrait(canvas: HTMLCanvasElement | null, rig: LiveAvatarRigConfigV1, size: number): HTMLCanvasElement | null {
+    const id = canvas && this.canvasToSlotId.get(canvas);
+    const slot = id != null ? this.slots.get(id) : null;
+    const renderer = this.renderer;
+    if (!renderer || !slot?.layersReady || slot.params.rig !== rig) return null;
+    const stats = renderer.getStats(slot.params.layerSetKey);
+    if (!stats.loadedLayers || stats.loadedLayers !== stats.totalLayers) return null;
+    const target = document.createElement("canvas");
+    const ctx2d = this.prepareTargetCanvas(target, size);
+    if (!ctx2d) return null;
+    this.renderStaticSmallSlot({
+      ...slot, canvas: target, ctx2d, physics: createLiveAvatarPhysicsState(),
+      params: {
+        ...slot.params, mood: "idle", speaking: false, backingSize: size,
+        overrides: undefined, hiddenLayerIds: undefined, soloLayerId: null, showWireframe: false,
+      },
+    }, renderer);
+    return target;
   }
 
   unregister(slotId: number): void {

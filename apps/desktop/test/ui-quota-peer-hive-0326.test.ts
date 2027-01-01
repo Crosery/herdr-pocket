@@ -5,7 +5,7 @@
  *   Markdown `renderBody` passthrough)
  * - DeepSeek Harness-inspired ChatTurnRail
  * - Antigravity Swarm Hive visuals (`SwarmHexIcon`, `SwarmHiveMapStrip`)
- * - Experimental Settings pane (`HRP 自动跨会话协作` default-on switch)
+ * - Formal Machines settings (default-on automatic collaboration, no duplicate in Experimental)
  * - Strict `docs/design/ui-component-rules.md` static guardrails (no native controls, no emoji, no `:has(`)
  */
 import assert from "node:assert/strict";
@@ -21,6 +21,7 @@ import type { ChatRow } from "../src/lib/chatFold.ts";
 
 registerHooks({
   load(url, context, nextLoad) {
+    if (url.endsWith(".css")) return { format: "module", source: "export default '';", shortCircuit: true };
     if (!url.endsWith(".tsx")) return nextLoad(url, context);
     const { outputText } = ts.transpileModule(readFileSync(new URL(url), "utf8"), {
       compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
@@ -200,11 +201,23 @@ describe("ExperimentalPane & ui-component-rules.md guardrails", () => {
     const { ExperimentalPane } = await import("../src/views/settings/ExperimentalPane.tsx");
     const html = renderToStaticMarkup(createElement(ExperimentalPane));
     assert.match(html, /data-testid="experimental-settings-pane"/);
-    assert.match(html, /HRP 自动跨会话协作/);
-    assert.match(html, /data-testid="exp-hrp-auto-collab-switch"/);
-    assert.match(html, /aria-checked="true"/);
-    assert.match(html, /Antigravity 工蜂群/);
-    assert.match(html, /DeepSeek Harness/);
+    assert.doesNotMatch(html, /跨会话协作|工蜂群|DeepSeek Harness|exp-graduated/);
+    const { MachinesPane } = await import("../src/views/settings/FramePanes.tsx");
+    const unused = () => assert.fail("Rendering preferences must not start pairing or connection");
+    const machines = renderToStaticMarkup(createElement(MachinesPane, {
+      onConnectRelay: unused, onPairPhone: unused, onAddComputer: unused,
+    }));
+    assert.match(machines, /Atma 自动跨会话协作/);
+    assert.match(machines, /Antigravity 工蜂群/);
+    assert.match(machines, /DeepSeek Harness/);
+    const buttons = machines.match(/<button\b[^>]+>/g) ?? [];
+    for (const id of ["machines-hrp-auto-collab-switch", "machines-swarm-hive-switch", "machines-dsh-tui-switch"]) {
+      const button = buttons.find(tag => tag.includes(`data-testid="${id}"`));
+      assert.ok(button, id);
+      assert.match(button, /role="switch"/);
+      assert.match(button, /aria-checked="true"/);
+      assert.doesNotMatch(button, /\sdisabled\b/);
+    }
   });
 
   test("all new & edited UI files strictly obey ui-component-rules.md (zero native controls, zero emoji, zero :has())", () => {

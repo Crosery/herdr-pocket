@@ -39,6 +39,7 @@ export function ConnectRelayPanel({
   autoFocus = false,
   hideDeviceBanner = false,
   onboarding = false,
+  fromQuickSetup = false,
 }: {
   onConnected?: (res?: PairResponse) => void;
   initialError?: string | null;
@@ -46,6 +47,7 @@ export function ConnectRelayPanel({
   autoFocus?: boolean;
   hideDeviceBanner?: boolean;
   onboarding?: boolean;
+  fromQuickSetup?: boolean;
 }) {
   const toast = useToast();
   const h5 = isH5Web();
@@ -360,7 +362,9 @@ export function ConnectRelayPanel({
                 value={paste}
                 onChange={(e) => { setPaste(e.target.value); setError(null); }}
               />
-              <span className="field-hint">在已连接的电脑上运行 <code>atma invite</code> 获取邀请。</span>
+              <span className="field-hint">{fromQuickSetup
+                ? <>看到「公网已连通」后，粘贴 <code>link=</code> 后的完整链接。</>
+                : <>在已连接的电脑上运行 <code>atma invite</code> 获取邀请。</>}</span>
             </label>
           ) : codeFields}
           <PocketButton size="lg" type="submit" disabled={busy !== null} data-testid="onboarding-pair">
