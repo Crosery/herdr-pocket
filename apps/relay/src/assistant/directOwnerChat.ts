@@ -24,7 +24,7 @@ interface VerifiedOwnerSession {
 }
 const tickets = new WeakMap<AssistantItem, ProjectAuthority>();
 const verifiedOwnerSessions = new WeakMap<AssistantItem, VerifiedOwnerSession>();
-const CHAT_BODY_KEYS = new Set(["text", "sourceDevice", "images", "attachments", "busyMode", "busyMessageMode", "channel", "saveHash"]);
+const CHAT_BODY_KEYS = new Set(["text", "sourceDevice", "images", "attachments", "busyMode", "busyMessageMode", "channel", "saveHash", "clientMessageId"]);
 
 export function registerDirectChat(
   services: ChatServices, req: IncomingMessage, auth: Device | "admin", body: Record<string, unknown>, item: AssistantItem,

@@ -1022,26 +1022,35 @@
   isolation: isolate;
 }
 
+.v3-assistant-stage.is-centered-dot .assistant-pane-root[data-chatui-parity="1"]:not([data-conversation="direct"]) .asst-stage-lower[data-stage-layout="thread"] {
+  --asst-scroll-fade-h: 52px;
+}
+
 .assistant-pane-root[data-chatui-parity="1"] .asst-stage-lower[data-stage-layout="thread"] > .asst-chat-scroll:not(.is-welcome) {
+  padding-top: var(--asst-scroll-fade-h, 44px);
   -webkit-mask-image: none;
   mask-image: none;
 }
 
+/* Extend top fade overlay 3px above .asst-stage-lower into the avatar bottom gutter so
+   Retina fractional subpixel rounding between .asst-chat-scroll and ::before can never
+   leak a 1-2px horizontal sliver of sliced text beneath the assistant portrait. */
 .assistant-pane-root[data-chatui-parity="1"]:not([data-conversation="direct"]) .asst-stage-lower[data-stage-layout="thread"]::before {
   content: "";
   position: absolute;
-  top: 0;
+  top: -3px;
   left: 0;
   right: 0;
-  height: var(--asst-scroll-fade-h, 44px);
+  height: calc(var(--asst-scroll-fade-h, 44px) + 3px);
   pointer-events: none;
   z-index: 3;
   background: linear-gradient(
     to bottom,
     var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 0%,
-    var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 32%,
-    color-mix(in srgb, var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 72%, transparent) 62%,
-    color-mix(in srgb, var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 22%, transparent) 86%,
+    var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 26%,
+    color-mix(in srgb, var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 82%, transparent) 50%,
+    color-mix(in srgb, var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 44%, transparent) 74%,
+    color-mix(in srgb, var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 12%, transparent) 90%,
     transparent 100%
   );
 }
@@ -2355,7 +2364,7 @@ html[data-app-focused="false"] .asst-think-media-video,
   align-self: center;
   flex: none;
   max-width: 100%;
-  margin: 4px 0 10px;
+  margin: 4px 0 12px;
   z-index: auto;
 }
 .asst-avatar-stage.is-stage .asst-dot-mascot-anchor {

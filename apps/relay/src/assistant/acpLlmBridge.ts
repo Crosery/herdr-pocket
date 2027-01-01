@@ -1,143 +1,38 @@
 import { randomUUID } from "node:crypto";
 import { AcpRouteFailure, type AcpDestination } from "./acpDeviceRouter.ts";
-import { ACP_CANCEL_RPC_TIMEOUT_MS, ACP_MAX_IMAGE_BASE64_CHARS, ACP_MAX_PROMPT_IMAGES, ASSISTANT_ATTACHMENT_LIMITS, computeSafeToolMarkupStreamPrefix, formatUserModelDisplayName, normalizeAcpFallbacksOnPrimarySwitch, parseTextualToolCalls, stripModelToolCallMarkup, type AcpFallbackCandidate, type AcpPromptImageBlock, type AcpPromptStreamEvent, type AssistantAcpConfig, type AssistantTraceStep, type Device, type RpcParams, type RpcResult } from "@herdr-pocket/protocol";
+import { ACP_CANCEL_RPC_TIMEOUT_MS, ACP_MAX_IMAGE_BASE64_CHARS, ACP_MAX_PROMPT_IMAGES, ASSISTANT_ATTACHMENT_LIMITS, computeSafeToolMarkupStreamPrefix, formatUserModelDisplayName, normalizeAcpFallbacksOnPrimarySwitch, stripModelToolCallMarkup, stripRawToolCallJson, type AcpFallbackCandidate, type AcpPromptImageBlock, type AcpPromptStreamEvent, type AssistantAcpConfig, type AssistantTraceStep, type Device, type RpcParams, type RpcResult } from "@herdr-pocket/protocol";
 import type { ContentBlock, Llm, LlmRequest, LlmResult, Msg, ToolDef } from "./llm.ts";
 import { buildAcpRecoveryContext, formatAcpRoundPrompt } from "./acpRoundPrompt.ts";
 export { formatAcpRoundPrompt } from "./acpRoundPrompt.ts";
 import { AcpStreamDeadlineError, filterRealAcpToolSteps, formatAcpFailureMessage, formatAcpFallbackBusyLabel, formatAcpFallbackNoticeReason, resolveAcpFirstTokenTimeoutMs, runAcpPromptWithHeartbeat, selectNextAcpFallbackCandidate } from "./acpStreamDeadline.ts";
+import { extractAcpToolCallsWithGuard } from "./acpToolCallGuard.ts";
 import { isPotentialQuietPrefix } from "./quietRuns.ts";
 import { clip, oneLine } from "./speech.ts";
 
 export interface ParsedAcpToolCalls {
   calls: Array<Extract<ContentBlock, { type: "tool_use" }>>;
   cleanText: string;
+  strippedToolCall?: boolean;
+  disallowedToolNames?: string[];
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
 
-function tryExtractToolCallsFromJsonCandidate(
-  candidate: string,
-  allowedToolNames: ReadonlySet<string>,
-  seqPrefix: string,
-): Array<Extract<ContentBlock, { type: "tool_use" }>> | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(candidate);
-  } catch {
-    return null;
-  }
-  if (!isPlainObject(parsed) || !Array.isArray(parsed.tool_calls) || parsed.tool_calls.length === 0) {
-    return null;
-  }
-  const calls: Array<Extract<ContentBlock, { type: "tool_use" }>> = [];
-  for (let i = 0; i < parsed.tool_calls.length; i++) {
-    const raw = parsed.tool_calls[i];
-    if (!isPlainObject(raw) || typeof raw.name !== "string") continue;
-    const name = raw.name.trim();
-    if (!name || !allowedToolNames.has(name)) continue;
-    const rawInput = raw.input ?? raw.arguments ?? raw.args ?? {};
-    let input: Record<string, unknown> = {};
-    if (isPlainObject(rawInput)) {
-      input = rawInput;
-    } else if (typeof rawInput === "string" && rawInput.trim()) {
-      try {
-        const parsedInput = JSON.parse(rawInput);
-        if (isPlainObject(parsedInput)) input = parsedInput;
-      } catch {
-        // Ignore malformed stringified tool arguments and fall back to empty object.
-      }
-    }
-    const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : `${seqPrefix}_${i + 1}`;
-    calls.push({ type: "tool_use", id, name, input });
-  }
-  return calls.length > 0 ? calls : null;
-}
-
-/**
- * Scans forward from `openBraceIdx` (`{`) to its matching closing `}`, accurately tracking
- * JSON string literals and backslash escapes so trailing prose containing `}` or strings
- * containing braces never break JSON extraction.
- */
-function findBalancedJsonObjectEnd(text: string, openBraceIdx: number): number {
-  if (openBraceIdx < 0 || text[openBraceIdx] !== "{") return -1;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = openBraceIdx; i < text.length; i += 1) {
-    const ch = text[i]!;
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-    } else if (ch === "{") {
-      depth += 1;
-    } else if (ch === "}") {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
-}
-
 /**
  * Parses structured Relay tool-call envelopes emitted by local ACP coding agent harnesses:
  *   {"tool_calls":[{"name":"browser_act","input":{"device":"家里的 Mac","op":"open","url":"..."}}]}
  * Supports raw JSON, fenced ```json blocks, and brief natural prose preceding/following a JSON envelope.
+ * Never leaks unknown/disallowed raw `{"tool_calls":[...]}` JSON into `cleanText`.
  */
 export function parseAcpStructuredToolCalls(
   rawText: string,
   allowedToolNames: ReadonlySet<string>,
   seqPrefix = "acp_call",
+  registeredToolNames?: ReadonlySet<string>,
 ): ParsedAcpToolCalls {
-  const trimmed = rawText.trim();
-  if (!trimmed) return { calls: [], cleanText: rawText };
-  if (trimmed.includes("tool_calls") && allowedToolNames.size > 0) {
-    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-      const direct = tryExtractToolCallsFromJsonCandidate(trimmed, allowedToolNames, seqPrefix);
-      if (direct) return { calls: direct, cleanText: "" };
-    }
-    const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
-    let match: RegExpExecArray | null;
-    while ((match = fenceRe.exec(rawText)) !== null) {
-      const inner = (match[1] ?? "").trim();
-      if (!inner.includes("tool_calls")) continue;
-      const fencedCalls = tryExtractToolCallsFromJsonCandidate(inner, allowedToolNames, seqPrefix);
-      if (fencedCalls) {
-        return { calls: fencedCalls, cleanText: `${rawText.slice(0, match.index)}${rawText.slice(match.index + match[0].length)}`.trim() };
-      }
-    }
-    let searchPos = 0;
-    while (searchPos < rawText.length) {
-      const markerIdx = rawText.indexOf('"tool_calls"', searchPos);
-      if (markerIdx < 0) break;
-      let braceCursor = markerIdx - 1;
-      while (braceCursor >= 0) {
-        const braceStart = rawText.lastIndexOf("{", braceCursor);
-        if (braceStart < 0) break;
-        const braceEnd = findBalancedJsonObjectEnd(rawText, braceStart);
-        if (braceEnd > markerIdx) {
-          const sliceCalls = tryExtractToolCallsFromJsonCandidate(rawText.slice(braceStart, braceEnd + 1).trim(), allowedToolNames, seqPrefix);
-          if (sliceCalls) {
-            return { calls: sliceCalls, cleanText: `${rawText.slice(0, braceStart)}${rawText.slice(braceEnd + 1)}`.trim() };
-          }
-        }
-        braceCursor = braceStart - 1;
-      }
-      searchPos = markerIdx + '"tool_calls"'.length;
-    }
-  }
-  const textual = parseTextualToolCalls(rawText, allowedToolNames, seqPrefix);
-  return { calls: textual.calls, cleanText: textual.cleanText };
+  return extractAcpToolCallsWithGuard(rawText, allowedToolNames, seqPrefix, registeredToolNames);
 }
 
 /**
@@ -700,6 +595,8 @@ export interface AcpBackedLlmDeps {
     hostDeviceId: string,
     primaryHarness: string,
   ) => readonly AcpFallbackCandidate[] | Promise<readonly AcpFallbackCandidate[]>;
+  /** Optional set of system-registered legitimate Relay tool names dynamically accepted when pruned from the turn subset. */
+  resolveRegisteredToolNames?: () => ReadonlySet<string> | undefined;
   fallbackLlm?: Llm;
   onBusy?: (label: string) => void;
   onAcpSteps?: (steps: string[]) => void;
@@ -824,6 +721,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     const recoveryContext = buildAcpRecoveryContext(req.messages, currentRound, req.toolChoice, statefulSession, forceNewSession);
     const promptImages = extractAcpPromptImages(req.messages, forceNewSession ? 0 : currentRound, { statefulSession });
     const allowedNames = new Set(req.tools.map((t) => t.name));
+    const registeredNames = req.toolChoice === "none" ? undefined : deps.resolveRegisteredToolNames?.();
 
     const streamId = `acps_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     let rawStreamedText = "";
@@ -975,7 +873,12 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       usedModelLabel = `acp:${effectiveHarness}/${res.usedModel ?? attemptModel ?? "default"}`;
 
       const strippedNonEmpty = res.text.trim()
-        ? (req.toolChoice === "none" ? stripModelToolCallMarkup(res.text).trim().length > 0 : (() => { const p = parseAcpStructuredToolCalls(res.text, allowedNames, `acp_r${currentRound}`); return p.calls.length > 0 || p.cleanText.trim().length > 0; })())
+        ? (req.toolChoice === "none"
+            ? stripRawToolCallJson(stripModelToolCallMarkup(res.text)).text.trim().length > 0
+            : (() => {
+                const p = parseAcpStructuredToolCalls(res.text, allowedNames, `acp_r${currentRound}`, registeredNames);
+                return p.calls.length > 0 || p.cleanText.trim().length > 0 || p.strippedToolCall === true;
+              })())
         : false;
       if (strippedNonEmpty) break;
       const realToolsRan = filterRealAcpToolSteps([
@@ -1022,8 +925,8 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
 
       if (res.text.trim()) {
         const parsed = req.toolChoice === "none"
-          ? { calls: [], cleanText: stripModelToolCallMarkup(res.text) }
-          : parseAcpStructuredToolCalls(res.text, allowedNames, `acp_r${currentRound}`);
+          ? { calls: [], cleanText: stripRawToolCallJson(stripModelToolCallMarkup(res.text)).text }
+          : parseAcpStructuredToolCalls(res.text, allowedNames, `acp_r${currentRound}`, registeredNames);
         if (parsed.calls.length > 0) {
           const content: ContentBlock[] = parsed.cleanText.trim()
             ? [{ type: "text", text: parsed.cleanText.trim() }, ...parsed.calls] : parsed.calls;

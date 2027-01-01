@@ -220,16 +220,13 @@ import { computeNextScheduledOccurrence, evaluateAssistantSelfVsDelegate, normal
 import { DEFAULT_SCHEDULE_OFFSET_MINUTES } from "./scheduleNlp.ts";
 import { AcpDeviceRouter, AcpRouteFailure, discoverAcpDefault, sameAcpOwner } from "./acpDeviceRouter.ts";
 import { createAcpBackedLlm, type AcpBackedLlmDeps } from "./acpLlmBridge.ts";
+import { buildEligibleRegisteredRelayToolNames, inheritCrossTurnTools, sanitizeAssistantFinalReply } from "./acpToolCallGuard.ts";
 import { refreshLiveAssistantSourceDevice } from "./sourceDevice.ts";
 import { ChannelIngressCoalescer } from "./channelCoalescer.ts";
 import {
-  ACK_INCIDENT_TOOL_NAME,
-  CHANNEL_REPLY_TOOL_MAP,
-  LIST_SOCIAL_CHANNELS_TOOL_NAME,
-  NOTIFY_OWNER_TOOL_NAME,
-  SEARCH_TOOLS_TOOL_NAME, isAuditableUnconfirmedCrossChannelGroupCall,
-  resolveLazyChannelToolDefs,
-  searchLazyChannelTools,
+  ACK_INCIDENT_TOOL_NAME, CHANNEL_REPLY_TOOL_MAP, CHANNEL_TOOL_NAMES, LIST_SOCIAL_CHANNELS_TOOL_NAME,
+  NOTIFY_OWNER_TOOL_NAME, SEARCH_TOOLS_TOOL_NAME, isAuditableUnconfirmedCrossChannelGroupCall,
+  resolveLazyChannelToolDefs, searchLazyChannelTools,
 } from "./channelTools.ts";
 import {
   OwnerActivityTracker,
@@ -865,8 +862,7 @@ export class Assistant {
   private readonly rollingCompactor = new CrossTurnRollingCompactor();
   /** Timestamp of the latest upstream prompt-cache touch for 90% TTL pre-compaction. */
   private lastCacheTouchMs: number | null = null;
-  /** Sticky tool names used in the most recent turn so short continuations ("好的/继续") retain active tools. */
-  private recentTurnTools: string[] = [];
+  private recentTurnTools: string[] = []; private recentUnlockedChannelTools: string[] = [];
   /** Monotonic handoff epoch counter used to keep `prompt_cache_key` constant per epoch and rotate cleanly on handoff/reset. */
   private handoffEpoch = 0;
   /** Latest real upstream `inputTokens` reported on the active append-only text epoch (preferred over local char estimate). */
@@ -1279,6 +1275,7 @@ export class Assistant {
       onAcpToolStep?: (step: AssistantTraceStep) => void;
       onSessionRotated?: (info: { harness: string; reason?: string }) => void;
       shouldDeferFallbackOnStaleTimeout?: () => boolean;
+      resolveRegisteredToolNames?: () => ReadonlySet<string> | undefined;
       onResolved?: (device: Device, cfg: AssistantAcpConfig) => void;
     },
   ): Llm | undefined {
@@ -1353,6 +1350,7 @@ export class Assistant {
           autoFailover: this.autoFailover,
         });
       },
+      resolveRegisteredToolNames: opts?.resolveRegisteredToolNames,
       fallbackLlm: opts?.fallbackLlm !== undefined ? opts.fallbackLlm : this.llm,
       onBusy: opts?.onBusy,
       onAcpSteps: opts?.onAcpSteps,
@@ -2406,7 +2404,7 @@ export class Assistant {
     this.clearHandoffCheckpoint();
     this.rollingCompactor.resetCircuit();
     this.lastCacheTouchMs = null;
-    this.recentTurnTools = [];
+    this.recentTurnTools = []; this.recentUnlockedChannelTools = [];
     this.handoffEpoch += 1;
     this.resetReportedUsageTracking();
     this.store.clearAssistantItems();
@@ -4162,32 +4160,27 @@ export class Assistant {
       authorized:() => !this.closed && this.items.findLast(i => i.role === "user") === appUser,
     }) : undefined;
     const appReply = appPhone && CHATUI_REPLY;
+    const crossTurnContinuity = inheritCrossTurnTools({
+      userQuery: currentUserQuery, recentTurnTools: this.recentTurnTools, recentUnlockedChannelTools: this.recentUnlockedChannelTools,
+      lastAssistantText: latestPriorItem?.role === "assistant" && !latestPriorItem.error ? latestPriorItem.text : undefined,
+      boundChannels: boundChannelsForTurn, isExternalPartition, knownToolNames: new Set([...TOOLS, ...FIVE_LAYER_TOOL_DEFS, ...APP_CAPABILITY_TOOL_DEFS].map((t) => t.name)),
+    });
+    if (crossTurnContinuity.inheritedChannelTools.size > 0) { turn.unlockedChannelTools ??= new Set<string>(); for (const name of crossTurnContinuity.inheritedChannelTools) turn.unlockedChannelTools.add(name); }
     const resolveCurrentTools = (): ToolDef[] => {
       if (turn.image) return turn.image.tools;
-      const lazyChannelTools = resolveLazyChannelToolDefs({
-        origin: turn.origin, boundChannels: boundChannelsForTurn, unlockedToolNames: turn.unlockedChannelTools,
-      });
+      const lazyChannelTools = resolveLazyChannelToolDefs({ origin: turn.origin, boundChannels: boundChannelsForTurn, unlockedToolNames: turn.unlockedChannelTools });
       const unlockedConnectorTools = this.connectorSetupFlow?.getUnlockedConnectorToolNames();
-      const combined = [
-        ...filterBuiltinToolsByPlugins(TOOLS, plugins),
-        ...FIVE_LAYER_TOOL_DEFS,
-        ...APP_CAPABILITY_TOOL_DEFS,
-        ...pluginToolDefs(plugins, webhooks, { actionChainEnabled, pluginRuntime: this.pluginRuntime }),
-        ...lazyChannelTools,
-        ...(unlockedConnectorTools?.size ? resolveDynamicConnectorToolDefs(unlockedConnectorTools) : []),
-      ];
-      const tiered = selectToolsForTurn(combined.filter(tool => !isImageOperation(tool.name)), {
-        occasion: opts.occasion, userQuery: currentUserQuery, allow: opts.allow,
-        unlockedTools: turn.unlockedChannelTools, unlockedConnectorTools,
-        stickyTools: this.recentTurnTools.length > 0 ? new Set(this.recentTurnTools) : undefined, hasActiveContext,
-      });
+      const combined = [...filterBuiltinToolsByPlugins(TOOLS, plugins), ...FIVE_LAYER_TOOL_DEFS, ...APP_CAPABILITY_TOOL_DEFS, ...pluginToolDefs(plugins, webhooks, { actionChainEnabled, pluginRuntime: this.pluginRuntime }), ...lazyChannelTools, ...(unlockedConnectorTools?.size ? resolveDynamicConnectorToolDefs(unlockedConnectorTools) : [])];
+      const tiered = selectToolsForTurn(combined.filter(tool => !isImageOperation(tool.name)), { occasion: opts.occasion, userQuery: currentUserQuery, allow: opts.allow, unlockedTools: turn.unlockedChannelTools, unlockedConnectorTools, stickyTools: crossTurnContinuity.stickyTools.size > 0 ? crossTurnContinuity.stickyTools : undefined, hasActiveContext });
       const ordered = prioritizeDesktopChain(sortToolsDeterministically(toolsForPluginChat(tiered, turn.pluginChat)), preferDesktopChain);
-      if (appPhone) {
-        const visible = [...ordered, ...appPhone.tools.filter(t => !ordered.some(o => o.name === t.name))];
-        return visible.filter(t => appPhone.allowedAfterRead(t.name));
-      }
+      if (appPhone) return [...ordered, ...appPhone.tools.filter(t => !ordered.some(o => o.name === t.name))].filter(t => appPhone.allowedAfterRead(t.name));
       return isExternalPartition ? [...filterToolsForChannelPartition(ordered, opts.partitionBoundary!.partitionKey), ...ordered.filter((t) => (turn.unlockedChannelTools?.has(t.name) && t.name === CHANNEL_REPLY_TOOL_MAP.feishu_group) || (Boolean(opts.triage?.shouldPreInvestigate) && (t.name === "read_logs" || t.name === "alerts" || t.name === "list_agents")))] : ordered;
     };
+    const resolveRegisteredRelayToolNames = () => buildEligibleRegisteredRelayToolNames({
+      restricted: Boolean(isExternalPartition || opts.allow || turn.image || turn.pluginChat?.intent || appPhone?.privateRound),
+      occasion: opts.occasion, userQuery: currentUserQuery, readOnlyToolNames: READ_ONLY_TOOLS, isExcluded: isImageOperation,
+      toolNameGroups: [filterBuiltinToolsByPlugins(TOOLS, plugins).map((t) => t.name), FIVE_LAYER_TOOL_DEFS.map((t) => t.name), APP_CAPABILITY_TOOL_DEFS.map((t) => t.name), pluginToolDefs(plugins, webhooks, { actionChainEnabled, pluginRuntime: this.pluginRuntime }).map((t) => t.name), CHANNEL_TOOL_NAMES, this.connectorSetupFlow?.getUnlockedConnectorToolNames() ?? []],
+    });
     const tools = resolveCurrentTools();
     let rounds = resolveTurnRoundBudget({
       occasion: opts.occasion,
@@ -4260,14 +4253,14 @@ export class Assistant {
         ...(turnMetrics.effectiveEffort ? { effectiveEffort: turnMetrics.effectiveEffort } : {}),
         ...usageTelemetryData(turnMetrics.usage),
       });
-      if (used.length > 0 && (opts.occasion === "text" || opts.occasion === "side_question" || opts.occasion === "external_im")) {
-        this.recentTurnTools = [...new Set(used)];
+      if (used.length > 0 && (opts.occasion === "text" || opts.occasion === "side_question" || opts.occasion === "external_im")) this.recentTurnTools = [...new Set(used)];
+      if (!isExternalPartition && (opts.occasion === "text" || opts.occasion === "side_question")) {
+        const unlocked = new Set<string>([...(turn.unlockedChannelTools ?? []), ...used.filter((n) => CHANNEL_TOOL_NAMES.has(n))]);
+        if (unlocked.size > 0) this.recentUnlockedChannelTools = [...unlocked];
       }
-      return {
-        text: g.text,
-        steps,
-        actionStates: turn.facts.actions.map(a => a.state),
-        hadActions: turn.facts.actions.length > 0,
+      const finalSanitized = sanitizeAssistantFinalReply(g.text);
+      if (finalSanitized.strippedToolCall) this.event({ kind: "guard", level: "warn", msg: `${opts.occasion}: stripped raw tool_calls JSON leak (${finalSanitized.toolNames.join(",") || "unknown"})` });
+      return { text: finalSanitized.text, steps, actionStates: turn.facts.actions.map(a => a.state), hadActions: turn.facts.actions.length > 0,
         ...(turn.generatedAttachments.length > 0 ? { attachments: [...turn.generatedAttachments] } : {}),
         ...(fullThinking.trim() ? { thinking: fullThinking.trim() } : {}),
         traceSteps,
@@ -4364,6 +4357,7 @@ export class Assistant {
               emitLiveDraft(true);
             },
             shouldDeferFallbackOnStaleTimeout: () => !emergencyHandoffUsed && currentRound === 0,
+            resolveRegisteredToolNames: resolveRegisteredRelayToolNames,
           })
         : this.llm;
     if (!activeLlm) {
