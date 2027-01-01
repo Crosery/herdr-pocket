@@ -2105,7 +2105,7 @@ function ShellChatView({ agent, active, bottomInset }: { agent: Agent; active: b
   const p = usePalette();
   const reducedMotion = useReducedMotionFlag();
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
-  const { keyboardOpen } = useKeyboardState();
+  const { keyboardOpen, keyboardHeight } = useKeyboardState();
   const prevKbOpenRef = useRef(keyboardOpen);
   const [liveScreen, setLiveScreen] = useState<string>("");
   const sendsAll = usePending((s) => s.byAgent[agent.key]);
@@ -3119,7 +3119,7 @@ function SessionChatView({
     }
     return null;
   }, [streamRows]);
-  const { keyboardOpen } = useKeyboardState();
+  const { keyboardOpen, keyboardHeight } = useKeyboardState();
   const end = useMemo(
     (): EndRow => ({
       type: "end", id: END_ID, working: showBottomWorking, since: agent.statusSince,
@@ -3490,6 +3490,10 @@ function SessionChatView({
     [hasNonPendingRows, loadingOlder, more, p.divider, p.faint],
   );
 
+  const connectionPillPos = useMemo(() => solveComposerFloatingRectAvoidance({
+    viewportWidth: 390, viewportHeight: Math.max(240, view.current.h || 640), overlayHeight: 28, preferredAnchor: "top", safeTop: 0, safeBottom: bottomInset + 64, reservedRects: endedForMain ? [{ x: 0, y: 0, width: 390, height: 48 }] : [],
+  }), [bottomInset, endedForMain]);
+
   // Pending local messages and streamed events stay visible while a snapshot is loading.
   if (sub && mobileEmptyNotice.kind === "loading") {
     return (
@@ -3513,16 +3517,11 @@ function SessionChatView({
     emptyNoticeKind: mobileEmptyNotice.kind,
   });
 
-  const connectionPillPos = useMemo(() => solveComposerFloatingRectAvoidance({
-    viewportWidth: 390, viewportHeight: Math.max(240, view.current.h || 640), overlayHeight: 28, preferredAnchor: "top", safeTop: 0, safeBottom: bottomInset + 64, reservedRects: showEndedRecovery ? [{ x: 0, y: 0, width: 390, height: 48 }] : [],
-  }), [bottomInset, showEndedRecovery]);
-  const { keyboardOpen: chatKbOpen, keyboardHeight: chatKbHeight } = useKeyboardState();
-
   return (
     <MarkdownWebContext.Provider value={handleLinkPress}><MdImageContext.Provider value={renderMarkdownImage}>
     {remotePanel}
     <SubCtx.Provider value={subCtx}>
-      <PocketMobileComposerShell fill keyboardOpen={chatKbOpen} keyboardHeight={chatKbHeight} swipeToDismiss style={{ flex: 1, minHeight: 0 }}>
+      <PocketMobileComposerShell fill keyboardOpen={keyboardOpen} keyboardHeight={keyboardHeight} swipeToDismiss style={{ flex: 1, minHeight: 0 }}>
         {showEndedRecovery ? (
           <View style={{ flexShrink: 0, marginTop: 6, marginHorizontal: space.lg, marginBottom: 4, flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.md, paddingVertical: space.xs, borderRadius: radius.md, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
             <MaterialCommunityIcons name="alert-circle-outline" size={16} color={p.accentText} />
