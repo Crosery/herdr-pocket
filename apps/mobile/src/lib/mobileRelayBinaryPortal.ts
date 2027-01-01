@@ -69,9 +69,10 @@ export function augmentMobilePortalStreamParams(
   const base = rawParams as Record<string, unknown>;
   const keyframePatch = forceKeyframe ? { keyframe: true } : {};
   if (via) {
+    const clearRelayBinary = "relayBinary" in base ? { relayBinary: false } : {};
     return {
       ...base,
-      relayBinary: false,
+      ...clearRelayBinary,
       ...keyframePatch,
       transport: via.kind === "local" ? "local" : "p2p",
     };
@@ -87,10 +88,12 @@ export function augmentMobilePortalStreamParams(
       transport: "relay",
     };
   }
+  const clearBinary = "binaryFrames" in base ? { binaryFrames: false } : {};
+  const clearRelayBinary = "relayBinary" in base ? { relayBinary: false } : {};
   return {
     ...base,
-    binaryFrames: false,
-    relayBinary: false,
+    ...clearBinary,
+    ...clearRelayBinary,
     ...keyframePatch,
     transport: "relay",
   };

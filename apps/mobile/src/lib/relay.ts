@@ -41,10 +41,10 @@ import {
   MOBILE_DIRECT_READ_FAILOVER_MS,
   MOBILE_DIRECT_STALL_BACKOFF_MS,
   MOBILE_RPC_MIN_RETRY_BUDGET_MS,
-  MOBILE_WEBRTC_LONG_SERVER_METHODS,
   computeMobileDirectStallBackoffMs,
   type DirectHandlers,
 } from "./direct";
+import { MOBILE_WEBRTC_HOST_PROBE_DEFER_METHODS } from "./mobilePortalFastStart";
 import { MobileFastReprobeRegistry, mobileRouteMemory } from "./routeMemory";
 import { MobileSilentDirectUpgradeController, buildMobileDirectTransportInfo, computeMobileSmartDirectRetryMs, mobileOfferHasNetBirdEndpoint, prioritizeMobileMultiHostDialOrder } from "./mobileNetbirdP2p";
 import { dialMobileRtc, MOBILE_RTC_SIGNAL_MS } from "./mobileRtc";
@@ -1695,14 +1695,14 @@ class SocketLink implements Link {
       method === "portal.input" &&
       Boolean(params && typeof params === "object" && classifyPortalInputLane((params as { input?: unknown }).input) === "interactive");
     const isSafeRead = SAFE_AGAIN.has(method);
-    const isLongServer = MOBILE_WEBRTC_LONG_SERVER_METHODS.has(method);
+    const isHostProbeDefer = MOBILE_WEBRTC_HOST_PROBE_DEFER_METHODS.has(method);
     const canReplayOnRelay = isSafeRead || hasDedupInputId || isInteractivePortalInput;
     let directTimeoutMs = timeoutMs;
     if (hostRelayOpen) {
       if (isInteractivePortalInput) directTimeoutMs = Math.min(timeoutMs, PORTAL_INTERACTIVE_INPUT_FAILOVER_MS);
       else if (hasDedupInputId) directTimeoutMs = Math.min(timeoutMs, MOBILE_DIRECT_INTERACTIVE_FAILOVER_MS);
-      else if (link.kind === "webrtc-p2p" && isSafeRead && !isLongServer) directTimeoutMs = Math.min(resolveReadRpcWebRtcTimeoutMs(method, timeoutMs, hostRelayOpen, false), MOBILE_DIRECT_READ_FAILOVER_MS);
-      else if (!isLongServer) directTimeoutMs = resolveMobileSessionControlTimeoutMs({ kind: link.kind, method, baseTimeoutMs: directTimeoutMs, relayReady: hostRelayOpen });
+      else if (link.kind === "webrtc-p2p" && isSafeRead && !isHostProbeDefer) directTimeoutMs = Math.min(resolveReadRpcWebRtcTimeoutMs(method, timeoutMs, hostRelayOpen, false), MOBILE_DIRECT_READ_FAILOVER_MS);
+      else if (!isHostProbeDefer) directTimeoutMs = resolveMobileSessionControlTimeoutMs({ kind: link.kind, method, baseTimeoutMs: directTimeoutMs, relayReady: hostRelayOpen });
     }
     const attemptStartedAt = Date.now();
     return link.call(method, params, directTimeoutMs).then(
@@ -1711,11 +1711,11 @@ class SocketLink implements Link {
         if (!(e instanceof DirectError)) throw e;
         recordMobileRpcPerf({ method, transport: link.kind, durationMs: Date.now() - attemptStartedAt, ok: false, errorCode: e.code, to });
         const hostRelayNow = isMobileHostReachableViaRelay(this.ws?.readyState === WebSocket.OPEN, this.relayOnlineByHost, to);
-        if (e.code === "timeout" && hostRelayNow && isMobileWanP2pKind(link.kind) && isMobileSessionControlMethod(method) && !isLongServer) {
+        if (e.code === "timeout" && hostRelayNow && isMobileWanP2pKind(link.kind) && isMobileSessionControlMethod(method) && !isHostProbeDefer) {
           this.pref().markPreferRelay(to, link, `timeout:${method}`);
           this.rehome(to);
         }
-        const skipLongRelayStorm = isLongServer && e.code === "timeout" && link.open && !link.isDegradedForInteractive(relayRtt);
+        const skipLongRelayStorm = isHostProbeDefer && e.code === "timeout" && link.open && !link.isDegradedForInteractive(relayRtt);
         if ((e.code === "offline" || e.code === "timeout") && hostRelayNow && !skipLongRelayStorm && (canReplayOnRelay || !e.uncertain)) {
           const failoverBudgetMs = Math.max(Math.min(timeoutMs, MOBILE_RPC_MIN_RETRY_BUDGET_MS), timeoutMs - Math.max(0, Date.now() - attemptStartedAt));
           return this.relayCall(to, method, params, failoverBudgetMs);

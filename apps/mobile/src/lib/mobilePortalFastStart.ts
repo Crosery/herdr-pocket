@@ -186,15 +186,26 @@ export function shouldDeferMobileWsLongRpcEviction(input: MobileWsLongRpcDeferIn
 }
 
 /**
- * Protects BOTH healthy non-WebRTC WS links AND healthy low-loss WebRTC P2P links from being
- * degraded or stall-evicted when a heavy host-side RPC (`accounts.list`, `host.quotas`,
- * `session.events`, etc.) times out due to host-side external probes rather than transport loss.
+ * Slow host-side external-probe RPCs whose timeout on a healthy, low-loss WebRTC P2P link
+ * must not degrade or stall-evict the transport. Fast safe reads (`files.read`, `session.events`,
+ * etc.) remain excluded so real UDP blackholes still fail over to Relay within <= 3s.
+ */
+export const MOBILE_WEBRTC_HOST_PROBE_DEFER_METHODS: ReadonlySet<string> = new Set<string>([
+  "accounts.list",
+  "accounts.capture",
+  "accounts.switch",
+  "agent.seen",
+]);
+
+/**
+ * Protects BOTH healthy non-WebRTC WS links (all long server methods) AND healthy low-loss
+ * WebRTC P2P links (slow host-side external-probe RPCs only) from being degraded or stall-evicted
+ * due to host-side external probes rather than transport loss.
  */
 export function shouldDeferMobileLongRpcEviction(input: MobileWsLongRpcDeferInput): boolean {
   if (shouldDeferMobileWsLongRpcEviction(input)) return true;
   if (input.kind !== "webrtc-p2p") return false;
-  const deferrable = input.isLongServerMethod || input.method === "accounts.list" || input.method === "agent.seen";
-  if (!input.wsOpen || !deferrable) return false;
+  if (!input.wsOpen || !MOBILE_WEBRTC_HOST_PROBE_DEFER_METHODS.has(input.method)) return false;
   if (input.burstProbeFailed) return false;
   if (typeof input.udpLossRate === "number" && input.udpLossRate > MOBILE_WEBRTC_LONG_RPC_LOSS_CEILING) return false;
   if (input.staleBidirectional || input.missedPongs >= input.missedPongLimit) return false;
