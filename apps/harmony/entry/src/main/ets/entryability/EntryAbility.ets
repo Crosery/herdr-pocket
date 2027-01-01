@@ -93,6 +93,19 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+  onForeground(): void {
+    // Re-sync theme chrome, safe area, and keyboard state when returning from background
+    // in case system appearance or avoid-areas changed without firing onConfigurationUpdate.
+    const sysDark: boolean = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    const isDark: boolean = this.resolveEffectiveIsDark(sysDark);
+    AppStorage.setOrCreate<boolean>(POCKET_IS_DARK_KEY, isDark);
+    if (this.mainWin) {
+      this.syncWindowChrome(this.mainWin, isDark);
+      this.updateSafeArea(this.mainWin);
+      this.updateKeyboardArea(this.mainWin);
+    }
+  }
+
   onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     this.forwardWantUrl(want);
   }

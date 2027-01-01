@@ -47,17 +47,63 @@ function isOpenOverlayVisible(el: Element): boolean {
   return true;
 }
 
-function countOpenOverlays(): number {
+function getVisibleOverlays(): Element[] {
   if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") {
-    return 0;
+    return [];
   }
   const nodes = document.querySelectorAll(OVERLAY_SELECTOR);
-  let count = 0;
+  const open: Element[] = [];
   for (let i = 0; i < nodes.length; i += 1) {
     const node = nodes[i];
-    if (node && isOpenOverlayVisible(node)) count += 1;
+    if (node && isOpenOverlayVisible(node)) open.push(node);
   }
-  return count;
+  return open;
+}
+
+function getNumericZIndex(el: Element): number {
+  if (typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
+    return 0;
+  }
+  try {
+    const raw = window.getComputedStyle(el).zIndex;
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed) ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function pickTopmostOverlay(overlays: Element[]): Element | undefined {
+  if (overlays.length === 0) return undefined;
+  let best = overlays[overlays.length - 1]!;
+  let bestZ = getNumericZIndex(best);
+  // Prefer highest computed z-index; break ties by later DOM order (portal stack order).
+  for (let i = overlays.length - 2; i >= 0; i -= 1) {
+    const candidate = overlays[i]!;
+    const z = getNumericZIndex(candidate);
+    if (z > bestZ) {
+      best = candidate;
+      bestZ = z;
+    }
+  }
+  return best;
+}
+
+function resolveBackDispatchTarget(overlays: Element[]): EventTarget {
+  const active = document.activeElement;
+  const topmost = pickTopmostOverlay(overlays);
+  if (topmost) {
+    if (active && typeof topmost.contains === "function" && topmost.contains(active) && typeof active.dispatchEvent === "function") {
+      return active;
+    }
+    if (typeof topmost.dispatchEvent === "function") {
+      return topmost;
+    }
+  }
+  if (active && typeof active.dispatchEvent === "function") {
+    return active;
+  }
+  return document;
 }
 
 function normalizeThemeAttr(raw: string | null | undefined): HarmonyThemeMode {
@@ -105,11 +151,9 @@ export function handleHarmonyBackPress(): boolean {
   if (typeof window === "undefined" || typeof document === "undefined") {
     return false;
   }
-  const beforeCount = countOpenOverlays();
-  const target: EventTarget =
-    document.activeElement && typeof document.activeElement.dispatchEvent === "function"
-      ? document.activeElement
-      : document;
+  const beforeOverlays = getVisibleOverlays();
+  const beforeCount = beforeOverlays.length;
+  const target: EventTarget = resolveBackDispatchTarget(beforeOverlays);
   const EventCtor =
     typeof KeyboardEvent === "function"
       ? KeyboardEvent
@@ -132,7 +176,7 @@ export function handleHarmonyBackPress(): boolean {
   if (!dispatchedResult || escEvent.defaultPrevented) {
     return true;
   }
-  const afterCount = countOpenOverlays();
+  const afterCount = getVisibleOverlays().length;
   return beforeCount > 0 && afterCount < beforeCount;
 }
 

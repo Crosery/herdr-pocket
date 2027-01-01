@@ -211,6 +211,121 @@ describe("b33 HarmonyOS ArkTS shell security, back-gesture, recovery & bridge in
     assert.match(bridgeEts, /copyText\(text: string\): boolean/);
     assert.match(bridgeEts, /moveAppToBackground\(\): void/);
     assert.match(entryEts, /setThemeListener\(/);
+
+    // 7. Foreground theme + avoid-area restore & back callback sequence guard
+    assert.match(
+      entryEts,
+      /onForeground\(\): void \{[\s\S]*?syncWindowChrome\(this\.mainWin,\s*isDark\);[\s\S]*?updateSafeArea\(this\.mainWin\);[\s\S]*?updateKeyboardArea\(this\.mainWin\);/,
+    );
+    assert.match(indexEts, /private backSeq: number = 0;/);
+    assert.match(indexEts, /this\.backSeq !== seq/);
+  });
+
+  test("handleHarmonyBackPress targets only the topmost overlay even when focus drifted to a lower layer", async () => {
+    const dispatchedIds: string[] = [];
+    const overlays: Array<{
+      id: string;
+      zIndex: string;
+      open: boolean;
+      getAttribute: (name: string) => string | null;
+      hidden: boolean;
+      contains: (node: unknown) => boolean;
+      dispatchEvent: (ev: { key: string; preventDefault: () => void }) => boolean;
+    }> = [];
+
+    class FakeKeyboardEvent {
+      type: string;
+      key: string;
+      code: string;
+      bubbles: boolean;
+      cancelable: boolean;
+      defaultPrevented = false;
+      constructor(type: string, init: { key?: string; code?: string; bubbles?: boolean; cancelable?: boolean } = {}) {
+        this.type = type;
+        this.key = init.key ?? "";
+        this.code = init.code ?? "";
+        this.bubbles = Boolean(init.bubbles);
+        this.cancelable = Boolean(init.cancelable);
+      }
+      preventDefault() {
+        if (this.cancelable) this.defaultPrevented = true;
+      }
+    }
+
+    const makeOverlay = (id: string, zIndex: string) => {
+      const ov = {
+        id,
+        zIndex,
+        open: true,
+        getAttribute: (name: string) => (name === "data-state" ? (ov.open ? "open" : "closed") : null),
+        hidden: false,
+        contains: (node: unknown) => node === ov,
+        dispatchEvent(ev: { key: string; preventDefault: () => void }) {
+          dispatchedIds.push(id);
+          if (ev.key === "Escape" && ov.open) {
+            ov.open = false;
+            ev.preventDefault();
+            return false;
+          }
+          return true;
+        },
+      };
+      return ov;
+    };
+
+    const lower = makeOverlay("lower-modal", "100");
+    const upper = makeOverlay("upper-popover", "2200");
+    const middleLaterDom = makeOverlay("middle-drawer", "200");
+    overlays.push(lower, upper, middleLaterDom);
+
+    const g = globalThis as Record<string, unknown>;
+    const prevWindow = g.window;
+    const prevDoc = g.document;
+    const prevKeyboardEvent = g.KeyboardEvent;
+    g.KeyboardEvent = FakeKeyboardEvent;
+    g.window = {
+      KeyboardEvent: FakeKeyboardEvent,
+      getComputedStyle: (el: { zIndex?: string }) => ({ zIndex: el.zIndex ?? "auto" }),
+    };
+    g.document = {
+      // Simulate focus stuck inside lower modal while upper popover is visually topmost.
+      activeElement: lower,
+      querySelectorAll: () => overlays.filter((o) => o.open),
+      dispatchEvent() {
+        dispatchedIds.push("document");
+        return true;
+      },
+    };
+
+    try {
+      const { handleHarmonyBackPress } = await import("../src/lib/harmonyBackBridge.ts");
+
+      // Press 1: must dismiss upper-popover (z=2200), NOT lower-modal (focused) or middle-drawer (later DOM)
+      assert.equal(handleHarmonyBackPress(), true);
+      assert.deepEqual(dispatchedIds, ["upper-popover"]);
+      assert.equal(upper.open, false);
+      assert.equal(middleLaterDom.open, true);
+      assert.equal(lower.open, true);
+
+      // Press 2: must dismiss middle-drawer (z=200)
+      assert.equal(handleHarmonyBackPress(), true);
+      assert.deepEqual(dispatchedIds, ["upper-popover", "middle-drawer"]);
+      assert.equal(middleLaterDom.open, false);
+      assert.equal(lower.open, true);
+
+      // Press 3: must dismiss lower-modal (z=100)
+      assert.equal(handleHarmonyBackPress(), true);
+      assert.deepEqual(dispatchedIds, ["upper-popover", "middle-drawer", "lower-modal"]);
+      assert.equal(lower.open, false);
+
+      // Press 4: no open overlays -> returns false so WebView navigates back / backgrounds
+      assert.equal(handleHarmonyBackPress(), false);
+      assert.deepEqual(dispatchedIds, ["upper-popover", "middle-drawer", "lower-modal", "lower-modal"]);
+    } finally {
+      g.window = prevWindow;
+      g.document = prevDoc;
+      g.KeyboardEvent = prevKeyboardEvent;
+    }
   });
 
   test("mobile outbox has zero Alert.alert and attachment thumbnail strip has >= 12px headroom", () => {

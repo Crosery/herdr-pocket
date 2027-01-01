@@ -193,6 +193,7 @@ struct Index {
   private recoveryAttempts: number = 0;
   private downloadBannerTimer: number = -1;
   private backFallbackTimer: number = -1;
+  private backSeq: number = 0;
 
   private clearRecoveryTimer(): void {
     if (this.recoveryTimer >= 0) {
@@ -389,10 +390,12 @@ struct Index {
       }
       return false;
     }
+    const seq: number = this.backSeq + 1;
+    this.backSeq = seq;
     let settled: boolean = false;
     this.clearBackFallbackTimer();
     this.backFallbackTimer = setTimeout(() => {
-      if (settled) {
+      if (settled || this.backSeq !== seq) {
         return;
       }
       settled = true;
@@ -403,7 +406,7 @@ struct Index {
       this.controller.runJavaScript(
         '(function(){try{return !!(window.__POCKET_HANDLE_BACK__&&window.__POCKET_HANDLE_BACK__());}catch(_e){return false;}})()',
         (err, result) => {
-          if (settled) {
+          if (settled || this.backSeq !== seq) {
             return;
           }
           settled = true;
@@ -416,6 +419,9 @@ struct Index {
       );
       return true;
     } catch (_err) {
+      if (this.backSeq !== seq) {
+        return true;
+      }
       settled = true;
       this.clearBackFallbackTimer();
       try {
