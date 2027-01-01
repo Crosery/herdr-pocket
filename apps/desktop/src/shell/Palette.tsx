@@ -892,7 +892,7 @@ export function Palette({
           className={`v3-palette${isJumpExpanded ? " is-jump-search" : ""}${suspended ? " pk-modal-suspended" : ""}`}
           data-modal-suspended={suspended ? "true" : undefined}
           aria-describedby={undefined}
-          onOpenAutoFocus={(e) => e.preventDefault()}
+          onOpenAutoFocus={(e) => e.preventDefault()} onCloseAutoFocus={(e) => e.preventDefault()}
           onPointerDownOutside={preventSuspendedOutside}
           onInteractOutside={preventSuspendedOutside}
           onFocusOutside={preventSuspendedOutside}

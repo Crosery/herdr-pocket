@@ -181,6 +181,7 @@ import {
   type SplitDirection,
 } from "./shellStore";
 import { IS_MAC, matchShortcut } from "./shortcuts";
+import { isBlockingModalDialogOpen, isNonRepeatableShortcut, scheduleDeferredFocusRestore } from "./shortcutGuards";
 import { registerStandaloneTasksHost } from "./standaloneTasksNav";
 import { installBrowserSpaceLifecycle } from "./browserSpaceLifecycle";
 import { installWindowFocusTelemetry } from "../lib/uiTelemetry";
@@ -1228,14 +1229,11 @@ export const DesktopShell = memo(function DesktopShell({
     const wasOpen = prevPaletteOpenRef.current;
     prevPaletteOpenRef.current = isOpen;
     if (isOpen && !wasOpen) {
-      if (!paletteFocusRestoreRef.current) {
-        paletteFocusRestoreRef.current = pushFocusRestore();
-      }
+      if (!paletteFocusRestoreRef.current) paletteFocusRestoreRef.current = pushFocusRestore();
     } else if (!isOpen && wasOpen) {
       const restore = paletteFocusRestoreRef.current;
       paletteFocusRestoreRef.current = null;
-      if (restore) restore();
-      else restoreSavedFocus();
+      return scheduleDeferredFocusRestore(restore, restoreSavedFocus);
     }
   }, [palette]);
 
@@ -1243,14 +1241,11 @@ export const DesktopShell = memo(function DesktopShell({
     const wasOpen = prevSettingsOpenRef.current;
     prevSettingsOpenRef.current = settingsOpen;
     if (settingsOpen && !wasOpen) {
-      if (!settingsFocusRestoreRef.current) {
-        settingsFocusRestoreRef.current = pushFocusRestore();
-      }
+      if (!settingsFocusRestoreRef.current) settingsFocusRestoreRef.current = pushFocusRestore();
     } else if (!settingsOpen && wasOpen) {
       const restore = settingsFocusRestoreRef.current;
       settingsFocusRestoreRef.current = null;
-      if (restore) restore();
-      else restoreSavedFocus();
+      return scheduleDeferredFocusRestore(restore, restoreSavedFocus);
     }
   }, [settingsOpen]);
 
@@ -2004,7 +1999,7 @@ export const DesktopShell = memo(function DesktopShell({
       }
       if (mod && !e.altKey && !e.shiftKey && /^[1-9]$/.test(e.key)) {
         const s = shellStore.get();
-        const dialogUp = Boolean(document.querySelector("[role=dialog][data-state=open]")) && !s.settings && !s.palette;
+        const dialogUp = isBlockingModalDialogOpen() && !s.settings && !s.palette;
         if (dialogUp || s.settings || s.palette || s.browserHubOpen || s.recoveryOpen) return;
         const vis = currentVisibleTabs();
         const picked = e.key === "9" ? vis[vis.length - 1] : vis[Number(e.key) - 1];
@@ -2019,7 +2014,7 @@ export const DesktopShell = memo(function DesktopShell({
         const tgt = e.target as HTMLElement | null;
         const inEditable = Boolean(tgt && (tgt.tagName === "INPUT" || tgt.tagName === "TEXTAREA" || tgt.isContentEditable));
         const s = shellStore.get();
-        const dialogUp = Boolean(document.querySelector("[role=dialog][data-state=open]"));
+        const dialogUp = isBlockingModalDialogOpen();
         if (!inEditable && !dialogUp && overlayStore.get().open === 0 && !s.settings && !s.palette && !s.peek && !s.browserHubOpen && !s.recoveryOpen) {
           const ref = currentFocusedPane();
           if (ref && tabLeaves(ref.tab).length === 1) {
@@ -2057,7 +2052,7 @@ export const DesktopShell = memo(function DesktopShell({
       // Global Find Next / Prev when any pane FindBar is open (Mod+Shift+G falls through to Git panel when closed).
       if (!imeBusy && mod && !e.altKey && lowerKey === "g" && isAnyPaneFindOpen()) {
         const cur = shellStore.get();
-        const dialogUp = Boolean(document.querySelector("[role=dialog][data-state=open]")) && !cur.settings && !cur.palette;
+        const dialogUp = isBlockingModalDialogOpen() && !cur.settings && !cur.palette;
         if (!dialogUp && !cur.palette) {
           e.preventDefault();
           logAction("ui", "ui.shortcut", { id: e.shiftKey ? "paneFindPrev" : "paneFindNext" });
@@ -2078,7 +2073,7 @@ export const DesktopShell = memo(function DesktopShell({
         !terminalOwnsCtrlK(e.target)
       ) {
         const cur = shellStore.get();
-        const dialogUp = Boolean(document.querySelector("[role=dialog][data-state=open]")) && !cur.settings && !cur.palette;
+        const dialogUp = isBlockingModalDialogOpen() && !cur.settings && !cur.palette;
         if (!dialogUp && !cur.palette) {
           e.preventDefault();
           logAction("ui", "ui.shortcut", { id: "terminalSearch" });
@@ -2094,17 +2089,11 @@ export const DesktopShell = memo(function DesktopShell({
       if (id === "interruptAgent" && (s.settings || s.palette || document.querySelector(
         '[role="dialog"]:not([data-state="closed"]):not([hidden]), [role="alertdialog"], [role="menu"][data-state="open"]',
       ))) return;
-      // Another dialog on top (pairing, a confirm, avatar picker): only palette, jump, help, and settings toggles pass.
-      const dialogUp =
-        Boolean(
-          document.querySelector(
-            '[role="dialog"]:not([data-state="closed"]):not([data-modal-suspended="true"]):not([hidden])',
-          ),
-        ) &&
-        !s.settings &&
-        !s.palette;
-      if (dialogUp && id !== "palette" && id !== "jumpAgent" && id !== "settings" && id !== "shortcutHelp") return;
+      // Another blocking modal on top (Settings, Palette, pairing, confirm, avatar picker, peek): only palette, jump, help, and settings toggles pass.
+      const dialogUp = isBlockingModalDialogOpen() || Boolean(s.settings) || Boolean(s.palette);
+      if (dialogUp && id !== "palette" && id !== "jumpAgent" && id !== "settings" && id !== "shortcutHelp" && !(s.settings && id === "terminalSearch")) return;
       e.preventDefault();
+      if (e.repeat && isNonRepeatableShortcut(id)) return;
       logAction("ui", "ui.shortcut", { id });
       switch (id) {
         case "shortcutHelp":
