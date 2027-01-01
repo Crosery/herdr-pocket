@@ -1,4 +1,5 @@
-import { Alert, Pressable, View } from "react-native";
+import { useState } from "react";
+import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import * as Haptics from "expo-haptics";
 import Animated, { FadeIn } from "react-native-reanimated";
@@ -7,6 +8,7 @@ import { forget, resend } from "../lib/outbox";
 import type { PendingSend } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, motion, radius, space } from "../theme/tokens";
+import { PocketActionSheet } from "./pocket";
 import { TypingDots } from "./ui";
 
 /**
@@ -16,6 +18,7 @@ import { TypingDots } from "./ui";
  */
 export function SendMark({ send, agentKey, time }: { send: PendingSend; agentKey: string; time: string }) {
   const p = usePalette();
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const uncertain = send.state === "uncertain";
   if (send.state === "failed" || uncertain) {
     const label = uncertain ? "发送结果待确认" : send.error ? `没发出去：${send.error}` : "没发出去";
@@ -38,12 +41,8 @@ export function SendMark({ send, agentKey, time }: { send: PendingSend; agentKey
         <Pressable
           onPress={() => {
             Haptics.selectionAsync().catch(() => undefined);
-            if (uncertain) {
-              Alert.alert("要重发这条消息吗？", "原消息可能已经送达，重发可能产生重复。", [
-                { text: "取消", style: "cancel" },
-                { text: "重发", onPress: () => void resend(agentKey, send.id, true) },
-              ]);
-            } else void resend(agentKey, send.id);
+            if (uncertain) setConfirmOpen(true);
+            else void resend(agentKey, send.id);
           }}
           accessibilityRole="button"
           accessibilityLabel="重新发送这条消息"
@@ -53,6 +52,29 @@ export function SendMark({ send, agentKey, time }: { send: PendingSend; agentKey
           <MaterialCommunityIcons name="refresh" size={14} color={p.onPrimary} />
           <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>重发</Text>
         </Pressable>
+        {uncertain ? (
+          <PocketActionSheet
+            visible={confirmOpen}
+            onDismiss={() => setConfirmOpen(false)}
+            title="要重发这条消息吗？"
+            sub="原消息可能已经送达，重发可能产生重复。"
+            actions={[
+              {
+                key: "resend",
+                icon: "refresh",
+                label: "重发",
+                sub: "再次发送这条消息",
+                onPress: () => void resend(agentKey, send.id, true),
+              },
+              {
+                key: "cancel",
+                icon: "close",
+                label: "取消",
+                onPress: () => setConfirmOpen(false),
+              },
+            ]}
+          />
+        ) : null}
       </View>
     );
   }

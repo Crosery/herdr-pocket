@@ -152,6 +152,9 @@ function findRequestHeader(reqHeaders: Array<Header>, keyLower: string): string 
   return null;
 }
 
+const MAX_WEB_RECOVERY_ATTEMPTS: number = 5;
+const BACK_JS_TIMEOUT_MS: number = 250;
+
 const PROXY_SYNC_METHODS: Array<string> = [
   'platform',
   'deviceName',
@@ -164,6 +167,9 @@ const PROXY_SYNC_METHODS: Array<string> = [
   'getKeyboardHeight',
   'consumePendingOpenUrl',
   'takePendingOpenUrl',
+  'setTheme',
+  'getTheme',
+  'copyText',
 ];
 
 const PROXY_ASYNC_METHODS: Array<string> = [
@@ -177,18 +183,76 @@ const PROXY_ASYNC_METHODS: Array<string> = [
 @Component
 struct Index {
   @StorageProp('pocketIsDark') isDark: boolean = false;
+  @State private recoveryExhausted: boolean = false;
+  @State private downloadBanner: string = '';
   private controller: webview.WebviewController = new webview.WebviewController();
   private downloadDelegate: webview.WebDownloadDelegate = new webview.WebDownloadDelegate();
   private bridge: PocketHarmonyBridge = PocketHarmonyBridge.getInstance();
   private pageReady: boolean = false;
   private recoveryTimer: number = -1;
   private recoveryAttempts: number = 0;
+  private downloadBannerTimer: number = -1;
+  private backFallbackTimer: number = -1;
+  private backSeq: number = 0;
 
   private clearRecoveryTimer(): void {
     if (this.recoveryTimer >= 0) {
       clearTimeout(this.recoveryTimer);
       this.recoveryTimer = -1;
     }
+  }
+
+  private clearDownloadBannerTimer(): void {
+    if (this.downloadBannerTimer >= 0) {
+      clearTimeout(this.downloadBannerTimer);
+      this.downloadBannerTimer = -1;
+    }
+  }
+
+  private clearBackFallbackTimer(): void {
+    if (this.backFallbackTimer >= 0) {
+      clearTimeout(this.backFallbackTimer);
+      this.backFallbackTimer = -1;
+    }
+  }
+
+  private showDownloadStatus(message: string, autoHideMs: number): void {
+    this.downloadBanner = message;
+    this.clearDownloadBannerTimer();
+    if (autoHideMs > 0) {
+      this.downloadBannerTimer = setTimeout(() => {
+        this.downloadBannerTimer = -1;
+        this.downloadBanner = '';
+      }, autoHideMs);
+    }
+  }
+
+  private manualRetryLoad(): void {
+    this.clearRecoveryTimer();
+    this.recoveryAttempts = 0;
+    this.recoveryExhausted = false;
+    this.pageReady = false;
+    try {
+      this.controller.loadUrl(`${LOCAL_ORIGIN}/index.html`);
+    } catch (_err) {
+      try {
+        this.controller.refresh();
+      } catch (_refreshErr) {
+        this.recoveryExhausted = true;
+      }
+    }
+  }
+
+  private runBackFallback(): void {
+    try {
+      if (this.controller.accessBackward()) {
+        this.controller.backward();
+        return;
+      }
+    } catch (_err) {
+      // ignore web history back errors
+    }
+    this.bridge.moveAppToBackground();
   }
 
   private onRenderProcessExited(): void {
@@ -202,7 +266,11 @@ struct Index {
     this.bridge.setOpenUrlListener(null);
     this.bridge.setSafeAreaListener(null);
     this.bridge.setKeyboardListener(null);
-    if (this.recoveryTimer >= 0 || this.recoveryAttempts >= 5) {
+    if (this.recoveryTimer >= 0) {
+      return;
+    }
+    if (this.recoveryAttempts >= MAX_WEB_RECOVERY_ATTEMPTS) {
+      this.recoveryExhausted = true;
       return;
     }
     this.recoveryAttempts += 1;
@@ -257,9 +325,8 @@ struct Index {
         `(function(u){if(typeof window.__POCKET_OPEN_URL__==='function'){window.__POCKET_OPEN_URL__(u);}else{window.__POCKET_PENDING_OPEN_URL__=u;}})(${encoded})`
       );
     } catch (_err) {
-      // Re-buffer URL if WebView controller failed mid-navigation
-      this.bridge.setOpenUrlListener(null);
-      this.bridge.setPendingOpenUrl(url);
+      // Buffer URL directly without detaching urlListener so subsequent OAuth/deep-link callbacks are never stranded.
+      this.bridge.bufferPendingOpenUrl(url);
     }
   }
 
@@ -267,15 +334,27 @@ struct Index {
     try {
       this.downloadDelegate.onBeforeDownload((item: webview.WebDownloadItem) => {
         try {
-          const destPath: string = this.bridge.resolveDownloadPath(item.getSuggestedFileName());
+          const suggested: string = item.getSuggestedFileName() || '文件';
+          const destPath: string = this.bridge.resolveDownloadPath(suggested);
           item.start(destPath);
+          this.showDownloadStatus(`开始下载：${suggested}`, 2400);
         } catch (_err) {
-          // ignore download start failure
+          this.showDownloadStatus('下载启动失败，请重试', 4000);
         }
       });
-      this.downloadDelegate.onDownloadUpdated((_item: webview.WebDownloadItem) => {});
-      this.downloadDelegate.onDownloadFailed((_item: webview.WebDownloadItem) => {});
-      this.downloadDelegate.onDownloadFinish((_item: webview.WebDownloadItem) => {});
+      this.downloadDelegate.onDownloadUpdated((item: webview.WebDownloadItem) => {
+        const name: string = item.getSuggestedFileName() || '文件';
+        const percent: number = Math.max(0, Math.min(100, Math.round(item.getPercentComplete())));
+        this.showDownloadStatus(`下载中：${name} (${percent}%)`, 0);
+      });
+      this.downloadDelegate.onDownloadFailed((item: webview.WebDownloadItem) => {
+        const name: string = item.getSuggestedFileName() || '文件';
+        this.showDownloadStatus(`下载失败：${name}`, 4500);
+      });
+      this.downloadDelegate.onDownloadFinish((item: webview.WebDownloadItem) => {
+        const name: string = item.getSuggestedFileName() || '文件';
+        this.showDownloadStatus(`下载完成：${name}`, 3500);
+      });
       this.controller.setDownloadDelegate(this.downloadDelegate);
     } catch (_err) {
       // ignore download delegate registration errors on older SDKs
@@ -284,6 +363,8 @@ struct Index {
 
   aboutToDisappear(): void {
     this.clearRecoveryTimer();
+    this.clearDownloadBannerTimer();
+    this.clearBackFallbackTimer();
     this.bridge.setSafeAreaListener(null);
     this.bridge.setKeyboardListener(null);
     this.bridge.setOpenUrlListener(null);
@@ -295,26 +376,75 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.recoveryExhausted) {
+      return false;
+    }
+    if (!this.pageReady) {
+      try {
+        if (this.controller.accessBackward()) {
+          this.controller.backward();
+          return true;
+        }
+      } catch (_err) {
+        // ignore
+      }
+      return false;
+    }
+    const seq: number = this.backSeq + 1;
+    this.backSeq = seq;
+    let settled: boolean = false;
+    this.clearBackFallbackTimer();
+    this.backFallbackTimer = setTimeout(() => {
+      if (settled || this.backSeq !== seq) {
+        return;
+      }
+      settled = true;
+      this.backFallbackTimer = -1;
+      this.runBackFallback();
+    }, BACK_JS_TIMEOUT_MS);
     try {
-      if (this.controller.accessBackward()) {
-        this.controller.backward();
+      this.controller.runJavaScript(
+        '(function(){try{return !!(window.__POCKET_HANDLE_BACK__&&window.__POCKET_HANDLE_BACK__());}catch(_e){return false;}})()',
+        (err, result) => {
+          if (settled || this.backSeq !== seq) {
+            return;
+          }
+          settled = true;
+          this.clearBackFallbackTimer();
+          const handled: boolean = !err && result === 'true';
+          if (!handled) {
+            this.runBackFallback();
+          }
+        },
+      );
+      return true;
+    } catch (_err) {
+      if (this.backSeq !== seq) {
         return true;
       }
-    } catch (_err) {
-      // ignore
+      settled = true;
+      this.clearBackFallbackTimer();
+      try {
+        if (this.controller.accessBackward()) {
+          this.controller.backward();
+          return true;
+        }
+      } catch (_backErr) {
+        // ignore
+      }
+      return false;
     }
-    return false;
   }
 
   build() {
-    Column() {
+    Stack({ alignContent: Alignment.Bottom }) {
       Web({ src: `${LOCAL_ORIGIN}/index.html`, controller: this.controller })
         .javaScriptAccess(true)
         .domStorageAccess(true)
         .fileAccess(true)
         .mediaPlayGestureAccess(false)
-        .mixedMode(MixedMode.All)
-        .darkMode(WebDarkMode.Auto)
+        .mixedMode(MixedMode.None)
+        .darkMode(WebDarkMode.Off)
         .backgroundColor(this.isDark ? '#0E0F12' : '#FFF6FA')
         .onInterceptRequest((event) => {
           if (!event) {
@@ -326,9 +456,8 @@ struct Index {
           }
           const relPath: string | null = resolveRawPath(reqUrl);
           const response: WebResourceResponse = new WebResourceResponse();
-          const corsHeader: Header = { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' };
           const cacheHeader: Header = { headerKey: 'Cache-Control', headerValue: cacheControlForRawPath(relPath) };
-          const headers: Array<Header> = [corsHeader, cacheHeader];
+          const headers: Array<Header> = [cacheHeader];
 
           if (relPath) {
             const payload: ArrayBuffer | null = this.bridge.readRawFile(relPath);
@@ -409,6 +538,7 @@ struct Index {
         .onPageEnd(() => {
           this.pageReady = true;
           this.recoveryAttempts = 0;
+          this.recoveryExhausted = false;
           this.clearRecoveryTimer();
           this.bridge.setSafeAreaListener((top: number, bottom: number) => {
             this.pushSafeArea(top, bottom);
@@ -466,6 +596,55 @@ struct Index {
         })
         .width('100%')
         .height('100%')
+
+      if (this.recoveryExhausted) {
+        Column({ space: 14 }) {
+          Column({ space: 8 }) {
+            Text('页面加载遇到问题')
+              .fontSize(18)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.isDark ? '#F4F4F5' : '#18181B')
+            Text('渲染进程已多次重启，请点击下方按钮重新加载。')
+              .fontSize(14)
+              .fontColor(this.isDark ? '#A1A1AA' : '#52525B')
+              .textAlign(TextAlign.Center)
+          }
+          .padding({ left: 24, right: 24 })
+          Button('重新加载')
+            .height(44)
+            .padding({ left: 28, right: 28 })
+            .borderRadius(22)
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF')
+            .backgroundColor('#EC4899')
+            .onClick(() => {
+              this.manualRetryLoad();
+            })
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .backgroundColor(this.isDark ? '#0E0F12' : '#FFF6FA')
+      }
+
+      if (this.downloadBanner.length > 0) {
+        Text(this.downloadBanner)
+          .fontSize(13)
+          .fontColor(this.isDark ? '#F4F4F5' : '#18181B')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .padding({ left: 16, right: 16, top: 10, bottom: 10 })
+          .borderRadius(20)
+          .backgroundColor(this.isDark ? '#27272A' : '#FFFFFF')
+          .border({ width: 1, color: this.isDark ? '#3F3F46' : '#FBCFE8' })
+          .margin({ bottom: 28, left: 20, right: 20 })
+          .onClick(() => {
+            this.clearDownloadBannerTimer();
+            this.downloadBanner = '';
+          })
+      }
     }
     .width('100%')
     .height('100%')

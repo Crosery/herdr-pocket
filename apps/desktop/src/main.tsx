@@ -27,10 +27,12 @@ import "./styles/chat-craft.css";
 import "./styles/partner-phone-bump.css";
 import "./styles/collab-bot-spaces.css";
 import { appVersion, detectPlatform, installErrorLogging } from "./lib/bridge";
+import { installHarmonyBackBridge } from "./lib/harmonyBackBridge";
 import { logger } from "./lib/log";
 
 // Uncaught errors and unhandled rejections go to the desktop log (no-op outside the desktop app).
 installErrorLogging();
+installHarmonyBackBridge();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

@@ -9,6 +9,17 @@ const POCKET_IS_DARK_KEY: string = 'pocketIsDark';
 export default class EntryAbility extends UIAbility {
   private mainWin: window.Window | null = null;
 
+  private resolveEffectiveIsDark(systemIsDark: boolean): boolean {
+    const mode: string = PocketHarmonyBridge.getInstance().getTheme();
+    if (mode === 'dark') {
+      return true;
+    }
+    if (mode === 'light') {
+      return false;
+    }
+    return systemIsDark;
+  }
+
   private syncWindowChrome(win: window.Window, isDark: boolean): void {
     try {
       const bg: string = isDark ? '#0E0F12' : '#FFF6FA';
@@ -74,10 +85,24 @@ export default class EntryAbility extends UIAbility {
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {
-    const isDark: boolean = newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    const sysDark: boolean = newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    const isDark: boolean = this.resolveEffectiveIsDark(sysDark);
     AppStorage.setOrCreate<boolean>(POCKET_IS_DARK_KEY, isDark);
     if (this.mainWin) {
       this.syncWindowChrome(this.mainWin, isDark);
+    }
+  }
+
+  onForeground(): void {
+    // Re-sync theme chrome, safe area, and keyboard state when returning from background
+    // in case system appearance or avoid-areas changed without firing onConfigurationUpdate.
+    const sysDark: boolean = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    const isDark: boolean = this.resolveEffectiveIsDark(sysDark);
+    AppStorage.setOrCreate<boolean>(POCKET_IS_DARK_KEY, isDark);
+    if (this.mainWin) {
+      this.syncWindowChrome(this.mainWin, isDark);
+      this.updateSafeArea(this.mainWin);
+      this.updateKeyboardArea(this.mainWin);
     }
   }
 
@@ -93,9 +118,19 @@ export default class EntryAbility extends UIAbility {
       try {
         const win: window.Window = windowStage.getMainWindowSync();
         this.mainWin = win;
-        const isDark: boolean = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+        const sysDark: boolean = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+        const isDark: boolean = this.resolveEffectiveIsDark(sysDark);
         AppStorage.setOrCreate<boolean>(POCKET_IS_DARK_KEY, isDark);
         this.syncWindowChrome(win, isDark);
+        PocketHarmonyBridge.getInstance().setThemeListener((mode: string) => {
+          if (!this.mainWin) {
+            return;
+          }
+          const currentSysDark: boolean = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+          const nextDark: boolean = mode === 'dark' ? true : (mode === 'light' ? false : currentSysDark);
+          AppStorage.setOrCreate<boolean>(POCKET_IS_DARK_KEY, nextDark);
+          this.syncWindowChrome(this.mainWin, nextDark);
+        });
         win.setWindowLayoutFullScreen(true).catch((_e: BusinessError) => {});
         this.updateSafeArea(win);
         this.updateKeyboardArea(win);
@@ -116,6 +151,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy(): void {
+    PocketHarmonyBridge.getInstance().setThemeListener(null);
     if (this.mainWin) {
       try {
         this.mainWin.off('avoidAreaChange');
