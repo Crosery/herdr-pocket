@@ -226,7 +226,10 @@ export function OfficialServerLoginCard({
     try {
       const result = await auth.enrollViewer(owner, deviceName?.trim() || defaultDeviceName(), async (target, pair) => {
         if (!mounted.current) throw new Error();
-        await applyAuthenticatedPairResponse(target, pair);
+        await applyAuthenticatedPairResponse(target, pair, {
+          isOfficial: isFixedOfficial || Boolean(configuredOfficial && isSameOfficialRelayServer(target, configuredOfficial)),
+          account: { kind: "official", label: snap.account.name, provider: snap.account.provider },
+        });
         if (settingsStore.get().server === target && settingsStore.get().deviceId === pair.device.id) {
           onConnected?.(pair);
         }

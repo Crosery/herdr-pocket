@@ -16,6 +16,8 @@ import { classifyLatency, describeHostTransport } from "../lib/networkMeta";
 import { openPortalSurface } from "../lib/portalClient";
 import { getActiveToken, measureHostRtt, measureRelayRtt, revokeDevice } from "../lib/relay";
 import { useInvitation } from "../components/PairPhoneModal";
+import { PendingMigrationNoticeBanner } from "../components/ServerMigrationPanel";
+import { openSettingsFrame } from "../shell/shellStore";
 import { liveStore, relTime, settingsStore } from "../lib/store";
 
 export function DevicesView({
@@ -279,6 +281,8 @@ export function DevicesView({
             </PocketButton>
           </div>
         </div>
+
+        <PendingMigrationNoticeBanner onOpenSettings={() => openSettingsFrame("machines")} />
 
         {totalCount === 0 ? (
           <EmptyState

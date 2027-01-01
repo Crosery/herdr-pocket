@@ -1512,4 +1512,15 @@ export class ConfigStore {
     this.store.putSetting(LIFECYCLE_KEY, next);
     return next;
   }
+
+  /** Exports user/phone-saved providers for workspace migration; omits API keys unless explicitly requested. */
+  exportProvidersForMigration(includeSecrets: boolean): Array<{ id: string; label?: string; protocol: ModelProtocol; baseUrl: string; auth?: ModelAuth; hasKey: boolean; apiKey?: string }> {
+    const s = this.saved();
+    const eff = this.effective().view.providers;
+    return eff.filter((p) => p.baseUrl).map((p) => {
+      const saved = s.providers[p.id];
+      const opened = includeSecrets && saved?.key && saved.keyFor === originOf(p.baseUrl) ? this.sealer.open(saved.key) : undefined;
+      return { id: p.id, ...(p.label ? { label: p.label } : {}), protocol: p.protocol, baseUrl: p.baseUrl, ...(p.auth ? { auth: p.auth } : {}), hasKey: p.key.set, ...(opened ? { apiKey: opened } : {}) };
+    });
+  }
 }

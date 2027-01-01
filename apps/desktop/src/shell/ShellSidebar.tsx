@@ -1,7 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, Bot, Calendar, Check, ChevronDown, ChevronRight, Cloud, Columns2, FolderKanban, Laptop, ListFilter, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, Ungroup, Wifi, X } from "lucide-react";
-import { buildSwarmHiveOverview, type Agent, type SubSession } from "@herdr-pocket/protocol";
+import { buildSwarmHiveOverview, isManagedOfficialServerUrl, type Agent, type SubSession } from "@herdr-pocket/protocol";
+import { isSavedOfficialServerProfile } from "../lib/serverProfiles";
 import { StatusIndicatorGlyph } from "../components/StatusIndicator";
 import { VendorIcon } from "../components/MascotAndVendor";
 import { SidebarSwarmTree, SwarmHexIcon } from "../components/harnesses/SwarmHiveVisuals";
@@ -115,7 +116,7 @@ function writeJson(key: string, value: unknown): void {
   }
 }
 
-export type ServerAccessMode = "lan" | "cloudflare" | "relay" | "demo" | "none";
+export type ServerAccessMode = "official" | "lan" | "cloudflare" | "relay" | "demo" | "none";
 
 export interface ServerModeInfo {
   mode: ServerAccessMode;
@@ -236,48 +237,18 @@ function isCloudflareTunnelHost(host: string, searchAndHash: string): boolean {
   return false;
 }
 
-/** Classify the configured relay server URL into LAN, Cloudflare Tunnel, Self-Hosted Relay, Demo, or Unconnected. */
-export function classifyServerMode(server: string | null | undefined): ServerModeInfo {
+/** Classify the relay server URL into Official, LAN, Cloudflare Tunnel, Self-Hosted Relay, Demo, or Unconnected. */
+export function classifyServerMode(server: string | null | undefined, officialUrlOverride?: string | null): ServerModeInfo {
   const raw = typeof server === "string" ? server.trim() : "";
-  if (!raw) {
-    return {
-      mode: "none",
-      label: "未连接服务",
-      shortLabel: "连接服务",
-      description: "尚未连接中转或局域网服务",
-    };
-  }
-  if (isMockServer(raw)) {
-    return {
-      mode: "demo",
-      label: "演示模式",
-      shortLabel: "演示模式",
-      description: "本地演示环境，可随时切换为真实服务",
-    };
+  if (!raw) return { mode: "none", label: "未连接服务", shortLabel: "连接服务", description: "尚未连接中转或局域网服务" };
+  if (isMockServer(raw)) return { mode: "demo", label: "演示模式", shortLabel: "演示模式", description: "本地演示环境，可随时切换为真实服务" };
+  if (isManagedOfficialServerUrl(raw, officialUrlOverride) || isSavedOfficialServerProfile(raw)) {
+    return { mode: "official", label: "官方节点", shortLabel: "官方节点", description: "Atmamis 官方托管高速节点，端到端加密，密钥仅留本机" };
   }
   const { host, searchAndHash } = parseServerEndpointSafe(raw);
-  if (isCloudflareTunnelHost(host, searchAndHash)) {
-    return {
-      mode: "cloudflare",
-      label: "CF 隧道",
-      shortLabel: "CF 隧道",
-      description: "通过 Cloudflare Tunnel 穿透公网连接，无需路由器端口映射",
-    };
-  }
-  if (isLanOrLocalHost(host)) {
-    return {
-      mode: "lan",
-      label: "局域网服务",
-      shortLabel: "局域网服务",
-      description: "直连本机或局域网内的中继服务，低延迟零公网依赖",
-    };
-  }
-  return {
-    mode: "relay",
-    label: "云端中继",
-    shortLabel: "云端中继",
-    description: "独立公网中继服务器，支持跨网络多设备持续互联",
-  };
+  if (isCloudflareTunnelHost(host, searchAndHash)) return { mode: "cloudflare", label: "CF 隧道", shortLabel: "CF 隧道", description: "通过 Cloudflare Tunnel 穿透公网连接，无需路由器端口映射" };
+  if (isLanOrLocalHost(host)) return { mode: "lan", label: "局域网服务", shortLabel: "局域网服务", description: "直连本机或局域网内的中继服务，低延迟零公网依赖" };
+  return { mode: "relay", label: "自建云端中继", shortLabel: "云端中继", description: "独立公网中继服务器，支持跨网络多设备持续互联" };
 }
 
 /** Fixed compact device badge (`本机` / short remote host) for narrow sidebars and settings previews. */

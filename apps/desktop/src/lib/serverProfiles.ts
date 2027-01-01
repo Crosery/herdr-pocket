@@ -1,0 +1,256 @@
+/**
+ * Multi-server profile store (unified Server + Account model), pending offline migration queue,
+ * and cross-server one-click migration orchestrator.
+ */
+import {
+  isManagedOfficialServerUrl,
+  normalizeMigrationTargetServerUrl,
+  WORKSPACE_MIGRATION_BUNDLE_PATH,
+  WORKSPACE_MIGRATION_IMPORT_PATH,
+  type Device,
+  type HostMigrateServerParams,
+  type HostMigrateServerResult,
+  type WorkspaceMigrationBundle,
+  type WorkspaceMigrationImportOptions,
+  type WorkspaceMigrationImportResult,
+} from "@herdr-pocket/protocol";
+import { isMockServer } from "./mock";
+import {
+  applyAuthenticatedPairResponse,
+  createPairCode,
+  getActiveToken,
+  normalizeServer,
+  registerServerProfileTransitionHook,
+  resolveAsyncWsConnectPlan,
+  restRequest,
+  rpcCall,
+  type ServerPairTransitionMeta,
+} from "./relay";
+import { createStore, liveStore, settingsStore } from "./store";
+
+export type SavedServerMode = "official" | "lan" | "cloudflare" | "relay";
+export interface ServerProfileAccount { kind: "official" | "self_hosted_default"; label: string; provider?: "google" | "github"; }
+export interface SavedServerHostSnapshot { id: string; name: string; platform?: string; online: boolean; version?: string; lastSeenAt: number; }
+export interface ServerProfile {
+  server: string; label: string; mode: SavedServerMode; account: ServerProfileAccount;
+  deviceId: string; deviceName: string; token: string; lastConnectedAt: number; lastKnownHosts: SavedServerHostSnapshot[];
+}
+export interface PendingOfflineHostMigration { id: string; sourceServer: string; targetServer: string; hostId: string; hostName: string; platform?: string; queuedAt: number; }
+export interface ServerProfilesState { profiles: ServerProfile[]; pendingOffline: PendingOfflineHostMigration[]; }
+
+const STORAGE_KEY = "atmamis-server-profiles-v1";
+const MAX_PROFILES = 16;
+
+function inferProfileMode(server: string, isOfficial?: boolean): SavedServerMode {
+  if (isOfficial || isManagedOfficialServerUrl(server)) return "official";
+  const host = server.replace(/^https?:\/\//i, "").replace(/[/?#].*$/, "").replace(/:\d+$/, "").toLowerCase();
+  if (host.includes("cloudflare") || host.endsWith(".trycloudflare.com") || host.endsWith(".cfargotunnel.com")) return "cloudflare";
+  if (
+    host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host.endsWith(".local") || host.endsWith(".lan") ||
+    /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(host)
+  ) return "lan";
+  return "relay";
+}
+
+function defaultLabel(server: string, mode: SavedServerMode): string {
+  if (mode === "official") return "Atmamis 官方节点";
+  const host = server.replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
+  return mode === "lan" ? `局域网 · ${host}` : host || server;
+}
+
+function loadState(): ServerProfilesState {
+  try {
+    const raw = (typeof window !== "undefined" ? window.PocketHarmony?.getPref?.(STORAGE_KEY) : null) ||
+      (typeof localStorage !== "undefined" ? localStorage.getItem(STORAGE_KEY) : null);
+    if (!raw) return { profiles: [], pendingOffline: [] };
+    const p = JSON.parse(raw) as Partial<ServerProfilesState>;
+    return {
+      profiles: Array.isArray(p.profiles) ? p.profiles.filter((x): x is ServerProfile => Boolean(x?.server && x.token && x.deviceId)).slice(0, MAX_PROFILES) : [],
+      pendingOffline: Array.isArray(p.pendingOffline) ? p.pendingOffline.filter((x): x is PendingOfflineHostMigration => Boolean(x?.id && x.sourceServer && x.targetServer && x.hostId)) : [],
+    };
+  } catch { return { profiles: [], pendingOffline: [] }; }
+}
+
+function persistState(s: ServerProfilesState): void {
+  const encoded = JSON.stringify(s);
+  try { if (typeof window !== "undefined") window.PocketHarmony?.setPref?.(STORAGE_KEY, encoded); } catch { /* ignore */ }
+  try { if (typeof localStorage !== "undefined") localStorage.setItem(STORAGE_KEY, encoded); } catch { /* ignore */ }
+}
+
+export const serverProfilesStore = createStore<ServerProfilesState>(loadState());
+
+function setPersisted(updater: (prev: ServerProfilesState) => ServerProfilesState): void {
+  serverProfilesStore.set((prev) => { const next = updater(prev); persistState(next); return next; });
+}
+
+export function isSavedOfficialServerProfile(serverInput?: string | null): boolean {
+  const norm = serverInput ? normalizeServer(serverInput) : "";
+  if (!norm) return false;
+  return serverProfilesStore.get().profiles.some((p) => p.server === norm && (p.mode === "official" || p.account.kind === "official"));
+}
+
+export function hostsFromDeviceMap(devices: Record<string, Device>): SavedServerHostSnapshot[] {
+  return Object.values(devices)
+    .filter((d) => d.kind === "host")
+    .map((d) => ({ id: d.id, name: d.name, platform: d.platform, online: d.online, version: d.version, lastSeenAt: d.lastSeenAt }))
+    .sort((a, b) => Number(b.online) - Number(a.online) || b.lastSeenAt - a.lastSeenAt);
+}
+
+export function upsertServerProfile(input: {
+  server: string; token: string; deviceId: string; deviceName: string;
+  label?: string; account?: ServerProfileAccount; isOfficial?: boolean; lastKnownHosts?: SavedServerHostSnapshot[];
+}): ServerProfile | null {
+  const server = normalizeServer(input.server);
+  if (!server || isMockServer(server) || !input.token.trim() || !input.deviceId.trim()) return null;
+  let saved: ServerProfile | null = null;
+  setPersisted((prev) => {
+    const existing = prev.profiles.find((p) => p.server === server);
+    const mode = inferProfileMode(server, input.isOfficial || existing?.mode === "official");
+    const account: ServerProfileAccount = input.account ?? existing?.account ??
+      (mode === "official" ? { kind: "official", label: "官方账号" } : { kind: "self_hosted_default", label: "默认机主账号" });
+    saved = {
+      server, label: input.label?.trim() || existing?.label || defaultLabel(server, mode), mode, account,
+      deviceId: input.deviceId, deviceName: input.deviceName || existing?.deviceName || "本机",
+      token: input.token, lastConnectedAt: Date.now(), lastKnownHosts: input.lastKnownHosts ?? existing?.lastKnownHosts ?? [],
+    };
+    return { ...prev, profiles: [saved, ...prev.profiles.filter((p) => p.server !== server)].slice(0, MAX_PROFILES) };
+  });
+  return saved;
+}
+
+export function snapshotCurrentServerProfile(): ServerProfile | null {
+  const s = settingsStore.get();
+  const token = getActiveToken();
+  if (!s.server || isMockServer(s.server) || !token || !s.deviceId) return null;
+  return upsertServerProfile({ server: s.server, token, deviceId: s.deviceId, deviceName: s.deviceName || "本机", lastKnownHosts: hostsFromDeviceMap(liveStore.get().devices) });
+}
+
+export function removeServerProfile(serverInput: string): void {
+  const server = normalizeServer(serverInput);
+  setPersisted((prev) => ({
+    profiles: prev.profiles.filter((p) => p.server !== server),
+    pendingOffline: prev.pendingOffline.filter((q) => q.sourceServer !== server && q.targetServer !== server),
+  }));
+}
+
+export function queuePendingOfflineHost(item: Omit<PendingOfflineHostMigration, "id" | "queuedAt">): void {
+  const sourceServer = normalizeServer(item.sourceServer), targetServer = normalizeServer(item.targetServer);
+  const id = `${sourceServer}\0${targetServer}\0${item.hostId}`;
+  setPersisted((prev) => ({
+    ...prev,
+    pendingOffline: [{ ...item, id, sourceServer, targetServer, queuedAt: Date.now() }, ...prev.pendingOffline.filter((q) => q.id !== id)],
+  }));
+}
+
+export function removePendingOfflineHost(id: string): void {
+  setPersisted((prev) => ({ ...prev, pendingOffline: prev.pendingOffline.filter((q) => q.id !== id) }));
+}
+
+registerServerProfileTransitionHook(({ prevServer, prevToken, prevDeviceId, prevDeviceName, nextServer, nextPair, meta }) => {
+  if (prevServer && !isMockServer(prevServer) && prevToken && prevDeviceId) {
+    upsertServerProfile({ server: prevServer, token: prevToken, deviceId: prevDeviceId, deviceName: prevDeviceName || "本机", lastKnownHosts: hostsFromDeviceMap(liveStore.get().devices) });
+  }
+  if (!isMockServer(nextServer)) {
+    upsertServerProfile({
+      server: nextServer, token: nextPair.token, deviceId: nextPair.device.id, deviceName: nextPair.device.name,
+      label: meta?.label, account: meta?.account, isOfficial: meta?.isOfficial,
+    });
+  }
+});
+
+export async function switchToServerProfile(serverInput: string): Promise<ServerProfile> {
+  const server = normalizeServer(serverInput);
+  const target = serverProfilesStore.get().profiles.find((p) => p.server === server);
+  if (!target) throw new Error("未找到对应的服务器档案");
+  const meta: ServerPairTransitionMeta = { isOfficial: target.mode === "official", label: target.label, account: target.account };
+  await applyAuthenticatedPairResponse(target.server, {
+    token: target.token,
+    device: { id: target.deviceId, name: target.deviceName, kind: "viewer", online: true, createdAt: target.lastConnectedAt, lastSeenAt: Date.now() },
+  }, meta);
+  return target;
+}
+
+export async function fetchServerProfileHosts(serverInput: string, token: string): Promise<SavedServerHostSnapshot[]> {
+  const server = normalizeServer(serverInput);
+  const res = await restRequest<{ devices?: Device[] }>(server, "/v1/devices", { token, timeoutMs: 8_000 });
+  const hosts = (Array.isArray(res.devices) ? res.devices : [])
+    .filter((d) => d.kind === "host")
+    .map((d) => ({ id: d.id, name: d.name, platform: d.platform, online: d.online, version: d.version, lastSeenAt: d.lastSeenAt }))
+    .sort((a, b) => Number(b.online) - Number(a.online) || b.lastSeenAt - a.lastSeenAt);
+  setPersisted((prev) => ({ ...prev, profiles: prev.profiles.map((p) => (p.server === server ? { ...p, lastKnownHosts: hosts } : p)) }));
+  return hosts;
+}
+
+export type RemoteHostMigrateInvoker = (sourceServer: string, sourceToken: string, hostId: string, params: HostMigrateServerParams) => Promise<HostMigrateServerResult>;
+let customRemoteMigrateInvoker: RemoteHostMigrateInvoker | null = null;
+export function setRemoteHostMigrateInvokerForTest(fn: RemoteHostMigrateInvoker | null): void { customRemoteMigrateInvoker = fn; }
+
+export async function invokeRemoteHostMigrate(
+  sourceServerInput: string, sourceToken: string, hostId: string, params: HostMigrateServerParams, timeoutMs = 30_000,
+): Promise<HostMigrateServerResult> {
+  const sourceServer = normalizeServer(sourceServerInput);
+  if (customRemoteMigrateInvoker) return customRemoteMigrateInvoker(sourceServer, sourceToken, hostId, params);
+  if (normalizeServer(settingsStore.get().server ?? "") === sourceServer && liveStore.get().link === "online") {
+    return rpcCall(hostId, "host.migrateServer", params, timeoutMs);
+  }
+  const plan = await resolveAsyncWsConnectPlan(sourceServer, "/v1/ws", sourceToken, "ws");
+  const reqId = `mig-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return new Promise<HostMigrateServerResult>((resolve, reject) => {
+    let settled = false;
+    const ws = plan.protocols?.length ? new WebSocket(plan.url, plan.protocols) : new WebSocket(plan.url);
+    const done = (err?: Error, res?: HostMigrateServerResult) => { if (settled) return; settled = true; clearTimeout(timer); try { ws.close(); } catch { /* ignore */ } if (err) reject(err); else resolve(res!); };
+    const timer = setTimeout(() => done(new Error("源服务器迁移指令超时")), timeoutMs);
+    ws.onopen = () => ws.send(JSON.stringify({ type: "rpc", id: reqId, to: hostId, method: "host.migrateServer", params }));
+    ws.onmessage = (ev) => {
+      try {
+        const f = JSON.parse(String(ev.data)) as { type?: string; id?: string; result?: HostMigrateServerResult; error?: { message?: string } };
+        if (f.type === "rpc_result" && f.id === reqId) f.error ? done(new Error(f.error.message || "远端主机迁移失败")) : f.result && done(undefined, f.result);
+      } catch { /* wait */ }
+    };
+    ws.onerror = () => done(new Error("无法连接源服务器下发迁移指令"));
+    ws.onclose = () => done(new Error("源服务器连接中断，迁移结果未确认"));
+  });
+}
+
+export type HostMigrationStatus = "idle" | "pairing" | "migrating" | "done" | "queued_offline" | "rolled_back" | "failed";
+
+export async function runOneClickServerMigration(opts: {
+  sourceServer: string; sourceToken: string; targetServer: string; targetToken: string; targetLabel?: string;
+  hosts: SavedServerHostSnapshot[]; includeWorkspace: boolean; workspaceOptions?: WorkspaceMigrationImportOptions;
+  onHostStatus?: (hostId: string, status: HostMigrationStatus, detail?: string) => void;
+}): Promise<{ migrated: number; queuedOffline: number; failed: number; workspace?: WorkspaceMigrationImportResult; workspaceError?: string }> {
+  const targetNorm = normalizeMigrationTargetServerUrl(opts.targetServer) ?? normalizeServer(opts.targetServer);
+  let migrated = 0, queuedOffline = 0, failed = 0;
+  for (const h of opts.hosts.filter((x) => !x.online)) {
+    queuePendingOfflineHost({ sourceServer: opts.sourceServer, targetServer: targetNorm, hostId: h.id, hostName: h.name, platform: h.platform });
+    opts.onHostStatus?.(h.id, "queued_offline", "已加入待迁入列表，上线后可一键补迁");
+    queuedOffline += 1;
+  }
+  await Promise.all(opts.hosts.filter((x) => x.online).map(async (h) => {
+    try {
+      opts.onHostStatus?.(h.id, "pairing", "正在目标服务器签发一次性配对码…");
+      const pair = await createPairCode(targetNorm, opts.targetToken, "host");
+      opts.onHostStatus?.(h.id, "migrating", "正在原子切换服务器连接…");
+      await invokeRemoteHostMigrate(opts.sourceServer, opts.sourceToken, h.id, { targetServer: targetNorm, pairCode: pair.code, targetLabel: opts.targetLabel });
+      removePendingOfflineHost(`${normalizeServer(opts.sourceServer)}\0${targetNorm}\0${h.id}`);
+      opts.onHostStatus?.(h.id, "done", "已无感迁入，运行中会话零中断");
+      migrated += 1;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      opts.onHostStatus?.(h.id, /回滚/.test(msg) ? "rolled_back" : "failed", msg);
+      failed += 1;
+    }
+  }));
+  let workspace: WorkspaceMigrationImportResult | undefined;
+  let workspaceError: string | undefined;
+  if (opts.includeWorkspace) {
+    try {
+      const qs = opts.workspaceOptions?.includeSecrets ? "?includeSecrets=1" : "";
+      const bundle = await restRequest<WorkspaceMigrationBundle>(opts.sourceServer, `${WORKSPACE_MIGRATION_BUNDLE_PATH}${qs}`, { token: opts.sourceToken, timeoutMs: 20_000 });
+      workspace = await restRequest<WorkspaceMigrationImportResult>(targetNorm, WORKSPACE_MIGRATION_IMPORT_PATH, {
+        method: "POST", token: opts.targetToken, timeoutMs: 25_000, body: JSON.stringify({ bundle, options: opts.workspaceOptions ?? {} }),
+      });
+    } catch (err) { workspaceError = err instanceof Error ? err.message : String(err); }
+  }
+  return { migrated, queuedOffline, failed, workspace, workspaceError };
+}

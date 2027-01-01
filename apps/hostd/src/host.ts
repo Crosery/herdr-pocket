@@ -5,7 +5,7 @@ import { isFoldedQuestion, LiveQuestions } from "./liveQuestion.ts";
 import { callSummary } from "./rpcSummary.ts";
 import { InlineQuotaRecovery, foregroundEventRole } from "./inlineQuotaRecovery.ts"; import { TransientAutoResumeEngine } from "./transientAutoResume.ts";
 import { ProjectHandoff } from "./projectHandoff.ts";
-import { WorkspaceImports } from "./workspaceImport.ts";
+import { WorkspaceImports } from "./workspaceImport.ts"; import { ServerMigrationManager, createHostRelayCutoverHandlers, type WelcomeWaiter } from "./serverMigration.ts";
 import { GuardedIdleClose, type GuardedTerminalBackend } from "./guardedIdleClose.ts";
 import { OngoingGoalGuardRegistry, ongoingGoalIdentity } from "./ongoingGoalGuard.ts";
 import {
@@ -143,7 +143,7 @@ import { startHostTelemetry } from "./sysTelemetry.ts";
 import { RelayHeartbeatGuard } from "./relayHeartbeatGuard.ts";
 import { measureHostStage } from "./hostStages.ts";
 import {
-  CONFIG_DIR, isRestoreSettingsPatch, restoreSettings, syncRestoreSettings,
+  CONFIG_DIR, CONFIG_PATH, isRestoreSettingsPatch, restoreSettings, syncRestoreSettings,
   type HostConfig, type RestoreSettingsPatch, type RestoreSettingsState,
 } from "./config.ts";
 import { defaultHcBin } from "./platform.ts";
@@ -272,7 +272,7 @@ export const HOSTD_VERSION = VERSION;
 
 /** Calls that change something here: logged when they work too. */
 const MUTATING = new Set([
-  "terminal.closeIfIdle", "workspace.importSpaces", "workspace.undoImport",
+  "host.migrateServer", "terminal.closeIfIdle", "workspace.importSpaces", "workspace.undoImport",
   "agent.peerMessage", "agent.operatorMessage", "terminal.send", "session.wake", "terminal.keys",
   "terminal.put", "terminal.putBegin", "terminal.putFinish", "terminal.putAbort", "agent.create",
   "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill",
@@ -629,7 +629,7 @@ export class Host {
   devices = new Map<string, Device>();
   remoteAgents = new Map<string, Agent[]>();
 
-  private ws: WebSocket | null = null;
+  private ws: WebSocket | null = null; private migratingServer = false; private welcomeWaiter: WelcomeWaiter | null = null;
   private welcomedSocket: WebSocket | null = null;
   private relaySupportsBinaryPortal = false;
   private calls = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
@@ -2687,11 +2687,11 @@ export class Host {
         }
         const changed = this.deviceId !== f.device.id;
         this.deviceId = f.device.id;
-        if (changed) this.direct.publishLocalBootstrap();
+        if (changed) this.direct.publishLocalBootstrap(); if (this.welcomeWaiter?.ws === ws) { const w = this.welcomeWaiter; this.welcomeWaiter = null; w.resolve(); }
         this.recordRelayRelease(pickNewerSemver(f.latestRelease, f.serverVersion));
         if (refresh) this.refreshConnectedTools();
       } else if (f.type === "release_update") { this.recordRelayRelease(f.version); }
-      else if (f.type === "rpc") void this.handleRpc(f);
+      else if (f.type === "rpc") void this.handleRpc(f, f.method === "host.migrateServer" ? (x) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(x)); } : undefined);
       else if (f.type === "stream_subscribe") void this.handleStreamSubscribe(f);
       else if (f.type === "stream_unsubscribe") this.stopStream(f.id);
       else if (f.type === "snapshot") {
@@ -2727,23 +2727,16 @@ export class Host {
       else if (f.type === "error") this.log(`relay error: ${f.error?.message ?? "unknown"}`);
     });
     ws.on("unexpected-response", (_req, res) => {
-      if (res.statusCode === 401) {
-        this.log("relay rejected this computer's token (revoked?). Run `herdr-pocket login` again.");
-        this.stopped = true;
-      } else {
-        this.log(`relay answered ${res.statusCode}`);
-      }
+      if (res.statusCode === 401 && !this.migratingServer) { this.log("relay rejected this computer's token (revoked?). Run `herdr-pocket login` again."); this.stopped = true; } else this.log(`relay answered ${res.statusCode}`);
+      if (this.welcomeWaiter?.ws === ws) { const w = this.welcomeWaiter; this.welcomeWaiter = null; w.reject(new Error(`relay answered ${res.statusCode ?? 0}`)); }
       // With this listener attached, `ws` no longer aborts the handshake on its own: a 502 from
       // the proxy while the relay restarted left the socket connecting forever, never retrying.
       ws.terminate();
     });
     ws.on("close", (code, reasonBuf) => {
-      clearInterval(beat);
+      clearInterval(beat); if (this.welcomeWaiter?.ws === ws) { const w = this.welcomeWaiter; this.welcomeWaiter = null; w.reject(new Error(`relay closed (${code})`)); }
       if (this.ws !== ws) return;
-      this.ws = null; this.welcomedSocket = null;
-      this.replacedRecovery.clearStableTimer();
-      this.failAllCalls("offline: relay connection closed");
-      this.stopStreams((id) => !this.streamReply.has(id));
+      this.ws = null; this.welcomedSocket = null; this.replacedRecovery.clearStableTimer(); this.failAllCalls("offline: relay connection closed"); this.stopStreams((id) => !this.streamReply.has(id)); if (this.migratingServer) return;
       const closeReason = Buffer.isBuffer(reasonBuf) ? reasonBuf.toString("utf8").trim() : String(reasonBuf ?? "").trim();
       if (code === HOST_WS_CLOSE_REPLACED_CODE) {
         this.replacedRecovery.handleClose({
@@ -5508,6 +5501,7 @@ export class Host {
     }
   }
 
+  private readonly serverMigration = new ServerMigrationManager({ authorize: (from) => this.requireOwner(from, true), getConfig: () => this.opts.config, getConfigPath: () => this.opts.configPath ?? CONFIG_PATH, getPreservedAgentCount: () => this.agents.length, log: (m) => this.log(m), ...createHostRelayCutoverHandlers({ getWs: () => this.ws, getWelcomed: () => this.welcomedSocket, setWs: (ws, welcomed) => { this.ws = ws; this.welcomedSocket = welcomed; }, setMigrating: (v) => { this.migratingServer = v; }, setWaiter: (w) => { this.welcomeWaiter = w; }, applyConfig: (cfg) => { Object.assign(this.opts.config, cfg); this.deviceId = cfg.deviceId; }, connect: () => this.connect(), publishNow: () => this.publishNow(), publishBootstrap: () => this.direct.publishLocalBootstrap(), detachSocket: (ws) => detachPreviousRelaySocket(ws) }) });
   private readonly workspaceImports = new WorkspaceImports({
     scope: (from, write) => {
       this.requireOwner(from, write);
@@ -7079,15 +7073,8 @@ export class Host {
       }
       return this.metrics.read(this.agents);
     },
-    "host.info": async () => ({
-      name: this.opts.config.name || hostname(),
-      platform: platform(),
-      sources: this.sources,
-      version: HOSTD_VERSION,
-      hcVersion: this.hc.version,
-      tools: { ...this.tools(), guard: this.toolUpdater.guardState() },
-      files: true,
-    }),
+    "host.info": async () => ({ name: this.opts.config.name || hostname(), platform: platform(), sources: this.sources, version: HOSTD_VERSION, hcVersion: this.hc.version, tools: { ...this.tools(), guard: this.toolUpdater.guardState() }, files: true }),
+    "host.migrateServer": async (p, from) => this.serverMigration.migrate(p, from),
     "files.list": async (p) => {
       const hasAgent = typeof p.agent === "string" && p.agent.trim().length > 0;
       const t0 = Date.now();

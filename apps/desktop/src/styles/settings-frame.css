@@ -1767,6 +1767,209 @@ html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
   color: var(--accent-text);
 }
 
+.v3-foot-row.v3-foot-server[data-server-mode="official"] > svg {
+  color: var(--accent-text);
+}
+
+/* Server profiles, one-click migration panel & collapsible self-hosted deploy drawer */
+.sf-mig-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.sf-mig-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sf-mig-card.is-highlight {
+  border-color: var(--line-pink);
+  background: color-mix(in srgb, var(--accent-soft) 24%, var(--surface));
+}
+
+.sf-mig-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sf-mig-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: calc(13.5px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+  min-width: 0;
+}
+
+.sf-mig-head-tools {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sf-mig-desc {
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.sf-mig-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sf-mig-profile-row,
+.sf-mig-host-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  flex-shrink: 0;
+}
+
+.sf-mig-profile-row.is-active {
+  border-color: color-mix(in srgb, var(--mint-text) 45%, var(--divider));
+  background: color-mix(in srgb, var(--mint-soft) 26%, var(--surface));
+}
+
+.sf-mig-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sf-mig-row-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  font-size: calc(13px * var(--ts, 1));
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.35;
+}
+
+.sf-mig-row-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.sf-mig-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.sf-mig-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding-top: 2px;
+}
+
+.sf-mig-check-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.4;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.sf-mig-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.sf-mig-summary {
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.sf-mig-inline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--line-pink);
+  background: color-mix(in srgb, var(--accent-soft) 24%, var(--surface));
+}
+
+.sf-deploy-disclosure {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sf-deploy-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+  min-height: 40px;
+  line-height: 1.4;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.sf-deploy-toggle:hover {
+  border-color: var(--line-pink);
+}
+
+.sf-deploy-toggle-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: calc(13px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.sf-deploy-toggle-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--muted);
+}
+
 /* MachinesPane 3-mode access cards (LAN / Cloudflare Tunnel / Cloud Relay) --- */
 
 .settings-frame .sf-access-modes {

@@ -1,6 +1,11 @@
+import {
+  isManagedOfficialServerUrl,
+  isSameOfficialRelayServer,
+  readOfficialRelayUrl,
+} from "@herdr-pocket/protocol";
 import type { RecognizedWebDevice } from "./h5Identity";
 
-export type AccountServerKind = "local" | "self_hosted" | "unset";
+export type AccountServerKind = "official" | "local" | "self_hosted" | "unset";
 
 export interface AccountServerClassification {
   kind: AccountServerKind;
@@ -68,6 +73,14 @@ export function classifyAccountServerTarget(serverUrl?: string | null): AccountS
     hostname = parsed.hostname;
   } catch {
     hostname = host.replace(/:\d+$/, "");
+  }
+  if (isSameOfficialRelayServer(raw, readOfficialRelayUrl()) || isManagedOfficialServerUrl(raw)) {
+    return {
+      kind: "official",
+      host,
+      shortLabel: `官方节点 · ${host}`,
+      heading: "官方服务器登录",
+    };
   }
   if (isLocalOrLanHostname(hostname)) {
     return {

@@ -1668,6 +1668,11 @@ export interface RpcMethods {
      */
     result: { name: string; platform: string; sources: AgentSource[]; version: string; hcVersion?: string; tools?: HostTools; files?: boolean };
   };
+  /** Owner-only zero-interruption server migration with preflight, WS verification, atomic backup, and auto-rollback. */
+  "host.migrateServer": {
+    params: import("./serverMigration.ts").HostMigrateServerParams;
+    result: import("./serverMigration.ts").HostMigrateServerResult;
+  };
   /** On-demand whole-host hardware & health telemetry (CPU, memory, disks, temps, GPUs, battery). */
   "host.metrics": {
     params: Record<string, never>;
@@ -9246,3 +9251,4 @@ export * from "./phoneFeedV2.ts";
 export * from "./assistantThreads.ts";
 export * from "./modelPricing.ts";
 export * from "./autoResumeClassifier.ts";
+export * from "./serverMigration.ts";

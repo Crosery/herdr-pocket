@@ -4,6 +4,7 @@ import type { RpcError, RpcErrorCode, RpcMethod } from "./index.ts";
 // Never build a diagnostic payload from its args, result, or an upstream error.
 const PRIVATE_RPC = new Set<string>([
   "acp.prompt",
+  "host.migrateServer",
   "workspace.projectHandoff", "workspace.projectStatus", "workspace.discoverImportable", "workspace.importSpaces", "workspace.undoImport", "terminal.closeIfIdle",
   "agent.peerMessage", "agent.operatorMessage", "cu.act", "cu.status", "actionChain.run", "actionChain.probe",
 ] satisfies RpcMethod[]);
@@ -24,15 +25,22 @@ export function safePrivateRpcError(method: string, params: unknown, error?: Rpc
   if (!error || !privateRpcPayload(method)) return error;
   const code = KNOWN_CODES.has(error.code) ? error.code : "internal";
   const args = params as Record<string, unknown> | null;
-  const raw = method === "actionChain.run" ? args?._apiKey : method === "actionChain.probe" ? args?.apiKey : undefined;
+  const raw =
+    method === "actionChain.run"
+      ? args?._apiKey
+      : method === "actionChain.probe"
+        ? args?.apiKey
+        : method === "host.migrateServer"
+          ? args?.pairCode
+          : undefined;
   if (typeof raw === "string" && raw.trim()) {
     const key = raw.trim();
     try {
       if (error.message.includes(key) || error.message.includes(encodeURIComponent(key))) {
-        return { code, message: "行动链请求失败，敏感错误内容已隐藏" };
+        return { code, message: method === "host.migrateServer" ? "服务器迁移失败，敏感配对码已隐藏" : "行动链请求失败，敏感错误内容已隐藏" };
       }
     } catch {
-      return { code, message: "行动链凭据格式无效" };
+      return { code, message: method === "host.migrateServer" ? "服务器迁移参数格式无效" : "行动链凭据格式无效" };
     }
   }
   return { code, message: error.message };
