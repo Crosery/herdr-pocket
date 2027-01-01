@@ -1,15 +1,17 @@
 import { abilityAccessCtrl, bundleManager, common, Permissions, Want } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
-import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
+import { BusinessError, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 
 const PREFS_NAME: string = 'herdr_pocket_prefs';
+const POCKET_IS_DARK_KEY: string = 'pocketIsDark';
 
 export class PocketHarmonyBridge {
   private static instance: PocketHarmonyBridge | null = null;
   private context: common.UIAbilityContext | null = null;
   private pref: preferences.Preferences | null = null;
-  private versionName: string = '0.3.46-beta.32';
+  private versionName: string = '';
+  private themeMode: string = 'system';
   private topDip: number = 0;
   private bottomDip: number = 0;
   private keyboardHeightDip: number = 0;
@@ -18,6 +20,7 @@ export class PocketHarmonyBridge {
   private safeAreaListener: ((top: number, bottom: number) => void) | null = null;
   private keyboardListener: ((heightDip: number, open: boolean) => void) | null = null;
   private urlListener: ((url: string) => void) | null = null;
+  private themeListener: ((mode: string) => void) | null = null;
 
   static getInstance(): PocketHarmonyBridge {
     if (!PocketHarmonyBridge.instance) {
@@ -35,6 +38,16 @@ export class PocketHarmonyBridge {
       } catch (_err) {
         this.pref = null;
       }
+    }
+    try {
+      const syncInfo: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT,
+      );
+      if (syncInfo.versionName) {
+        this.versionName = syncInfo.versionName;
+      }
+    } catch (_err) {
+      // fall back to async bundle info lookup below
     }
     bundleManager
       .getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT)
@@ -94,6 +107,15 @@ export class PocketHarmonyBridge {
     }
   }
 
+  // Buffer URL directly without invoking urlListener (safe inside JS push catch paths without detaching listener).
+  bufferPendingOpenUrl(url: string): void {
+    const clean: string = url.trim();
+    if (!clean) {
+      return;
+    }
+    this.pendingUrl = clean;
+  }
+
   setOpenUrlListener(listener: ((url: string) => void) | null): void {
     this.urlListener = listener;
     if (listener && this.pendingUrl) {
@@ -101,6 +123,52 @@ export class PocketHarmonyBridge {
       if (url) {
         listener(url);
       }
+    }
+  }
+
+  setThemeListener(listener: ((mode: string) => void) | null): void {
+    this.themeListener = listener;
+    if (listener && this.themeMode !== 'system') {
+      listener(this.themeMode);
+    }
+  }
+
+  setTheme(mode: string): void {
+    const clean: string = (mode || '').trim().toLowerCase();
+    if (clean !== 'light' && clean !== 'dark' && clean !== 'system') {
+      return;
+    }
+    this.themeMode = clean;
+    if (clean === 'dark' || clean === 'light') {
+      AppStorage.setOrCreate<boolean>(POCKET_IS_DARK_KEY, clean === 'dark');
+    }
+    if (this.themeListener) {
+      this.themeListener(clean);
+    }
+  }
+
+  getTheme(): string {
+    return this.themeMode;
+  }
+
+  copyText(text: string): boolean {
+    try {
+      const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text ?? '');
+      pasteboard.getSystemPasteboard().setDataSync(data);
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  moveAppToBackground(): void {
+    if (!this.context) {
+      return;
+    }
+    try {
+      this.context.moveAbilityToBackground().catch((_err: BusinessError) => {});
+    } catch (_err) {
+      // ignore if unsupported on older runtime
     }
   }
 

@@ -3020,7 +3020,7 @@ function Composer({
     <ComposerSwipeDismissSurface style={{ flexShrink: 0 }}>
       {pictures.length > 0 ? (
         <View style={{ flexDirection: "row", alignItems: "center", marginBottom: space.xs }}>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.md, paddingLeft: padLeft, paddingRight: space.sm, paddingTop: 8, paddingBottom: 2 }} keyboardShouldPersistTaps="always">
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.md, paddingLeft: padLeft, paddingRight: space.sm, paddingTop: 12, paddingBottom: 2 }} keyboardShouldPersistTaps="always">
             {pictures.map((x, i) => (
               <View key={x.id} style={{ width: COMPOSER_THUMB_SIZE_PX, height: COMPOSER_THUMB_SIZE_PX }}>
                 <Pressable accessibilityRole="button" accessibilityLabel={`预览要发送的第 ${i + 1} 张图片`} onPress={() => onPreviewPicture(i)} style={({ pressed }) => ({ opacity: pressed ? 0.82 : 1 })}>
