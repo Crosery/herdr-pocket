@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { test } from "node:test";
 import type { ConvEvent } from "@herdr-pocket/protocol";
 import { advanceChatThread, seedChatThread } from "../src/lib/chatThreadLedger";
+import { createSessionStreamHealthState, runSessionStreamHealthStep } from "../src/lib/sessionStreamHealth";
 import { SessionStreamCursorTracker } from "../src/lib/sessionSyncRouting";
 
 function ev(id: string, pos: string | undefined, opts?: { session?: string; partial?: boolean; ts?: number; text?: string }): ConvEvent {
@@ -94,4 +95,92 @@ test("b33-r2: TerminalSurface guards trackTerminalReveal against hidden/inactive
     /foldedRowsLenRef\.current\s*<=\s*6\s*&&\s*eventsLenRef\.current\s*<\s*400/,
     "AgentsView underfilled_with_more must allow compact-mode backfill when <=6 rows & <400 events",
   );
+});
+
+test("b33-r3: controlled event-order stream health: live -> stale (fallback poll, preserve rows) -> duplicate stale -> alive -> session_replace(rotate)", () => {
+  let health = createSessionStreamHealthState();
+  let thread = seedChatThread("codex:s1", []);
+  const calls: string[] = [];
+
+  const step = (frame: Parameters<typeof runSessionStreamHealthStep>[0]["frame"], nowMs: number) => {
+    health = runSessionStreamHealthStep({
+      state: health,
+      frame,
+      nowMs,
+      renderedEventsCount: thread.events.length,
+      onEnterStale: (_msg, opts) => {
+        calls.push(`stale:hint=${opts.showBindingHint}:catchup=${opts.triggerCatchup}`);
+      },
+      onRecoverAlive: (opts) => {
+        calls.push(`alive:catchup=${opts.triggerCatchup}`);
+      },
+      onCleared: () => {
+        calls.push("cleared");
+      },
+      onReplace: (f) => {
+        calls.push(`replace:${String(f.sessionKey)}:${String(f.reason)}`);
+        thread = advanceChatThread(thread, String(f.sessionKey), (f.events as ConvEvent[]) ?? [], "page");
+      },
+      onEvent: (f) => {
+        calls.push(`event:${(f.event as ConvEvent).id}`);
+        thread = advanceChatThread(thread, thread.sessionKey, [f.event as ConvEvent], "merge");
+      },
+    });
+  };
+
+  // 1. Live event establishes active stream & row e1.
+  step({ kind: "session", event: ev("e1", "1", { session: "codex:s1", ts: 100 }) }, 1_000);
+  assert.equal(health.live, true);
+  assert.equal(health.stale, false);
+  assert.equal(health.lastStreamEventAt, 1_000);
+  assert.deepEqual(thread.events.map((x) => x.id), ["e1"]);
+
+  // 2. Hostd enters 12s grace window and emits stale -> live drops to false so polling kicks in; rows preserved; event clock NOT bumped!
+  step({ kind: "stale", message: "会话索引同步中，正在自动重连" }, 2_500);
+  assert.equal(health.live, false);
+  assert.equal(health.stale, true);
+  assert.equal(health.lastStreamEventAt, 1_000, "stale must never advance lastStreamEventAt");
+  assert.deepEqual(thread.events.map((x) => x.id), ["e1"], "stale must preserve all rendered rows");
+  assert.equal(calls[calls.length - 1], "stale:hint=false:catchup=true");
+
+  // 3. Repeated stale frame inside grace does not re-trigger catchup storm.
+  step({ kind: "stale", message: "会话索引同步中，正在自动重连" }, 4_000);
+  assert.equal(health.lastStreamEventAt, 1_000);
+  assert.equal(calls[calls.length - 1], "stale:hint=false:catchup=false");
+
+  // 4. Fallback RPC poll merges missed row e2 while stream is stale.
+  thread = advanceChatThread(thread, "codex:s1", [ev("e2", "2", { session: "codex:s1", ts: 200 })], "merge");
+  assert.deepEqual(thread.events.map((x) => x.id), ["e1", "e2"]);
+
+  // 5. Hostd recovers within grace -> alive + session_replace(rotate) with zero phantom cleared notice!
+  step({ kind: "alive" }, 5_000);
+  assert.equal(health.live, true);
+  assert.equal(health.stale, false);
+  assert.equal(health.lastStreamEventAt, 5_000);
+  assert.equal(calls[calls.length - 1], "alive:catchup=true");
+
+  step({ kind: "session_replace", sessionKey: "codex:s2", reason: "rotate", events: [ev("s2-e1", "1", { session: "codex:s2", ts: 300 })] }, 5_010);
+  assert.equal(health.live, true);
+  assert.equal(health.stale, false);
+  assert.deepEqual(thread.events.map((x) => x.id), ["s2-e1"]);
+  assert.equal(calls.includes("cleared"), false, "grace recovery + rotate must never emit phantom cleared");
+});
+
+test("b33-r3: stale on empty chat timeline shows non-destructive binding hint without clearing", () => {
+  let health = createSessionStreamHealthState();
+  const seen: Array<{ hint: boolean; catchup: boolean }> = [];
+  health = runSessionStreamHealthStep({
+    state: health,
+    frame: { kind: "stale" },
+    nowMs: 1_000,
+    renderedEventsCount: 0,
+    onEnterStale: (_msg, opts) => { seen.push({ hint: opts.showBindingHint, catchup: opts.triggerCatchup }); },
+    onRecoverAlive: () => {},
+    onCleared: () => { throw new Error("must not clear"); },
+    onReplace: () => {},
+    onEvent: () => {},
+  });
+  assert.equal(health.live, false);
+  assert.equal(health.stale, true);
+  assert.deepEqual(seen, [{ hint: true, catchup: true }]);
 });

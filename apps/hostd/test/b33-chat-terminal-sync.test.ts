@@ -257,6 +257,89 @@ test("b33-r2: SessionRpcReader lets same-revision slow-evicted head succeed clea
   assert.equal(r2.events[0]?.id, "ev-2", "replacement read must return its fresh page");
 });
 
+test("b33-r3: sameRevEvicted flight fails closed on post-eviction SSE revision/projectionRev bump, succeeds when unchanged", async () => {
+  let nowMs = 1_000;
+  let calls = 0;
+  let liveRev = 5;
+  let liveProjRev = 2;
+  let observeCalls = 0;
+  let releaseFirst!: () => void;
+  let releaseSecond!: () => void;
+  const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+  const secondGate = new Promise<void>((r) => { releaseSecond = r; });
+  const owner = makeAgent({ sessionKey: S1, programPid: 4200 });
+
+  const reader = new SessionRpcReader({
+    target: async () => ({ agent: owner, owner: sessionOwner(owner), key: S1 }),
+    current: () => owner,
+    revision: () => liveRev,
+    projectionRevision: () => liveProjRev,
+    isLive: () => true,
+    read: async (key) => {
+      const idx = ++calls;
+      if (idx === 1) await firstGate;
+      else await secondGate;
+      return { events: [makeEvent(key, `ev-${idx}-r${liveRev}`, `msg-${idx}`)], more: false, nextBefore: null };
+    },
+    observe: () => { observeCalls += 1; },
+    project: (ev) => [ev],
+    missing: () => {},
+  }, { maxJoinAgeMs: 100, now: () => nowMs });
+
+  // Case A: evict(rev=5) -> SSE bumps rev=6 -> slow flight(rev=5) finishes => MUST fail closed with conflict!
+  const p1 = reader.events({ agent: owner.key, limit: 80 });
+  await new Promise((r) => setTimeout(r, 10));
+  nowMs += 500;
+  const p2 = reader.events({ agent: owner.key, limit: 80 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(calls, 2);
+  liveRev = 6;
+  releaseFirst();
+  releaseSecond();
+  await assert.rejects(p1, (err: { code?: string }) => err.code === "conflict", "evicted rev=5 flight must fail closed after SSE bumped rev=6");
+  const r2 = await p2;
+  assert.equal(r2.events[0]?.id, "ev-2-r6");
+  assert.equal(observeCalls, 0, "stale rev=5 evicted flight must never call observe()");
+
+  // Case B: evict(rev=7, projRev=2) -> projectionRev bumps to 3 -> slow flight finishes => MUST fail closed with conflict!
+  liveRev = 7;
+  liveProjRev = 2;
+  let r3!: () => void;
+  let r4!: () => void;
+  const g3 = new Promise<void>((r) => { r3 = r; });
+  const g4 = new Promise<void>((r) => { r4 = r; });
+  calls = 0;
+  const observedIds: string[] = [];
+  const readerProj = new SessionRpcReader({
+    target: async () => ({ agent: owner, owner: sessionOwner(owner), key: S1 }),
+    current: () => owner,
+    revision: () => liveRev,
+    projectionRevision: () => liveProjRev,
+    isLive: () => true,
+    read: async (key) => {
+      const idx = ++calls;
+      if (idx === 1) await g3;
+      else await g4;
+      return { events: [makeEvent(key, `proj-${idx}`, `msg-${idx}`)], more: false, nextBefore: null };
+    },
+    observe: (_owner, evs) => { observedIds.push(...evs.map((e) => e.id)); },
+    project: (ev) => [ev],
+    missing: () => {},
+  }, { maxJoinAgeMs: 100, now: () => nowMs });
+
+  const q1 = readerProj.events({ agent: owner.key, limit: 80 });
+  await new Promise((r) => setTimeout(r, 10));
+  nowMs += 500;
+  const q2 = readerProj.events({ agent: owner.key, limit: 80 });
+  await new Promise((r) => setTimeout(r, 10));
+  liveProjRev = 3;
+  r3();
+  r4();
+  await assert.rejects(q1, (err: { code?: string }) => err.code === "conflict", "evicted flight must fail closed after projectionRev bump");
+  assert.equal((await q2).events[0]?.id, "proj-2");
+  assert.equal(observedIds.includes("proj-1"), false, "evicted flight proj-1 must never call observe()");
+});
+
 test("b33-r2: classifyRpcHandlerError maps plain timeout and AbortError messages to code='timeout'", () => {
   assert.equal(classifyRpcHandlerError(new Error("Request timed out after 15000ms")).code, "timeout");
   const abortErr = new Error("aborted");
