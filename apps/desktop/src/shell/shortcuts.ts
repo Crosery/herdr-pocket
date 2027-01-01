@@ -327,6 +327,7 @@ export function matchesCombo(e: KeyboardEvent, keys: string[], isMac = IS_MAC): 
   if (key === "ArrowLeft" || key === "ArrowRight" || key === "ArrowUp" || key === "ArrowDown") {
     return e.key === key;
   }
+  if (/^[a-z]$/i.test(key) && !/^[a-z]$/i.test(e.key) && e.code === `Key${key.toUpperCase()}`) return true;
   return e.key.toLowerCase() === key.toLowerCase();
 }
 

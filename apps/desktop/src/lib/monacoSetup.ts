@@ -467,7 +467,7 @@ export function shouldDesktopShellYieldKeyToMonaco(ev: KeyEventShortcutLike): bo
       lower === "s" ||
       lower === "f" ||
       lower === "h" ||
-      lower === "d" ||
+      (lower === "d" && !ev.shiftKey) ||
       lower === "g" ||
       lower === "/" ||
       lower === "z" ||
@@ -481,7 +481,7 @@ export function shouldDesktopShellYieldKeyToMonaco(ev: KeyEventShortcutLike): bo
       lower === "[" ||
       lower === "]" ||
       lower === "." ||
-      key === "Enter"
+      (key === "Enter" && !ev.shiftKey)
     ) {
       return true;
     }
