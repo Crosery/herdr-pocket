@@ -1,6 +1,6 @@
 import { handleAssistantActionDecisionHttp } from "./assistant/actionGuard.ts";
 import { PushAlertGate, type PushAlertGateOptions } from "./pushAlertGate.ts";
-import { handleTeaDeviceGrantHttp } from "./teaDeviceGrants.ts";
+import { handleTeaDeviceGrantHttp } from "./teaDeviceGrants.ts"; import { ShareAuthzStore, handleShareAuthzHttp } from "./shareAuthz/index.ts";
 import { resolveRelayAcpHarnesses, resolveRelayAcpModels, acceptRelayAcpCatalog, type RelayAcpHarnessesResponse, type RelayAcpModelsResponse, type RelayCachedDeviceHarnesses } from "./assistant/acpHostRouting.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
@@ -679,7 +679,7 @@ export class Relay {
   readonly unifiedMemory: UnifiedMemoryService;
   readonly turnMailbox: ReturnType<Store["turnMailbox"]>;
   readonly tea: TeaStore;
-  readonly official: OfficialServerController; private tenantGuard!: TenantAccessGuard;
+  readonly official: OfficialServerController; private tenantGuard!: TenantAccessGuard; private readonly shareAuthz: ShareAuthzStore;
   private readonly teaFedRateLimiter: TeaFederationRateLimiter;
   private readonly teaFedPullLastAt = new Map<string, number>();
   private readonly teaFedPullInFlight = new Map<string, Promise<void>>();
@@ -788,7 +788,7 @@ export class Relay {
       store: this.store,
       dbPath: opts.dbPath,
     });
-    this.tea = this.store.tea(sealer);
+    this.tea = this.store.tea(sealer); this.shareAuthz = new ShareAuthzStore(this.store.database());
     this.official = new OfficialServerController({ db: this.store.database(), store: this.store, getPublicUrl: (req) => req ? this.publicUrl(req) : (this.opts.publicUrl ?? "http://127.0.0.1"), getClientIp: (req) => this.clientIp(req), authenticateLegacy: (req, url) => this.authenticate(req, url), callHost: (to, method, params, timeoutMs) => this.callHost(to, method, params, timeoutMs), onDeviceEnrolled: (device) => { const d = this.decorate(device); this.broadcast({ type: "device", seq: ++this.seq, device: d }); return d; }, ...opts.official }); this.tenantGuard = new TenantAccessGuard({ tenants: this.official.tenants, oauth: this.official.oauth });
     this.teaFedRateLimiter = new TeaFederationRateLimiter(opts.federationRateLimitMax ? { maxRequests: opts.federationRateLimitMax } : undefined);
     this.unregisterTeaTools = registerTeaToolsRuntime(this.createTeaToolsRuntime());
@@ -4202,6 +4202,7 @@ export class Relay {
         return;
       }
 
+      if (path.startsWith("/v1/share/") && await handleShareAuthzHttp({ req, res, path, url, auth, shareAuthz: this.shareAuthz, readJson, sendJson, broadcastShareFrame: (f) => this.sendToViewerDevices([...this.viewerConns.keys()], f as unknown as ServerFrame) })) return;
       if (path.startsWith("/v1/tea/device-grants/")) {
         const handled = await handleTeaDeviceGrantHttp({
           req, res, path, auth, grants: this.tea.deviceGrants,

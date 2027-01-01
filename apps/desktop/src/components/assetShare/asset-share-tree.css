@@ -1,0 +1,474 @@
+/* Minimalist Horizontal Branching Asset Share Tree — Light & Dark token-pure styles */
+.ash-stack {
+  --ash-permit: #ec4899;
+  --ash-amber: #d97706;
+  --ash-forbid: #e11d48;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+:root[data-theme="dark"] .ash-stack {
+  --ash-permit: #f472b6;
+  --ash-amber: #fbbf24;
+  --ash-forbid: #fb7185;
+}
+
+.ash-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+}
+
+.ash-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ash-head-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: calc(13.5px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.ash-head-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ash-sub-hint {
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--muted);
+}
+
+/* Collaborator drop-target pills (click to switch, drag any node onto one to share) */
+.ash-peer-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ash-peer-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 150ms ease, background 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+}
+
+.ash-peer-chip:hover {
+  border-color: color-mix(in srgb, var(--ash-permit) 55%, var(--divider));
+}
+
+.ash-peer-chip.is-active {
+  border-color: var(--ash-permit);
+  background: color-mix(in srgb, var(--ash-permit) 12%, var(--surface));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ash-permit) 18%, transparent);
+}
+
+.ash-peer-chip.is-drop-over {
+  border-style: dashed;
+  border-color: var(--ash-permit);
+  background: color-mix(in srgb, var(--ash-permit) 20%, var(--surface));
+  transform: translateY(-1px);
+  box-shadow: 0 4px 16px -6px color-mix(in srgb, var(--ash-permit) 60%, transparent);
+}
+
+.ash-peer-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--ash-permit);
+  flex-shrink: 0;
+}
+
+/* Calm horizontal Bézier tree viewport */
+.ash-canvas-scroll {
+  position: relative;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-radius: 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  padding: 4px;
+}
+
+.ash-canvas {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.ash-edges-svg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.ash-edge {
+  fill: none;
+  stroke: var(--divider);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  transition: stroke 180ms ease, stroke-width 180ms ease, opacity 180ms ease;
+}
+
+.ash-edge.is-permit {
+  stroke: var(--ash-permit);
+  stroke-width: 2.2;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--ash-permit) 48%, transparent));
+}
+
+.ash-edge.is-amber {
+  stroke: var(--ash-amber);
+  stroke-width: 2;
+  stroke-dasharray: 5 4;
+}
+
+.ash-edge.is-forbid {
+  stroke: var(--ash-forbid);
+  stroke-width: 2;
+  stroke-dasharray: 4 4;
+}
+
+/* Minimalist pill node on horizontal canvas */
+.ash-hnode {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1.5px solid var(--divider);
+  color: var(--ink);
+  cursor: grab;
+  user-select: none;
+  text-align: left;
+  transition: border-color 160ms ease, box-shadow 160ms ease, transform 140ms ease, background 160ms ease;
+}
+
+.ash-hnode:hover {
+  border-color: color-mix(in srgb, var(--ash-permit) 52%, var(--divider));
+  transform: translateY(-1px);
+}
+
+.ash-hnode:active {
+  cursor: grabbing;
+}
+
+.ash-hnode.is-dragging {
+  opacity: 0.55;
+}
+
+.ash-hnode.is-permit {
+  border-color: color-mix(in srgb, var(--ash-permit) 70%, var(--divider));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ash-permit) 16%, transparent), 0 4px 14px -8px color-mix(in srgb, var(--ash-permit) 55%, transparent);
+}
+
+.ash-hnode.is-amber {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--ash-amber) 72%, var(--divider));
+}
+
+.ash-hnode.is-forbid {
+  border-color: color-mix(in srgb, var(--ash-forbid) 72%, var(--divider));
+  background: color-mix(in srgb, var(--ash-forbid) 8%, var(--surface));
+}
+
+.ash-hnode.is-selected {
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--ash-permit) 35%, transparent);
+}
+
+.ash-hnode.is-forbid.is-selected {
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--ash-forbid) 35%, transparent);
+}
+
+.ash-hnode-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.ash-hnode.is-permit .ash-hnode-icon {
+  background: color-mix(in srgb, var(--ash-permit) 14%, transparent);
+  color: var(--ash-permit);
+}
+
+.ash-hnode.is-amber .ash-hnode-icon {
+  background: color-mix(in srgb, var(--ash-amber) 14%, transparent);
+  color: var(--ash-amber);
+}
+
+.ash-hnode.is-forbid .ash-hnode-icon {
+  background: color-mix(in srgb, var(--ash-forbid) 16%, transparent);
+  color: var(--ash-forbid);
+}
+
+.ash-hnode-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.ash-hnode-label {
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--ink);
+}
+
+.ash-hnode-meta {
+  font-size: calc(10px * var(--ts, 1));
+  line-height: 1.2;
+  color: var(--muted);
+}
+
+.ash-hnode-toggle {
+  position: absolute;
+  right: -10px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  z-index: 2;
+}
+
+.ash-hnode-toggle:hover {
+  border-color: var(--ash-permit);
+  color: var(--ash-permit);
+}
+
+/* Minimalist single-node inspector bar below the canvas */
+.ash-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 13px;
+  border-radius: 13px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+}
+
+.ash-inspector-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ash-inspector-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: calc(12.5px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.ash-inspector-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ash-badge-forbid {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 700;
+  color: #be123c;
+  background: color-mix(in srgb, var(--ash-forbid) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ash-forbid) 38%, transparent);
+}
+
+:root[data-theme="dark"] .ash-badge-forbid {
+  color: #fda4af;
+}
+
+.ash-badge-permit {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 700;
+  color: #be185d;
+  background: color-mix(in srgb, var(--ash-permit) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ash-permit) 38%, transparent);
+}
+
+:root[data-theme="dark"] .ash-badge-permit {
+  color: #f9a8d4;
+}
+
+.ash-forbid-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 29px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ash-forbid-btn:hover {
+  border-color: var(--ash-forbid);
+  color: var(--ash-forbid);
+}
+
+.ash-forbid-btn.is-active {
+  border-color: var(--ash-forbid);
+  background: color-mix(in srgb, var(--ash-forbid) 14%, transparent);
+  color: #be123c;
+}
+
+:root[data-theme="dark"] .ash-forbid-btn.is-active {
+  color: #fda4af;
+}
+
+.ash-select-compact {
+  min-width: 98px;
+}
+
+.ash-explain-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+}
+
+/* Compact inline legend */
+.ash-legend {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: calc(10.5px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.ash-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ash-swatch {
+  width: 14px;
+  height: 3px;
+  border-radius: 999px;
+}
+.ash-swatch.is-permit { background: var(--ash-permit); }
+.ash-swatch.is-amber { border-top: 2px dashed var(--ash-amber); height: 0; }
+.ash-swatch.is-forbid { border-top: 2px dashed var(--ash-forbid); height: 0; }
+
+/* Reversible Staged Diff Confirmation Pill */
+.ash-diff-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 13px;
+  border-radius: 13px;
+  background: var(--surface);
+  border: 1.5px solid var(--ash-permit);
+  box-shadow: 0 8px 24px -12px color-mix(in srgb, var(--ash-permit) 52%, transparent);
+}
+
+.ash-diff-summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  color: var(--ink);
+  min-width: 0;
+}
+
+.ash-diff-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+/* Quick-bind QR modal */
+.ash-qr-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 0;
+}
+
+.ash-qr-frame {
+  padding: 12px;
+  border-radius: 16px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-pink);
+}
+
+.ash-qr-frame img {
+  display: block;
+  width: 184px;
+  height: 184px;
+}
+
+.ash-qr-link-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}

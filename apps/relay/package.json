@@ -4,7 +4,9 @@
   "license": "AGPL-3.0-only",
   "private": true,
   "type": "module",
-  "bin": { "herdr-pocket-relay": "./bin/herdr-pocket-relay" },
+  "bin": {
+    "herdr-pocket-relay": "./bin/herdr-pocket-relay"
+  },
   "scripts": {
     "start": "node src/main.ts",
     "test": "node --test --test-concurrency=4 test/*.test.ts",
@@ -13,6 +15,7 @@
     "bootstrap": "node src/bootstrap.ts"
   },
   "dependencies": {
+    "@cedar-policy/cedar-wasm": "4.16.0",
     "@herdr-pocket/protocol": "workspace:*",
     "@herdr-pocket/update": "workspace:*",
     "qrcode": "^1.5.4",

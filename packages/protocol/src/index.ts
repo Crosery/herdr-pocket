@@ -9252,3 +9252,4 @@ export * from "./assistantThreads.ts";
 export * from "./modelPricing.ts";
 export * from "./autoResumeClassifier.ts";
 export * from "./serverMigration.ts";
+export * from "./assetSharing.ts";
