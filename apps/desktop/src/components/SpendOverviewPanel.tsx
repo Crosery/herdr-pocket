@@ -1,15 +1,8 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDownToLine,
-  ArrowUpFromLine,
   ChevronDown,
   ChevronRight,
-  DatabaseZap,
   FolderGit2,
-  HardDriveUpload,
-  PiggyBank,
-  Sparkles,
-  Trophy,
 } from "lucide-react";
 import {
   computeAggregatedUsageAnalytics,
@@ -340,124 +333,112 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
       data-testid={compact ? "qov-spend-panel" : "quotas-spend-panel"}
       style={!compact && latchedMinHeight > 0 ? { minHeight: `${latchedMinHeight}px` } : undefined}
     >
-      {/* Top hero strip: total spend + window tabs */}
-      <div className="spend-head">
-        <div className="spend-hero">
-          <span className="spend-hero-val mono num" data-testid="spend-total-usd">
-            {formatSpendUsd(totalCost)}
-          </span>
-          <span className="spend-hero-meta mono num">
-            {isRefreshing
-              ? "同步中…"
-              : displayUsage.available
-                ? `${window === "24h" ? "近 24h " : ""}API 折算估值（含缓存）· ${formatCompactTokenCount(totalBd.totalTokens)} tok · ${displayUsage.total.sessions} 会话`
-                : fallbackCostUsd > 0
-                  ? "当前会话折算估值"
-                  : usage.loading
-                    ? "同步中…"
-                    : "暂无花费"}
-          </span>
-        </div>
-        <div className="spend-seg" role="tablist" aria-label="花费时间范围">
-          {WINDOW_TABS.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={window === tab.id}
-              className={`spend-seg-btn${window === tab.id ? " is-active" : ""}`}
-              onMouseDown={preventFocusScroll}
-              onClick={() => onWindowChange(tab.id)}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Complete 4-segment Token Composition + Cache Hit Rate + Net Savings Strip */}
-      {hasAnyTokens ? (
-        <div className="spend-cache-strip" data-testid="spend-cache-summary">
-          <div className="spend-cache-top">
-            <div className="spend-cache-headline">
-              <span className="spend-cache-rate-pill mono num" data-testid="spend-cache-hit-rate">
-                <DatabaseZap size={11} aria-hidden="true" />
-                <span>
-                  缓存命中 {totalBd.cacheHitRatePct !== null ? `${totalBd.cacheHitRatePct.toFixed(1)}%` : "0.0%"}
-                </span>
+      {/* Partition 1: Top Bento KPI Strip (2-column neutral cards on desktop, stacked on compact/narrow) */}
+      <div className="spend-bento-strip">
+        {/* Card A: Primary Spend Card */}
+        <div className="spend-kpi-card spend-kpi-primary">
+          <div className="spend-head">
+            <div className="spend-hero-col">
+              <span className="spend-hero-val mono num" data-testid="spend-total-usd">
+                {formatSpendUsd(totalCost)}
               </span>
-              {totalBd.netCacheSavingsUsd !== null && totalBd.netCacheSavingsUsd > 0 ? (
-                <span className="spend-cache-save-pill mono num" data-testid="spend-cache-savings">
-                  <PiggyBank size={11} aria-hidden="true" />
-                  <span>缓存净省 {formatSpendUsd(totalBd.netCacheSavingsUsd)}</span>
-                </span>
-              ) : null}
+              <span className="spend-hero-meta mono num">
+                {isRefreshing
+                  ? "同步中…"
+                  : displayUsage.available
+                    ? `${window === "24h" ? "近 24h " : ""}${formatCompactTokenCount(totalBd.totalTokens)} tok · ${displayUsage.total.sessions} 会话`
+                    : fallbackCostUsd > 0
+                      ? "当前会话折算估值"
+                      : usage.loading
+                        ? "同步中…"
+                        : "暂无花费"}
+              </span>
             </div>
-            <span
-              className={`spend-pricing-basis-pill${analytics.pricingBasis === "live" ? " is-live" : ""}`}
-              data-testid="spend-pricing-basis"
-            >
-              <Sparkles size={10} aria-hidden="true" />
-              <span>
+            <div className="spend-seg" role="tablist" aria-label="花费时间范围">
+              {WINDOW_TABS.map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={window === tab.id}
+                  className={`spend-seg-btn${window === tab.id ? " is-active" : ""}`}
+                  onMouseDown={preventFocusScroll}
+                  onClick={() => onWindowChange(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          {!compact ? (
+            <div className="spend-kpi-footnote">API 折算估值（含缓存读写）</div>
+          ) : null}
+        </div>
+
+        {/* Card B: Cache Efficiency Card — 1 sleek 4px bar + compact inline legend */}
+        {hasAnyTokens ? (
+          <div className="spend-kpi-card spend-cache-strip" data-testid="spend-cache-summary">
+            <div className="spend-cache-top">
+              <div className="spend-cache-headline">
+                <span className="spend-cache-rate mono num" data-testid="spend-cache-hit-rate">
+                  <i className="spend-status-dot is-hit" aria-hidden="true" />
+                  <span>
+                    缓存命中 {totalBd.cacheHitRatePct !== null ? `${totalBd.cacheHitRatePct.toFixed(1)}%` : "0.0%"}
+                  </span>
+                </span>
+                {totalBd.netCacheSavingsUsd !== null && totalBd.netCacheSavingsUsd > 0 ? (
+                  <span className="spend-cache-save mono num" data-testid="spend-cache-savings">
+                    缓存净省 {formatSpendUsd(totalBd.netCacheSavingsUsd)}
+                  </span>
+                ) : null}
+              </div>
+              <span
+                className={`spend-pricing-basis-note${analytics.pricingBasis === "live" ? " is-live" : ""}`}
+                data-testid="spend-pricing-basis"
+              >
                 {analytics.pricingBasis === "live"
                   ? "实时上游价目"
                   : analytics.pricingBasis === "cached"
                     ? "缓存上游价目"
                     : "内置价目表"}
               </span>
-            </span>
-          </div>
+            </div>
 
-          {renderFourSegStack(totalBd, "spend-tok-stack", "spend-token-stacked-bar")}
+            {renderFourSegStack(totalBd, "spend-tok-stack", "spend-token-stacked-bar")}
 
-          <div className="spend-cache-grid" data-testid="spend-token-breakdown-grid">
-            <div className="spend-cache-metric">
-              <span className="spend-cache-metric-k">
+            <div className="spend-cache-legend mono num" data-testid="spend-token-breakdown-grid">
+              <span className="spend-cache-leg-item">
                 <i className="spend-tok-dot is-input" aria-hidden="true" />
-                <ArrowDownToLine size={10} aria-hidden="true" />
-                <span className="truncate">输入</span>
+                <span className="spend-cache-leg-k">输入</span>
+                <span className="spend-cache-leg-v" data-testid="spend-tok-input">
+                  {formatCompactTokenCount(totalBd.input)}
+                </span>
               </span>
-              <span className="spend-cache-metric-v mono num" data-testid="spend-tok-input">
-                <span>{formatCompactTokenCount(totalBd.input)}</span>
-                <span className="spend-cache-metric-pct">{totalBd.inputPct.toFixed(0)}%</span>
-              </span>
-            </div>
-            <div className="spend-cache-metric">
-              <span className="spend-cache-metric-k">
+              <span className="spend-cache-leg-item">
                 <i className="spend-tok-dot is-cache-read" aria-hidden="true" />
-                <DatabaseZap size={10} aria-hidden="true" />
-                <span className="truncate">缓存读</span>
+                <span className="spend-cache-leg-k">缓存读</span>
+                <span className="spend-cache-leg-v" data-testid="spend-tok-cache-read">
+                  {formatCompactTokenCount(totalBd.cacheRead)}
+                </span>
               </span>
-              <span className="spend-cache-metric-v mono num" data-testid="spend-tok-cache-read">
-                <span>{formatCompactTokenCount(totalBd.cacheRead)}</span>
-                <span className="spend-cache-metric-pct">{totalBd.cacheReadPct.toFixed(0)}%</span>
-              </span>
-            </div>
-            <div className="spend-cache-metric">
-              <span className="spend-cache-metric-k">
+              <span className="spend-cache-leg-item">
                 <i className="spend-tok-dot is-cache-write" aria-hidden="true" />
-                <HardDriveUpload size={10} aria-hidden="true" />
-                <span className="truncate">缓存写</span>
+                <span className="spend-cache-leg-k">缓存写</span>
+                <span className="spend-cache-leg-v" data-testid="spend-tok-cache-write">
+                  {formatCompactTokenCount(totalBd.cacheWrite)}
+                </span>
               </span>
-              <span className="spend-cache-metric-v mono num" data-testid="spend-tok-cache-write">
-                <span>{formatCompactTokenCount(totalBd.cacheWrite)}</span>
-                <span className="spend-cache-metric-pct">{totalBd.cacheWritePct.toFixed(0)}%</span>
-              </span>
-            </div>
-            <div className="spend-cache-metric">
-              <span className="spend-cache-metric-k">
+              <span className="spend-cache-leg-item">
                 <i className="spend-tok-dot is-output" aria-hidden="true" />
-                <ArrowUpFromLine size={10} aria-hidden="true" />
-                <span className="truncate">输出</span>
-              </span>
-              <span className="spend-cache-metric-v mono num" data-testid="spend-tok-output">
-                <span>{formatCompactTokenCount(totalBd.output)}</span>
-                <span className="spend-cache-metric-pct">{totalBd.outputPct.toFixed(0)}%</span>
+                <span className="spend-cache-leg-k">输出</span>
+                <span className="spend-cache-leg-v" data-testid="spend-tok-output">
+                  {formatCompactTokenCount(totalBd.output)}
+                </span>
               </span>
             </div>
           </div>
-        </div>
-      ) : null}
+        ) : null}
+      </div>
 
       {/* Tactile jewel-scale daily heat-grid with real floating hover card */}
       {heatCells.list.length > 0 && dimension !== "pricing" ? (
@@ -597,7 +578,6 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
                     setExpandedTileKey(null);
                   }}
                 >
-                  {dim.id === "pricing" ? <Trophy size={11} aria-hidden="true" style={{ marginRight: 3, verticalAlign: "-1px" }} /> : null}
                   {dim.label}
                 </button>
               ))}

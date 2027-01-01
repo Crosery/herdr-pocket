@@ -201,7 +201,7 @@ export function QuotasAccountLedgerRow({
 
       <div className="sf-quota-account-meta">
         {acct.account ? (
-          <span className="sf-quota-meta-pill mono truncate" title={acct.account}>
+          <span className="sf-quota-meta-sub mono truncate" title={acct.account}>
             {acct.account}
           </span>
         ) : null}
@@ -209,8 +209,8 @@ export function QuotasAccountLedgerRow({
           <span className="sf-quota-account-count mono num">{acct.quotaCount} 个额度窗口</span>
         ) : null}
         {acct.hostNames.map((hostName, hostIdx) => (
-          <span key={`${hostName}:${hostIdx}`} className="sf-quota-host-chip" title={`已登记设备：${hostName}`}>
-            <Monitor size={11} aria-hidden="true" />
+          <span key={`${hostName}:${hostIdx}`} className="sf-quota-host-summary" title={`已登记设备：${hostName}`}>
+            <Monitor size={10} aria-hidden="true" />
             <span className="truncate">{hostName}</span>
           </span>
         ))}

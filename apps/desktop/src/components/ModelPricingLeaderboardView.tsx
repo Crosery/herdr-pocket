@@ -1,16 +1,10 @@
 import { memo, useMemo, useState } from "react";
 import {
   AlertTriangle,
-  Award,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Cpu,
-  DatabaseZap,
   RefreshCw,
   Search,
-  Sparkles,
-  TrendingUp,
 } from "lucide-react";
 import {
   effectiveCacheWriteRatePerM,
@@ -19,7 +13,7 @@ import {
   type ModelPricingEntry,
 } from "@herdr-pocket/protocol";
 import { ModelBrandIcon } from "./ModelBrandIcon";
-import { PocketBadge, PocketButton, PocketInput, PocketSelect, type SelectOption } from "./PocketUI";
+import { PocketButton, PocketInput, PocketSelect, type SelectOption } from "./PocketUI";
 import {
   computeCacheDiscountPct,
   formatContextWindowShort,
@@ -30,10 +24,10 @@ import { relTime } from "../lib/store";
 type PricingSortMode = "overall" | "coding" | "cache_discount" | "low_input";
 
 const SORT_OPTIONS: readonly { id: PricingSortMode; label: string }[] = [
-  { id: "overall", label: "综合榜" },
-  { id: "coding", label: "编程榜" },
-  { id: "cache_discount", label: "缓存省钱" },
-  { id: "low_input", label: "低价优先" },
+  { id: "overall", label: "综合" },
+  { id: "coding", label: "编程" },
+  { id: "cache_discount", label: "省钱" },
+  { id: "low_input", label: "低价" },
 ];
 
 const VENDOR_LABELS: Readonly<Record<string, string>> = {
@@ -160,49 +154,13 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
 
   return (
     <div className="mpl-root" data-testid="model-pricing-leaderboard">
-      {/* Sync status + manual refresh strip */}
-      <div className="mpl-header">
-        <div className="mpl-sync-info">
-          <span className={`mpl-mode-dot is-${catalog.mode}`} aria-hidden="true" />
-          <span className="mpl-sync-label truncate" data-testid="pricing-sync-status">
-            {syncStatusLabel}
-          </span>
-          <span className="mpl-src-pills">
-            <span className={`mpl-src-pill${mdSrc.ok ? " is-ok" : ""}`}>
-              models.dev{mdSrc.ok ? ` ${mdSrc.count}` : ""}
-            </span>
-            <span className={`mpl-src-pill${orSrc.ok ? " is-ok" : ""}`}>
-              OpenRouter{orSrc.ok ? ` ${orSrc.count}` : ""}
-            </span>
-          </span>
-        </div>
-
-        <PocketButton
-          size="sm"
-          variant="soft"
-          data-testid="pricing-sync-upstream-btn"
-          disabled={syncing}
-          onClick={onSyncUpstream}
-        >
-          <RefreshCw size={12} className={syncing ? "spin" : ""} />
-          <span>{syncing ? "同步中…" : "同步上游"}</span>
-        </PocketButton>
-      </div>
-
-      {lastError ? (
-        <div className="mpl-notice is-warn" data-testid="pricing-sync-notice" role="status">
-          <AlertTriangle size={12} aria-hidden="true" />
-          <span>{lastError}</span>
-        </div>
-      ) : null}
-
-      {/* Filter & sort controls (100% Pocket primitives) */}
+      {/* Single-row calm filter, sort & upstream sync bar */}
       <div className="mpl-controls">
         <div className="mpl-search-wrap">
           <Search size={13} className="mpl-search-ic" aria-hidden="true" />
           <PocketInput
             value={query}
-            placeholder="搜索模型名或厂商…"
+            placeholder="搜索模型或厂商…"
             aria-label="搜索模型价格与榜单"
             data-testid="pricing-search-input"
             className="mpl-search-input"
@@ -234,7 +192,26 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
             </button>
           ))}
         </div>
+
+        <PocketButton
+          size="sm"
+          variant="ghost"
+          className="mpl-sync-btn"
+          data-testid="pricing-sync-upstream-btn"
+          disabled={syncing}
+          onClick={onSyncUpstream}
+        >
+          <RefreshCw size={12} className={syncing ? "spin" : ""} />
+          <span>{syncing ? "同步中…" : "同步上游"}</span>
+        </PocketButton>
       </div>
+
+      {lastError ? (
+        <div className="mpl-notice is-warn" data-testid="pricing-sync-notice" role="status">
+          <AlertTriangle size={12} aria-hidden="true" />
+          <span>{lastError}</span>
+        </div>
+      ) : null}
 
       {/* Fixed-layout structured pricing & leaderboard table */}
       {visibleEntries.length > 0 ? (
@@ -283,7 +260,7 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
                     data-model-id={entry.id}
                   >
                     <td className="mpl-cell-rank mono num">
-                      <span className={`mpl-rank-pill${rankVal <= 3 ? " is-top" : ""}`}>
+                      <span className={`mpl-rank-num${rankVal <= 3 ? " is-top" : ""}`}>
                         {rankVal <= 99 ? rankVal : "—"}
                       </span>
                     </td>
@@ -298,24 +275,25 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
                               {entry.name}
                             </span>
                             {isUsed ? (
-                              <PocketBadge tone="mint" className="mpl-used-badge">
-                                在用
-                              </PocketBadge>
+                              <span className="mpl-used-badge">在用</span>
                             ) : null}
                           </div>
-                          <div className="mpl-model-sub mono">
+                          <div className="mpl-model-sub mono" title={`数据来源：${sourceDisplayLabel(entry.source)}`}>
                             <span className="truncate">{entry.id}</span>
-                            <span className="mpl-ctx-chip">
-                              <Cpu size={9.5} aria-hidden="true" />
-                              {formatContextWindowShort(entry.contextWindow)}
-                            </span>
+                            <span className="mpl-meta-sep" aria-hidden="true">·</span>
+                            <span className="mpl-meta-item">{formatContextWindowShort(entry.contextWindow)}</span>
                             {entry.reasoning ? (
-                              <span className="mpl-feat-chip" title="支持推理思考">
-                                <Sparkles size={9.5} aria-hidden="true" />
-                                推理
-                              </span>
+                              <>
+                                <span className="mpl-meta-sep" aria-hidden="true">·</span>
+                                <span className="mpl-meta-item">推理</span>
+                              </>
                             ) : null}
-                            <span className="mpl-src-tag">{sourceDisplayLabel(entry.source)}</span>
+                            {catalog.mode !== "builtin" && entry.source !== "builtin" ? (
+                              <>
+                                <span className="mpl-meta-sep" aria-hidden="true">·</span>
+                                <span className="mpl-meta-item">{sourceDisplayLabel(entry.source)}</span>
+                              </>
+                            ) : null}
                           </div>
                         </div>
                       </div>
@@ -325,7 +303,7 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
                       <div className="mpl-cache-cell">
                         <span>{formatUsdPricePerM(entry.cacheReadPerM)}</span>
                         {discountPct !== null && discountPct >= 10 ? (
-                          <span className="mpl-disc-pill" title={`缓存读省 ${discountPct}%`}>
+                          <span className="mpl-disc-text" title={`缓存读省 ${discountPct}%`}>
                             -{discountPct}%
                           </span>
                         ) : null}
@@ -338,7 +316,6 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
                         <div className="mpl-score-nums">
                           {intel !== null ? (
                             <span className="mpl-score-primary" title="综合智能指数">
-                              <Award size={10} aria-hidden="true" />
                               {Math.round(intel)}
                             </span>
                           ) : (
@@ -352,8 +329,7 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
                         </div>
                         {elo !== null ? (
                           <span className="mpl-elo-tag" title="Arena Elo">
-                            <TrendingUp size={9.5} aria-hidden="true" />
-                            {elo}
+                            Elo {elo}
                           </span>
                         ) : null}
                       </div>
@@ -369,10 +345,16 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
       )}
 
       <div className="mpl-foot">
-        <span className="mpl-foot-note">
-          <DatabaseZap size={11} aria-hidden="true" />
-          <span>单价单位：$/1M tokens · 同步后自动联动「API 花费与分布」实时估值与缓存净节省</span>
-        </span>
+        <div className="mpl-foot-meta">
+          <span className={`mpl-mode-dot is-${catalog.mode}`} aria-hidden="true" />
+          <span data-testid="pricing-sync-status">{syncStatusLabel}</span>
+          <span aria-hidden="true">·</span>
+          <span className="mono">
+            models.dev{mdSrc.ok ? ` ${mdSrc.count}` : ""} / OpenRouter{orSrc.ok ? ` ${orSrc.count}` : ""}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>单位 $/1M tok</span>
+        </div>
         {filteredEntries.length > DEFAULT_VISIBLE_ROWS ? (
           <button
             type="button"
@@ -388,10 +370,7 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
             </span>
           </button>
         ) : (
-          <span className="mpl-foot-count mono num">
-            <CheckCircle2 size={11} aria-hidden="true" />
-            {filteredEntries.length} 模型
-          </span>
+          <span className="mpl-foot-count mono num">{filteredEntries.length} 模型</span>
         )}
       </div>
     </div>
