@@ -8,7 +8,7 @@ import { useAgentQuotaRecoveryCardProps } from "../components/QuotaQuickSwitchSe
 import { acknowledgeAgentAttention } from "../lib/attentionCenter";
 import { subscribeSecondTick } from "../lib/energyClock";
 import { resolveChatCtrlCDomContext, shouldForwardChatCtrlC } from "../lib/chatCtrlC";
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
+import { lazy, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
 import { AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Brain, ChevronDown, ChevronRight, Clock, Folder, FolderOpen, Gauge, Laptop, Menu, Paperclip, Pencil, Plus, Radio, RefreshCw, ScreenShare, Search, Send, Square, Terminal, Trash2, X, Zap } from "lucide-react";
 import { PUT_LIMITS, agentProgram, createUsageRequests, extractSessionDeltaAnchor, mergeLiteUsageReport, applyRows, buildHarnessSwitchCommands, formatEffortLabel, isModelSelectionCurrent, isModelSwitchConfirmed, codexSwitchTarget, matchesSwitchTarget, shouldQueueChatPrompt, normalizeSwitchHarness, parseModelSwitchText, pickInlineQuotaSummary, resolveEffectiveModelId, resolveThinkingLevelsForModel, sameMessage, sanitizePlausibleModelId, stripModelEffortSuffix, textWithFiles, type Agent, type AgentModelsResult, type AgentStatus, type AgentUsageReport, type ConvEvent, type Device, type LaunchOption, type OmpModelRole, type SlashCommandItem, type SpaceInfo, type SubSession } from "@herdr-pocket/protocol";
 import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketErrorBoundary, PocketIconButton, PocketTooltip, PocketInput, PocketModal, PocketSelect, PocketSwitch, fs, overlayStore, useToast } from "../components/PocketUI";
@@ -41,7 +41,8 @@ import { COMPOSER_SLASH_CHIP_PLACEHOLDER, ComposerSlashChip } from "../component
 import { DropRail } from "../components/DropRail";
 import { ComposerAttBackdrop } from "../components/ComposerAttBackdrop";
 import { syncComposerMirrorGeometry } from "../lib/composerMirror";
-import { PortalViewerModal } from "../components/PortalViewerModal";
+import { FirstOpenBoundary } from "../components/FirstOpenBoundary";
+const PortalViewerModal = lazy(() => import("../components/PortalViewerModal").then(m => ({ default: m.PortalViewerModal })));
 import { SessionPortalPiP } from "../components/SessionPortalPiP";
 import { CreateSpaceForm } from "../components/createSpace/CreateSpaceForm";
 import type { CreatedAgentInfo } from "../components/createSpace/spaceCreateCache";
@@ -7853,7 +7854,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         />
       ) : null}
 
-      <PortalViewerModal
+      <FirstOpenBoundary open={portalOrigin !== null}><PortalViewerModal
         open={portalOrigin !== null}
         fromPip={portalOrigin === "pip"}
         onOpenChange={(open) => { if (!open) setPortalOrigin(null); }}
@@ -7861,8 +7862,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         agent={agent}
         activePortalId={activePortalId}
         onSelectPortalId={setActivePortalId}
-      />
-
+      /></FirstOpenBoundary>
       <RewindModal
         open={rewindOpen}
         onOpenChange={setRewindOpen}

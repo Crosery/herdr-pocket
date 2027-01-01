@@ -14,9 +14,7 @@ import { AiBrowserFloatingPiP } from "../components/AiBrowserFloatingPiP";
 const AiBrowserTabPane = lazy(() => import("../components/AiBrowserTabPane").then((m) => ({ default: m.AiBrowserTabPane })));
 import { countBrowserTopbarSummary } from "../lib/browserTabBadges";
 import {
-  expandAll,
-  floatingDockStore,
-  FLOATING_DOCK_WORKSPACE_KEY,
+  expandAll, floatingDockStore, FLOATING_DOCK_WORKSPACE_KEY,
   isSpaceFloatingTucked,
   makeFloatingDockSpaceKey,
 } from "../lib/floatingDock";
@@ -52,7 +50,9 @@ import { prettyHotkey } from "../components/VoiceInput";
 import { shouldShowWorkbenchToolboxDrawer } from "../lib/agentSeenOptimistic";
 import { AgentDetailPanel, type SubagentHeadInfo } from "../views/AgentsView";
 import { useAgentInlineQuota, useAgentUsageSnapshot } from "../lib/agentUsageStore";
-import { FileTree, FileViewer, WebPane, dirtyFilePanesStore, matchesDeletedFilePath, setDirtyFilePaneState, type DirtyFilePaneEntry, type FileViewerHeadState } from "../views/WorkbenchView";
+import { dirtyFilePanesStore, setDirtyFilePaneState, type DirtyFilePaneEntry } from "./dirtyFilePanes";
+import { matchesDeletedFilePath } from "./fileTabDedupe";
+import { FileTree, FileViewer, WebPane, type FileViewerHeadState } from "../views/WorkbenchSurfaces";
 import { assistantActionError, assistantStore, loadAssistant } from "../lib/assistant";
 import {
   browserSpacesStore,

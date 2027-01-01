@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
-import { AlertCircle, ArrowRight, Camera, ChevronDown, ChevronRight, ExternalLink, Fingerprint, ImageUp, Laptop, Link2, ShieldCheck } from "lucide-react";
-import { parsePairInput, readOfficialRelayUrl, RELEASE_REPO, type IdentityHintResponse, type PairResponse } from "@herdr-pocket/protocol";
+import { AlertCircle, ArrowRight, Camera, ChevronDown, ChevronRight, ExternalLink, Fingerprint, ImageUp, Laptop, Link2, ScanLine, ShieldCheck } from "lucide-react";
+import { parsePairInput, parseViewerInvite, readOfficialRelayUrl, RELEASE_REPO, type IdentityHintResponse, type PairResponse } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketInput, useToast } from "./PocketUI";
 import { parseServerAddressSmartInput } from "../lib/connectionDiagnosticsModel";
 import { decodeQrImageFile, extractScannedPair, H5QrScannerModal, type ScannedPairPayload } from "./H5QrScannerModal";
@@ -114,7 +114,7 @@ export function ConnectRelayPanel({
 
   const handlePaste = (val: string) => {
     setPaste(val);
-    const parsed = parsePairInput(val);
+    const parsed = /:\/\//.test(val) ? parseViewerInvite(val) : parsePairInput(val);
     if (parsed) {
       if (parsed.server) setServer(parsed.server);
       setCode(parsed.code);
@@ -177,12 +177,11 @@ export function ConnectRelayPanel({
     if (!targetServer) {
       throw new Error("二维码未包含服务器地址，请先在下方填写服务器地址后再扫码");
     }
-    setServer(targetServer);
-    setCode(parsed.code);
+    if (!onboarding) { setServer(targetServer); setCode(parsed.code); }
     setBusy("scan");
     setError(null);
     try {
-      const res = await completePairing(targetServer, parsed.code, name, "qr");
+      const res = await completePairing(targetServer, parsed.code, name.trim() || defaultDeviceName(), "qr");
       if (mountedRef.current) setScannerOpen(false);
       toast("扫码连接成功");
       onConnected?.(res);
@@ -221,8 +220,8 @@ export function ConnectRelayPanel({
     if (busy) return;
     // The two drafts are independent. Never pair using fields hidden in the other tab.
     const viaInvite = onboarding && entry === "invite";
-    const invite = viaInvite ? parsePairInput(paste) : null;
-    if (viaInvite && !invite?.server) return setError("请粘贴完整邀请链接。只有配对码？请选择「配对码」。");
+    const invite = viaInvite ? parseViewerInvite(paste) : null;
+    if (viaInvite && !invite?.server) return setError("请粘贴完整的邀请链接，只有配对码时请改用手动配对。");
     const address = (invite?.server ?? server).trim();
     const pairingCode = (invite?.code ?? code).trim();
     if (!address || isMockServer(address)) return setError("请填写服务器地址");
@@ -239,7 +238,7 @@ export function ConnectRelayPanel({
       const msg = (err as Error)?.message ?? "";
       fail(
         /配对码|expired|过期|invalid[_ ]code/i.test(msg)
-          ? "配对码无效或已过期。请在已连接的电脑上运行 atma invite，获取新的邀请。"
+          ? "邀请无效或已过期，请让对方重新生成邀请。"
           : err,
       );
     } finally {
@@ -289,7 +288,7 @@ export function ConnectRelayPanel({
 
   const selfHostedSections = (
     <>
-      {h5 ? (
+      {h5 && !onboarding ? (
         <div className="choice-card primary column h5-choice-stack" data-testid="h5-qr-connect-card">
           <div className="choice-card-copy">
             <div className="choice-title">摄像头扫码连接</div>
@@ -316,7 +315,7 @@ export function ConnectRelayPanel({
         </div>
       ) : null}
 
-      {localReady ? (
+      {localReady && !onboarding ? (
         <div className="choice-card primary">
           <div className="grow">
             <div className="choice-title">用这台电脑的登录一键连接</div>
@@ -333,51 +332,47 @@ export function ConnectRelayPanel({
 
       {onboarding ? (
         <form className="wf-pair" onSubmit={submit} aria-label="连接工作台">
-          <div className="wf-seg" role="group" aria-label="连接方式">
-            <PocketButton
-              variant="ghost"
-              className={entry === "invite" ? "on" : ""}
-              data-testid="onboarding-use-invite"
-              aria-pressed={entry === "invite"}
-              disabled={Boolean(busy)}
-              onClick={() => selectEntry("invite")}
-            >邀请链接</PocketButton>
-            <PocketButton
-              variant="ghost"
-              className={entry === "code" ? "on" : ""}
-              data-testid="onboarding-use-code"
-              aria-pressed={entry === "code"}
-              disabled={Boolean(busy)}
-              onClick={() => selectEntry("code")}
-            >配对码</PocketButton>
-          </div>
           {entry === "invite" ? (
-            <label className="field">
-              <PocketInput
-                autoFocus={autoFocus && !localReady}
-                aria-label="邀请链接"
-                autoComplete="off"
-                data-testid="onboarding-invite"
-                placeholder="粘贴邀请链接或整段邀请消息"
-                value={paste}
-                onChange={(e) => { setPaste(e.target.value); setError(null); }}
-              />
-              <span className="field-hint">{fromQuickSetup
-                ? <>看到「公网已连通」后，粘贴 <code>link=</code> 后的完整链接。</>
-                : <>在已连接的电脑上运行 <code>atma invite</code> 获取邀请。</>}</span>
-            </label>
+            <>
+              {fromQuickSetup ? <p className="wf-sub">复制终端里 <code>link=</code> 后的完整邀请地址。</p> : <>
+                <p className="wf-sub">在已连接的设备上打开「连接手机」，获取邀请。</p>
+                <PocketButton variant="soft" className="wf-scan-entry" data-testid="onboarding-scan"
+                  disabled={busy !== null} onClick={() => { setError(null); setScannerOpen(true); }}>
+                  <ScanLine aria-hidden />
+                  <span><strong>扫码连接</strong><small>使用摄像头或选择二维码图片</small></span>
+                  <ChevronRight size={17} aria-hidden />
+                </PocketButton>
+                <div className="wf-either"><span>或使用邀请地址</span></div>
+              </>}
+              <label className="wf-address">
+                <Link2 size={17} aria-hidden />
+                <PocketInput autoFocus={autoFocus || fromQuickSetup} aria-label="邀请地址" autoComplete="off"
+                  data-testid="onboarding-invite" spellCheck={false} placeholder="粘贴邀请地址" value={paste}
+                  onChange={e => { setPaste(e.target.value); setError(null); }} />
+              </label>
+            </>
           ) : codeFields}
+          {error && <div className="wf-entry-error" role="alert">{error}</div>}
           <PocketButton size="lg" type="submit" disabled={busy !== null} data-testid="onboarding-pair">
-            {busy === "manual" ? "正在连接…" : "连接"}
-            <ArrowRight size={16} />
+            {busy === "manual" ? "正在连接…" : "连接工作台"} <ArrowRight size={16} />
           </PocketButton>
-          <details className="wf-device">
-            <summary>设备名称 · {name || defaultDeviceName()}</summary>
-            <label className="field">
-              <span className="field-label">在其他设备上显示为</span>
-              <PocketInput value={name} onChange={(e) => setName(e.target.value)} />
-            </label>
-          </details>
+          <div className="wf-pair-options">
+            <PocketButton variant="ghost" size="sm" className="wf-text-btn" disabled={busy !== null}
+              data-testid={entry === "invite" ? "onboarding-use-code" : "onboarding-use-invite"}
+              onClick={() => selectEntry(entry === "invite" ? "code" : "invite")}>
+              {entry === "invite" ? "用配对码连接" : "返回邀请地址"}
+            </PocketButton>
+            <details className="wf-device">
+              <summary>设备名称</summary>
+              <label className="field">
+                <span className="field-label">在其他设备上显示为</span>
+                <PocketInput value={name} onChange={e => setName(e.target.value)} />
+              </label>
+            </details>
+          </div>
+          {localReady && <PocketButton variant="ghost" onClick={() => void connectLocal()} disabled={busy !== null}>
+            使用本机已有的登录
+          </PocketButton>}
           {initialError && (
             <PocketButton variant="ghost" className="wf-text-btn" onClick={() => void openExternalUrl(RELAY_DEPLOY_DOCS)}>
               如何搭建服务器 <ExternalLink size={13} />
@@ -455,14 +450,14 @@ export function ConnectRelayPanel({
 
   return (
     <div className="stack h5-connect-stack" style={{ gap: 10 }}>
-      {error ? (
+      {error && !onboarding ? (
         <div className="inline-alert" role="alert">
           <AlertCircle size={16} />
           <span>{error}</span>
         </div>
       ) : null}
 
-      {!hideDeviceBanner && recognized ? (
+      {!onboarding && !hideDeviceBanner && recognized ? (
         <div className="h5-device-banner">
           <ShieldCheck size={15} className="h5-device-icon" />
           <div className="grow min-w-0">
@@ -513,10 +508,11 @@ export function ConnectRelayPanel({
         selfHostedSections
       )}
 
-      {h5 ? (
+      {(h5 || onboarding) && scannerOpen ? (
         <H5QrScannerModal
           open={scannerOpen}
           onOpenChange={setScannerOpen}
+          parseInvite={onboarding ? parseViewerInvite : undefined}
           onScanned={handleScanned}
         />
       ) : null}

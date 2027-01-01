@@ -13,7 +13,6 @@ import {
 } from "../../components/PocketUI";
 import { openInteractiveTutorialReplay } from "../../components/TutorialSandboxStage";
 const VoiceInputSetup = lazy(() => import("../../components/VoiceInput").then((m) => ({ default: m.VoiceInputSetup })));
-import { WorkspaceImportModal } from "../../components/WorkspaceImportModal";
 import { appVersion, detectPlatform, isH5Web } from "../../lib/bridge";
 import { native } from "../../lib/native";
 import { isMockServer } from "../../lib/mock";
@@ -241,7 +240,6 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
   const tabStop = results.find(item => item.id === section)?.id ?? results[0]?.id;
 
   return (
-    <>
     <Dialog.Root
       open={open}
       onOpenChange={(v) => {
@@ -396,7 +394,5 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
-    <WorkspaceImportModal />
-    </>
   );
 }

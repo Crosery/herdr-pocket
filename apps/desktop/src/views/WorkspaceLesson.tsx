@@ -1,12 +1,13 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Check, Laptop, PanelsTopLeft, Smartphone, Sparkles } from "lucide-react";
 import { PocketButton } from "../components/PocketUI";
 import { openAssistantOnboardingModal, assistantConfigStore } from "../lib/assistant";
 import { openInteractiveTutorialReplay } from "../lib/tutorialReplay";
 import { markOnboardingStepCompleted } from "../lib/onboardingState";
-import { nextLesson, type LessonId } from "../lib/setupJourney";
+import { hasConnectedComputer, nextLesson, type LessonId } from "../lib/setupJourney";
 import { liveStore, settingsStore } from "../lib/store";
-import { AddDeviceModal } from "./DevicesView";
+
+const AddDeviceModal = lazy(() => import("./DevicesView").then(m => ({ default: m.AddDeviceModal })));
 
 export function WorkspaceLesson({ id, move, pairedPhone, onScan }: {
   id: LessonId;
@@ -15,7 +16,7 @@ export function WorkspaceLesson({ id, move, pairedPhone, onScan }: {
   onScan: () => void;
 }) {
   const [addingComputer, setAddingComputer] = useState(false);
-  const online = liveStore.use(s => s.link === "online" && Object.values(s.devices).some(d => d.kind === "host" && d.online));
+  const online = liveStore.use(hasConnectedComputer);
   const toured = settingsStore.use(s => s.tutorialStatus === 2);
   const initialized = liveStore.use(s => s.lifecycle?.onboarding.status === "completed");
   const configured = assistantConfigStore.use(s => s.config?.onboardingCompleted);
@@ -25,29 +26,29 @@ export function WorkspaceLesson({ id, move, pairedPhone, onScan }: {
   const phoneLinked = pairedPhone || hasPhone;
 
   useEffect(() => {
-    if (online && id === "computer") markOnboardingStepCompleted("connect");
-  }, [online, id]);
+    if (online) markOnboardingStepCompleted("connect");
+  }, [online]);
 
   const current = {
     computer: {
       icon: Laptop, done: online, title: online ? "电脑已在线" : "接入第一台电脑",
-      description: "接入后，在工作台查看这台电脑的会话、文件和终端。",
+      description: "接入后，就能在这里看到这台电脑上的任务。",
       test: "setup-computer", action: online ? "接入另一台电脑" : "接入电脑", run: () => setAddingComputer(true),
     },
     workbench: {
       icon: PanelsTopLeft, done: toured, title: "认识工作台",
-      description: "跟着演练创建一个空间，在对话和终端之间切换。不会改动真实项目。",
+      description: "试着创建一个空间。演练不会改动你的项目。",
       test: "setup-tour", action: toured ? "再次演练" : "开始演练", run: openInteractiveTutorialReplay,
     },
     assistant: {
       icon: Sparkles, done: initialized || configured, title: "认识你的助理",
-      description: "选好模型和称呼，就可以把第一件事交给助理。",
-      test: "setup-assistant", action: initialized || configured ? "调整助理设置" : "初始化助理", run: openAssistantOnboardingModal,
+      description: "打个招呼，给助理取个名字。",
+      test: "setup-assistant", action: initialized || configured ? "调整助理设置" : "和助理打招呼", run: openAssistantOnboardingModal,
     },
     phone: {
       icon: Smartphone, done: phoneLinked, title: phoneLinked ? "手机已连接" : "把工作台带在身边",
-      description: "用手机查看进度、回复消息。也可以随时从侧栏扫码连接。",
-      test: "setup-phone", action: phoneLinked ? "再连接一部手机" : "扫码连接手机", run: onScan,
+      description: "用手机扫码，或在手机上打开邀请地址。",
+      test: "setup-phone", action: phoneLinked ? "再连接一部手机" : "连接手机", run: onScan,
     },
   }[id];
   const next = nextLesson(id);
@@ -69,7 +70,9 @@ export function WorkspaceLesson({ id, move, pairedPhone, onScan }: {
           {current.done ? "继续" : "跳过这一步"}
         </PocketButton>}
       </div>
-      {addingComputer && <AddDeviceModal hostOnly open onOpenChange={setAddingComputer} />}
+      {addingComputer && <Suspense fallback={<p role="status">正在准备连接…</p>}>
+        <AddDeviceModal hostOnly open onOpenChange={setAddingComputer} />
+      </Suspense>}
     </section>
   );
 }

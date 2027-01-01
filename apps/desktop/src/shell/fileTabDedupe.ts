@@ -58,6 +58,38 @@ export function normalizeFilePath(raw: string): string {
   return prefix.replace(/^[a-z]:/, (drive) => drive.toUpperCase()) + parts.join("/");
 }
 
+export function normalizeRelWorkspacePath(p: string): string {
+  return p
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/^\/+|\/+$/g, "");
+}
+
+export function matchesDeletedFilePath(
+  openPath: string,
+  deletedPath: string,
+  isDir: boolean,
+  agentCwd?: string,
+): boolean {
+  const del = normalizeRelWorkspacePath(deletedPath);
+  if (!del) return false;
+  const openNorm = openPath.replace(/\\/g, "/");
+  const isAbsLike = /^(\/|~\/|~|[A-Za-z]:[\\/])/.test(openNorm);
+  let openRel: string;
+  if (isAbsLike) {
+    if (!agentCwd) return false;
+    const cwdNorm = agentCwd.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!cwdNorm || !openNorm.startsWith(`${cwdNorm}/`)) return false;
+    openRel = normalizeRelWorkspacePath(openNorm.slice(cwdNorm.length + 1));
+  } else {
+    openRel = normalizeRelWorkspacePath(openNorm);
+  }
+  if (!openRel) return false;
+  if (openRel === del) return true;
+  if (isDir && openRel.startsWith(`${del}/`)) return true;
+  return false;
+}
+
 export function fileAbsPath(path: string, absPath?: string, cwd?: string): string | undefined {
   const explicit = (typeof absPath === "string" && absPath) || path;
   if (/^(?:[A-Za-z]:[\\/]|~[\\/]|[\\/])/.test(explicit)) return normalizeFilePath(explicit);

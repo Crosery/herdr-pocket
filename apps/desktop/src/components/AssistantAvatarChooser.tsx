@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronRight, Pencil, Plus, Sparkles, X } from "lucide-react";
 import { assetUrl } from "../lib/bridge";
@@ -27,7 +27,7 @@ import {
   type CompanionMood,
 } from "../lib/assistantAvatarStore";
 import { LiveAvatarCanvas } from "./LiveAvatarCanvas";
-import { LiveAvatarDiyModal } from "./LiveAvatarDiyModal";
+const LiveAvatarDiyModal = lazy(() => import("./LiveAvatarDiyModal").then(m => ({ default: m.LiveAvatarDiyModal })));
 import {
   isModalSuspended,
   modalStackStore,
@@ -885,11 +885,11 @@ export const AssistantAvatarChooser = memo(function AssistantAvatarChooser({
         : null}
 
       {liveAvatarDiyEnabled && diyOpen ? (
-        <LiveAvatarDiyModal
+        <Suspense fallback={null}><LiveAvatarDiyModal
           open={diyOpen}
           onOpenChange={setDiyOpen}
           onReturnToPicker={() => setOpen(true)}
-        />
+        /></Suspense>
       ) : null}
     </div>
   );

@@ -445,7 +445,9 @@ export function PocketSelect({
     return () => overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
   }, [open]);
 
-  const safeValue = value === "" ? EMPTY_SENTINEL : value;
+  // An explicit blank option (e.g. automatic device) is a selection. With
+  // no such option, leave the value empty for Radix to render the placeholder.
+  const safeValue = value === "" && options.some(o => o.value === "") ? EMPTY_SENTINEL : value;
   const safeOptions = useMemo(
     () =>
       options.map((o) => ({

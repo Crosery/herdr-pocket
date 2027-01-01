@@ -156,10 +156,8 @@ describe("Desktop post-update immediate onboarding launch trigger, eager welcome
       assert.match(html, /<video[^>]*v3-asst-onb-living-video/);
     }
 
-    // 2. DIY opt-in controls & all 3 pure-white #FFFFFF live presets are wired inside Step 1 and render LiveAvatarCanvas.
-    assert.match(onbSrc, /开启动态形象工坊（纯白底 2\.5D 动态形象，实验性）/);
-    assert.match(onbSrc, /data-testid="onboarding-live-avatar-presets"/);
-    assert.match(onbSrc, /data-testid="onb-open-live-avatar-studio-btn"/);
+    // The real browser flow checks the workshop is mounted only after opt-in.
+    // Keep all three preset canvas contracts independent of the step's label.
     assert.match(onbSrc, /testId="onb-live-avatar-hero"/);
     assert.match(onbSrc, /LIVE_AVATAR_BACKGROUND_HEX/);
     for (const presetId of ["cloud-lamb", "snow-fox", "star-cat"] as const) {

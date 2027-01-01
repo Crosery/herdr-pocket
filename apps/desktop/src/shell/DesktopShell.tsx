@@ -5,10 +5,7 @@ import { installPlainCopyGuard } from "../lib/plainCopyGuard";
 import { PHONE_ASSISTANT_SETTINGS_COMMAND } from "./assistantSettingsNav";
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
-  ArrowDown,
-  ArrowLeft,
-  ArrowLeftRight,
-  ArrowRight,
+  ArrowDown, ArrowLeft, ArrowLeftRight, ArrowRight,
   ArrowUp,
   ArrowUpDown,
   BarChart2,
@@ -46,6 +43,8 @@ import {
 } from "lucide-react";
 import type { Agent } from "@herdr-pocket/protocol";
 import { AiBrowserPluginNotice } from "../components/AiBrowserPluginNotice";
+import { FirstOpenBoundary, onFirstMount } from "../components/FirstOpenBoundary";
+import { WorkspaceImportModal } from "../components/WorkspaceImportModal";
 import { BrowserSpacesHub, browserHubCacheStore, getDeletedHubSpaceKeys, pollBrowserHubHosts } from "../components/BrowserSpacesHub";
 import {
   RESTORE_SETTLE_FOLLOWUP_DELAYS_MS,
@@ -60,7 +59,7 @@ const AddDeviceModal = lazy(() => import("../views/DevicesView").then((m) => ({ 
 import { reconcileHostSpacesWithOptimistic, registerOptimisticSpaceCreate } from "../lib/optimisticSpaceState";
 import { CreateAgentModal } from "../views/AgentsView";
 import { buildSettingsNavGroups } from "../views/settings/settingsGroups";
-const SettingsFrame = lazy(() => import("../views/settings/SettingsFrame").then((m) => ({ default: m.SettingsFrame })));
+const SettingsFrame = onFirstMount(() => import("../views/settings/SettingsFrame").then(m => m.SettingsFrame));
 const SETTINGS_ITEMS = buildSettingsNavGroups().flatMap((g) => g.items);
 import { openInteractiveTutorialReplay } from "../components/TutorialSandboxStage";
 import { useClientConfig, clientConfigStore } from "../lib/config";
@@ -2527,7 +2526,8 @@ export const DesktopShell = memo(function DesktopShell({
       <ModifierChordHud />
       <PocketDroplet />
       {helpOpen ? <Suspense fallback={null}><ShortcutHelpModal open={helpOpen} onOpenChange={setHelpOpen} /></Suspense> : null}
-      <Suspense fallback={null}><SettingsFrame onPairPhone={onPairPhone} onConnectRelay={onConnectRelay} onAddComputer={handleOpenAddComputer} onReopenGuide={handleReopenGuideFromSettings} /></Suspense>
+      <FirstOpenBoundary open={settingsOpen}><SettingsFrame onPairPhone={onPairPhone} onConnectRelay={onConnectRelay} onAddComputer={handleOpenAddComputer} onReopenGuide={handleReopenGuideFromSettings} /></FirstOpenBoundary>
+      <WorkspaceImportModal />
       {create !== null ? <DesktopCreateAgentHost create={create} onClose={handleCloseCreate} /> : null}
       {addComputer ? <Suspense fallback={null}><AddDeviceModal open={addComputer} onOpenChange={setAddComputer} /></Suspense> : null}
     </div>

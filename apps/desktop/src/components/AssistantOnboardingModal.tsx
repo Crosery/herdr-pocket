@@ -1,53 +1,17 @@
-import { GuideIntro, GuideRail, PhoneCue } from "./AssistantOnboardingChrome";
-import { isMockServer } from "../lib/mock";
-import "../styles/assistant-topbar-and-onboarding.css";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, ArrowRight, Check, ChevronRight, Pencil, X } from "lucide-react";
+import { LIVE_AVATAR_BACKGROUND_HEX, acpCatalogIssue, buildAutoFailoverCandidates, isLiveAvatarId, type OnboardingEngineChoice } from "@herdr-pocket/protocol";
 import {
-  AlertCircle,
-  ArrowLeft,
-  ArrowRight,
-  Check,
-  ChevronDown,
-  Globe,
-  Loader2,
-  Plus,
-  RefreshCw,
-  Sparkles,
-  Zap,
-} from "lucide-react";
-import {
-  LIVE_AVATAR_BACKGROUND_HEX,
-  MINIMAL_ONBOARDING_STEPS,
-  PROVIDER_PRESETS,
-  buildAutoFailoverCandidates,
-  buildOnboardingEnginePlan,
-  createDefaultLiveAvatarRig,
-  isLiveAvatarId,
-  type AcpHarnessInfoView,
-  type AssistantOnboardingStepId,
-  type Device,
-  type LiveAvatarBuiltinPresetId,
-  type LiveAvatarRigConfigV1,
-  type ModelProtocol,
-  type ModelRef,
-  type OnboardingEngineChoice,
-  type ProviderPatch,
-} from "@herdr-pocket/protocol";
-import {
-  LEGACY_RELAY_ONBOARDING_LOCAL_TOAST,
-  applyAssistantOnboarding,
-  assistantActionError,
-  assistantConfigStore,
-  closeAssistantOnboardingModal,
-  fetchAcpHarnesses,
-  isLegacyRelayOnboardingError,
-  loadAssistantConfig,
-  markLocalAssistantOnboardingDismissed,
-  patchOnboardingLifecycle,
-  saveAssistantConfig,
-  saveAssistantConfigWithRevRetry,
-  updateAssistantSettings,
+  LEGACY_RELAY_ONBOARDING_LOCAL_TOAST, applyAssistantOnboarding, assistantActionError,
+  closeAssistantOnboardingModal, isLegacyRelayOnboardingError, markLocalAssistantOnboardingDismissed,
+  patchOnboardingLifecycle, updateAssistantSettings,
 } from "../lib/assistant";
+import { createMianmianRig } from "../lib/liveAvatar/faceShaping";
+import { isMockServer } from "../lib/mock";
+import { AssistantSetupModels } from "./AssistantSetupModels";
+import { promoteApiModel, useSetupModel } from "./useSetupModel";
+import { PocketButton, PocketInput, PocketIconButton, PocketModal, PocketSwitch, useToast } from "./PocketUI";
+import "../styles/assistant-meet.css";
 import {
   COMPANION_CHARACTERS,
   DEFAULT_ASSISTANT_AVATAR_ID,
@@ -62,7 +26,6 @@ import {
   type CompanionCharacterId,
   type CompanionMood,
 } from "../lib/assistantAvatarStore";
-import { LIVE_AVATAR_PRESET_LIST } from "../lib/liveAvatar/presets";
 import {
   DEFAULT_ONBOARDING_ASSISTANT_NAME,
   MAX_ONBOARDING_ASSISTANT_NAME_LEN,
@@ -73,30 +36,16 @@ import { firstRunOverlayScopeKey, markFirstRunAutoOverlayHandled } from "../lib/
 import { liveStore, settingsStore } from "../lib/store";
 import { setTutorialStatus } from "../lib/relay";
 import { setWorkbenchMode } from "../shell/shellStore";
-import { testDraft } from "../views/settings/modelTests";
 import { LiveAvatarCanvas } from "./LiveAvatarCanvas";
 import { LiveAvatarDiyModal } from "./LiveAvatarDiyModal";
 import { VendorIcon } from "./MascotAndVendor";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { useEnvironmentMotionPaused } from "./XiaoyangLivingSvg";
-import {
-  PocketButton,
-  PocketInput,
-  PocketModal,
-  PocketSelect,
-  PocketSwitch,
-  useToast,
-} from "./PocketUI";
-
 const AVATAR_PRESETS = COMPANION_CHARACTERS.slice(0, 6);
 /** Per-tile CSS stagger step (ms) so the 6 companion cards breathe naturally without locking in unison. */
 const ONBOARDING_TILE_BREATH_STAGGER_MS = 280;
-/** Default 2.5D pure-white dynamic preset selected when toggling DIY ON inside onboarding. */
-const DEFAULT_ONBOARDING_LIVE_PRESET_ID: LiveAvatarBuiltinPresetId = "cloud-lamb";
 /** Minimum diameter (px) where OnboardingAnimatedCompanion mounts an MP4 video instead of lightweight animated WebP. */
 const ONBOARDING_VIDEO_MIN_DIAMETER_PX = 60;
-/** Centered Rev 2 minimal modal card width (px). */
-const MINIMAL_ONBOARDING_MODAL_WIDTH_PX = 448;
 
 export function OnboardingAnimatedCompanion({
   characterId,
@@ -215,17 +164,37 @@ export interface AssistantOnboardingModalProps {
   onEnterAssistant?: () => void;
 }
 
-export function AssistantOnboardingModal({
-  open,
-  mode,
-  onClose,
-  onEnterAssistant,
-}: AssistantOnboardingModalProps) {
+export function AssistantOnboardingModal(props: AssistantOnboardingModalProps) {
+  const server = settingsStore.use(s => s.server);
+  const device = settingsStore.use(s => s.deviceId);
+  if (!props.open) return null;
+  return <MeetAssistant key={firstRunOverlayScopeKey(server, device)} {...props} />;
+}
+
+type Page = "hello" | "models" | "portrait";
+
+function MeetAssistant({ mode, onClose, onEnterAssistant }: AssistantOnboardingModalProps) {
   const toast = useToast();
-  const cfg = assistantConfigStore.use((s) => s.config);
-  const cfgLoaded = assistantConfigStore.use((s) => s.loaded);
-  const devicesMap = liveStore.use((s) => s.devices);
-  const agentsMap = liveStore.use((s) => s.agents);
+  const model = useSetupModel();
+  const { cfg, selected: activeChoice, deviceId: acpDeviceId, harnesses } = model;
+  const [page, go] = useState<Page>("hello");
+  const [detail, setDetail] = useState<{ back(): void } | null>(null);
+  const [savingService, setSavingService] = useState(false);
+  const [skipping, setSkipping] = useState(false);
+  const [finishing, setFinishing] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [failover, setFailover] = useState<boolean>();
+  const autoFailover = failover ?? cfg?.autoFailover ?? (cfg?.acp?.fallbackToModel !== false);
+  const demo = settingsStore.use(s => isMockServer(s.server));
+  const busy = skipping || finishing;
+  const processing = useRef(false);
+  const step = page === "models" ? "engine" : "identity";
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const current = () => mounted.current;
   const lifecycleLegacyFallback = liveStore.use((s) => s.lifecycleLegacyFallback);
   const currentAvatarId = assistantAvatarStore.use((s) => s.avatarId);
   const currentCustomName = assistantAvatarStore.use((s) => s.customName);
@@ -235,350 +204,33 @@ export function AssistantOnboardingModal({
     (s) => s.liveAvatarCustomSourceDataUrl,
   );
 
-  const onlineHosts = useMemo(
-    () => Object.values(devicesMap).filter((d): d is Device => d.kind === "host" && d.online),
-    [devicesMap],
-  );
-
-  // Two-step minimal flow: Step 1 ("engine" · 引擎与 Auto) -> Step 2 ("identity" · 形象与名称)
-  const [step, setStep] = useState<AssistantOnboardingStepId>("engine");
-  const [maxVisitedIdx, setMaxVisitedIdx] = useState(0);
-  const [skipping, setSkipping] = useState(false);
-
-  // Step 1: silent recommended engine + inline swap drawer + Auto failover toggle
-  const [acpDeviceId, setAcpDeviceId] = useState<string>(cfg?.acp?.deviceId ?? "");
-  const [harnesses, setHarnesses] = useState<AcpHarnessInfoView[]>([]);
-  const [scanningHarnesses, setScanningHarnesses] = useState(false);
-  const [scanDone, setScanDone] = useState(false);
-  const [selectedChoiceKey, setSelectedChoiceKey] = useState<string>("");
-  const [altsOpen, setAltsOpen] = useState(false);
-  const [autoFailover, setAutoFailover] = useState<boolean>(
-    typeof cfg?.autoFailover === "boolean"
-      ? cfg.autoFailover
-      : cfg?.acp?.fallbackToModel !== false,
-  );
-  const userPickedChoiceRef = useRef(false);
-
-  // Optional inline cloud provider quick-add (only shown when user clicks "+ 添加云端模型" or zero engines ready)
-  const [showQuickAddCloud, setShowQuickAddCloud] = useState(false);
-  const [presetId, setPresetId] = useState<string>(PROVIDER_PRESETS[0]?.id ?? "deepseek");
-  const [provBaseUrl, setProvBaseUrl] = useState<string>(PROVIDER_PRESETS[0]?.baseUrl ?? "");
-  const [provProtocol, setProvProtocol] = useState<ModelProtocol>(
-    PROVIDER_PRESETS[0]?.protocol ?? "openai",
-  );
-  const [provApiKey, setProvApiKey] = useState<string>("");
-  const [provModelName, setProvModelName] = useState<string>(
-    PROVIDER_PRESETS[0]?.recommendedModel ?? "",
-  );
-  const [provTesting, setProvTesting] = useState(false);
-  const [provSaving, setProvSaving] = useState(false);
-  const [provTestResult, setProvTestResult] = useState<{ ok: boolean; text: string } | null>(null);
-
-  // Step 2: pure-white animated avatar + optional DIY workshop + nickname
   const [avatarId, setAvatarId] = useState<string>(() => {
     const initial = currentAvatarId || DEFAULT_ASSISTANT_AVATAR_ID;
     return isLiveAvatarId(initial)
       ? assistantAvatarStore.get().lastBuiltInAvatarId || DEFAULT_ASSISTANT_AVATAR_ID
       : initial;
   });
-  const [nameInput, setNameInput] = useState<string>(
-    currentCustomName || cfg?.name || DEFAULT_ONBOARDING_ASSISTANT_NAME,
-  );
-  const [liveDiyEnabled, setLiveDiyEnabled] = useState<boolean>(storeLiveDiyEnabled);
-  const [useLiveRig, setUseLiveRig] = useState<boolean>(
-    () => storeLiveDiyEnabled && isLiveAvatarId(currentAvatarId) && storeLiveRig !== null,
-  );
-  const [liveRigDraft, setLiveRigDraft] = useState<LiveAvatarRigConfigV1>(
-    () => storeLiveRig ?? createDefaultLiveAvatarRig(DEFAULT_ONBOARDING_LIVE_PRESET_ID),
-  );
-  const [liveDiyStudioOpen, setLiveDiyStudioOpen] = useState(false);
-
-  const [submitError, setSubmitError] = useState<string | null>(null);
-  const [finishing, setFinishing] = useState(false);
-  const prevOpenRef = useRef(false);
-  const demo = settingsStore.use((s) => isMockServer(s.server));
-
-  // Reset draft cleanly whenever modal opens.
-  useEffect(() => {
-    const justOpened = open && !prevOpenRef.current;
-    prevOpenRef.current = open;
-    if (!justOpened) return;
-
-    if (!cfgLoaded) void loadAssistantConfig();
-    setStep("engine");
-    setMaxVisitedIdx(0);
-    setSkipping(false);
-    setFinishing(false);
-    setSubmitError(null);
-    setAltsOpen(false);
-    setShowQuickAddCloud(false);
-    setProvTestResult(null);
-    userPickedChoiceRef.current = false;
-    setSelectedChoiceKey("");
-    setScanDone(false);
-
-    const latestCfg = assistantConfigStore.get().config;
-    setAcpDeviceId(latestCfg?.acp?.deviceId ?? "");
-    const initialAuto =
-      typeof latestCfg?.autoFailover === "boolean"
-        ? latestCfg.autoFailover
-        : latestCfg?.acp?.fallbackToModel !== false;
-    setAutoFailover(initialAuto);
-
-    const avatarSnap = assistantAvatarStore.get();
-    const initialBuiltIn = isLiveAvatarId(avatarSnap.avatarId)
-      ? avatarSnap.lastBuiltInAvatarId || DEFAULT_ASSISTANT_AVATAR_ID
-      : avatarSnap.avatarId || DEFAULT_ASSISTANT_AVATAR_ID;
-    setAvatarId(initialBuiltIn);
-    setLiveDiyEnabled(avatarSnap.liveAvatarDiyEnabled);
-    setLiveRigDraft(
-      avatarSnap.liveAvatarRig ?? createDefaultLiveAvatarRig(DEFAULT_ONBOARDING_LIVE_PRESET_ID),
-    );
-    setUseLiveRig(
-      avatarSnap.liveAvatarDiyEnabled &&
-        isLiveAvatarId(avatarSnap.avatarId) &&
-        avatarSnap.liveAvatarRig !== null,
-    );
-    setLiveDiyStudioOpen(false);
-    setNameInput(
-      avatarSnap.customName ||
-        latestCfg?.name ||
-        DEFAULT_ONBOARDING_ASSISTANT_NAME,
-    );
-  }, [cfgLoaded, open]);
-
-  const scanHarnesses = useCallback(
-    async (refresh = false) => {
-      if (onlineHosts.length === 0) {
-        setHarnesses([]);
-        setScanDone(true);
-        return;
-      }
-      setScanningHarnesses(true);
-      try {
-        const res = await fetchAcpHarnesses(acpDeviceId || undefined, refresh);
-        setHarnesses(res.harnesses);
-        setScanDone(true);
-        if (refresh) {
-          const count = res.harnesses.filter((h) => h.available && !h.authRequired).length;
-          toast(count > 0 ? `已找到 ${count} 款可用智能体` : "暂未检测到就绪的本地智能体");
-        }
-      } finally {
-        setScanningHarnesses(false);
-      }
-    },
-    [acpDeviceId, onlineHosts.length, toast],
-  );
-
-  // Silently probe local engines immediately on open (or when switching target host).
-  useEffect(() => {
-    if (!open) return;
-    void scanHarnesses(false);
-  }, [open, scanHarnesses]);
-
-  const enginePlan = useMemo(
-    () =>
-      buildOnboardingEnginePlan({
-        harnesses,
-        agents: agentsMap,
-        apiModels: cfg?.models,
-        providers: cfg?.providers,
-        onlineHostCount: onlineHosts.length,
-        savedMode: cfg?.executionMode,
-        savedAcp: cfg?.acp,
-      }),
-    [agentsMap, cfg?.acp, cfg?.executionMode, cfg?.models, cfg?.providers, harnesses, onlineHosts.length],
-  );
-
-  // Sync default recommended selection automatically until the user explicitly picks another engine.
-  useEffect(() => {
-    if (!open) return;
-    if (userPickedChoiceRef.current && selectedChoiceKey) {
-      const stillExists = enginePlan.choices.some((c) => c.key === selectedChoiceKey);
-      if (stillExists) return;
-    }
-    if (enginePlan.recommended && enginePlan.recommended.key !== selectedChoiceKey) {
-      setSelectedChoiceKey(enginePlan.recommended.key);
-    }
-  }, [enginePlan.choices, enginePlan.recommended, open, selectedChoiceKey]);
-
-  const activeChoice = useMemo<OnboardingEngineChoice | null>(() => {
-    if (selectedChoiceKey) {
-      const hit = enginePlan.choices.find((c) => c.key === selectedChoiceKey);
-      if (hit) return hit;
-    }
-    return enginePlan.recommended ?? enginePlan.choices[0] ?? null;
-  }, [enginePlan.choices, enginePlan.recommended, selectedChoiceKey]);
-
-  const resolvedName = useMemo(
-    () => normalizeOnboardingAssistantName(nameInput),
-    [nameInput],
-  );
-  const selectedCharacter = useMemo(
-    () => resolveCompanionCharacter(avatarId),
-    [avatarId],
-  );
-  const livePresetRigs = useMemo(
-    () =>
-      LIVE_AVATAR_PRESET_LIST.map((preset) => ({
-        preset,
-        rig:
-          liveRigDraft.presetId === preset.id
-            ? liveRigDraft
-            : createDefaultLiveAvatarRig(preset.id),
-      })),
-    [liveRigDraft],
-  );
+  // Follow a late settings response only until the first keystroke.
+  const [draft, setDraft] = useState<string>();
+  const nameInput = draft ?? (currentCustomName || cfg?.name || DEFAULT_ONBOARDING_ASSISTANT_NAME);
+  const resolvedName = normalizeOnboardingAssistantName(nameInput);
+  const initialStudioRig = useRef(storeLiveRig);
+  const [liveDiyStudioOpen, openStudio] = useState(false);
+  const [liveDiyEnabled, setLiveDiyEnabled] = useState(storeLiveDiyEnabled);
+  const [useLiveRig, setUseLiveRig] = useState(isLiveAvatarId(currentAvatarId));
+  const liveRigDraft = useMemo(() => storeLiveRig ?? createMianmianRig(), [storeLiveRig]);
   const activeLiveRig = liveDiyEnabled && useLiveRig ? liveRigDraft : null;
-
-  const handleToggleLiveDiy = useCallback((nextEnabled: boolean) => {
-    setLiveDiyEnabled(nextEnabled);
-    if (nextEnabled) {
-      setLiveRigDraft((prev) => prev ?? createDefaultLiveAvatarRig(DEFAULT_ONBOARDING_LIVE_PRESET_ID));
-      setUseLiveRig(true);
-    } else {
-      setUseLiveRig(false);
-      setLiveDiyStudioOpen(false);
-    }
-  }, []);
-
-  const handleSelectLivePreset = useCallback((preset: LiveAvatarBuiltinPresetId) => {
-    setLiveDiyEnabled(true);
-    setUseLiveRig(true);
-    setLiveRigDraft((prev) =>
-      prev.presetId === preset ? prev : createDefaultLiveAvatarRig(preset),
-    );
-  }, []);
-
-  const handleOpenLiveStudio = useCallback(() => {
-    setLiveDiyEnabled(true);
-    setUseLiveRig(true);
-    setLiveAvatarDiyEnabled(true, { fromRemote: true });
-    setLiveAvatarRig(liveRigDraft, { fromRemote: true });
-    setLiveDiyStudioOpen(true);
-  }, [liveRigDraft]);
-
-  const handleLiveStudioOpenChange = useCallback((nextOpen: boolean) => {
-    setLiveDiyStudioOpen(nextOpen);
-    if (!nextOpen) {
-      const saved = assistantAvatarStore.get().liveAvatarRig;
-      if (saved) {
-        setLiveRigDraft(saved);
-        setUseLiveRig(true);
-      }
-    }
-  }, []);
-
-  const goToStep = useCallback(
-    (target: AssistantOnboardingStepId) => {
-      setStep(target);
-      setSubmitError(null);
-      const idx = MINIMAL_ONBOARDING_STEPS.indexOf(target);
-      if (idx >= 0) setMaxVisitedIdx((prev) => Math.max(prev, idx));
-      if (mode === "auto" && !lifecycleLegacyFallback) {
-        void patchOnboardingLifecycle({
-          status: "in_progress",
-          lastStep: target,
-          ...(activeChoice ? { chosenMode: activeChoice.mode } : {}),
-        }).catch(() => {});
-      }
-    },
-    [activeChoice, lifecycleLegacyFallback, mode],
-  );
-
-  const handleApplyPreset = (nextPresetId: string) => {
-    setPresetId(nextPresetId);
-    const found = PROVIDER_PRESETS.find((p) => p.id === nextPresetId);
-    if (found) {
-      setProvBaseUrl(found.baseUrl);
-      setProvProtocol(found.protocol);
-      setProvModelName(found.recommendedModel ?? "");
-      setProvTestResult(null);
-    }
-  };
-
-  const buildDraftProvider = (): { patch: ProviderPatch; model: string } | null => {
-    const cleanUrl = provBaseUrl.trim();
-    const cleanModel = provModelName.trim();
-    if (!cleanUrl || !cleanModel) return null;
-    const preset = PROVIDER_PRESETS.find((p) => p.id === presetId);
-    const id = preset?.id || "custom-api";
-    return {
-      patch: {
-        id,
-        label: preset?.label || id,
-        protocol: provProtocol,
-        baseUrl: cleanUrl,
-        ...(preset?.auth ? { auth: preset.auth } : {}),
-        ...(provApiKey.trim() ? { apiKey: provApiKey.trim() } : {}),
-      },
-      model: cleanModel,
-    };
-  };
-
-  const handleTestQuickProvider = async () => {
-    const draft = buildDraftProvider();
-    if (!draft) {
-      setProvTestResult({ ok: false, text: "请先填写接口地址和模型名称" });
-      return;
-    }
-    setProvTesting(true);
-    setProvTestResult(null);
-    try {
-      const res = await testDraft(draft.patch, draft.model);
-      setProvTestResult({
-        ok: res.ok,
-        text: res.ok
-          ? `连接成功${res.firstMs ? `（首字 ${(res.firstMs / 1000).toFixed(1)} 秒）` : ""}`
-          : res.error || "连接测试未通过，请检查地址与密钥",
-      });
-    } catch (e) {
-      setProvTestResult({ ok: false, text: assistantActionError(e, "测试请求失败") });
-    } finally {
-      setProvTesting(false);
-    }
-  };
-
-  const handleSaveQuickProvider = async () => {
-    const draft = buildDraftProvider();
-    if (!draft) {
-      setProvTestResult({ ok: false, text: "请先填写接口地址和模型名称" });
-      return;
-    }
-    setProvSaving(true);
-    setProvTestResult(null);
-    try {
-      if (!assistantConfigStore.get().config) await loadAssistantConfig();
-      const latest = assistantConfigStore.get().config;
-      if (!latest) throw new Error("暂时无法读取助理设置");
-      const nextRef: ModelRef = { provider: draft.patch.id, model: draft.model };
-      const mergedModels = [
-        nextRef,
-        ...latest.models.filter(
-          (m) => !(m.provider === nextRef.provider && m.model === nextRef.model),
-        ),
-      ];
-      await saveAssistantConfig({
-        rev: latest.rev,
-        providers: [draft.patch],
-        models: mergedModels,
-        executionMode: "model",
-        autoFailover,
-      });
-      userPickedChoiceRef.current = true;
-      setSelectedChoiceKey(`cloud:${nextRef.provider}::${nextRef.model}`);
-      setProvApiKey("");
-      setShowQuickAddCloud(false);
-      setAltsOpen(false);
-      toast("云端模型已保存");
-    } catch (e) {
-      setProvTestResult({ ok: false, text: assistantActionError(e, "保存失败，请检查填写内容") });
-    } finally {
-      setProvSaving(false);
-    }
+  const selectedCharacter = resolveCompanionCharacter(avatarId);
+  const ready = model.ready || demo;
+  const enter = (next: Page) => {
+    if (processing.current) return;
+    setSubmitError(null);
+    go(next);
   };
 
   const handleSkipOrClose = async () => {
+    if (processing.current) return;
+    processing.current = true;
     if (mode === "manual") {
       closeAssistantOnboardingModal();
       onClose();
@@ -591,12 +243,14 @@ export function AssistantOnboardingModal({
     try {
       const wasLegacy = lifecycleLegacyFallback || liveStore.get().lifecycleLegacyFallback;
       if (!wasLegacy) await patchOnboardingLifecycle({ status: "skipped", lastStep: step });
+      if (!current()) return;
       const isLegacyNow = wasLegacy || liveStore.get().lifecycleLegacyFallback;
       if (settingsStore.get().tutorialStatus === 0) await setTutorialStatus(1).catch(() => {});
       if (isLegacyNow) toast(LEGACY_RELAY_ONBOARDING_LOCAL_TOAST);
       closeAssistantOnboardingModal();
       onClose();
     } catch (e) {
+      if (!current()) return;
       if (isLegacyRelayOnboardingError(e)) {
         liveStore.set({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
       }
@@ -604,17 +258,22 @@ export function AssistantOnboardingModal({
       closeAssistantOnboardingModal();
       onClose();
     } finally {
+      processing.current = false;
       setSkipping(false);
     }
   };
 
   const handleFinish = async () => {
+    if (processing.current) return;
+    if (!ready || (!activeChoice && !demo)) return enter("models");
+    processing.current = true;
     const activeServer = settingsStore.get().server;
     const effectiveAvatarId = activeLiveRig ? activeLiveRig.id : avatarId;
     setFinishing(true);
     setSubmitError(null);
 
     const finalizeLocalClose = (legacyToast: boolean) => {
+      if (!current()) return;
       markFirstRunAutoOverlayHandled(firstRunOverlayScopeKey(activeServer, settingsStore.get().deviceId), "assistant_onboarding", "completed");
       markLocalAssistantOnboardingDismissed(activeServer, "completed");
       setLiveAvatarDiyEnabled(liveDiyEnabled, { fromRemote: true });
@@ -640,43 +299,26 @@ export function AssistantOnboardingModal({
         return;
       }
 
-      const chosenMode = activeChoice?.mode ?? (cfg?.models?.length ? "model" : "acp");
-      const chosenHarness = activeChoice?.harnessId || cfg?.acp?.harness || "claude";
-      const chosenApiModel = activeChoice?.apiModel ?? cfg?.models?.[0] ?? null;
-
-      if (chosenMode === "model" && chosenApiModel && cfg?.models?.length) {
-        const curFirst = cfg.models[0];
-        if (
-          !curFirst ||
-          curFirst.provider !== chosenApiModel.provider ||
-          curFirst.model !== chosenApiModel.model
-        ) {
-          await saveAssistantConfigWithRevRetry((latest) => {
-            const latestMatch = latest.models.find(
-              (m) => m.provider === chosenApiModel.provider && m.model === chosenApiModel.model,
-            );
-            const head = latestMatch ?? chosenApiModel;
-            return {
-              rev: latest.rev,
-              models: [
-                head,
-                ...latest.models.filter(
-                  (m) => !(m.provider === head.provider && m.model === head.model),
-                ),
-              ],
-              autoFailover,
-            };
-          });
-        }
+      if (demo) {
+        finalizeLocalClose(false);
+        return;
       }
-
+      if (!activeChoice) return;
+      const chosenMode = activeChoice.mode;
+      const chosenHarness = activeChoice.harnessId || "";
+      if (chosenMode === "model" && activeChoice.apiModel) {
+        await promoteApiModel(activeChoice.apiModel);
+        if (!current()) return;
+      }
+      const sameTool = chosenHarness === cfg?.acp?.harness && (cfg.acp.deviceId ?? "") === acpDeviceId;
       const autoBackups = buildAutoFailoverCandidates({
         primaryHarness: chosenHarness,
-        harnesses,
+        explicitFallbacks: sameTool ? cfg?.acp?.fallbacks : undefined,
+        harnesses: harnesses.filter(h => !acpCatalogIssue(h)),
         autoFailover,
       });
 
-      await applyAssistantOnboarding({
+      const result = await applyAssistantOnboarding({
         name: resolvedName,
         avatarId: effectiveAvatarId,
         liveAvatarDiyEnabled: liveDiyEnabled,
@@ -686,11 +328,11 @@ export function AssistantOnboardingModal({
         ...(chosenMode === "acp"
           ? {
               acp: {
-                ...cfg?.acp,
+                ...(sameTool ? cfg?.acp : {}),
                 deviceId: acpDeviceId || undefined,
                 harness: chosenHarness,
-                model: activeChoice?.modelId || "",
-                permissionMode: cfg?.acp?.permissionMode === "ask" ? "ask" : "auto",
+                model: activeChoice.modelId,
+                permissionMode: sameTool ? cfg?.acp?.permissionMode ?? "ask" : "ask",
                 fallbackToModel: autoFailover,
                 fallbacks: autoBackups,
               },
@@ -706,8 +348,9 @@ export function AssistantOnboardingModal({
         triggerGreeting: true,
       });
 
+      if (!current()) return;
       const isLegacyNow = liveStore.get().lifecycleLegacyFallback;
-      if (!isLegacyNow) {
+      if (!isLegacyNow && !result?.settings) {
         await updateAssistantSettings({
           liveAvatarDiyEnabled: liveDiyEnabled,
           ...(liveDiyEnabled ? { liveAvatarRig: liveRigDraft } : {}),
@@ -716,12 +359,14 @@ export function AssistantOnboardingModal({
         }).catch(() => {});
       }
 
+      if (!current()) return;
       if (mode === "auto" && settingsStore.get().tutorialStatus === 0) {
         await setTutorialStatus(2).catch(() => {});
       }
 
       finalizeLocalClose(isLegacyNow);
     } catch (e) {
+      if (!current()) return;
       if (isLegacyRelayOnboardingError(e)) {
         liveStore.set({ lifecycleLegacyFallback: true, lifecycleServerSynced: true });
         if (mode === "auto" && settingsStore.get().tutorialStatus === 0) {
@@ -734,594 +379,132 @@ export function AssistantOnboardingModal({
       setSubmitError(msg);
       toast(msg, true);
     } finally {
+      processing.current = false;
       setFinishing(false);
     }
   };
 
-  const ready = Boolean(activeChoice?.ready);
-  const addingModel = altsOpen && showQuickAddCloud;
-  const enginePage = step === "engine";
-  // On first entry keep appearance on the portrait, not beside the primary action.
-  const firstLook = enginePage && mode === "auto" && maxVisitedIdx === 0 && (demo || !ready);
-
+  const title = page === "models" ? "选择模型" : page === "portrait" ? "选择形象" : "认识助理";
+  const back = () => {
+    if (liveDiyStudioOpen || processing.current || savingService) return;
+    if (detail) return detail.back();
+    if (page === "models") model.cancelBrowse();
+    if (page !== "hello") enter("hello");
+    else void handleSkipOrClose();
+  };
+  const searching = !model.loaded || model.scanning;
+  const showModel = !demo && activeChoice && model.ready;
   return (
-    <PocketModal
-      open={open}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) {
-          void handleSkipOrClose();
-        }
-      }}
-      title="助理使用引导"
-      subtitle={demo ? "在本地体验助理" : "选择回复方式和助理形象"}
-      width={MINIMAL_ONBOARDING_MODAL_WIDTH_PX}
-      hideHeader
-      onOpenAutoFocus={(event) => {
-        event.preventDefault();
-        if (event.target instanceof HTMLElement) event.target.focus({ preventScroll: true });
-      }}
-      className="v3-asst-onb-modal"
-      overlayClassName="v3-asst-onb-overlay"
-    >
-      <div
-        className="v3-asst-onb-shell"
-        data-testid="assistant-onboarding-modal"
-        data-step={step}
-        data-setup={demo ? "demo" : ready ? "ready" : "choose"}
-      >
-        <GuideRail
-          step={step}
-          lastVisited={maxVisitedIdx}
-          demo={demo}
-          manual={mode === "manual"}
-          introPortrait={firstLook ? assetUrl(selectedCharacter.previewAsset) : undefined}
-          skipping={skipping}
-          onStep={goToStep}
-          onSkip={() => void handleSkipOrClose()}
-        />
-        <div className="v3-asst-onb-body" key={step}>
-          {enginePage ? (
-            <div className="v3-asst-onb-step is-minimal-engine" data-testid="onb-step-engine">
-              <GuideIntro
-                demo={demo}
-                ready={ready}
-                scanning={scanningHarnesses && !scanDone}
-                online={onlineHosts.length > 0}
-                choosing={Boolean(activeChoice)}
-              />
-              {!demo && (
-                <>
-              <div className="v3-onb-engine-frame" data-testid="onb-recommended-card">
-                {activeChoice ? (
-                  <div className="v3-onb-rec-row">
-                    <EngineChoiceIcon choice={activeChoice} size={34} />
-                    <div className="v3-onb-rec-copy">
-                      <div className="v3-onb-rec-title-line">
-                        <strong className="truncate" data-testid="onb-rec-name">
-                          {activeChoice.name}
-                        </strong>
-                        {activeChoice.recommended ? (
-                          <span className="v3-onb-pill is-mint" data-testid="onb-rec-badge">
-                            推荐
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="v3-onb-rec-meta mono truncate" data-testid="onb-rec-meta">
-                        {activeChoice.modelLabel} · {activeChoice.statusText}
-                      </div>
-                    </div>
-                    <PocketButton
-                      variant={ready || altsOpen ? "ghost" : "primary"}
-                      size="sm"
-                      className={`v3-onb-swap-btn${altsOpen ? " is-open" : ""}`}
-                      data-testid="onb-swap-btn"
-                      aria-expanded={altsOpen}
-                      aria-controls="onb-engine-drawer"
-                      onClick={() => setAltsOpen((prev) => !prev)}
-                    >
-                      <span>{ready || altsOpen ? "更换" : "选择模型"}</span>
-                      <ChevronDown
-                        size={13}
-                        className={`v3-onb-swap-caret${altsOpen ? " is-open" : ""}`}
-                        aria-hidden="true"
-                      />
-                    </PocketButton>
-                  </div>
-                ) : (
-                  <div className="v3-onb-empty-row" data-testid="onb-zero-engine-card">
-                    {!addingModel && (
-                      <div className="v3-onb-empty-actions">
-                      {onlineHosts.length > 0 ? (
-                        <PocketButton
-                          size="sm"
-                          variant="soft"
-                          disabled={scanningHarnesses}
-                          data-testid="onb-refresh-engines-btn"
-                          onClick={() => void scanHarnesses(true)}
-                        >
-                          <RefreshCw size={12.5} className={scanningHarnesses ? "pk-spin" : ""} />
-                          <span>重新检测</span>
-                        </PocketButton>
-                      ) : null}
-                      <PocketButton
-                        size="sm"
-                        variant="primary"
-                        data-testid="onb-add-cloud-btn"
-                        onClick={() => {
-                          setAltsOpen(true);
-                          setShowQuickAddCloud(true);
-                        }}
-                      >
-                        <Plus size={12.5} />
-                        <span>添加云端模型</span>
-                      </PocketButton>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* Smooth inline engine drawer inside the exact same card border */}
-                <div
-                  id="onb-engine-drawer"
-                  className={`v3-onb-alt-drawer${altsOpen ? " is-open" : ""}`}
-                  data-testid="onb-engine-drawer"
-                  aria-hidden={!altsOpen}
-                  inert={!altsOpen}
-                >
-                  <div className="v3-onb-alt-drawer-inner">
-                    {onlineHosts.length > 1 ? (
-                      <div className="v3-onb-host-row">
-                        <span className="v3-onb-host-label">运行电脑</span>
-                        <PocketSelect
-                          ariaLabel="运行电脑"
-                          size="sm"
-                          value={acpDeviceId}
-                          onValueChange={(v) => {
-                            setAcpDeviceId(v);
-                            setScanDone(false);
-                          }}
-                          options={[
-                            { value: "", label: "自动选择在线电脑" },
-                            ...onlineHosts.map((h) => ({ value: h.id, label: h.name })),
-                          ]}
-                        />
-                      </div>
-                    ) : null}
-
-                    {!showQuickAddCloud ? (
-                      <>
-                        <div className="v3-onb-alt-list" role="listbox" aria-label="全部可选引擎">
-                          {enginePlan.choices.map((choice) => {
-                            const selected = activeChoice?.key === choice.key;
-                            return (
-                              <button
-                                key={choice.key}
-                                type="button"
-                                role="option"
-                                aria-selected={selected}
-                                data-testid={`onb-engine-opt-${choice.key}`}
-                                className={`v3-onb-alt-row${selected ? " is-active" : ""}`}
-                                onClick={() => {
-                                  userPickedChoiceRef.current = true;
-                                  setSelectedChoiceKey(choice.key);
-                                  setAltsOpen(false);
-                                }}
-                              >
-                                <EngineChoiceIcon choice={choice} size={24} />
-                                <div className="v3-onb-alt-copy">
-                                  <div className="v3-onb-alt-name-line">
-                                    <span className="v3-onb-alt-name truncate">{choice.name}</span>
-                                    {choice.recommended ? (
-                                      <span className="v3-onb-pill is-mint is-xs">推荐</span>
-                                    ) : null}
-                                    {!choice.ready ? (
-                                      <span className="v3-onb-pill is-warn is-xs">{choice.statusText}</span>
-                                    ) : null}
-                                  </div>
-                                  <span className="v3-onb-alt-model mono truncate">
-                                    {choice.modelLabel}
-                                  </span>
-                                </div>
-                                <span className="v3-onb-alt-check" aria-hidden="true">
-                                  {selected ? <Check size={14} strokeWidth={2.5} /> : null}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-
-                        <div className="v3-onb-drawer-foot">
-                          {onlineHosts.length > 0 ? (
-                            <button
-                              type="button"
-                              className="v3-onb-text-action"
-                              disabled={scanningHarnesses}
-                              data-testid="onb-refresh-engines-btn"
-                              onClick={() => void scanHarnesses(true)}
-                            >
-                              <RefreshCw size={12} className={scanningHarnesses ? "pk-spin" : ""} />
-                              <span>{scanningHarnesses ? "检测中…" : "重新检测"}</span>
-                            </button>
-                          ) : (
-                            <span />
-                          )}
-                          <button
-                            type="button"
-                            className="v3-onb-text-action"
-                            data-testid="onb-add-cloud-btn"
-                            onClick={() => setShowQuickAddCloud(true)}
-                          >
-                            <Globe size={12} />
-                            <span>添加云端模型</span>
-                          </button>
-                        </div>
-                      </>
-                    ) : (
-                      <div className="v3-onb-cloud-form" data-testid="onb-quick-provider-form">
-                        <div className="v3-onb-cloud-head">
-                          <strong>添加云端模型</strong>
-                          <button
-                            type="button"
-                            className="v3-onb-text-action"
-                            onClick={() => {
-                              setShowQuickAddCloud(false);
-                              if (!activeChoice) setAltsOpen(false);
-                            }}
-                          >
-                            返回
-                          </button>
-                        </div>
-                        <div className="v3-asst-onb-form-grid">
-                          <div className="stack" style={{ gap: 4 }}>
-                            <label className="v3-asst-onb-field-label">服务商预设</label>
-                            <PocketSelect
-                              ariaLabel="服务商预设"
-                              size="sm"
-                              value={presetId}
-                              onValueChange={handleApplyPreset}
-                              options={PROVIDER_PRESETS.map((p) => ({
-                                value: p.id,
-                                label: p.label,
-                              }))}
-                            />
-                          </div>
-                          <div className="stack" style={{ gap: 4 }}>
-                            <label className="v3-asst-onb-field-label">模型名称</label>
-                            <PocketInput
-                              mono
-                              value={provModelName}
-                              placeholder="例如：deepseek-chat"
-                              onChange={(e) => setProvModelName(e.target.value)}
-                            />
-                          </div>
-                        </div>
-                        <div className="stack" style={{ gap: 4 }}>
-                          <label className="v3-asst-onb-field-label">接口地址</label>
-                          <PocketInput
-                            mono
-                            value={provBaseUrl}
-                            placeholder="https://api.example.com/v1"
-                            onChange={(e) => setProvBaseUrl(e.target.value)}
-                          />
-                        </div>
-                        <div className="stack" style={{ gap: 4 }}>
-                          <label className="v3-asst-onb-field-label">接口密钥</label>
-                          <PocketInput
-                            type="password"
-                            mono
-                            value={provApiKey}
-                            placeholder={provProtocol === "ollama" ? "本地服务可留空" : "sk-..."}
-                            onChange={(e) => setProvApiKey(e.target.value)}
-                          />
-                        </div>
-                        {provTestResult ? (
-                          <div
-                            className={`v3-asst-onb-test-note${provTestResult.ok ? " is-ok" : " is-err"}`}
-                            role="status"
-                          >
-                            {provTestResult.text}
-                          </div>
-                        ) : null}
-                        <div className="row wrap" style={{ justifyContent: "flex-end", gap: 8 }}>
-                          <PocketButton
-                            size="sm"
-                            variant="ghost"
-                            disabled={provTesting || provSaving}
-                            onClick={() => void handleTestQuickProvider()}
-                          >
-                            <Zap size={12.5} />
-                            <span>{provTesting ? "测试中…" : "测试连接"}</span>
-                          </PocketButton>
-                          <PocketButton
-                            size="sm"
-                            variant="primary"
-                            disabled={provSaving || provTesting}
-                            onClick={() => void handleSaveQuickProvider()}
-                          >
-                            <Check size={12.5} />
-                            <span>{provSaving ? "保存中…" : "保存并使用"}</span>
-                          </PocketButton>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {activeChoice && !addingModel && (
-                <div className="v3-onb-auto-row" data-testid="onb-auto-failover-row">
-                <div className="v3-onb-auto-copy">
-                  <div className="v3-onb-auto-title-line">
-                    <strong>自动容灾切换</strong>
-                    <span className="v3-onb-pill is-accent" data-testid="onb-auto-badge">
-                      Auto
-                    </span>
-                  </div>
-                  <div className="v3-onb-auto-desc" data-testid="onb-auto-failover-desc">
-                    {autoFailover
-                      ? "主引擎额度不足或离线时自动切换可用备用"
-                      : "已关闭，仅使用当前所选引擎"}
-                  </div>
-                </div>
-                <PocketSwitch
-                  checked={autoFailover}
-                  onCheckedChange={setAutoFailover}
-                  label="自动容灾切换"
-                  data-testid="onb-auto-failover-switch"
-                />
-              </div>
-              )}
-                </>
-              )}
-            </div>
-          ) : (
-            <div className="v3-asst-onb-step is-minimal-identity" data-testid="onb-step-identity">
-              <div className="v3-asst-onb-heading">
-                <h2>选个形象</h2>
-                <p>名字和头像以后也能改。</p>
-              </div>
-
-              <div className="v3-onb-identity-preview">
-                <div
-                  className={`v3-asst-onb-avatar-stage is-compact${activeLiveRig ? " is-live-white" : ""}`}
-                  style={{ backgroundColor: LIVE_AVATAR_BACKGROUND_HEX }}
-                >
-                  {activeLiveRig ? (
-                    <LiveAvatarCanvas
-                      rig={activeLiveRig}
-                      size={60}
-                      mood="greeting"
-                      interactive
-                      customSourceDataUrl={liveAvatarCustomSourceDataUrl}
-                      shape="rounded"
-                      testId="onb-live-avatar-hero"
-                    />
-                  ) : (
-                    <OnboardingAnimatedCompanion
-                      characterId={selectedCharacter.id}
-                      mood="greeting"
-                      size={60}
-                      alt={resolvedName}
-                      testId="onb-animated-avatar-hero"
-                    />
-                  )}
-                </div>
-                <div className="v3-onb-name-inline">
-                  <label className="v3-asst-onb-field-label" htmlFor="onb-assistant-name-input">
-                    助理名称
-                  </label>
-                  <PocketInput
-                    id="onb-assistant-name-input"
-                    data-testid="onb-name-input"
-                    value={nameInput}
-                    maxLength={MAX_ONBOARDING_ASSISTANT_NAME_LEN}
-                    placeholder="例如：小羊、阿柚"
-                    onChange={(e) => setNameInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.nativeEvent.isComposing && !finishing) {
-                        e.preventDefault();
-                        void handleFinish();
-                      }
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div className="v3-onb-av-grid" role="listbox" aria-label="选择助理头像">
-                {AVATAR_PRESETS.map((char, idx) => {
-                  const active = !activeLiveRig && char.id === selectedCharacter.id;
-                  return (
-                    <button
-                      key={char.id}
-                      type="button"
-                      role="option"
-                      aria-selected={active}
-                      aria-label={char.tagline}
-                      title={char.tagline}
-                      data-testid={`onb-avatar-${char.id}`}
-                      className={`v3-onb-av-tile${active ? " is-active" : ""}`}
-                      style={{ backgroundColor: LIVE_AVATAR_BACKGROUND_HEX }}
-                      onClick={() => {
-                        setAvatarId(char.id);
-                        setUseLiveRig(false);
-                      }}
-                    >
-                      <OnboardingAnimatedCompanion
-                        characterId={char.id}
-                        mood={active ? "greeting" : "idle"}
-                        size={42}
-                        alt={char.tagline}
-                        staggerIndex={idx}
-                        testId={`onb-avatar-anim-${char.id}`}
-                      />
-                      <span className="v3-onb-av-label truncate">{char.name}</span>
-                      {active ? (
-                        <span className="v3-asst-onb-avatar-check" aria-hidden="true">
-                          <Check size={10} strokeWidth={3} />
-                        </span>
-                      ) : null}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div
-                className={`v3-asst-onb-diy-card${liveDiyEnabled ? " is-open" : ""}`}
-                data-testid="onboarding-live-avatar-diy-card"
-              >
-                <div className="v3-asst-onb-diy-head">
-                  <div className="v3-asst-onb-diy-copy">
-                    <span className="v3-asst-onb-diy-title">
-                      <Sparkles size={13} aria-hidden="true" />
-                      <span>自定义动态形象工坊</span>
-                    </span>
-                    <span className="v3-asst-onb-diy-desc">
-                      调整配色、配饰和眼神跟随
-                    </span>
-                  </div>
-                  <PocketSwitch
-                    checked={liveDiyEnabled}
-                    onCheckedChange={handleToggleLiveDiy}
-                    label="开启动态形象工坊（纯白底 2.5D 动态形象，实验性）"
-                    data-testid="onboarding-live-avatar-diy-toggle"
-                  />
-                </div>
-
-                {liveDiyEnabled ? (
-                  <div className="v3-asst-onb-diy-body" data-testid="onboarding-live-avatar-presets">
-                    <div
-                      className="v3-asst-onb-diy-presets"
-                      role="radiogroup"
-                      aria-label="选择纯白底 2.5D 动态形象预设"
-                    >
-                      {livePresetRigs.map(({ preset, rig }) => {
-                        const selected = Boolean(
-                          activeLiveRig && liveRigDraft.presetId === preset.id,
-                        );
-                        return (
-                          <button
-                            key={preset.id}
-                            type="button"
-                            role="radio"
-                            aria-checked={selected}
-                            data-testid={`onb-live-preset-${preset.id}`}
-                            className={`v3-asst-onb-diy-preset-card${selected ? " is-active" : ""}`}
-                            onClick={() => handleSelectLivePreset(preset.id)}
-                          >
-                            <span
-                              className="v3-asst-onb-diy-preset-canvas"
-                              style={{ backgroundColor: LIVE_AVATAR_BACKGROUND_HEX }}
-                            >
-                              <LiveAvatarCanvas
-                                rig={rig}
-                                size={48}
-                                mood={selected ? "greeting" : "idle"}
-                                interactive
-                                shape="rounded"
-                                testId={`onb-live-preset-canvas-${preset.id}`}
-                              />
-                            </span>
-                            <span className="v3-asst-onb-diy-preset-meta">
-                              <span className="v3-asst-onb-diy-preset-name">{preset.name}</span>
-                              <span className="v3-asst-onb-diy-preset-tag">{preset.tagline}</span>
-                            </span>
-                            {selected ? (
-                              <span className="v3-asst-onb-avatar-check" aria-hidden="true">
-                                <Check size={10} strokeWidth={3} />
-                              </span>
-                            ) : null}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <div className="v3-asst-onb-diy-actions">
-                      <span className="v3-asst-onb-diy-hint">支持配色、配饰与眼神跟随</span>
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        data-testid="onb-open-live-avatar-studio-btn"
-                        onClick={handleOpenLiveStudio}
-                      >
-                        <Sparkles size={13} />
-                        <span>动态形象工坊</span>
-                      </PocketButton>
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-
-              {submitError ? (
-                <div className="inline-alert" role="alert">
-                  <AlertCircle size={15} />
-                  <span className="grow">{submitError}</span>
-                </div>
-              ) : null}
-            </div>
-          )}
-        </div>
-
-        {(!firstLook || demo) && (
-          <div className="v3-asst-onb-footer">
-            <div className="v3-asst-onb-footer-left">
-              {enginePage ? (
-                !addingModel && <PhoneCue />
-              ) : (
-                <PocketButton
-                  variant="ghost"
-                  disabled={finishing}
-                  data-testid="onb-back-btn"
-                  onClick={() => goToStep("engine")}
-                >
-                  <ArrowLeft size={14} />
-                  <span>上一步</span>
-                </PocketButton>
-              )}
-            </div>
-            <div className="v3-asst-onb-footer-right">
-              {step === "engine" ? (
-                <>
-                  {!firstLook && (
-                    <PocketButton
-                      variant={!demo && ready && !addingModel ? "primary" : "ghost"}
-                      data-testid="onb-next-btn"
-                      onClick={() => goToStep("identity")}
-                    >
-                      <span>{ready && !demo ? "下一步" : "选个形象"}</span>
-                      <ArrowRight size={14} />
-                    </PocketButton>
-                  )}
-                  {demo && (
-                    <PocketButton
-                      data-testid="onb-demo-chat"
-                      onClick={() => {
-                        onClose();
-                        if (onEnterAssistant) onEnterAssistant();
-                        else setWorkbenchMode("assistant");
-                      }}
-                    >
-                      去对话
-                    </PocketButton>
-                  )}
-                </>
-              ) : (
-                <PocketButton
-                  variant="primary"
-                  disabled={finishing}
-                  data-testid="onb-finish-btn"
-                  onClick={() => void handleFinish()}
-                >
-                  {finishing ? <Loader2 size={14} className="pk-spin" /> : <Check size={14} />}
-                  <span>{finishing ? "正在保存…" : ready || demo ? "开始对话" : "保存形象"}</span>
-                </PocketButton>
-              )}
-            </div>
+    <PocketModal open title={title} subtitle="助理设置" hideHeader width={448}
+      className="v3-asst-onb-modal meet-modal" overlayClassName="v3-asst-onb-overlay"
+      onOpenChange={open => { if (!open) back(); }}>
+      <div className="meet" data-testid="assistant-onboarding-modal" data-page={page}>
+        {page === "hello" ? (
+          <PocketIconButton className="meet-close" aria-label="关闭" data-testid="onb-skip-btn"
+            disabled={busy} onClick={back}><X size={17} /></PocketIconButton>
+        ) : detail ? null : (
+          <div className="meet-nav">
+            <PocketIconButton aria-label="返回" data-testid="onb-back-btn" onClick={back}>
+              <ArrowLeft size={18} />
+            </PocketIconButton>
+            <strong>{title}</strong>
           </div>
         )}
+        <div className="meet-body" key={page}>
+          {page === "hello" && (
+            <div className="meet-hello" data-testid="onb-step-identity">
+              <PocketButton variant="ghost" className="meet-portrait" aria-label="更换形象"
+                data-testid="onb-portrait" onClick={() => enter("portrait")} disabled={busy}>
+                {activeLiveRig ? (
+                  <LiveAvatarCanvas rig={activeLiveRig} size={96} mood="greeting"
+                    customSourceDataUrl={liveAvatarCustomSourceDataUrl} shape="rounded" testId="onb-live-avatar-hero" />
+                ) : (
+                  <OnboardingAnimatedCompanion characterId={selectedCharacter.id} mood="greeting"
+                    size={96} alt={selectedCharacter.name} testId="onb-animated-avatar-hero" />
+                )}
+                <span className="meet-edit"><Pencil size={13} /></span>
+              </PocketButton>
+              <label className="meet-name">
+                <span>你好，想叫我什么？</span>
+                <PocketInput aria-label="助理名字" data-testid="onb-name-input" value={nameInput}
+                  maxLength={MAX_ONBOARDING_ASSISTANT_NAME_LEN} disabled={busy}
+                  placeholder={DEFAULT_ONBOARDING_ASSISTANT_NAME}
+                  onFocus={event => event.currentTarget.select()} onChange={event => setDraft(event.target.value)}
+                  onKeyDown={event => {
+                    if (event.key === "Enter" && !event.nativeEvent.isComposing) void handleFinish();
+                  }} />
+              </label>
+              {showModel && (
+                <PocketButton variant="ghost" className="meet-engine" data-testid="onb-swap-btn"
+                  onClick={() => enter("models")} disabled={busy}>
+                  <EngineChoiceIcon choice={activeChoice} size={24} />
+                  <span data-testid="onb-rec-name" className="truncate">{activeChoice.name}</span>
+                  <span data-testid="onb-rec-meta" className="truncate">{activeChoice.modelLabel}</span>
+                  <ChevronRight size={15} />
+                </PocketButton>
+              )}
+              {submitError && <p role="alert">{submitError}</p>}
+              <PocketButton className="meet-next" variant="primary" disabled={busy}
+                data-testid={demo ? "onb-demo-chat" : ready ? "onb-finish-btn" : "onb-swap-btn"}
+                onClick={() => void handleFinish()}>
+                {finishing ? "正在保存…" : ready ? "开始对话" : "选择模型"}<ArrowRight size={16} />
+              </PocketButton>
+              {!ready && <span className="meet-note" role="status">
+                {searching ? "正在查找可用模型…" : "选一个模型，我就能回复你。"}
+              </span>}
+            </div>
+          )}
+          {page === "models" && (
+            <div className="meet-models" data-testid="onb-step-engine">
+              <AssistantSetupModels {...model} onDetail={setDetail} onSaving={setSavingService} disabled={busy} onSelect={choice => {
+                model.onSelect(choice);
+                enter("hello");
+              }} />
+              {model.error && <p role="alert">{model.error}</p>}
+              {!detail && <div className="meet-setting" data-testid="onb-auto-failover-row">
+                <span>不可用时切换备用模型</span>
+                <PocketSwitch checked={autoFailover} onCheckedChange={setFailover}
+                  label="不可用时切换备用模型" data-testid="onb-auto-failover-switch" />
+              </div>}
+            </div>
+          )}
+          {page === "portrait" && (
+            <>
+              <div className="meet-grid">
+                {AVATAR_PRESETS.map((char, idx) => {
+                  const active = !activeLiveRig && selectedCharacter.id === char.id;
+                  return <PocketButton key={char.id} aria-pressed={active} variant="ghost"
+                    data-testid={`onb-avatar-${char.id}`} onClick={() => {
+                      setAvatarId(char.id);
+                      setUseLiveRig(false);
+                      enter("hello");
+                    }}>
+                    <OnboardingAnimatedCompanion characterId={char.id} mood={active ? "greeting" : "idle"}
+                      size={52} alt={char.tagline} staggerIndex={idx} testId={`onb-avatar-anim-${char.id}`} />
+                    <span>{char.name}</span>
+                    {active && <Check aria-hidden="true" size={14} />}
+                  </PocketButton>;
+                })}
+              </div>
+              <div className="meet-setting">
+                <span>自定义动态形象</span>
+                <PocketSwitch checked={liveDiyEnabled} onCheckedChange={enabled => {
+                  setLiveDiyEnabled(enabled);
+                  setUseLiveRig(enabled);
+                }} label="自定义动态形象" data-testid="onboarding-live-avatar-diy-toggle" />
+              </div>
+              {liveDiyEnabled && (
+                <PocketButton className="meet-next" variant="soft" data-testid="onb-open-live-avatar-studio-btn"
+                  onClick={() => { initialStudioRig.current = storeLiveRig; openStudio(true); }}>打开形象工坊<ChevronRight size={16} /></PocketButton>
+              )}
+            </>
+          )}
+        </div>
       </div>
-      {open && liveDiyEnabled && liveDiyStudioOpen ? (
-        <LiveAvatarDiyModal open={liveDiyStudioOpen} onOpenChange={handleLiveStudioOpenChange} />
-      ) : null}
+      {liveDiyStudioOpen && <LiveAvatarDiyModal open onOpenChange={open => {
+        if (!open && assistantAvatarStore.get().liveAvatarRig !== initialStudioRig.current) setUseLiveRig(true);
+        openStudio(open);
+      }} />}
     </PocketModal>
   );
 }

@@ -5,13 +5,9 @@
  *     - First boot into Desktop Workbench (`workbenchMode === "work"`): onboarding NEVER pops up.
  *     - First click on left sidebar「助理」(`mode-switch-assistant`): minimal centered modal appears.
  *     - Zero internal engineering jargon or raw usage counts (`Uniflo`, `128 次`, `已按频次`, `ACP`, `Harness`, `fallback`).
- *     - Silent recommended engine (`Codex` marked `recommended: true`) displayed with inline `更换` button (0 stacked cards).
- *     - Clicking `更换` smoothly expands all switchable local + cloud engines; selecting `Claude Code` swaps & closes drawer.
- *     - Default-ON `Auto` failover `PocketSwitch` toggles cleanly (`true -> false`) with live description update.
- *     - Clicking `下一步` opens Step 2 (`选个形象`) with 6 pure-white animated avatars + optional DIY workshop toggle (OFF by default);
- *       `上一步` reverses cleanly without losing engine or `Auto = OFF` state; `开始对话` closes modal into Assistant chat and
- *       persists `executionMode`, `acp.harness`, `autoFailover: false`, `acp.fallbackToModel: false`, `acp.fallbacks: []`, `avatarId`,
- *       and `lifecycle.onboarding.status === "completed"` to the backend.
+ *     - First conversation asks just one question; model & portrait are reversible side trips.
+ *     - Open local tools, select a specific model from its catalog; verify cloud source is also reachable.
+ *     - Default failover, persistent changes, avatar contrast and layout across width changes.
  *     - Returning to work & clicking「助理」again NEVER re-triggers auto-onboarding.
  *     - Manual reopen reflects persisted `Auto = OFF`, toggling back ON + saving persists `autoFailover: true` + backup `acp.fallbacks`.
  *     - Strictly 0 viewport clipping, 0 `elementFromPoint` occlusion, 0 console errors, 0 uncaught page errors
@@ -351,6 +347,12 @@ async function startFakeRelayServer(): Promise<FakeRelayHarness> {
         edited: true,
       };
       sendJson(res, 200, config);
+      return;
+    }
+    if (req.method === "GET" && pathname === "/v1/assistant/acp/models") {
+      const id = new URL(req.url!, "http://localhost").searchParams.get("harness");
+      const family = probedHarnesses.find(h => h.id === id);
+      sendJson(res, 200, { harness: id, deviceId: hostId, models: family?.models ?? [] });
       return;
     }
     if (req.method === "GET" && pathname === "/v1/assistant/acp/harnesses") {
@@ -784,12 +786,8 @@ describe("Module #4: Minimal Centered Onboarding + Default-ON Auto Failover (Des
     assert.match(mobileModal, /autoFailover/);
     assert.equal(/Uniflo|已按频次|\d+\s*次/.test(mobileModal), false, "Mobile onboarding must contain 0 raw counts or Uniflo copy");
 
-    const mobileModels = fs.readFileSync(
-      path.resolve(REPO_ROOT, "apps/mobile/src/app/assistant-config/models.tsx"),
-      "utf8",
-    );
-    assert.match(mobileModels, /自动容灾切换（Auto）/);
-    assert.match(mobileModels, /autoFailover:\s*nextOn/);
+    // Mobile write-through is exercised by apps/mobile/test/b33-assistant-model-order.test.ts
+    // using the mounted toggle; its label and handler's argument name are not API.
   });
 
   test("2. Real Headless Chrome (Light + Dark × Wide + Narrow): work-first launch -> click 助理 -> centered minimal modal -> 0 jargon -> swap engine -> toggle Auto -> persist to Relay -> 0 clipping/occlusion/errors", async (t) => {
@@ -813,6 +811,7 @@ import "/src/styles/drop-rail.css";
 import "/src/styles/lightbox.css";
 import "/src/styles/live-avatar.css";
 import "/src/styles/tea-house.css";
+import "/src/styles/assistant-call.css";
 import { App } from "/src/App.tsx";
 import { saveSession } from "/src/lib/bridge.ts";
 import { updateSettings } from "/src/lib/store.ts";
@@ -989,26 +988,20 @@ void boot();
     const step1Text = await browser.eval<string>(
       '(document.querySelector(\'[data-testid="assistant-onboarding-modal"]\')?.innerText || "")',
     );
-    assert.ok(step1Text.includes("助理已就绪"), `Expected friendly headline, got: ${step1Text}`);
-    assert.ok(step1Text.includes("Codex"), `Expected silently recommended Codex engine, got: ${step1Text}`);
-    assert.ok(step1Text.includes("推荐"), `Expected 推荐 badge, got: ${step1Text}`);
-    assert.ok(step1Text.includes("更换"), `Expected inline 更换 button, got: ${step1Text}`);
-    assert.ok(step1Text.includes("自动容灾切换"), `Expected Auto failover row, got: ${step1Text}`);
-    assert.ok(step1Text.includes("Auto"), `Expected Auto badge, got: ${step1Text}`);
-    assert.equal(
-      hasForbiddenOnboardingJargon(step1Text),
-      false,
-      `Forbidden internal jargon or raw frequency count leaked in Step 1 UI: ${step1Text}`,
-    );
-
-    // Verify Auto switch starts ON with accurate copy
-    const initialAuto = await browser.eval<{ checked: string | null; desc: string }>(`({
-      checked: document.querySelector('[data-testid="onb-auto-failover-switch"]')?.getAttribute("aria-checked") ?? null,
-      desc: (document.querySelector('[data-testid="onb-auto-failover-desc"]')?.textContent || "").trim(),
-    })`);
-    assert.equal(initialAuto.checked, "true", "Auto failover switch must default to ON");
-    assert.equal(initialAuto.desc, "主引擎额度不足或离线时自动切换可用备用");
-
+    const selector = (id: string) => JSON.stringify('[data-testid="' + id + '"]');
+    const waitForControl = (id: string) => browser.waitFor('!!document.querySelector(' + selector(id) + ')');
+    const click = async (id: string) => {
+      await waitForControl(id);
+      await browser.eval('document.querySelector(' + selector(id) + ').click()');
+    };
+    const checked = (id: string) => browser.eval<string>(
+      'document.querySelector(' + selector(id) + ')?.getAttribute("aria-checked")');
+    assert.ok(step1Text.includes("Codex"), step1Text);
+    assert.equal(step1Text.split("？").length - 1, 1, "One question, not a setup form");
+    assert.equal(await browser.eval('document.querySelectorAll(".meet textarea, .meet [role=switch]").length'), 0);
+    await waitForControl("onb-swap-btn");
+    await waitForControl("onb-finish-btn");
+    assert.equal(hasForbiddenOnboardingJargon(step1Text), false, step1Text);
     // 4. Audit Light + Dark × Wide (1280×820) + Narrow (720×760) for 0 clipping & 0 occlusion
     await auditModalGeometry("Step1 Light Wide 1280x820");
 
@@ -1030,80 +1023,56 @@ void boot();
     await browser.setViewport(1280, 820);
     await new Promise((r) => setTimeout(r, 100));
 
-    // 5. Click inline `更换` button -> smooth inline drawer opens with local + cloud engines, 0 jargon, 0 occlusion!
-    await browser.eval('document.querySelector(\'[data-testid="onb-swap-btn"]\').click()');
-    await browser.waitFor(
-      'document.querySelector(\'[data-testid="onb-swap-btn"]\')?.getAttribute("aria-expanded") === "true"',
-    );
-    await new Promise((r) => setTimeout(r, 240));
-    const drawerState = await browser.eval<{ height: number; text: string }>(`(() => {
-      const el = document.querySelector('[data-testid="onb-engine-drawer"]');
-      return { height: el ? el.getBoundingClientRect().height : 0, text: el ? el.innerText : "" };
-    })()`);
-    assert.ok(drawerState.height > 40, `Expected expanded inline drawer height > 40px, got ${drawerState.height}`);
-    assert.ok(drawerState.text.includes("Claude Code"));
-    assert.ok(drawerState.text.includes("Codex"));
-    assert.ok(drawerState.text.includes("OMP"));
-    assert.ok(drawerState.text.includes("DeepSeek"));
-    assert.equal(
-      hasForbiddenOnboardingJargon(drawerState.text),
-      false,
-      `Forbidden jargon leaked in expanded engine drawer: ${drawerState.text}`,
-    );
-    await auditModalGeometry("Step1 Drawer Open Light 1280x820");
-
-    // Switch engine to Claude Code -> drawer closes smoothly and primary card updates to Claude Code
-    await browser.eval('document.querySelector(\'[data-testid="onb-engine-opt-local:claude"]\').click()');
-    await browser.waitFor(
-      'document.querySelector(\'[data-testid="onb-swap-btn"]\')?.getAttribute("aria-expanded") === "false"',
-    );
-    const swappedName = await browser.eval<string>(
-      '(document.querySelector(\'[data-testid="onb-rec-name"]\')?.textContent || "").trim()',
-    );
-    assert.equal(swappedName, "Claude Code");
-
-    // 6. Toggle Auto failover switch OFF -> live UI state & description update immediately
-    await browser.eval('document.querySelector(\'[data-testid="onb-auto-failover-switch"]\').click()');
-    await browser.waitFor(
-      'document.querySelector(\'[data-testid="onb-auto-failover-switch"]\')?.getAttribute("aria-checked") === "false"',
-    );
-    const toggledAutoDesc = await browser.eval<string>(
-      '(document.querySelector(\'[data-testid="onb-auto-failover-desc"]\')?.textContent || "").trim()',
-    );
-    assert.equal(toggledAutoDesc, "已关闭，仅使用当前所选引擎");
-
-    // 7. Click `下一步` -> Step 2 (`选个形象`) -> Light + Dark audit -> bidirectional `上一步` preserves state -> `开始对话`!
-    await browser.eval('document.querySelector(\'[data-testid="onb-next-btn"]\').click()');
-    await browser.waitFor('Boolean(document.querySelector(\'[data-testid="onb-step-identity"]\'))');
-    const step2Text = await browser.eval<string>(
-      '(document.querySelector(\'[data-testid="assistant-onboarding-modal"]\')?.innerText || "")',
-    );
-    assert.ok(step2Text.includes("选个形象"));
-    assert.equal(
-      hasForbiddenOnboardingJargon(step2Text),
-      false,
-      `Forbidden jargon leaked in Step 2 UI: ${step2Text}`,
-    );
-    await auditModalGeometry("Step2 Light Wide 1280x820");
-    await browser.eval('window.__setTheme("dark")');
-    await new Promise((r) => setTimeout(r, 120));
-    await auditModalGeometry("Step2 Dark Wide 1280x820");
-    await browser.eval('window.__setTheme("light")');
-
-    // Verify bidirectional back navigation retains Claude Code + Auto OFF
-    await browser.eval('document.querySelector(\'[data-testid="onb-back-btn"]\').click()');
-    await browser.waitFor('Boolean(document.querySelector(\'[data-testid="onb-step-engine"]\'))');
-    const preserved = await browser.eval<{ name: string; autoChecked: string | null }>(`({
-      name: (document.querySelector('[data-testid="onb-rec-name"]')?.textContent || "").trim(),
-      autoChecked: document.querySelector('[data-testid="onb-auto-failover-switch"]')?.getAttribute("aria-checked") ?? null,
-    })`);
-    assert.equal(preserved.name, "Claude Code");
-    assert.equal(preserved.autoChecked, "false");
-
-    // Advance to Step 2, pick kuro-cat avatar, and type custom nickname "阿柚"
-    await browser.eval('document.querySelector(\'[data-testid="onb-next-btn"]\').click()');
-    await browser.waitFor('Boolean(document.querySelector(\'[data-testid="onb-avatar-kuro-cat"]\'))');
-    await browser.eval('document.querySelector(\'[data-testid="onb-avatar-kuro-cat"]\').click()');
+    // Model selection uses the live directory, not the first model in a baked-in preset.
+    await click("onb-swap-btn");
+    await waitForControl("setup-harness-claude");
+    assert.equal(await checked("onb-auto-failover-switch"), "true");
+    const tools = await browser.eval<string>('document.querySelector(".meet").innerText');
+    for (const family of ["Claude Code", "Codex", "OMP"]) assert.ok(tools.includes(family), tools);
+    assert.equal(hasForbiddenOnboardingJargon(tools), false, tools);
+    await auditModalGeometry("Local tools");
+    await click("setup-source-custom");
+    await waitForControl("setup-provider-deepseek");
+    assert.match(await browser.eval<string>('document.querySelector(".meet").innerText'), /DeepSeek/);
+    await auditModalGeometry("Custom services");
+    await click("setup-source-acp");
+    await click("onb-auto-failover-switch");
+    assert.equal(await checked("onb-auto-failover-switch"), "false");
+    await click("setup-harness-claude");
+    await waitForControl("setup-model-auto");
+    await waitForControl("setup-model-option");
+    await auditModalGeometry("Model family");
+    await click("setup-model-option");
+    await waitForControl("onb-rec-name");
+    const verifyChoice = async () => {
+      const summary = await browser.eval<string>('document.querySelector(".meet-engine").innerText');
+      assert.match(summary, /Claude Code/);
+      assert.match(summary, /Sonnet/);
+      await click("onb-swap-btn");
+      await waitForControl("onb-auto-failover-switch");
+      assert.equal(await checked("onb-auto-failover-switch"), "false");
+      await click("onb-back-btn");
+      await waitForControl("onb-finish-btn");
+    };
+    await verifyChoice();
+    await click("onb-portrait");
+    await waitForControl("onb-avatar-kuro-cat");
+    assert.equal(await browser.eval('document.querySelectorAll(".meet-grid button").length'), 6);
+    assert.equal(await checked("onboarding-live-avatar-diy-toggle"), "false");
+    await auditModalGeometry("Portrait light");
+    assert.equal(await browser.eval('!!document.querySelector("[data-testid=onb-open-live-avatar-studio-btn]")'), false);
+    await click("onboarding-live-avatar-diy-toggle");
+    await click("onb-open-live-avatar-studio-btn");
+    await waitForControl("live-avatar-cancel-btn");
+    await click("live-avatar-cancel-btn");
+    await browser.waitFor('!document.querySelector("[data-testid=live-avatar-cancel-btn]")');
+    await click("onb-back-btn");
+    await waitForControl("onb-live-avatar-hero");
+    await click("onb-portrait");
+    await click("onboarding-live-avatar-diy-toggle");
+    assert.equal(await checked("onboarding-live-avatar-diy-toggle"), "false");
+    await click("onb-avatar-kuro-cat");
+    await waitForControl("onb-name-input");
     await browser.eval(`(() => {
       const input = document.querySelector('[data-testid="onb-name-input"]');
       if (!input) throw new Error("missing onb-name-input");
@@ -1114,66 +1083,30 @@ void boot();
     await browser.waitFor(
       '(document.querySelector(\'[data-testid="onb-name-input"]\')?.value || "") === "阿柚"',
     );
-
-    // P1-1 regression: resize live across the 860px layout breakpoint (1280×820 -> 720×760 -> 1280×820)
-    // in Dark & Light themes — modal MUST NOT unmount or reset back to Step 1!
-    await browser.eval('window.__setTheme("dark")');
-    await new Promise((r) => setTimeout(r, 100));
-    // P2-2 regression: dark-mode checkmark on pure-white avatar tile must stay crisp dark-on-white
-    const checkContrast = await browser.eval<{ bg: string; color: string }>(`(() => {
-      const badge = document.querySelector('[data-testid="onb-avatar-kuro-cat"] .v3-asst-onb-avatar-check');
-      if (!badge) return { bg: "", color: "" };
-      const cs = getComputedStyle(badge);
-      return { bg: cs.backgroundColor, color: cs.color };
-    })()`);
-    assert.equal(checkContrast.bg, "rgb(24, 24, 27)", "Avatar checkmark badge must use dark #18181b circle on #FFFFFF tile");
-    assert.equal(checkContrast.color, "rgb(255, 255, 255)", "Avatar checkmark glyph must stay pure white");
-
-    await browser.setViewport(720, 760);
-    await new Promise((r) => setTimeout(r, 180));
-    await auditModalGeometry("Step2 Dark Narrow 720x760 after resize");
-    const afterNarrowResize = await browser.eval<{
-      onStep2: boolean;
-      nameVal: string;
-      kuroSelected: string | null;
-    }>(`({
-      onStep2: Boolean(document.querySelector('[data-testid="onb-step-identity"]')),
-      nameVal: document.querySelector('[data-testid="onb-name-input"]')?.value ?? "",
-      kuroSelected: document.querySelector('[data-testid="onb-avatar-kuro-cat"]')?.getAttribute("aria-selected") ?? null,
-    })`);
-    assert.equal(afterNarrowResize.onStep2, true, "Resizing 1280->720 must keep modal on Step 2 without unmount/reset");
-    assert.equal(afterNarrowResize.nameVal, "阿柚", "Resizing 1280->720 must preserve edited nickname");
-    assert.equal(afterNarrowResize.kuroSelected, "true", "Resizing 1280->720 must preserve selected avatar");
-
-    // Verify Step 1 choices (Claude Code + Auto OFF) also survived the 1280->720 resize
-    await browser.eval('document.querySelector(\'[data-testid="onb-back-btn"]\').click()');
-    await browser.waitFor('Boolean(document.querySelector(\'[data-testid="onb-step-engine"]\'))');
-    const narrowStep1Preserved = await browser.eval<{ name: string; autoChecked: string | null }>(`({
-      name: (document.querySelector('[data-testid="onb-rec-name"]')?.textContent || "").trim(),
-      autoChecked: document.querySelector('[data-testid="onb-auto-failover-switch"]')?.getAttribute("aria-checked") ?? null,
-    })`);
-    assert.equal(narrowStep1Preserved.name, "Claude Code", "Switched engine must survive 1280->720 resize");
-    assert.equal(narrowStep1Preserved.autoChecked, "false", "Auto=OFF must survive 1280->720 resize");
-
-    // Return to Step 2 and resize back across 860px (720×760 -> 1280×820)
-    await browser.eval('document.querySelector(\'[data-testid="onb-next-btn"]\').click()');
-    await browser.waitFor('Boolean(document.querySelector(\'[data-testid="onb-step-identity"]\'))');
-    await browser.setViewport(1280, 820);
-    await browser.eval('window.__setTheme("light")');
-    await new Promise((r) => setTimeout(r, 180));
-    await auditModalGeometry("Step2 Light Wide 1280x820 after resize back");
-    const afterWideResize = await browser.eval<{
-      onStep2: boolean;
-      nameVal: string;
-      kuroSelected: string | null;
-    }>(`({
-      onStep2: Boolean(document.querySelector('[data-testid="onb-step-identity"]')),
-      nameVal: document.querySelector('[data-testid="onb-name-input"]')?.value ?? "",
-      kuroSelected: document.querySelector('[data-testid="onb-avatar-kuro-cat"]')?.getAttribute("aria-selected") ?? null,
-    })`);
-    assert.equal(afterWideResize.onStep2, true, "Resizing 720->1280 must keep modal on Step 2 without unmount/reset");
-    assert.equal(afterWideResize.nameVal, "阿柚", "Resizing 720->1280 must preserve edited nickname");
-    assert.equal(afterWideResize.kuroSelected, "true", "Resizing 720->1280 must preserve selected avatar");
+    // Resizing across the mobile breakpoint may not reset drafts or discard the chosen tool.
+    for (const [width, height, theme] of [[1280, 820, "dark"], [720, 760, "dark"], [1280, 820, "light"]] as const) {
+      await browser.setViewport(width, height);
+      await browser.eval('window.__setTheme(' + JSON.stringify(theme) + ')');
+      await browser.waitFor("window.innerWidth === " + width);
+      await auditModalGeometry("Name " + theme + width);
+      assert.equal(await browser.eval('document.querySelector(".meet input").value'), "阿柚");
+      await verifyChoice();
+      await click("onb-portrait");
+      await waitForControl("onb-avatar-kuro-cat");
+      await auditModalGeometry("Portrait " + theme + width);
+      assert.equal(await browser.eval('document.querySelector(' + selector("onb-avatar-kuro-cat") + ').getAttribute("aria-pressed")'), "true");
+      const ratio = await browser.eval<number>(`(() => {
+        const style = getComputedStyle(document.querySelector('.meet-grid [aria-pressed="true"] > svg'));
+        const luminance = str => str.match(/[0-9.]+/g).slice(0, 3).map(c => Number(c) / 255)
+          .map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)
+          .reduce((y, c, i) => y + c * [0.2126, 0.7152, 0.0722][i], 0);
+        const pair = [style.color, style.backgroundColor].map(luminance);
+        return (Math.max(...pair) + 0.05) / (Math.min(...pair) + 0.05);
+      })()`);
+      assert.ok(ratio >= 3, "WCAG non-text selection contrast: " + ratio);
+      await click("onb-back-btn");
+      await waitForControl("onb-finish-btn");
+    }
 
     // P2-1 regression: ordinary HTTP 500 on onboarding/apply MUST keep modal open with inline error alert & allow retry!
     relay.failNextApplyWith(500);
@@ -1210,6 +1143,8 @@ void boot();
     assert.equal(applyPayload.name, "阿柚");
     assert.equal(persistedCfg.executionMode, "acp");
     assert.equal(persistedCfg.acp?.harness, "claude");
+    assert.equal(persistedCfg.acp?.model, "claude-sonnet-4-6");
+    assert.equal(applyPayload.triggerGreeting, true);
     assert.equal(persistedCfg.autoFailover, false);
     assert.equal(persistedCfg.acp?.fallbackToModel, false);
     assert.deepEqual(persistedCfg.acp?.fallbacks, []);
@@ -1229,6 +1164,7 @@ void boot();
 
     // 10. Manual reopen reflects persisted Auto=OFF; toggling Auto back ON & saving persists autoFailover=true + backups!
     await browser.eval("window.__reopenOnboarding()");
+    await click("onb-swap-btn");
     await browser.waitFor('Boolean(document.querySelector(\'[data-testid="onb-auto-failover-switch"]\'))');
     const reopenedAuto = await browser.eval<string | null>(
       'document.querySelector(\'[data-testid="onb-auto-failover-switch"]\')?.getAttribute("aria-checked") ?? null',
@@ -1238,7 +1174,7 @@ void boot();
     await browser.waitFor(
       'document.querySelector(\'[data-testid="onb-auto-failover-switch"]\')?.getAttribute("aria-checked") === "true"',
     );
-    await browser.eval('document.querySelector(\'[data-testid="onb-next-btn"]\').click()');
+    await browser.eval('document.querySelector(\'[data-testid="onb-back-btn"]\').click()');
     await browser.waitFor('Boolean(document.querySelector(\'[data-testid="onb-finish-btn"]\'))');
     await browser.eval('document.querySelector(\'[data-testid="onb-finish-btn"]\').click()');
     await browser.waitFor('!document.querySelector(\'[data-testid="assistant-onboarding-modal"]\')');

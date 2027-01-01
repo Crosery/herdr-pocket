@@ -5,7 +5,7 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Haptics from "expo-haptics";
 import * as Clipboard from "expo-clipboard";
-import { parsePairInput } from "@herdr-pocket/protocol";
+import { parseMobilePairInput } from "../lib/mobilePairInput";
 import { Card, PageBackground, PairSuccess } from "../components/ui";
 import { PocketButton, PocketInput } from "../components/pocket";
 import { PocketKeyboardAvoidingView } from "../components/PocketKeyboardAvoidingView";
@@ -62,7 +62,7 @@ function ConnectionForm({reopen}:{reopen?:()=>void}) {
     const look = async () => {
       if (!(await Clipboard.hasStringAsync().catch(() => false))) return setClip(null);
       const text = (await Clipboard.getStringAsync().catch(() => "")).trim();
-      const hit = text.length <= 500 ? parsePairInput(text) : null;
+      const hit = text.length <= 500 ? parseMobilePairInput(text) : null;
       setClip(hit?.server ? { server: hit.server, code: hit.code } : null);
     };
     void look();
@@ -70,7 +70,7 @@ function ConnectionForm({reopen}:{reopen?:()=>void}) {
     return () => sub.remove();
   }, []);
 
-  const parsed = parsePairInput(input);
+  const parsed = parseMobilePairInput(input);
   const useServer = parsed?.server ?? server.trim();
   const ready = !!parsed && !!useServer;
   const needsServer = !!parsed && !useServer;
@@ -100,7 +100,7 @@ function ConnectionForm({reopen}:{reopen?:()=>void}) {
       setError("剪贴板里没有内容");
       return;
     }
-    setError(parsePairInput(text) ? null : "剪贴板里的内容不像邀请链接或配对码");
+    setError(parseMobilePairInput(text) ? null : "剪贴板里的内容不像邀请链接或配对码");
     setInput(text);
   }
 
@@ -179,7 +179,7 @@ function ConnectionForm({reopen}:{reopen?:()=>void}) {
           placeholder="https://pocket.example.com"
           value={server}
           onChangeText={(t) => {
-            const hit = parsePairInput(t);
+            const hit = parseMobilePairInput(t);
             if (hit?.server && hit?.code) {
               setServer(hit.server);
               setInput(hit.code);

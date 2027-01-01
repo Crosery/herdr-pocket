@@ -7,7 +7,7 @@
  * - First-entry 3-step progressive guide (non-blocking, skippable, replayable).
  * - Low-frequency full-page tools (Memory Graph / Advanced Config) open on demand in centered `PocketModal`.
  */
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ArrowUpRight, CalendarClock, Globe, Phone, X } from "lucide-react";
 import type { PortalItem } from "@herdr-pocket/protocol";
 import { syncLegacyUpstreamFeedsToAssistantSources } from "../lib/assistantSourcesStore";
@@ -54,8 +54,8 @@ import {
 } from "../lib/floatingDock";
 import { formatPortalTooltipTitle, makePortalKey, portalStore } from "../lib/portalClient";
 import { AiBrowserFloatingPiP, AssistantInlineBrowserContext } from "./AiBrowserFloatingPiP";
-import { AiBrowserTabPane } from "./AiBrowserTabPane";
-import { PortalTabPane } from "./PortalTabPane";
+const AiBrowserTabPane = lazy(() => import("./AiBrowserTabPane").then(m => ({ default: m.AiBrowserTabPane })));
+const PortalTabPane = lazy(() => import("./PortalTabPane").then(m => ({ default: m.PortalTabPane })));
 import {
   browserSpacesStore,
   closeBrowserTab,
@@ -101,7 +101,7 @@ import { TopbarBrowserButton, TopbarDevicesButton, TopbarQuickMoreMenu } from ".
 import { AssistantFirstRunGuide } from "./AssistantFirstRunGuide";
 import { useAssistantBannerSlot } from "./useAssistantBannerSlot";
 import { AssistantView as FullStageChat } from "../views/AssistantView";
-import { WebPane } from "../views/WorkbenchView";
+import { WebPane } from "../views/WorkbenchSurfaces";
 import {
   PocketButton,
   PocketHintButton,
@@ -879,7 +879,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
                   </PocketButton>
                 </div>
               </div>
-              <div className="v3-asst-inline-browser-body">
+              <div className="v3-asst-inline-browser-body"><Suspense fallback={null}>
                 {renderedBrowser.kind === "portal" ? (
                   <PortalTabPane
                     hostId={renderedBrowser.hostId}
@@ -910,7 +910,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
                     onClosedSpace={closeAssistantInlineBrowser}
                   />
                 )}
-              </div>
+              </Suspense></div>
             </aside>
           ) : null}
         </div>

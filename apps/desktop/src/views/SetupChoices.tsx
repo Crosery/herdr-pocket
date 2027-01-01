@@ -30,7 +30,7 @@ const initialize: Choice = {
 };
 const join: Choice = {
   to: "relay", id: "onboarding-existing", label: "加入已有工作台",
-  purpose: "使用邀请链接或配对码，不用重新部署。",
+  purpose: "扫码，或打开收到的邀请地址。",
   graphic: [KeyRound, Link2, Laptop],
 };
 

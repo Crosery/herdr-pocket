@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight } from "lucide-react";
+import { ArrowLeft, ArrowRight, ScanLine } from "lucide-react";
 import { readOfficialRelayUrl, type PairResponse } from "@herdr-pocket/protocol";
 import { modalStackStore, PocketButton } from "../components/PocketUI";
 import { ProductBrandAvatar } from "../components/ProductBrandAvatar";
@@ -81,7 +81,7 @@ export function OnboardingView({
     if (lesson) {
       if (scan) return (
         <section className="wf-scan" data-testid="onboarding-step-phone">
-          <h2 className="wf-title">用手机扫码连接</h2>
+          <h2 className="wf-title">连接手机</h2>
           <PairPhonePanel onPaired={() => {
             markOnboardingStepCompleted("phone");
             setPairedPhone(true);
@@ -104,10 +104,10 @@ export function OnboardingView({
         return <QuickRelayGuide onContinue={() => go("relay")} />;
       case "relay":
         return (
-          <>
-            <h2 className="wf-title">连接工作台</h2>
-            <ConnectRelayPanel onboarding autoFocus onConnected={paired} fromQuickSetup={path.at(-2) === "quick"} />
-          </>
+          <section className="wf-join">
+            <h2 className="wf-title">加入工作台</h2>
+            <ConnectRelayPanel onboarding onConnected={paired} fromQuickSetup={path.at(-2) === "quick"} />
+          </section>
         );
       case "welcome":
       case "self":
@@ -129,6 +129,12 @@ export function OnboardingView({
               <ProductBrandAvatar size={30} testId={frame ? "onboarding-hero-brand-avatar" : "onboarding-product-brand-avatar"} />
               Atmamis
             </span>}
+            {!lesson && entry === "welcome" && official && (
+              <PocketButton variant="ghost" className="wf-text-btn wf-enter" data-testid="onboarding-invited"
+                onClick={() => go("relay")}>
+                <ScanLine size={16} aria-hidden />用邀请加入
+              </PocketButton>
+            )}
             {lesson && <PocketButton variant="ghost" className="wf-text-btn wf-enter" data-testid="setup-enter" onClick={finish}>
               进入工作台 <ArrowRight size={15} aria-hidden />
             </PocketButton>}

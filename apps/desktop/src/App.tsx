@@ -1,11 +1,13 @@
 import { promptStatus } from "./lib/agentPromptEvidence";
 import { lazy, Suspense, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType } from "react";
 import { AlertCircle, AppWindow, Bot, Laptop, MessageSquare, Moon, QrCode, Server, Settings, Sun, X } from "lucide-react";
-import { parsePairLink, parseTeaInviteLink, type IdentityHintResponse, type PairResponse } from "@herdr-pocket/protocol";
+import { parseTeaInviteLink, type IdentityHintResponse, type PairResponse } from "@herdr-pocket/protocol";
+import { onFirstMount } from "./components/FirstOpenBoundary";
+import { useViewerInvites } from "./components/ViewerInviteGate";
 import { dismissTransientToasts, overlayStore, PocketBadge, PocketButton, PocketErrorBoundary, PocketInput, PocketModal, ToastProvider, useToast } from "./components/PocketUI";
 import { XiaoyangOrb } from "./components/MascotAndVendor";
 import type { NavItem } from "./components/Sidebar";
-import { DesktopShell } from "./shell/DesktopShell";
+const DesktopShell = onFirstMount(() => import("./shell/DesktopShell").then(m => m.DesktopShell), () => <div className="boot-screen"><TitlebarStrip /><XiaoyangOrb mood="hello" size={104} /></div>);
 const MobileAppShell = lazy(() => import("./mobile/MobileAppShell").then((m) => ({ default: m.MobileAppShell })));
 const PairPhoneModal = lazy(() => import("./components/PairPhoneModal").then((m) => ({ default: m.PairPhoneModal })));
 import { ConnectRelayPanel, RELAY_EXPLAINER } from "./components/ConnectRelayPanel";
@@ -56,7 +58,7 @@ import { hydrateWorkspaceState } from "./lib/workspacePersist";
 import { portalStore } from "./lib/portalClient";
 import { startAutoUpdateChecks } from "./lib/updates";
 import {
-  answerJoinRequest, applyAuthenticatedPairResponse, cancelPendingLocalHostPairing, completePairing, getActiveToken, getJoinRequest,
+  answerJoinRequest, applyAuthenticatedPairResponse, cancelPendingLocalHostPairing, getActiveToken, getJoinRequest,
   pairWithLocalHostWithin, pingRelay, signOut, startLocalDirectOnly, startRelayLink, stopRelayLink,
 } from "./lib/relay";
 import { allAgents, applyThemeAttribute, liveStore, settingsStore, spacedTitle, updateSettings } from "./lib/store";
@@ -455,6 +457,10 @@ function PocketAppShell() {
     }
     queueFirstRunPasskeyPrompt({ server: pairedServer, deviceId: res.device.id, deviceName: res.device.name });
   }, []);
+  const { receive: receiveInvite, dialog: inviteDialog } = useViewerInvites({
+    ready: boot === "ready", hasIdentity: Boolean(server || h5Hint?.anchored || h5Hint?.passkeyLinked),
+    onPaired: maybePromptH5Passkey, onError: setAutoError,
+  });
 
   useEffect(() => {
     const platform = detectPlatform();
@@ -581,16 +587,7 @@ function PocketAppShell() {
         });
         return;
       }
-      const hit = parsePairLink(clean);
-      if (hit) {
-        void completePairing(hit.server, hit.code, undefined, "link").then(
-          (res) => {
-            toast("已通过链接重新配对");
-            maybePromptH5Passkey(hit.server, res);
-          },
-          (e) => toast((e as Error).message, true),
-        );
-      }
+      receiveInvite(clean);
     };
     const drainNativeOpenUrls = () => {
       if (!isTauri()) return;
@@ -624,7 +621,7 @@ function PocketAppShell() {
         window.__POCKET_DRAIN_OPEN_URLS__ = undefined;
       }
     };
-  }, [maybePromptH5Passkey, toast]);
+  }, [receiveInvite, toast]);
 
   // Startup never waits on the network: a saved session connects in the background, and a
   // logged-in herdr-pocket on this computer is tried once with a deadline.
@@ -700,27 +697,12 @@ function PocketAppShell() {
 
       if (isH5Web() && typeof window !== "undefined") {
         const url = new URL(window.location.href);
-        const pairParam = url.searchParams.get("pair")?.trim();
         const approveParam = url.searchParams.get("approve")?.trim();
         const inferred = inferRelayUrlFromLocation(window.location);
-        if (pairParam || approveParam) {
+        if (approveParam) {
           window.history.replaceState(null, "", `${url.pathname}${url.hash}`);
         }
         if (approveParam && alive) setPendingApproveId(approveParam);
-
-        if (pairParam && inferred) {
-          try {
-            const res = await completePairing(inferred, pairParam, undefined, "qr");
-            if (!alive) return;
-            toast("服务已连接");
-            maybePromptH5Passkey(inferred, res);
-            setBoot("ready");
-            return;
-          } catch (err) {
-            if (!alive) return;
-            setAutoError((err as Error).message);
-          }
-        }
 
         const saved = await loadSession();
         if (!alive) return;
@@ -984,7 +966,8 @@ function PocketAppShell() {
     if (srv) maybePromptH5Passkey(srv, res);
     if (firstChat && res) handleMobileTab("assistant");
   };
-  if (admitFirst && !guide && !pendingApproveId && !firstGuideClosed && !manualAssistantOnboardingOpen &&
+  if (inviteDialog && !server) return inviteDialog;
+  if (admitFirst && !inviteDialog && !guide && !pendingApproveId && !firstGuideClosed && !manualAssistantOnboardingOpen &&
     (!server ? !autoError && !h5Hint?.anchored && !h5Hint?.passkeyLinked : showAutoAssistantOnboarding)) {
     return <Suspense fallback={<div className="boot-screen"><TitlebarStrip/><XiaoyangOrb mood="hello" size={88}/></div>}><TitlebarStrip/>
       <FirstEntry paired={!!server} onPaired={paired} onLeave={()=>setFirstGuideClosed(true)}/>
@@ -1262,8 +1245,7 @@ function PocketAppShell() {
       ) : (
         <div className="v3-root" style={{ fontSize }}>
           {firstGuide ?? (
-            <DesktopShell
-              collapsed={rail}
+            <DesktopShell collapsed={rail}
               canToggleSidebar={tier !== "rail"}
               onToggleSidebar={handleToggleSidebar}
               onPairPhone={handlePairPhone}
@@ -1275,6 +1257,7 @@ function PocketAppShell() {
       )}
       <div className="v3-overlay-host" style={{ display: "contents", fontSize }}>
         {overlays}
+        {inviteDialog}
       </div>
     </>
   );

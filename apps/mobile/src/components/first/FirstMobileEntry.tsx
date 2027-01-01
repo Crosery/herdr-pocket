@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNo
 import { Keyboard, Modal, Text, View } from "react-native";
 import { mobileRouter as router } from "../../lib/routerReadiness";
 import {
-  FirstConversation, FirstDraftBridge, firstRunPath, firstRunStorageKey, parsePairInput,
+  FirstConversation, FirstDraftBridge, firstRunPath, firstRunStorageKey,
   saveFirstProfile, type FirstNoteStorage,
 } from "@herdr-pocket/protocol";
 import { useSettings } from "../../lib/store";
@@ -11,6 +11,7 @@ import { sendToAssistant, useAssistant } from "../../lib/assistant";
 import { patchOnboardingLifecycle, useAssistantConfig } from "../../lib/assistantConfig";
 import { completePairing, defaultDeviceName } from "../../lib/session";
 import { getMobileOfficialRelayUrl } from "../../lib/mobileOfficialRelay";
+import { parseMobilePairInput } from "../../lib/mobilePairInput";
 import { usePalette } from "../../theme/theme";
 import { MobileOfficialServerCard } from "../MobileOfficialServerCard";
 import { PocketButton, PocketInput } from "../pocket";
@@ -39,12 +40,12 @@ function ConnectInline({session}:{session:FirstConversation}) {
   const [problem,warn]=useState("");
   const [busy,setBusy]=useState(false);
   const latch=useRef(false);
-  const parsedInvite=parsePairInput(invitation);
+  const parsedInvite=parseMobilePairInput(invitation);
   const officialRelayUrl=getMobileOfficialRelayUrl();
-  const oauthServerUrl=parsedInvite?.server ?? (serverAddr.trim() || officialRelayUrl || lastServer || "");
+  const oauthServerUrl=parsedInvite?.webInvite ? "" : parsedInvite?.server ?? (serverAddr.trim() || officialRelayUrl || lastServer || "");
   const accept=async()=>{
     if(latch.current || useSettings.getState().server) return;
-    const pair=parsePairInput(invitation);
+    const pair=parsedInvite;
     if (!pair?.server || !pair.code) return warn("请粘贴电脑上显示的完整邀请链接。");
     latch.current=true;
     setBusy(true);

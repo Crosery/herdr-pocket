@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { PairResponse } from "@herdr-pocket/protocol";
 import { firstRunOverlayScopeKey, markFirstRunAutoOverlayHandled } from "../lib/firstRunOverlayCoordinator";
 import { liveStore, settingsStore } from "../lib/store";
-import { firstLesson, introductionDecision, nextLesson, pendingEnrollment, type LessonId } from "../lib/setupJourney";
+import { firstLesson, initialWorkspaceLesson, introductionDecision, nextLesson, pendingEnrollment, type LessonId } from "../lib/setupJourney";
 import { isMockServer } from "../lib/mock";
 import { setTutorialStatus } from "../lib/relay";
 import { closeInteractiveTutorialReplay } from "../lib/tutorialReplay";
@@ -52,7 +52,7 @@ export function useWorkspaceGuide(scope: string | null) {
     } : undefined);
     if (decision === "wait") return;
     setPending(null);
-    if (decision === "show") setGuide({ step: firstLesson, scope, first: true });
+    if (decision === "show") setGuide({ step: initialWorkspaceLesson(liveStore.get()), scope, first: true });
   }, [scope, guide, pending, synced, onboarding]);
 
   const reopen = useCallback(() => {

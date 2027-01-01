@@ -1,4 +1,5 @@
-import type { PairResponse, TutorialStatus, UserLifecycleState } from "@herdr-pocket/protocol";
+import type { Device, PairResponse, TutorialStatus, UserLifecycleState } from "@herdr-pocket/protocol";
+import type { LinkStatus } from "./store";
 
 type Enrollment = Pick<PairResponse, "tutorialStatus" | "lifecycle"> & { device: { id: string } };
 type Progress = { tutorialStatus?: TutorialStatus; lifecycle?: UserLifecycleState | null };
@@ -37,4 +38,21 @@ export function previousLesson(id: LessonId): LessonId | undefined {
 
 export function nextLesson(id: LessonId): LessonId | undefined {
   return lessons[lessons.indexOf(id) + 1];
+}
+
+type Connection = {
+  link: LinkStatus;
+  hasSnapshot: boolean;
+  devices: Record<string, Pick<Device, "kind" | "online">>;
+};
+
+export function hasConnectedComputer(state: Connection): boolean {
+  return state.link === "online" && state.hasSnapshot &&
+    Object.values(state.devices).some(device => device.kind === "host" && device.online);
+}
+
+// Only resolve the entry once. Late snapshots must not pull a user out of an
+// action, nor change the destination of Back or a manually reopened guide.
+export function initialWorkspaceLesson(state: Connection): LessonId {
+  return hasConnectedComputer(state) ? "workbench" : firstLesson;
 }

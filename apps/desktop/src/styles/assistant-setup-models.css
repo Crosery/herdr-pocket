@@ -1,0 +1,68 @@
+.asm {
+  --asm-gap: calc(10px * var(--ts, 1));
+  display: flex;
+  flex-direction: column;
+  gap: var(--asm-gap);
+  min-width: 0;
+  color: var(--ink);
+  font-size: calc(13px * var(--ts, 1));
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.asm > *, .asm-line > * { min-width: 0; }
+.asm > * { flex-shrink: 0; }
+.asm label { display: grid; gap: 4px; min-width: 0; }
+.asm p { color: var(--muted); margin: 0; }
+.asm p[role="alert"] { color: var(--accent-text); }
+.asm .pk-select-trigger, .asm .pk-input { width: 100%; min-width: 0; }
+.asm-sources {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+}
+.asm-sources .pk-btn {
+  padding: 5px;
+  min-height: 32px;
+  height: auto;
+  min-width: 0;
+  color: var(--muted);
+  white-space: normal;
+}
+.asm-sources .pk-btn[aria-pressed="true"] { color: var(--accent-text); background: var(--surface); box-shadow: var(--shadow-sm); }
+.asm-line { display: flex; gap: var(--asm-gap); align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.asm-host { flex: 1; }
+.asm-path { display: flex; gap: var(--asm-gap); min-width: 0; align-items: center; }
+.asm-line .asm-path { flex: 1; }
+.asm .asm-back { padding-inline-start: 0; color: var(--accent-text); }
+.asm .pk-btn svg { flex-shrink: 0; }
+.asm .asm-row {
+  justify-content: flex-start;
+  text-align: left;
+  width: 100%;
+  height: auto;
+  padding: 8px;
+  gap: var(--asm-gap);
+  white-space: normal;
+  border-radius: var(--r-md);
+}
+.asm .asm-row[aria-current="true"] { background: var(--accent-soft); }
+.asm-title { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 700; }
+.asm-title small { display: block; color: var(--muted); font-weight: 400; font-size: calc(12px * var(--ts, 1)); }
+.asm-badge { display: inline-flex; align-items: center; gap: 3px; color: var(--accent-text); }
+.asm-icon {
+  display: grid;
+  place-items: center;
+  background: var(--surface-2);
+  border-radius: var(--r-sm);
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+}
+@container (max-width: 20rem) {
+  .asm-sources .pk-btn svg { display: none; }
+  .asm-line .pk-btn { padding-inline: 8px; }
+}

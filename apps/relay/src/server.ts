@@ -27,8 +27,6 @@ import {
   type AcpHarnessInfoView,
   type HostTasksWriteResponse,
   type WorkspaceTask,
-  formatAcpHarnessLabel,
-  formatUserModelDisplayName,
   isJoinId,
   isLocalOrPrivateTeaRelayUrl,
   isPairCode,
@@ -3389,26 +3387,8 @@ export class Relay {
             : this.assistant.settings();
         this.toViewers({ type: "lifecycle_state", lifecycle });
         const seeded = this.assistant.applyOnboardingPresets(presetIds);
-        let greetingCreated = false;
-        if (body.triggerGreeting === true) {
-          const onlineHosts = this.devices().filter((d) => d.kind === "host" && d.online).length;
-          const activeAgents = this.allAgents().filter((a) => !a.isShell).length;
-          const engineLabel =
-            this.eff.executionMode === "acp"
-              ? this.eff.acp.model
-                ? `${formatAcpHarnessLabel(this.eff.acp.harness)} · ${formatUserModelDisplayName(this.eff.acp.model, { harnessId: this.eff.acp.harness })}`
-                : formatAcpHarnessLabel(this.eff.acp.harness)
-              : this.eff.view.models[0]?.model
-                ? formatUserModelDisplayName(this.eff.view.models[0].model)
-                : "";
-          const greeting = this.assistant.ensureOnboardingGreeting({
-            name: normalizedName || this.eff.view.name,
-            engineLabel,
-            onlineHosts,
-            activeAgents,
-          });
-          greetingCreated = Boolean(greeting);
-        }
+        const greetingCreated = body.triggerGreeting === true &&
+          Boolean(this.assistant.ensureOnboardingGreeting({ name: normalizedName || this.eff.view.name }));
         sendJson(res, 200, {
           config: this.eff.view,
           lifecycle,

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Copy, RefreshCw, Smartphone } from "lucide-react";
 import { matchedViewer } from "../lib/onboarding";
-import type { DeviceKind, PairCode } from "@herdr-pocket/protocol";
+import { viewerInviteWebAddress, type DeviceKind, type PairCode } from "@herdr-pocket/protocol";
 import { PocketButton, PocketModal, useToast } from "./PocketUI";
 import { copyToClipboard, getLocalPairCode, isTauri, type LocalPairCode } from "../lib/bridge";
 import { createPairCode, getActiveToken, normalizeServer } from "../lib/relay";
@@ -150,11 +150,13 @@ export function useInvitation(kind: DeviceKind, open = true) {
     if (!open || !server) { setResult(undefined); return; }
     if (isDemo) { setResult({ scope }); return; }
     let active = true;
-    const token = getActiveToken();
     void (async () => {
+      // Let React tear down a superseded mount before issuing a single-use code.
+      await Promise.resolve();
+      if (!active) return;
       const pair = await resolvePairCodeWithLocalFallback({
         server,
-        token,
+        token: getActiveToken(server),
         kind,
         allowLocalFallback: isTauri(),
         createRemote: createPairCode,
@@ -165,8 +167,14 @@ export function useInvitation(kind: DeviceKind, open = true) {
         setResult({ scope, pair });
         return;
       }
-      const QRCode = await import("qrcode");
-      const qr = await QRCode.toDataURL(pair.link, { width: 400, margin: 1, color: { dark: "#2B2236", light: "#FFFFFF" } });
+      if (kind === "viewer" && (!viewerInviteWebAddress(pair) || !Number.isFinite(pair.expiresAt))) {
+        setResult({ scope, error: "邀请地址无效，请重新获取" });
+        return;
+      }
+      // A failed QR render must not strand an otherwise usable invitation.
+      const qr = await import("qrcode")
+        .then(QRCode => QRCode.toDataURL(pair.link, { width: 400, margin: 1, color: { dark: "#2B2236", light: "#FFFFFF" } }))
+        .catch(() => undefined);
       if (active) setResult({ scope, pair, qr });
     })().catch(() => {
       if (active) setResult({scope, error: "无法生成配对码，请检查连接后重试"});
@@ -176,7 +184,7 @@ export function useInvitation(kind: DeviceKind, open = true) {
   const current = result?.scope === scope ? result : undefined;
   const pair = current?.pair;
   const left = useCountdown(pair?.expiresAt ?? null);
-  const expired = !!pair && left <= 0;
+  const expired = !!pair && (left <= 0 || pair.expiresAt <= Date.now());
   const remaining = expired ? "已过期" : `还剩 ${mmss(left)}`;
   return { server, isDemo: isDemo || Boolean(pair?.link?.startsWith("demo://")), pair, qr: current?.qr, error: current?.error, loading: !!server && !isDemo && open && !current, issue, expired, remaining };
 }
@@ -190,9 +198,17 @@ export function PairPhonePanel({
   onPaired?: (name: string) => void;
   onDone?: () => void;
 }) {
-  const toast = useToast();
   const link = liveStore.use((s) => s.link);
   const { server, isDemo, pair, qr, error, loading, issue, expired, remaining } = useInvitation("viewer");
+  const [copy, setCopy] = useState<{ pair: PairCode; status: "pending" | "copied" | "failed" }>();
+  const address = pair && !expired && viewerInviteWebAddress(pair);
+  const status = address && copy && copy.pair === pair ? copy.status : undefined;
+  async function copyInvite() {
+    if (!pair || !address || pair.expiresAt <= Date.now() || status === "pending") return;
+    setCopy({ pair, status: "pending" });
+    const ok = await copyToClipboard(address).catch(() => false);
+    setCopy({ pair, status: ok ? "copied" : "failed" });
+  }
   const deviceId = settingsStore.use(s => s.deviceId);
   const devices = liveStore.use(s => s.devices);
   const matched = matchedViewer(Object.values(devices), pair?.invitationId, deviceId);
@@ -266,50 +282,38 @@ export function PairPhonePanel({
   }
 
   return (
-    <div className="pair-phone">
-      <div className={`pair-qr${expired || loading ? " dim" : ""}`}>
-        {qr ? <img src={qr} alt="手机配对二维码" /> : <div className="pair-qr-empty">{loading ? "正在生成…" : "暂无二维码"}</div>}
-        {expired ? (
-          <button className="pair-qr-cover" onClick={() => void issue()}>
-            <RefreshCw size={16} />
-            <span>已过期，换一个码</span>
-          </button>
-        ) : null}
-      </div>
-      <div className="stack grow" style={{ gap: 10, minWidth: 0 }}>
-        <ol className="steps-list">
-          <li>在手机上打开 Atmamis（还没装：到项目的 GitHub Releases 下载安装包）</li>
-          <li>点“扫一扫”扫这个二维码；也可以用系统相机扫，会跳到 Atmamis</li>
-          <li>连上后，手机会出现在“设备”页</li>
-        </ol>
-        {pair ? (
-          <div>
-            <div className="faint">配对码</div>
-            <div className="pair-code mono num" style={{ fontVariantNumeric: "tabular-nums" }}>{pair.code}</div>
-            <div className="faint num" style={{ fontVariantNumeric: "tabular-nums" }}>{remaining}</div>
+    <div className="pair-phone" style={{ alignItems: "center", justifyContent: "center" }}>
+      <div className="pair-qr" style={address && qr ? undefined : { background: "var(--surface-2)" }}>
+        {address && qr ? <img src={qr} alt="手机配对二维码" /> : (
+          <div className="pair-qr-empty" role="status" style={{ color: "var(--ink)" }}>
+            {loading ? "正在生成…" : expired ? "邀请已过期" : "暂无二维码"}
           </div>
-        ) : null}
-        {error ? <div className="inline-alert">{error}</div> : null}
-        {link !== "online" && !isMockServer(server) ? <div className="faint">提示：现在和服务器断开了，生成的码可能用不了。</div> : null}
+        )}
+      </div>
+      <div className="stack grow" style={{ gap: 10, minWidth: 0, width: "min(100%, 15rem)" }}>
+        <div>手机扫码，或在另一台设备的浏览器中打开邀请链接。</div>
+        <div className="muted">接入后可以查看和操作此工作台。只发给你信任的人。</div>
+        {address && <div className="num" style={{ fontVariantNumeric: "tabular-nums" }}>仅限一次 · {remaining}</div>}
+        {error && <div role="alert" className="inline-alert">{error}</div>}
+        {link !== "online" && <div className="muted">连接已断开，请检查网络。</div>}
         <div className="row wrap" style={{ gap: 8 }}>
-          <PocketButton
-            size="sm"
-            variant="soft"
-            disabled={!pair || expired}
-            onClick={async () => {
-              if (!pair || pair.expiresAt <= Date.now()) return;
-              const ok = await copyToClipboard(pair.link);
-              toast(ok ? "配对链接已复制，可以发到手机上打开" : "复制失败，请手动抄下配对码", !ok);
-            }}
-          >
-            <Copy size={13} />
-            <span>复制链接</span>
+          <PocketButton data-testid="viewer-invite-copy" disabled={!address || status === "pending"} onClick={copyInvite}>
+            <Copy size={15} aria-hidden />
+            <span>{status === "pending" ? "复制中…" : "复制链接"}</span>
           </PocketButton>
-          <PocketButton size="sm" variant="ghost" disabled={loading} onClick={() => void issue()}>
-            <RefreshCw size={13} />
-            <span>换一个码</span>
+          <PocketButton data-testid="viewer-invite-refresh" variant="ghost" disabled={loading || status === "pending"} onClick={issue}>
+            <RefreshCw size={15} aria-hidden />
+            <span>{error || expired ? "重新获取" : "换一个码"}</span>
           </PocketButton>
         </div>
+        {status === "copied" && <div role="status">已复制邀请链接</div>}
+        {status === "failed" && <div role="alert">复制失败，请检查剪贴板权限或使用二维码。</div>}
+        {address && pair && (
+          <details key={pair.invitationId ?? pair.expiresAt}>
+            <summary className="muted" style={{ cursor: "pointer" }}>手动输入配对码</summary>
+            <div className="pair-code mono num" style={{ fontVariantNumeric: "tabular-nums" }}>{pair.code}</div>
+          </details>
+        )}
       </div>
     </div>
   );
@@ -381,8 +385,7 @@ export function PairPhoneModal({
         }
         onOpenChange(next);
       }}
-      title="扫码连接手机"
-      subtitle="手机扫码后就能随时查看、回复所有电脑上的 Agent"
+      title="邀请设备加入"
       width={600}
       className={closingAfterPair ? "is-pair-closing" : ""}
       overlayClassName={closingAfterPair ? "is-pair-closing" : ""}

@@ -166,7 +166,8 @@ import {
   type BrowserSpace,
 } from "../lib/browserSpaces";
 import { dirtyFilePanesStore, setDirtyFilePaneState, type DirtyFilePaneEntry } from "../shell/dirtyFilePanes";
-import { fileAbsPath, normalizeFilePath } from "../shell/fileTabDedupe";
+import { fileAbsPath, normalizeFilePath, normalizeRelWorkspacePath, matchesDeletedFilePath } from "../shell/fileTabDedupe";
+export { normalizeRelWorkspacePath, matchesDeletedFilePath };
 export { dirtyFilePanesStore, setDirtyFilePaneState, type DirtyFilePaneEntry };
 import { isStillReferenced } from "../shell/browserSpaceLifecycle";
 import { openFileTab, openSettingsFrame, openWebTab, shellStore, updateResolvedFilePanePath } from "../shell/shellStore";
@@ -274,13 +275,6 @@ function formatFileBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
   return `${bytes} B`;
-}
-
-export function normalizeRelWorkspacePath(p: string): string {
-  return p
-    .replace(/\\/g, "/")
-    .replace(/^\.\//, "")
-    .replace(/^\/+|\/+$/g, "");
 }
 
 export function parentDirOfPath(relPath: string): string {
@@ -435,31 +429,6 @@ export function createWorkspaceSearchController(deps: {
       emit({ query: "", loading: false, error: null, result: null });
     },
   };
-}
-
-export function matchesDeletedFilePath(
-  openPath: string,
-  deletedPath: string,
-  isDir: boolean,
-  agentCwd?: string,
-): boolean {
-  const del = normalizeRelWorkspacePath(deletedPath);
-  if (!del) return false;
-  const openNorm = openPath.replace(/\\/g, "/");
-  const isAbsLike = /^(\/|~\/|~|[A-Za-z]:[\\/])/.test(openNorm);
-  let openRel: string;
-  if (isAbsLike) {
-    if (!agentCwd) return false;
-    const cwdNorm = agentCwd.replace(/\\/g, "/").replace(/\/+$/, "");
-    if (!cwdNorm || !openNorm.startsWith(`${cwdNorm}/`)) return false;
-    openRel = normalizeRelWorkspacePath(openNorm.slice(cwdNorm.length + 1));
-  } else {
-    openRel = normalizeRelWorkspacePath(openNorm);
-  }
-  if (!openRel) return false;
-  if (openRel === del) return true;
-  if (isDir && openRel.startsWith(`${del}/`)) return true;
-  return false;
 }
 
 function stripFileUriToPath(raw: string): string {

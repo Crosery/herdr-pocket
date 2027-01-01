@@ -111,18 +111,18 @@ export async function decodeQrImageFile(file: File): Promise<string | null> {
 function describeCameraError(err: unknown): string {
   const name = (err as { name?: string } | null)?.name ?? "";
   if (typeof window !== "undefined" && !window.isSecureContext) {
-    return "当前页面不是 HTTPS 安全上下文，浏览器限制调用摄像头；你可以点击下方“从相册 / 截图选二维码”。";
+    return "当前页面无法使用摄像头，请选择二维码图片。";
   }
   if (name === "NotAllowedError" || name === "PermissionDeniedError") {
-    return "未获得摄像头权限：请在浏览器地址栏允许访问相机，或直接点击下方“从相册 / 截图选二维码”。";
+    return "未获得摄像头权限，可直接选择二维码图片。";
   }
   if (name === "NotFoundError" || name === "DevicesNotFoundError") {
-    return "当前设备未检测到可用摄像头，可直接点击下方“从相册 / 截图选二维码”。";
+    return "没有检测到摄像头，请选择二维码图片。";
   }
   if (name === "NotReadableError" || name === "TrackStartError") {
-    return "摄像头正被其他应用占用，可关闭占用后重试，或点击“从相册 / 截图选二维码”。";
+    return "摄像头正被其他应用使用，请稍后重试。";
   }
-  return "无法开启摄像头，可点击“重试摄像头”或改用“从相册 / 截图选二维码”。";
+  return "未能开启摄像头，可直接选择二维码图片。";
 }
 
 /** Phone-like H5 QR scanner supporting live camera streaming and gallery/screenshot decoding. */
@@ -130,9 +130,11 @@ export function H5QrScannerModal({
   open,
   onOpenChange,
   onScanned,
+  parseInvite,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  parseInvite?: (raw: string) => ScannedPairPayload | null;
   onScanned: (parsed: ScannedPairPayload, rawText: string) => void | Promise<void>;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -171,7 +173,7 @@ export function H5QrScannerModal({
   const acceptQrText = useCallback(
     async (raw: string) => {
       if (handledRef.current) return;
-      const parsed = extractScannedPair(raw, typeof window !== "undefined" ? window.location.href : undefined);
+      const parsed = parseInvite ? parseInvite(raw) : extractScannedPair(raw, typeof window !== "undefined" ? window.location.href : undefined);
       if (!parsed) {
         if (mountedRef.current) {
           setNotice("识别到的二维码不是 Atmamis 配对码，请扫描桌面端或命令行显示的配对码。");
@@ -183,7 +185,7 @@ export function H5QrScannerModal({
       if (mountedRef.current) {
         setCameraState("connecting");
         setError(null);
-        setNotice(`已识别配对码 ${parsed.code}，正在连接…`);
+        setNotice("已识别邀请，正在连接…");
       }
       try {
         await onScannedRef.current(parsed, raw);
@@ -196,7 +198,7 @@ export function H5QrScannerModal({
         }
       }
     },
-    [stopCamera],
+    [parseInvite, stopCamera],
   );
 
   useEffect(() => {
@@ -318,6 +320,7 @@ export function H5QrScannerModal({
     setNotice("正在识别图片中的二维码…");
     try {
       const raw = await decodeQrImageFile(file);
+      if (!mountedRef.current) return;
       if (!raw) {
         setNotice(null);
         setError("图片里未识别到清晰的二维码，请换一张清晰截图或完整二维码图片。");
@@ -334,11 +337,12 @@ export function H5QrScannerModal({
     <PocketModal
       open={open}
       onOpenChange={(next) => {
+        if (!next && cameraState === "connecting") return;
         if (!next) stopCamera();
         onOpenChange(next);
       }}
-      title="摄像头扫码连接"
-      subtitle="对准桌面端“扫码连接手机”、CLI 终端或已登录设备上的配对二维码"
+      title="扫码连接"
+      subtitle="对准另一台设备上的邀请二维码。"
       width={460}
     >
       <div className="stack" style={{ gap: 12 }}>
@@ -349,7 +353,7 @@ export function H5QrScannerModal({
           </div>
         ) : null}
 
-        <div className="h5-qr-stage">
+        <div className="h5-qr-stage" hidden={cameraState === "error"}>
           <video
             ref={videoRef}
             className="h5-qr-video"
@@ -404,7 +408,7 @@ export function H5QrScannerModal({
               onClick={() => fileInputRef.current?.click()}
             >
               <ImageUp size={14} />
-              <span>从相册 / 截图选二维码</span>
+              <span>选择二维码图片</span>
             </PocketButton>
             {cameraState === "error" ? (
               <PocketButton
@@ -430,7 +434,7 @@ export function H5QrScannerModal({
               </PocketButton>
             )}
           </div>
-          <PocketButton variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+          <PocketButton variant="ghost" size="sm" disabled={cameraState === "connecting"} onClick={() => onOpenChange(false)}>
             关闭
           </PocketButton>
         </div>
