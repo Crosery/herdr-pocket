@@ -23,7 +23,6 @@ import {
   detectDemoServerUrl,
   evalValue,
   percentile,
-  pressEscape,
   readPerformanceCounters,
   resolveChromeBinary,
   sanitizeTraceUrl,
@@ -32,10 +31,13 @@ import {
   waitUntil,
   withIsolatedChrome,
 } from "./chromeHarness.mjs";
+import { desktopSweep } from "./desktopSweep.mjs";
 import { round2 } from "./rubric.mjs";
 
 export { REQUIRED_THEME_TOKENS, UX_THEMES, UX_VIEWPORTS, analyzeChromeTraceEvents, resolveChromeBinary };
 
+// Preserve the original post-Tracing.end deadline; a missing tracingComplete event invalidates the sample.
+const TRACE_DRAIN_TIMEOUT_MS = 6_000;
 const TRACE_MAX_BUFFERED_EVENTS = 160_000; // Cap in-memory trace buffer against extreme traces.
 const FPS_SAMPLE_DURATION_MS = 360; // ~21 frames at 60Hz for steady main-thread cadence sampling.
 const DROPPED_FRAME_THRESHOLD_MS = 22; // >22ms inter-frame delta indicates missed 60Hz vsync frame.
@@ -164,17 +166,19 @@ export async function runDesktopChromeProbe(options = {}) {
 
       // Phase 1: D1 Performance + Chrome Trace Capture (1440x900 Light)
       const traceEvents = [];
+      let traceTruncated = false;
       let resolveTraceDone;
       const traceDone = new Promise((ok) => {
         resolveTraceDone = ok;
       });
       const unsubTrace = onEvent((method, params) => {
         if (method === "Tracing.dataCollected" && Array.isArray(params?.value)) {
+          if (traceEvents.length + params.value.length > TRACE_MAX_BUFFERED_EVENTS) traceTruncated = true;
           if (traceEvents.length < TRACE_MAX_BUFFERED_EVENTS) {
             traceEvents.push(...params.value.slice(0, TRACE_MAX_BUFFERED_EVENTS - traceEvents.length));
           }
         } else if (method === "Tracing.tracingComplete") {
-          resolveTraceDone();
+          resolveTraceDone(true);
         }
       });
 
@@ -209,22 +213,8 @@ export async function runDesktopChromeProbe(options = {}) {
         })()`,
       );
 
-      const transitionSamples = [];
-      const measureSwitch = async (label, selector, waitExpr) => {
-        const t0 = performance.now();
-        if (!(await clickVisibleSelector(send, selector))) return;
-        if (waitExpr) await waitUntil(label, () => evalValue(send, waitExpr), 8_000).catch(() => {});
-        await settleFrames(send);
-        transitionSamples.push({ label, ms: round2(performance.now() - t0) });
-      };
-
-      await measureSwitch("work->assistant", '[data-testid="mode-switch-assistant"]', `Boolean(document.querySelector('[data-testid="pure-assistant-stage"]'))`);
-      await measureSwitch("assistant->abilities", '[data-testid="assistant-abilities-btn"]', `Boolean(document.querySelector('[data-testid="assistant-abilities-space"]'))`);
-      await measureSwitch("assistant->chat", '[data-testid="assistant-chat-btn"]', null);
-      await measureSwitch("open-settings", '[data-tour="sidebar-settings"]', `Boolean(document.querySelector('.settings-frame,.pk-modal'))`);
-      await pressEscape(send);
-      await settleFrames(send);
-      await measureSwitch("return->work", ".v3-sidebar .v3-agent", `!document.querySelector('[data-testid="pure-assistant-stage"]')?.checkVisibility({ opacityProperty: true, visibilityProperty: true })`);
+      const timingSweep = await desktopSweep(send);
+      const transitionSamples = timingSweep.samples;
 
       const fpsSample = await evalValue(
         send,
@@ -250,14 +240,14 @@ export async function runDesktopChromeProbe(options = {}) {
       );
 
       await send("Tracing.end");
-      await Promise.race([traceDone, delay(6_000, undefined, { ref: false })]);
+      const traceComplete = await Promise.race([traceDone, delay(TRACE_DRAIN_TIMEOUT_MS, false, { ref: false })]);
       unsubTrace();
       await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: boot1.identifier });
 
       mkdirSync(traceDir, { recursive: true });
       const tracePath = join(traceDir, `desktop-trace-${versionTag}-${Date.now()}.json`);
       writeFileSync(tracePath, JSON.stringify({ traceEvents }), "utf8");
-      const traceSummary = analyzeChromeTraceEvents(traceEvents);
+      const traceSummary = { ...analyzeChromeTraceEvents(traceEvents), complete: traceComplete === true && !traceTruncated };
 
       // Phase 2: D2 Multi-View Memory & Background Restraint Audit
       const boot2 = await send("Page.addScriptToEvaluateOnNewDocument", {
@@ -272,26 +262,11 @@ export async function runDesktopChromeProbe(options = {}) {
       await send("HeapProfiler.collectGarbage");
       const memBefore = await readPerformanceCounters(send);
 
-      const visitedSurfaces = [];
-      const tryVisit = async (name, selector) => {
-        if (await clickVisibleSelector(send, selector)) {
-          await settleFrames(send);
-          visitedSurfaces.push(name);
-        }
-      };
-
-      await tryVisit("workbench-agent", ".v3-sidebar .v3-agent");
-      await tryVisit("assistant", '[data-testid="mode-switch-assistant"]');
-      await tryVisit("assistant-profile", '[data-testid="assistant-profile-toggle"]');
-      await tryVisit("assistant-abilities", '[data-testid="assistant-abilities-btn"]');
-      await tryVisit("settings", '[data-tour="sidebar-settings"]');
-      await pressEscape(send);
-      await settleFrames(send);
-      await tryVisit("tasks", '[data-testid="sidebar-tasks-entry"]');
-      const memPeak = await readPerformanceCounters(send);
-
-      await tryVisit("return-work", ".v3-sidebar .v3-agent");
-      await settleFrames(send);
+      let memPeak;
+      const memorySweep = await desktopSweep(send, async () => {
+        memPeak = await readPerformanceCounters(send);
+      });
+      const visitedSurfaces = memorySweep.samples.map(step => step.label);
       await send("HeapProfiler.collectGarbage");
       await delay(80, undefined, { ref: false });
       await send("HeapProfiler.collectGarbage");
@@ -300,6 +275,7 @@ export async function runDesktopChromeProbe(options = {}) {
 
       const memoryAudit = {
         visitedSurfaces,
+        failedStep: memorySweep.failedStep,
         before: memBefore,
         peak: memPeak,
         after: memAfter,
@@ -348,7 +324,11 @@ export async function runDesktopChromeProbe(options = {}) {
             if (!runtimeTokensByTheme[theme]) runtimeTokensByTheme[theme] = workAudit.tokens;
 
             let assistantAudit = null;
-            if (await clickVisibleSelector(send, '[data-testid="mode-switch-assistant"]')) {
+            const arrived = await clickVisibleSelector(send, '[data-testid="mode-switch-assistant"]') &&
+              await waitUntil("assistant composer", () => evalValue(send,
+                `Boolean(document.querySelector('[data-testid="pure-assistant-stage"] .asst-composer-wrap textarea')?.checkVisibility({opacityProperty:true, visibilityProperty:true}))`))
+                .catch(() => false);
+            if (arrived) {
               await settleFrames(send);
               assistantAudit = await evalValue(
                 send,
@@ -360,9 +340,13 @@ export async function runDesktopChromeProbe(options = {}) {
             const clippedCount = workAudit.clippedCount + (assistantAudit?.clippedCount ?? 0);
             const occludedCount = workAudit.occludedCount + (assistantAudit?.occludedCount ?? 0);
             matrixCells.push({
-              viewport: `${vp.width}x${vp.height}`,
+              viewport: `${workAudit.width}x${workAudit.height}`,
+              assistantViewport: assistantAudit ? `${assistantAudit.width}x${assistantAudit.height}` : null,
+              assistantTheme: assistantAudit?.theme ?? null,
               viewportLabel: vp.label,
-              theme,
+              workControls: workAudit.totalControls,
+              assistantControls: assistantAudit?.totalControls ?? 0,
+              theme: workAudit.theme,
               totalControls,
               clippedCount,
               occludedCount,
@@ -390,7 +374,8 @@ export async function runDesktopChromeProbe(options = {}) {
           firstContentfulPaintMs: round2(paintTiming.firstContentfulPaintMs),
           domInteractiveMs: round2(paintTiming.domInteractiveMs),
           loadReadyMs,
-          interactionP95Ms: percentile(transitionSamples.map((s) => s.ms), 95),
+          failedStep: timingSweep.failedStep,
+          interactionP95Ms: timingSweep.failedStep ? null : percentile(transitionSamples.map((s) => s.ms), 95),
           transitions: transitionSamples,
           fps: round2(fpsSample.fps),
           droppedFrames: fpsSample.droppedFrames,

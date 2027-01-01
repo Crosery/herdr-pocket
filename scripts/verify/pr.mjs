@@ -303,6 +303,13 @@ export function buildPrSteps(options = {}) {
       cwd: REPO_ROOT,
     },
     {
+      id: "architecture",
+      name: "New dependency violations and total module growth",
+      command: process.execPath,
+      args: [join(VERIFY_DIR, "architecture.mjs"), ...(base ? ["--base", base] : [])],
+      cwd: REPO_ROOT,
+    },
+    {
       id: "hygiene",
       name: "Repository verification hygiene audit",
       command: process.execPath,

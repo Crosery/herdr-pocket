@@ -11,7 +11,7 @@ import {
   Moon,
   RefreshCw,
   Search,
-  Sparkles,
+  ArrowRight,
   Sun,
 } from "lucide-react";
 import {
@@ -19,7 +19,6 @@ import {
   assetUrl,
   fmtUptime,
   getSavedToken,
-  greetingNow,
   setSavedToken,
   setUnauthorizedHandler,
   type AdminOverview,
@@ -33,7 +32,6 @@ import {
   PocketButton,
   PocketIconButton,
   PocketInput,
-  PocketRibbonFooter,
   ToastProvider,
   useToast,
 } from "./components/ui/PocketUI";
@@ -86,6 +84,18 @@ function ConsoleInner() {
 
   const [route, setRoute] = useState<RouteId>(readHashRoute);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const menuRef = useRef<HTMLButtonElement>(null);
+  const navRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const trigger = menuRef.current;
+    navRef.current?.querySelector<HTMLButtonElement>('[aria-current="page"]')?.focus();
+    const observer = new ResizeObserver(() => {
+      if (trigger && !trigger.getClientRects().length) setDrawerOpen(false);
+    });
+    if (trigger) observer.observe(trigger);
+    return () => { observer.disconnect(); trigger?.focus({ preventScroll: true }); };
+  }, [drawerOpen]);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [pairModalOpen, setPairModalOpen] = useState(false);
 
@@ -199,9 +209,10 @@ function ConsoleInner() {
   useEffect(() => {
     const onHash = () => setRoute(readHashRoute());
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) setDrawerOpen(false);
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        if (tokenReady) setCmdOpen((o) => !o);
+        if (tokenReady) { setDrawerOpen(false); setCmdOpen((o) => !o); }
       }
     };
     window.addEventListener("hashchange", onHash);
@@ -243,7 +254,6 @@ function ConsoleInner() {
   if (!tokenReady) {
     return (
       <div className="login-stage">
-        <div className="noise-layer" />
         <div style={{ position: "fixed", right: 20, top: 20, zIndex: 10 }}>
           <PocketIconButton tooltip={dark ? "切换到浅色模式" : "切换到暗夜模式"} onClick={handleToggleTheme}>
             {dark ? <Sun size={17} /> : <Moon size={17} />}
@@ -252,9 +262,9 @@ function ConsoleInner() {
 
         <form className="login-card" onSubmit={submitLogin}>
           <div style={{ display: "flex", justifyContent: "center", marginBottom: 14 }}>
-            <XiaoyangOrb mood="hello" size={102} />
+            <XiaoyangOrb mood="hello" size={74} />
           </div>
-          <h1 className="cute-font" style={{ fontSize: 30, margin: "0 0 6px" }}>
+          <h1 className="brand-title">
             Atmamis
           </h1>
           <div className="muted" style={{ fontSize: 13.5, marginBottom: 20 }}>
@@ -266,12 +276,14 @@ function ConsoleInner() {
               mono
               type="password"
               autoComplete="off"
+              aria-label="管理员令牌"
+              aria-invalid={!!loginErr}
               value={tokenInput}
               onChange={(e) => setTokenInput(e.target.value)}
               placeholder="POCKET_ADMIN_TOKEN"
             />
             <PocketButton variant="primary" size="lg" type="submit" disabled={entering} style={{ width: "100%" }}>
-              <Sparkles size={16} />
+              <ArrowRight size={16} />
               <span>{entering ? "验证中…" : "进入小羊控制台"}</span>
             </PocketButton>
           </div>
@@ -285,62 +297,46 @@ function ConsoleInner() {
               color: "var(--blush-text)",
             }}
           >
-            {loginErr}
+            <span role="alert">{loginErr}</span>
           </div>
         </form>
 
-        <PocketRibbonFooter />
       </div>
     );
   }
 
   const nonShell = (overview?.agentList ?? []).filter((a) => !a.isShell);
   const blockedCount = nonShell.filter((a) => a.status === "blocked").length;
-  const workingCount = nonShell.filter((a) => a.status === "working").length;
   const pendingJoins = overview?.joins.length ?? 0;
 
-  const subtitle =
-    blockedCount > 0
-      ? `有 ${blockedCount} 个 agent 在等你处理`
-      : workingCount > 0
-        ? `有 ${workingCount} 个 agent 正在干活`
-        : overview
-          ? `设备在线 ${overview.online}/${overview.devices} · 一切安稳`
-          : "正在连接控制台…";
+  const heading = ROUTE_META.find(item => item.id === route)?.label;
+  const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
 
   return (
     <div className="app-shell">
-      <div className="noise-layer" />
       <div
         className={`drawer-backdrop${drawerOpen ? " open" : ""}`}
         onClick={() => setDrawerOpen(false)}
       />
 
       {/* Sidebar */}
-      <aside className={`sidebar${drawerOpen ? " open" : ""}`}>
+      <aside ref={navRef} id="workspace-nav" className={`sidebar${drawerOpen ? " open" : ""}`}>
         <div className="sidebar-panel">
           <div className="brand-header">
             <img className="brand-logo" src={assetUrl("brand/logo-160.webp")} alt="Atmamis" />
             <div className="grow">
               <h1 className="brand-title">Atmamis</h1>
-              <div className="faint num">
-                {overview ? `v${overview.uiVersion || overview.version} · 已运行 ${fmtUptime(overview.startedAt)}` : "连接中…"}
-              </div>
+              <div className="faint">管理控制台</div>
             </div>
           </div>
 
           <nav className="nav-list" aria-label="控制台导航">
             {ROUTE_META.map((item) => {
-              const badge =
-                item.id === "overview" && blockedCount > 0
-                  ? `${blockedCount} 等你`
-                  : item.id === "devices"
-                    ? `${overview?.online ?? 0}/${overview?.devices ?? 0}${pendingJoins ? ` · +${pendingJoins}` : ""}`
-                    : item.id === "voice" && overview?.voice?.voice
-                      ? overview.voice.voice
-                      : null;
+              const badge = item.id === "overview" && blockedCount ? blockedCount + " 待处理"
+                : item.id === "devices" && pendingJoins ? pendingJoins + " 待配对" : null;
               return (
-                <button
+                <PocketButton variant="ghost"
+                  aria-current={route === item.id ? "page" : undefined}
                   key={item.id}
                   type="button"
                   data-route={item.id}
@@ -350,61 +346,48 @@ function ConsoleInner() {
                   {ROUTE_ICON[item.id](17)}
                   <span>{item.label}</span>
                   {badge ? <span className="nav-badge num">{badge}</span> : null}
-                </button>
+                </PocketButton>
               );
             })}
           </nav>
 
-          {/* Mini Xiaoyang companion pod in sidebar */}
-          <div className="sidebar-mascot-pod">
-            <XiaoyangOrb
-              mood={blockedCount > 0 ? "waiting" : workingCount > 0 ? "working" : "default"}
-              size={48}
-            />
-            <div className="grow">
-              <div style={{ fontWeight: 800, fontSize: 13 }}>{config?.name || "小羊"} 在岗</div>
-              <div className="faint truncate">
-                {overview?.voice?.voice ? `语音音色：${overview.voice.voice}` : "仅文字调度"}
-              </div>
-            </div>
-          </div>
-
           <div className="sidebar-foot">
-            <button type="button" className="nav-btn" onClick={handleToggleTheme}>
-              {dark ? <Sun size={17} /> : <Moon size={17} />}
-              <span>{dark ? "切换到浅色模式" : "切换到暗夜模式"}</span>
-            </button>
-            <button type="button" className="nav-btn" onClick={() => logout("")}>
-              <LogOut size={17} />
-              <span>退出登录</span>
-            </button>
+            <div className="server-info num">
+              {overview ? <>
+                <span>已运行 {fmtUptime(overview.startedAt)}</span>
+                <span>v{overview.uiVersion || overview.version} · 协议 {overview.protocol}</span>
+              </> : <span>连接中…</span>}
+            </div>
+            <PocketButton variant="ghost" className="nav-btn" onClick={() => logout("")}>
+              <LogOut size={16} />退出登录
+            </PocketButton>
           </div>
         </div>
       </aside>
 
       {/* Main Column */}
-      <div className="main-col">
+      <div className="main-col" inert={drawerOpen}>
         <header className="topbar">
           <div className="row grow" style={{ minWidth: 0 }}>
             <PocketIconButton
+              ref={menuRef} aria-expanded={drawerOpen} aria-controls="workspace-nav"
               className="menu-mobile-btn"
-              tooltip="菜单"
+              aria-label="菜单"
               onClick={() => setDrawerOpen((v) => !v)}
             >
               <Menu size={18} />
             </PocketIconButton>
             <div className="topbar-greeting grow">
-              <h2>{greetingNow()}</h2>
-              <span className="faint truncate">{subtitle}</span>
+              <h2 className="truncate">{heading}</h2>
             </div>
           </div>
 
           <div className="row" style={{ gap: 8 }}>
-            <button type="button" className="cmd-trigger" onClick={() => setCmdOpen(true)}>
+            <PocketButton variant="ghost" aria-label="快速跳转" className="cmd-trigger" onClick={() => setCmdOpen(true)}>
               <Search size={14} />
               <span className="cmd-label">快速跳转…</span>
-              <span className="kbd">⌘K</span>
-            </button>
+              <kbd className="kbd">{shortcut}</kbd>
+            </PocketButton>
 
             <PocketIconButton tooltip={dark ? "浅色模式" : "暗夜模式"} onClick={handleToggleTheme}>
               {dark ? <Sun size={17} /> : <Moon size={17} />}
@@ -413,6 +396,7 @@ function ConsoleInner() {
             <PocketButton
               variant="ghost"
               size="sm"
+              className="refresh-console" aria-label="刷新"
               disabled={refreshing}
               onClick={() =>
                 loadAll(true)
@@ -426,10 +410,11 @@ function ConsoleInner() {
           </div>
         </header>
 
-        <main className="page-content">
+        <main key={route} className="page-content">
           {route === "overview" && overview ? (
             <OverviewView
               overview={overview}
+              assistantName={config?.name || "小羊"}
               devices={devices}
               dark={dark}
               onReload={() => loadAll(false)}
@@ -468,7 +453,7 @@ function ConsoleInner() {
 
           {route === "logs" ? <LogsView devices={devices} /> : null}
 
-          <PocketRibbonFooter version={overview?.uiVersion || overview?.version} protocol={overview?.protocol} />
+
         </main>
       </div>
 

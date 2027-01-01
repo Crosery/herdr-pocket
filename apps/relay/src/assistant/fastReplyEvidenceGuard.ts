@@ -11,7 +11,7 @@
  * group chatter) so the main assistant executes real tools or persists durable follow-up items.
  */
 import { stripEmojiText, type AssistantOrigin } from "@herdr-pocket/protocol";
-import { redactOutboundSecrets } from "./outboundGateway.ts";
+import { redactOutboundSecrets } from "./outboundFormatters.ts";
 import { NON_EVIDENCE_TOOLS } from "./proactiveEvidenceGate.ts";
 import {
   NON_FULFILLMENT_TOOLS,

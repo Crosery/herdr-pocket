@@ -23,7 +23,9 @@ import {
   type FeishuSenderKind,
   type FeishuStage2ExecutionResult,
 } from "@herdr-pocket/protocol";
-import type { FeishuBindingRecord, FeishuBindingStore, FeishuRoomPolicyRecord } from "./feishuBindingStore.ts";
+import type { FeishuBindingRecord, FeishuBindingStore } from "./feishuBindingStore.ts";
+import type { ArbiterCandidatePublicCard, ArbiterModelCapabilityDescriptor } from "./feishuScenarioTypes.ts";
+export type { ArbiterCandidatePublicCard, ArbiterModelCapabilityDescriptor };
 import {
   buildUntrustedGroupDataEnvelope,
   type FeishuGroupContextStore,
@@ -31,7 +33,7 @@ import {
 } from "./feishuGroupContext.ts";
 import { runPhoneStage2, type FeishuTeamScope } from "./phoneFeishuConsult.ts";
 import { hasExplicitlyMentionedActiveSibling } from "./feishuScenarioDirect.ts";
-import type { Llm, LlmResult } from "./llm.ts";
+import type { Llm, LlmResult } from "./llmTypes.ts";
 
 /** Default bounded coalescing window (ms) waiting for sibling same-domain WS deliveries; counted inside deadline. */
 export const FEISHU_ARBITER_DEFAULT_COALESCE_MS = 45;
@@ -66,25 +68,6 @@ const CONSULT_SYSTEM_PROMPT = [
   "你是飞书群聊的内部私下会诊顾问。你的输出仅提供给本域发言助理做内部参考，不会直接发到群里。",
   "禁止使用工具，禁止编造未核实事实。请用 1-3 句简明专业意见回复。",
 ].join("\n");
-
-export interface ArbiterCandidatePublicCard {
-  binding: FeishuBindingRecord;
-  policy: FeishuRoomPolicyRecord;
-  displayName: string;
-  role: string;
-  specialty: string;
-  skills: string[];
-  mentionedDirectly: boolean;
-}
-
-export interface ArbiterModelCapabilityDescriptor {
-  isLocalModel: boolean;
-  supportsIsolatedSession: boolean;
-  supportsToolFreeMode: boolean;
-  supportsHistoryFreeMode: boolean;
-  supportsCancellation: boolean;
-  supportsStructuredOutput: boolean;
-}
 
 export interface ArbiterModelPreflightResult {
   available: boolean;

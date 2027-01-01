@@ -1,5 +1,5 @@
 import { ACTION_CHAIN_API_TIMEOUT_MS, type DecisionBackendConfig } from "@herdr-pocket/protocol";
-import type { ToolDef } from "./llm.ts";
+import type { ToolDef } from "./llmTypes.ts";
 
 /** A generic chat endpoint is not evidence of vision support or low latency.
  * Do not silently opt users into sending frames, or select an unrelated model. */

@@ -486,9 +486,9 @@ export interface BrowserHistoryState {
 
 export type BrowserHistoryDayGroup = "today" | "yesterday" | "older";
 export type BrowserHistoryClearRange = "last-hour" | "today" | "all";
-
-const DAY_MS = 86_400_000;
-const HOUR_MS = 3_600_000;
+/** Shared history retains the same bound on disk and in memory. */
+export const BROWSER_HISTORY_LIMIT = 500;
+const DAY_MS = 86_400_000, HOUR_MS = 3_600_000;
 
 function startOfDayEpochMs(epochMs: number, tzOffsetMinutes: number): number {
   const safeEpoch = Number.isFinite(epochMs) ? epochMs : Date.now();
@@ -522,7 +522,7 @@ export function createBrowserHistoryState(
 export function recordHistoryVisit(
   state: BrowserHistoryState,
   visit: { url: string; title?: string; visitedAt: number; faviconUrl?: string | null },
-  maxEntries = 500,
+  maxEntries = BROWSER_HISTORY_LIMIT,
 ): BrowserHistoryState {
   const url = typeof visit.url === "string" ? visit.url.trim() : "";
   if (!isRecordableHistoryUrl(url)) {
@@ -555,7 +555,7 @@ export function recordHistoryVisit(
       : state.entries;
 
   const merged = [entry, ...remaining].sort((a, b) => b.visitedAt - a.visitedAt);
-  const safeMax = Number.isFinite(maxEntries) ? maxEntries : 500;
+  const safeMax = Number.isFinite(maxEntries) ? maxEntries : BROWSER_HISTORY_LIMIT;
   const limit = Math.max(1, Math.floor(safeMax));
 
   return {

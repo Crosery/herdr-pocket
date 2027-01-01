@@ -105,8 +105,8 @@ function ensureDemoTaskBridgeBound(): void {
     .catch(() => {});
 }
 
-export const DEMO_URL = "demo://local";
-export const isMockServer = (s?: string | null): boolean => s === DEMO_URL;
+import { DEMO_URL, isMockServer } from "./demoIdentity";
+export { DEMO_URL, isMockServer };
 
 const now = Date.now();
 const min = 60_000;

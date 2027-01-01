@@ -7,6 +7,9 @@ The repository contains the shared wire contract, the relay, the computer host d
 
 ## Project map
 
+- Start with [the change map](docs/architecture/change-map.md) and `pnpm verify:architecture --focus <source-file>` before parallel edits. Give each shared entry point one integrator. New dependency violations cannot offset removed ones.
+- `packages/viewer-core`: platform-independent viewer algorithms (streaming text, Markdown and host telemetry). Keep React, sockets and app state in the clients. Protocol internals import their domain modules, never the aggregate entry point.
+
 - `packages/protocol/src/index.ts`: versioned device, agent, conversation, RPC, stream, and pairing contracts. Change this before changing a cross-process message.
 - `apps/relay`: server-side WebSocket relay. Device tokens are stored as hashes; the relay rewrites published agent ownership.
 - `apps/relay/src/assistant/prompts/*.md`: the shipped assistant prompts (`prompts.ts` only fills slots). Phones can change prompts, models, keys and voice (`configstore.ts`; keys and prompt edits sealed with `<db>.key`).

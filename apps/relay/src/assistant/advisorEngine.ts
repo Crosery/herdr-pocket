@@ -11,7 +11,7 @@ import {
   type AdvisorOptionRow, type AdvisorRecommendationTable, type AdvisorRiskTier,
   type AdvisorTriggerKind, type ProjectBotRecord, type ProjectItemRecord,
 } from "@herdr-pocket/protocol";
-import type { Llm } from "./llm.ts";
+import type { Llm } from "./llmTypes.ts";
 
 export const MAX_AUTO_PREMISE_ATTACKS = PROJECT_BOT_LIMITS.maxAutoPremiseAttacksPerItem;
 export const ADVISOR_MAX_TOKEN_BUDGET = PROJECT_BOT_LIMITS.maxAdvisorTokens;

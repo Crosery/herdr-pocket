@@ -2,7 +2,7 @@
  * Single-column mobile drill-in view for adding or editing one API model provider
  * inside Companion Phone OS ("服务商与模型" -> provider detail).
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, CloudDownload, Loader2, Save, Trash2, Zap } from "lucide-react";
 import {
   PROVIDER_PRESETS,
@@ -44,6 +44,9 @@ const ALL_PRESETS: readonly ProviderPresetItem[] = [
   ...SOTA_TEXT_PRESETS.filter((p) => !PROVIDER_PRESETS.some((x) => x.id === p.id)),
 ];
 
+// The provider editor coalesces a burst of URL/key edits for half a second.
+// This is input debounce, not a request deadline; the explicit scan bypasses it.
+const MODEL_SCAN_IDLE_MS = 500;
 const ID_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const HTTP_RE = /^https?:\/\/\S+$/i;
 
@@ -137,16 +140,16 @@ export function PhoneProviderDetailView({
   const canScan =
     HTTP_RE.test(url.trim()) && (Boolean(apiKey.trim()) || Boolean(current?.key.set) || keyFree);
 
-  const draftPatch = (): ProviderPatch => ({
+  const draftPatch = useCallback((): ProviderPatch => ({
     id,
     ...(label.trim() ? { label: label.trim() } : {}),
     protocol,
     baseUrl: url.trim(),
     ...(auth ? { auth } : {}),
     ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
-  });
+  }), [id, label, protocol, url, auth, apiKey]);
 
-  const handleScanModels = async (quiet = false) => {
+  const handleScanModels = useCallback(async (quiet = false) => {
     if (!canScan) return;
     const seq = ++scanSeqRef.current;
     setScanning(true);
@@ -163,14 +166,24 @@ export function PhoneProviderDetailView({
     } finally {
       if (scanSeqRef.current === seq) setScanning(false);
     }
-  };
+  }, [canScan, draftPatch, toast]);
 
   useEffect(() => {
+    // Invalidate even if the new draft cannot scan. Neither an earlier success
+    // nor its failure may replace the current provider's list or loading state.
+    setScanning(false);
+    setScanned(null);
+    setScanError(null);
     if (!canScan) return;
-    const timer = window.setTimeout(() => void handleScanModels(true), 500);
-    return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, protocol, url, auth, apiKey]);
+    const scheduledFor = scanSeqRef.current;
+    const timer = window.setTimeout(() => {
+      if (scanSeqRef.current === scheduledFor) void handleScanModels(true);
+    }, MODEL_SCAN_IDLE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      scanSeqRef.current += 1;
+    };
+  }, [canScan, handleScanModels]);
 
   const applyPreset = (item: ProviderPresetItem | "custom") => {
     setScanned(null);

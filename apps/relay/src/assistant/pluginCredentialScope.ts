@@ -3,7 +3,7 @@ import {
   type AssistantPluginHealth, type PluginConfigField,
 } from "@herdr-pocket/protocol";
 import { ASSISTANT_SDK_PLUGINS } from "../../../../plugins/sdkRegistry.ts";
-import type { PluginRuntimeConfigSlice } from "./pluginRuntime.ts";
+import type { PluginRuntimeConfigSlice } from "./pluginContracts.ts";
 import { CLOUD_MEDIA_PLUGINS, MIN_REDACT_SECRET_LEN } from "./pluginInheritance.ts";
 
 // A scoped endpoint, not merely origin: many gateways partition tenants by path.

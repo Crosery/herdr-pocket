@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -31,6 +31,8 @@ import {
   resolveCompactIconColors,
   resolveCompactToneColors,
 } from "./MobilePluginCompactCard";
+import type { MobileSdkPluginPalette, MobileSdkPluginCenterUi } from "./mobileSdkPluginUi";
+export type { MobileSdkPluginPalette, MobileSdkPluginCenterUi } from "./mobileSdkPluginUi";
 import { MobileSdkPluginSettingsForm } from "./MobileSdkPluginSettingsForm";
 
 const MOBILE_SDK_ICON_MAP: Record<string, string> = {
@@ -51,39 +53,6 @@ const MOBILE_SDK_ICON_MAP: Record<string, string> = {
   webhook: "webhook",
   blocks: "puzzle-outline",
 };
-
-export interface MobileSdkPluginPalette {
-  dark?: boolean;
-  ink: string;
-  muted: string;
-  faint?: string;
-  primary: string;
-  onPrimary: string;
-  divider: string;
-  surface: string;
-  surface2: string;
-  accentText: string;
-  accentContainer?: string;
-  warn?: string;
-  warnContainer?: string;
-  error?: string;
-  errorContainer?: string;
-}
-
-export interface MobileSdkPluginCenterUi {
-  renderInput?: (props: {
-    value: string;
-    onChangeText: (v: string) => void;
-    placeholder?: string;
-    secureTextEntry?: boolean;
-  }) => ReactNode;
-  renderToggle?: (props: {
-    value: boolean;
-    disabled?: boolean;
-    label: string;
-    onChange: (v: boolean) => void;
-  }) => ReactNode;
-}
 
 export interface MobileSdkPluginCenterProps {
   palette: MobileSdkPluginPalette;

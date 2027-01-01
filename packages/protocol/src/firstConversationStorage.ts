@@ -4,7 +4,7 @@
  * the client and, where available, across WebViews by the host lock.
  */
 import { firstNoteIsSensitive, readFirstProfile, type FirstProfile } from "./firstMeetingNotes.ts";
-import type { FirstWriteResult } from "./firstConversation.ts";
+import type { FirstWriteResult } from "./firstConversationPorts.ts";
 
 export interface FirstNoteStorage {
   get(key: string): Promise<string | null> | string | null;

@@ -14,11 +14,10 @@ import { ChatView } from "../../components/chat";
 import { Composer, InfoView, TerminalView, type ComposerExternalCommand } from "../../components/detail";
 import { MemoExperimentalSessionChrome } from "../../components/experimental/ExperimentalSessionChrome";
 import { MobileFileBrowser, MobileFileViewerModal } from "../../components/MobileFileViewer";
-import { AgentDetailTopChrome } from "../../components/AgentDetailTopChrome";
-import { MobilePortalBanner, MobilePortalModal, useAgentPortals } from "../../components/MobilePortalModal";
+import { MobilePortalModal, useAgentPortals } from "../../components/MobilePortalModal";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { Breadcrumb, SubagentList } from "../../components/subagents";
-import { EmptyState, HarnessAvatar, PageBackground, PocketToast, SendPill, StatusPill } from "../../components/ui";
+import { EmptyState, HarnessAvatar, PageBackground, PocketToast, SendPill } from "../../components/ui";
 import { MobileQuietSessionEmpty } from "../../components/MobileSessionRow";
 import { PocketButton, PocketSegmented, PocketSpinner } from "../../components/pocket";
 import { useLive, useSettings } from "../../lib/store";
@@ -26,7 +25,6 @@ import { markMobileAgentSeenOptimistic } from "../../lib/agentSeenOptimistic";
 import { recordPhoneSessionView } from "../../lib/mobilePhoneSessionActivity";
 import { call, pingNow } from "../../lib/relay";
 import { safeDecodeAgentKey } from "../../lib/chatSessionState";
-import { CuteIcon } from "../../components/icons";
 import type { ParsedFileTarget } from "../../lib/fileLinks";
 import { agentTitle, canUseMobileChatUi, money, relTime } from "../../lib/format";
 import { recordMobileAgentViewMode, recordMobileFocusPosition, resolveMobileAgentSurfaceMode, useSyncedUiState } from "../../lib/uiStateSync";
@@ -34,9 +32,10 @@ import { horizontalPad } from "../../lib/layoutMetrics";
 import { parseTrail, SUB_STATUS, type Crumb } from "../../lib/subnav";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
 import { resolveSearchTicket } from "../../lib/mobileAgentSearch";
+import { resolveStickyBarBottomPad } from "../../lib/mobileNavClearance";
 import { goBackFromAgentDetail, releaseAgentOpenGuard } from "../../lib/mobileNavGuard";
 import { usePalette } from "../../theme/theme";
-import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, statusColors } from "../../theme/tokens";
+import { fonts, radius, space, statusColors } from "../../theme/tokens";
 type Tab = "chat" | "terminal" | "files" | "subs" | "info";
 
 /** Finished turns already reported as looked at (agent key + turn), so each is sent once. */
@@ -53,23 +52,6 @@ function countSwitcherAgents(agentsByHost: Record<string, Agent[]>, currentKey: 
     }
   }
   return n;
-}
-
-function DeviceLine({ agent }: { agent: Agent }) {
-  const p = usePalette();
-  const device = useLive((s) => s.devices[agent.deviceId]);
-  const online = device?.online ?? false;
-  return (
-    <View accessibilityLabel={`所在电脑 ${device?.name ?? agent.deviceId}，${online ? "在线" : "离线"}`} style={{ flexDirection: "row", alignItems: "center", gap: 5, minWidth: 0 }}>
-      <CuteIcon name="laptop" size={14} color={p.muted} strokeWidth={2.2} />
-      <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, color: p.ink, fontFamily: fonts.bodySemi, fontSize: 13 }}>
-        {device?.name ?? agent.deviceId}
-      </Text>
-      {!online ? (
-        <Text style={{ flexShrink: 0, color: p.faint, fontFamily: fonts.bodySemi, fontSize: 11 }}>离线</Text>
-      ) : null}
-    </View>
-  );
 }
 
 export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
@@ -169,14 +151,11 @@ export default function AgentDetail() {
 function MainDetail({ agent, initialTab, search }: { agent: Agent; initialTab?: Tab; search?: AgentSearchTarget }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
-  const headerHeight = useHeaderHeight();
   const navigation = useNavigation();
-  const mobileUiV3 = useSettings((s) => s.mobileUiV3);
   const defaultAgentMode = useSettings((s) => s.defaultAgentMode);
   // Narrow primitive selectors so unrelated agent heartbeats NEVER re-render MainDetail/ChatView/Composer.
   const v3HostName = useLive((s) => s.devices[agent.deviceId]?.name ?? agent.deviceId);
-  const hostOnline = useLive((s) => Boolean(s.devices[agent.deviceId]?.online));
-  const switcherCount = useLive((s) => (mobileUiV3 ? countSwitcherAgents(s.agents, agent.key) : 0));
+  const switcherCount = useLive((s) => countSwitcherAgents(s.agents, agent.key));
   const switcherAgents = useMemo(() => ({ length: switcherCount }), [switcherCount]);
   const chatAllowed = canUseMobileChatUi(agent as Agent & { exitedToShell?: boolean });
   const syncedAgentMode = useSyncedUiState(
@@ -279,7 +258,6 @@ function MainDetail({ agent, initialTab, search }: { agent: Agent; initialTab?: 
     });
   }, [agent.key, agent.deviceId, agent.status, agent.turn]);
 
-  const meta = [agent.where, money(agent.costUsd)].filter(Boolean).join(" · ");
   // Four or five tabs stay compact without icons so every label fits cleanly on a phone.
   const buttons: { value: Tab; label: string }[] = [
     ...(chatAllowed ? [{ value: "chat" as const, label: "对话" }] : []),
@@ -292,104 +270,70 @@ function MainDetail({ agent, initialTab, search }: { agent: Agent; initialTab?: 
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
   // PocketStackHeader & ExperimentalSessionChrome both enforce minHeight: insets.top + 52.
-  const effectiveHeaderOffset = mobileUiV3 ? insets.top + 52 : Math.max(headerHeight, insets.top + 52);
+  const effectiveHeaderOffset = insets.top + 52;
 
   return (
-    <PageBackground>
-      {/* Classic uses stack bar + slim context row; Experimental renders compact 1-row chrome with 1-tap mode toggle. */}
-      <Stack.Screen options={{ headerShown: !mobileUiV3, title: agentTitle(agent) }} />
-      {mobileUiV3 ? (
-        <MemoExperimentalSessionChrome
-          agent={agent}
-          tab={tab}
-          chatAllowed={chatAllowed}
-          padLeft={padLeft}
-          padRight={padRight}
-          topInset={insets.top}
-          hostName={v3HostName}
-          runtimeTotal={runtimeTotal}
-          portalCount={portalItems.length}
-          switcherCount={switcherAgents.length}
-          switcherA11y={`切换 Agent（共 ${switcherAgents.length} 个）`}
-          switcherIcon={switcherIcon}
-          menuIcon={menuIcon}
-          onSelectTab={setTab}
-          onOpenPortals={handleOpenPortals}
-          onBack={handleBack}
-          onTriggerComposerCommand={triggerComposerCommand}
-        />
-      ) : null}
-      <PocketKeyboardAvoidingView style={{ flex: 1 }} keyboardVerticalOffset={effectiveHeaderOffset}>
-        {mobileUiV3 ? (
-          tab !== "chat" ? (
-            <View
-              style={{
-                flexShrink: 0,
-                paddingLeft: padLeft,
-                paddingRight: padRight,
-                paddingBottom: space.xs,
+    <PageBackground style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
+      <Stack.Screen options={{ headerShown: false, title: agentTitle(agent) }} />
+      <MemoExperimentalSessionChrome
+        agent={agent}
+        tab={tab}
+        chatAllowed={chatAllowed}
+        padLeft={padLeft}
+        padRight={padRight}
+        topInset={insets.top}
+        hostName={v3HostName}
+        runtimeTotal={runtimeTotal}
+        portalCount={portalItems.length}
+        switcherCount={switcherAgents.length}
+        switcherA11y={`切换 Agent（共 ${switcherAgents.length} 个）`}
+        switcherIcon={switcherIcon}
+        menuIcon={menuIcon}
+        onSelectTab={setTab}
+        onOpenPortals={handleOpenPortals}
+        onBack={handleBack}
+        onTriggerComposerCommand={triggerComposerCommand}
+      />
+      <PocketKeyboardAvoidingView style={{ flex: 1, minHeight: 0 }} keyboardVerticalOffset={effectiveHeaderOffset}>
+        {tab !== "chat" ? (
+          <View
+            style={{
+              flexShrink: 0,
+              paddingLeft: padLeft,
+              paddingRight: padRight,
+              paddingBottom: space.xs,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+            }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="返回对话"
+              onPress={() => setTab("chat")}
+              style={({ pressed }) => ({
                 flexDirection: "row",
                 alignItems: "center",
-                justifyContent: "space-between",
-              }}
+                gap: 4,
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: radius.pill,
+                backgroundColor: pressed ? p.surface3 : p.accentContainer,
+                borderWidth: 1,
+                borderColor: p.accentBorder,
+              })}
             >
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="返回对话"
-                onPress={() => setTab("chat")}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  paddingHorizontal: 10,
-                  paddingVertical: 5,
-                  borderRadius: radius.pill,
-                  backgroundColor: pressed ? p.surface3 : p.accentContainer,
-                  borderWidth: 1,
-                  borderColor: p.accentBorder,
-                })}
-              >
-                <MaterialCommunityIcons name="message-text-outline" size={14} color={p.accentText} />
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.accentText }}>返回对话</Text>
-              </Pressable>
-              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>
-                {buttons.find((b) => b.value === tab)?.label ?? ""}
-              </Text>
-            </View>
-          ) : null
-        ) : (
-          <AgentDetailTopChrome
-            agent={agent}
-            hostOnline={hostOnline}
-            padLeft={padLeft}
-            padRight={padRight}
-            meta={meta}
-            ports={ports}
-            tab={tab}
-            segments={buttons}
-            deviceLine={<DeviceLine agent={agent} />}
-            portalItems={portalItems}
-            expandedPortalBanner={
-              <MobilePortalBanner
-                agent={agent}
-                items={portalItems}
-                onOpenModal={(item) => {
-                  setPortalFocus(item ?? null);
-                  setPortalOpen(true);
-                }}
-              />
-            }
-            onChangeTab={setTab}
-            onOpenPorts={() => setTab("subs")}
-            onOpenPortal={(item) => {
-              setPortalFocus(item ?? null);
-              setPortalOpen(true);
-            }}
-          />
-        )}
+              <MaterialCommunityIcons name="message-text-outline" size={14} color={p.accentText} />
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.accentText }}>返回对话</Text>
+            </Pressable>
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>
+              {buttons.find((b) => b.value === tab)?.label ?? ""}
+            </Text>
+          </View>
+        ) : null}
         <View style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
           {chatVisited ? (
-            <View style={{ flex: 1, display: tab === "chat" ? "flex" : "none" }}>
+            <View style={{ flex: 1, minHeight: 0, display: tab === "chat" ? "flex" : "none" }}>
               <ChatView
                 key={agent.key}
                 search={search}
@@ -404,12 +348,12 @@ function MainDetail({ agent, initialTab, search }: { agent: Agent; initialTab?: 
             </View>
           ) : null}
           {termVisited ? (
-            <View style={{ flex: 1, display: tab === "terminal" ? "flex" : "none" }}>
+            <View style={{ flex: 1, minHeight: 0, display: tab === "terminal" ? "flex" : "none" }}>
               <TerminalView key={agent.key} agent={agent} active={tab === "terminal"} />
             </View>
           ) : null}
           {filesVisited ? (
-            <View style={{ flex: 1, display: tab === "files" ? "flex" : "none" }}>
+            <View style={{ flex: 1, minHeight: 0, display: tab === "files" ? "flex" : "none" }}>
               <MobileFileBrowser
                 key={agent.key}
                 agent={agent}
@@ -597,9 +541,9 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
   }, [agent.deviceId, openingStandalone, sub]);
 
   return (
-    <PageBackground>
+    <PageBackground style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
       <Stack.Screen options={{ title: "子 agent" }} />
-      <PocketKeyboardAvoidingView style={{ flex: 1 }} keyboardVerticalOffset={effectiveHeaderOffset}>
+      <PocketKeyboardAvoidingView style={{ flex: 1, minHeight: 0 }} keyboardVerticalOffset={effectiveHeaderOffset}>
         <View style={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.sm, gap: space.md }}>
           <Breadcrumb agent={agent} trail={trail} />
           <View style={{ flexDirection: "row", gap: space.sm, alignItems: "center" }}>
@@ -688,7 +632,7 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
             paddingLeft: padLeft,
             paddingRight: padRight,
             paddingTop: space.xs,
-            paddingBottom: (keyboardOpen ? 0 : insets.bottom) + space.sm,
+            paddingBottom: resolveStickyBarBottomPad(insets.bottom, keyboardOpen, space.sm),
             borderTopWidth: 1,
             borderTopColor: p.divider,
             backgroundColor: p.surface,

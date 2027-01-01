@@ -4,11 +4,10 @@ import type {
   HostdUpdateReceipt,
   HostToolId,
   HostTools,
-  RpcParams,
-  RpcResult,
   ToolUpdateItemResult,
   ToolUpdateJobSnapshot,
-} from "./index.ts";
+} from "./deviceContracts.ts";
+import type { ToolUpdateMethods } from "./toolUpdateContracts.ts";
 
 // Keep the existing desktop restart budget and the existing mobile/desktop progress cadence.
 export const TOOL_UPDATE_TIMEOUT_MS = 180_000;
@@ -17,13 +16,13 @@ const READ_TIMEOUT_MS = 8_000;
 const SEND_TIMEOUT_MS = 20_000;
 const MANUAL_WAIT_MS = 3_000;
 
-type UpdateMethod = "host.info" | "tools.update" | "tools.updateStatus";
+type UpdateMethod = keyof ToolUpdateMethods;
 export type ToolUpdateRpc = <M extends UpdateMethod>(
   hostId: string,
   method: M,
-  params: RpcParams<M>,
+  params: ToolUpdateMethods[M]["params"],
   timeoutMs: number,
-) => Promise<RpcResult<M>>;
+) => Promise<ToolUpdateMethods[M]["result"]>;
 
 export interface ToolUpdateOutcome {
   status: "completed" | "deferred" | "failed" | "unsupported";
@@ -171,7 +170,7 @@ export async function runToolUpdate(options: ToolUpdateClientOptions): Promise<T
     await (options.sleep ? options.sleep(ms) : timerDelay(ms, signal));
     check();
   };
-  async function call<M extends UpdateMethod>(method: M, params: RpcParams<M>): Promise<RpcResult<M>> {
+  async function call<M extends UpdateMethod>(method: M, params: ToolUpdateMethods[M]["params"]): Promise<ToolUpdateMethods[M]["result"]> {
     const ms = Math.min(check(), method === "tools.update" ? SEND_TIMEOUT_MS : READ_TIMEOUT_MS);
     // Release the viewer immediately on link change or unmount, even with a stuck native transport.
     let timer: ReturnType<typeof setTimeout> | undefined;

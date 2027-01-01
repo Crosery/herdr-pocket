@@ -5,7 +5,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { getSdkAssistantPlugin } from "../../../../plugins/sdkRegistry.ts";
 import type { Store } from "../store.ts";
-import type { Assistant } from "./assistant.ts";
+import type { AssistantSettingsAccess } from "./assistantPorts.ts";
 import { ConfigError, type ConfigStore } from "./configstore.ts";
 import { CLOUD_MEDIA_PLUGINS } from "./pluginInheritance.ts";
 import type { PluginModelCatalogService } from "./pluginModelCatalog.ts";
@@ -18,7 +18,7 @@ export interface PluginSetupContext {
   store: Store;
   runtime: AssistantPluginRuntime;
   catalogService: PluginModelCatalogService;
-  assistant: Pick<Assistant, "settings" | "updateSettings">;
+  assistant: AssistantSettingsAccess;
   devices: () => Device[];
   readComputerUse: (deviceId: string) => Promise<ComputerUseStatus>;
   /** Derived only from the authenticated interactive HTTP request. */

@@ -11,7 +11,13 @@
 import type { AssistantMemoAiScope } from "./assistantMemo.ts";
 import type { WorkspaceTask } from "./assistantWorkspace.ts";
 import type { CollabBotLinkedSpace } from "./collabBotSpaces.ts";
-import type { AssistantExecutionMode, AssistantSubAssistantConfig, ModelAuth, ModelProtocol, ModelRef } from "./index.ts";
+import type {
+  AssistantExecutionMode,
+  AssistantSubAssistantConfig,
+  ModelAuth,
+  ModelProtocol,
+  ModelRef,
+} from "./providerContracts.ts";
 import type { AssistantMemoryAuthority } from "./memoryLifecycle.ts";
 import type { ProjectBotRecord } from "./projectBot.ts";
 import { isSameOfficialRelayServer, readOfficialRelayUrl } from "./officialRelay.ts";

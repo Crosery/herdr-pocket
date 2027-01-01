@@ -12,16 +12,16 @@
  *   node scripts/verify/run-desktop-ci-shard.mjs --dry-run
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const DESKTOP_CI_SHARDS = Object.freeze(["unit-1", "unit-2", "browser-1", "browser-2"]);
 
 const BROWSER_DIRECT_HINT_RE =
-  /\b(?:chromium|playwright|puppeteer|launchBrowser|startVite|findHeadlessChromeBinary|launchRenderer|runRendererProbe|checkStage|checkPhoneSources|_v0347Renderer|_phoneSourceRuntime|cdp)\b|Headless|createServer\(/i;
+  /\b(?:chromium|playwright|puppeteer|launchBrowser|withQaBrowser|startVite|findHeadlessChromeBinary|launchRenderer|runRendererProbe|checkStage|checkPhoneSources|_v0347Renderer|_phoneSourceRuntime|cdp)\b|Headless|createServer\(/i;
 const RELATIVE_IMPORT_RE =
-  /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["'](\.\.?\/[^"']+)["']|import\(\s*["'](\.\.?\/[^"']+)["']\s*\)/g;
+  /(?:import|export)\s+(?:type\s+)?(?:[^;'"]*?\s+from\s+)?["'](\.\.?\/[^"']+)["']|import\(\s*["'](\.\.?\/[^"']+)["']\s*\)/g;
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const DESKTOP_DIR = join(REPO_ROOT, "apps/desktop");
@@ -31,7 +31,7 @@ function resolveLocalImport(fromFile, spec) {
   const base = resolve(dirname(fromFile), spec);
   const candidates = [base, `${base}.ts`, `${base}.tsx`, `${base}.mts`, `${base}.mjs`, `${base}.js`, join(base, "index.ts")];
   for (const c of candidates) {
-    if (existsSync(c)) return c;
+    if (statSync(c, { throwIfNoEntry: false })?.isFile()) return c;
   }
   return null;
 }
@@ -61,10 +61,9 @@ export function fileUsesBrowserTestRuntime(absFile, testDir, cache = new Map(), 
     return true;
   }
 
-  const rootPrefix = `${resolve(testDir)}/`;
-  let match;
-  RELATIVE_IMPORT_RE.lastIndex = 0;
-  while ((match = RELATIVE_IMPORT_RE.exec(src)) !== null) {
+  const rootPrefix = resolve(testDir) + sep;
+  // A nested helper must not reset the iterator of its importer.
+  for (const match of src.matchAll(RELATIVE_IMPORT_RE)) {
     const spec = match[1] || match[2];
     if (!spec) continue;
     const dep = resolveLocalImport(resolved, spec);

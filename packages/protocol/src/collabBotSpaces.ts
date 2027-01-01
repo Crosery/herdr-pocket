@@ -1,4 +1,4 @@
-import { UNBOUND_BOT_REPO } from "./botCollaboration.ts";
+export const UNBOUND_BOT_REPO = "未关联项目";
 
 /**
  * Shared wire contract & pure normalization/validation helpers for linking

@@ -27,7 +27,7 @@ import {
   type TeaDeviceGrantStatusResponse,
   type TeaDeviceKeyGrantEnvelope,
 } from "@herdr-pocket/protocol";
-import { TeaHttpError } from "./teaStore.ts";
+import { TeaHttpError } from "./teaHttpError.ts";
 
 interface GrantRow {
   request_id: string;

@@ -36,7 +36,7 @@ import {
   type UnifiedMemoryWriteAction,
   type UnifiedMemoryWriteResult,
 } from "@herdr-pocket/protocol";
-import { ConfigError } from "./configstore.ts";
+import { ConfigError } from "./configContract.ts";
 import { memoryScope } from "./memoryMetadata.ts";
 import { forgetAcrossStores, syncStructuredRulesOnFactChange } from "./memoryPromptPolicy.ts";
 import type { MemoryMeshStore } from "./memoryStore.ts";

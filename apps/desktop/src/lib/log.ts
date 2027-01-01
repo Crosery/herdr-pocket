@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { native } from "./native";
+import { nativeLog } from "./tauriCore";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -187,7 +187,7 @@ function toRelayEntry(entry: LogEntry): WebRelayLogEntry {
 }
 
 function enqueuePersistedUploadableChunks(st: LocalLogStorageAdapter, targetDestKey: string): void {
-  if (native.available() || !rt.uploadEnabled) return;
+  if (nativeLog.available() || !rt.uploadEnabled) return;
   const meta = readFreshJournalMeta(st);
   const watermark = destUploadedWatermark(meta, targetDestKey);
   const collected: LogEntry[] = [];
@@ -572,7 +572,7 @@ export function getLogAuditSnapshot(): LogAuditSnapshot {
   return {
     runId: rt.runId, emittedCount: rt.emittedCount, lastEventSeq: rt.seq,
     localPersistedCount: rt.localPersistedCount, lastLocalPersistedSeq: rt.lastLocalPersistedSeq,
-    localPendingCount: native.available() ? pendingLength() + rt.inFlightNativeCount : rt.localPendingRetry.length,
+    localPendingCount: nativeLog.available() ? pendingLength() + rt.inFlightNativeCount : rt.localPendingRetry.length,
     localWriteFailureCount: rt.localWriteFailureCount, localRetryCount: rt.localRetryCount,
     localRotatedCount: rt.localRotatedCount, localGapCount: rt.localGapCount, storageFull: rt.storageFull,
     uploadEnabled: rt.uploadEnabled, uploadUnsupported: rt.uploadUnsupported,
@@ -690,7 +690,7 @@ function flushNativeQueue(): void {
   rt.nativeFlushing = true;
   rt.inFlightNativeCount += batch.length;
   const promises = batch.map((e) => {
-    try { return Promise.resolve(native.writeLog(e.level, e.scope, e.msg, e.data)); }
+    try { return Promise.resolve(nativeLog.writeLog(e.level, e.scope, e.msg, e.data)); }
     catch (err) { return Promise.reject(err); }
   });
   void Promise.allSettled(promises).then((results) => {
@@ -720,7 +720,7 @@ function flushNativeQueue(): void {
 function flush(forceUi = false): void {
   if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
   rt.microtaskFlushQueued = false;
-  if (native.available()) flushNativeQueue();
+  if (nativeLog.available()) flushNativeQueue();
   else { flushLocalJournal(forceUi); void flushWebRelayLogs({ ignoreBackoff: forceUi }); }
   publishUiSnapshot(forceUi);
 }
@@ -737,7 +737,7 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
 
 export function log(level: LogLevel, scope: string, msg: string, data?: Record<string, unknown>): void {
   ensureHydrated();
-  const st = !native.available() ? getStorage() : null;
+  const st = !nativeLog.available() ? getStorage() : null;
   const eventSeq = readNextMonotonicSeq(st);
   rt.emittedCount += 1;
   const entry: LogEntry = {
@@ -747,7 +747,7 @@ export function log(level: LogLevel, scope: string, msg: string, data?: Record<s
   };
   pushRingEntry(entry);
   if (directListeners.size > 0) for (const l of directListeners) l();
-  if (native.available()) {
+  if (nativeLog.available()) {
     rt.pendingQueue.push(entry);
   } else {
     const birthUploadable = rt.uploadEnabled;

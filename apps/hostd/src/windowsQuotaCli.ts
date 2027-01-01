@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join, normalize } from "node:path";
 import { commonBins } from "./create.ts";
 import { programExtensions, windowsBins } from "./platform.ts";
-import type { QuotaCliName } from "./usage.ts";
+export type QuotaCliName = "omp" | "agy" | "gh";
 
 export const WINDOWS_EXECUTABLE_EXTS = [".exe", ".cmd", ".bat", ""] as const;
 

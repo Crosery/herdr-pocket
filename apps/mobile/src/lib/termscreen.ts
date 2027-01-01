@@ -5,6 +5,7 @@
  * row does not render again).
  */
 import { applyRows, diffRows, type RowsChange, type TerminalRowsEvent } from "@herdr-pocket/protocol";
+import { stripKittyPlaceholders } from "../../../../packages/protocol/src/kittyPlaceholder.ts";
 import { parseAnsiLine, runColors, sgrKey, type Sgr, type TermColorTheme } from "./ansi";
 
 export interface ShownRun {
@@ -45,6 +46,7 @@ export interface ScreenView {
 
 interface Parsed {
   row: ShownRow;
+  imageWidth?: number;
   end: Sgr;
   endKey: string;
 }
@@ -57,6 +59,8 @@ function parse(line: string, start: Sgr, theme?: TermColorTheme): Parsed {
   });
   return {
     row: { runs, cells: l.cells, blank: runs.every((r) => !r.text || (!r.text.trim() && !r.bg)) },
+    imageWidth: l.imageCells && runs.every(r => !r.text.trim() && !r.bg && !r.underline)
+      ? l.imageCells : undefined,
     end,
     endKey: sgrKey(end),
   };
@@ -168,19 +172,46 @@ export class TermScreen {
     let start: Sgr = {};
     let startKey = "";
     let widest = 0;
+    // Only project images here. Stream deltas, IDs and SGR still address physical rows.
+    let imageWidth = 0;
+    let imageHeight = 0;
+    let cursorRow = this.explicitCursor?.row ?? 0;
+    let cursorCol = this.explicitCursor?.col ?? 0;
+    const flushImage = () => {
+      if (!imageHeight) return;
+      const size = `${imageWidth}×${imageHeight}`;
+      const labelRow = (text: string) => this.cache.get(text, {}, "", theme, themeKey).row;
+      let label = labelRow(`[终端图片 ${size} · 桌面端可查看]`);
+      if (this.cols && label.cells > this.cols) label = labelRow(`[图片 ${size}]`);
+      if (this.cols && label.cells > this.cols) label = labelRow("[图片]");
+      // A cursor in the hidden area must not scroll the label off screen.
+      if (cursorRow === rows.length - 1) cursorCol = Math.min(cursorCol, label.cells - 1);
+      rows[rows.length - 1]!.row = label;
+      widest = Math.max(widest, label.cells);
+      imageWidth = imageHeight = 0;
+    };
     for (let i = 0; i < this.lines.length; i++) {
       const p = this.cache.get(this.lines[i]!, start, startKey, theme, themeKey);
-      rows.push({ id: this.ids[i]!, row: p.row });
-      if (p.row.cells > widest) widest = p.row.cells;
       start = p.end;
       startKey = p.endKey;
+      if (p.imageWidth) {
+        if (!imageHeight) rows.push({ id: this.ids[i]!, row: p.row });
+        imageWidth = Math.max(imageWidth, p.imageWidth);
+        imageHeight++;
+      } else {
+        flushImage();
+        rows.push({ id: this.ids[i]!, row: p.row });
+        if (p.row.cells > widest) widest = p.row.cells;
+      }
+      if (i === this.explicitCursor?.row) cursorRow = rows.length - 1;
     }
-    const minRowsForCursor = this.explicitCursor?.visible ? Math.min(rows.length, this.explicitCursor.row + 1) : 0;
+    flushImage();
+    const minRowsForCursor = this.explicitCursor?.visible ? Math.min(rows.length, cursorRow + 1) : 0;
     while (rows.length > minRowsForCursor && rows[rows.length - 1]!.row.blank) rows.pop();
     const cursor: TermCursor = this.explicitCursor
       ? {
-          row: Math.min(Math.max(0, this.explicitCursor.row), Math.max(0, rows.length - 1)),
-          col: Math.max(0, this.explicitCursor.col),
+          row: Math.min(cursorRow, Math.max(0, rows.length - 1)),
+          col: cursorCol,
           visible: this.explicitCursor.visible,
         }
       : rows.length > 0
@@ -193,7 +224,11 @@ export class TermScreen {
   /** The screen as plain text, for copying. */
   plain(): string {
     return this.lines
-      .map((l) => l.replace(ESCAPES, "").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "").replace(/\s+$/, ""))
+      .flatMap((l) => {
+        const text = l.replace(ESCAPES, "").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+        const plain = stripKittyPlaceholders(text);
+        return plain !== text && !plain.trim() ? [] : [plain.trimEnd()];
+      })
       .join("\n")
       .replace(/\s+$/, "");
   }

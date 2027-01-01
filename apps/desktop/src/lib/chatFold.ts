@@ -11,6 +11,8 @@ import {
   type ChatDisplayMode, type ConvEvent, type PromotedToolMessageMeta,
 } from "@herdr-pocket/protocol";
 
+import { argumentCaption, displayScalar } from "./subtaskPresentation";
+
 export type ToolCallEvent = Extract<ConvEvent, { kind: "tool_call" }>;
 export type ToolResultEvent = Extract<ConvEvent, { kind: "tool_result" }>;
 
@@ -815,7 +817,7 @@ export function toolInputSummary(input: unknown, toolName?: string): string {
         if (m?.[1]) return clipChars(unescapePartialJsonStr(m[1]), 96);
       }
     }
-    return clipChars(t, 96);
+    return t.startsWith("{") || t.startsWith("[") ? "" : clipChars(displayScalar(t), 96);
   }
   if (typeof input !== "object") return clipChars(String(input), 96);
   const o = input as Record<string, unknown>;
@@ -826,16 +828,7 @@ export function toolInputSummary(input: unknown, toolName?: string): string {
     const v = o[k];
     if (typeof v === "string" && v.trim()) return clipChars(shortPath(v), 72);
   }
-  for (const k of ["command", "CommandLine", "cmd", "Command", "pattern", "Pattern", "query", "Query", "url", "Url", "uri", "description", "toolSummary", "Role", "prompt", "Prompt"]) {
-    const v = o[k];
-    if (typeof v === "string" && v.trim()) return clipChars(v, 96);
-  }
-  try {
-    const s = JSON.stringify(o);
-    return s === "{}" ? "" : clipChars(s, 96);
-  } catch {
-    return "";
-  }
+  return clipChars(argumentCaption(o), 96);
 }
 
 /** Formats tool inputs or JSON strings lazily when an individual tool row is expanded. */

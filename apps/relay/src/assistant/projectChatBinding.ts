@@ -2,7 +2,7 @@ import {
   isSubagentLikeAgent, parseAgentKey, PROJECT_BOT_LIMITS, PROJECT_STATUS_RPC_MS, readProjectStatus,
   type Agent, type Device, type ProjectBotRecord, type ProjectStatusTarget, type SpaceInfo,
 } from "@herdr-pocket/protocol";
-import type { AssistantHost } from "./assistant.ts";
+import type { AssistantHost } from "./assistantPorts.ts";
 import type { ProjectAction } from "./projectChatIntent.ts";
 
 type Host = Pick<AssistantHost, "call" | "devices" | "agents">;

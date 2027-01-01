@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { ALL_ASSISTANT_PLUGIN_IDS, PLUGIN_MODEL_CATALOG_STALE_MS, type PluginSetupApplyResult, type PluginSetupPlan } from "@herdr-pocket/protocol";
-import { ConfigError } from "./configstore.ts";
+import { ConfigError } from "./configContract.ts";
 
 /** A pending grant dies with the relay; a committed, non-secret receipt survives a restart. */
 export interface PreparedSetup {

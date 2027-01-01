@@ -1,4 +1,4 @@
-import type { BotCollaborationFields } from "./botCollaboration.ts";
+import type { BotCollaborationFields } from "./botExecutionContracts.ts";
 
 /**
  * Shared wire & validation contracts for Chief Assistant Attributed Proxy Card routing,

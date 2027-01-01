@@ -150,6 +150,7 @@ let epochSeq = 0;
 let keyEpochFloor = 0;
 let agentEpochFloor = 0;
 let activeServerScope = "";
+let scopedFetcher: MobileSessionEventsFetcher | null = null;
 let customFetcher: MobileSessionEventsFetcher | null = null;
 
 function normPart(v: string | null | undefined): string {
@@ -162,8 +163,12 @@ function normServerScope(serverUrl?: string | null): string {
 }
 
 /** Isolates cached session history by normalized server URL so account/server switches never collide. */
-export function setMobileSessionEventsCacheScope(serverUrl: string | null | undefined): void {
+export function setMobileSessionEventsCacheScope(
+  serverUrl: string | null | undefined,
+  fetcher?: MobileSessionEventsFetcher,
+): void {
   activeServerScope = normServerScope(serverUrl);
+  scopedFetcher = activeServerScope && fetcher ? fetcher : null;
 }
 
 export function getMobileSessionEventsCacheScope(): string {
@@ -448,15 +453,6 @@ export function setMobileSessionEventsFetcherForTest(fetcher: MobileSessionEvent
   customFetcher = fetcher;
 }
 
-async function defaultFetchSessionEvents(
-  deviceId: string,
-  params: { agent: string; sub?: string; limit: number },
-): Promise<MobileSessionEventsPage> {
-  if (customFetcher) return customFetcher(deviceId, params);
-  const relay = await import("./relay");
-  return relay.call(deviceId, "session.events", params);
-}
-
 /**
  * Speculative press-in prefetcher (`onPressIn` on `AgentRow`).
  * Deduplicates concurrent requests per key, enforces `MOBILE_SESSION_PREFETCH_CONCURRENCY <= 2`,
@@ -498,13 +494,15 @@ export function prefetchMobileSessionEvents(
     return Promise.resolve(false);
   }
 
+  // A detached link must not consume the retry TTL before a transport is bound.
+  const fetchImpl = opts?.fetcher ?? customFetcher ?? scopedFetcher;
+  if (!fetchImpl) return Promise.resolve(false);
   const startGlobalEpoch = globalEpoch;
   const startAgentEpoch = getAgentEpoch(agentEpochKey);
   const startKeyEpoch = getKeyEpoch(key);
   recentPrefetchAt.set(key, now);
   activePrefetchCount += 1;
 
-  const fetchImpl = opts?.fetcher ?? defaultFetchSessionEvents;
   const task = fetchImpl(did, {
     agent: ak,
     ...(subNorm ? { sub: subNorm } : {}),

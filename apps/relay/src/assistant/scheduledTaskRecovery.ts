@@ -15,7 +15,7 @@ import type {
   WorkspaceTask,
   WorkspaceTaskRecurrence,
 } from "@herdr-pocket/protocol";
-import type { AssistantPluginMap } from "./plugins.ts";
+import type { AssistantPluginMap } from "./pluginContracts.ts";
 import { clip, oneLine } from "./speech.ts";
 import { READ_ONLY_TOOLS } from "./toolRegistry.ts";
 export {

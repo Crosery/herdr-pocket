@@ -8,7 +8,7 @@ import { MessageSquareText, Settings, Sparkles } from "lucide-react";
 import type { Agent, AssistantItem, Device, ProjectBotOverviewSnapshot } from "@herdr-pocket/protocol";
 import { allAgents } from "../lib/store";
 import { recordLocalFocusPosition } from "../lib/uiStateSync";
-import type { MobileTabId } from "./MobileAppShell";
+import type { MobileTabId } from "./mobileNavigationTypes";
 
 export interface ExperimentalWebTabSpec {
   id: "agents" | "assistant" | "settings";

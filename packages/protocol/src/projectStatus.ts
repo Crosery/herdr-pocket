@@ -1,4 +1,4 @@
-import type { AgentStatus } from "./index.ts";
+import type { AgentStatus } from "./agentIdentity.ts";
 
 /** Keep optional Git evidence to one interactive read budget; leave room for two live inventory checks. */
 export const PROJECT_STATUS_GIT_MS = 3_000;

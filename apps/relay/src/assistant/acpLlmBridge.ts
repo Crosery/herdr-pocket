@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { AcpRouteFailure, type AcpDestination } from "./acpDeviceRouter.ts";
 import { ACP_CANCEL_RPC_TIMEOUT_MS, ACP_MAX_IMAGE_BASE64_CHARS, ACP_MAX_PROMPT_IMAGES, ASSISTANT_ATTACHMENT_LIMITS, computeSafeToolMarkupStreamPrefix, formatUserModelDisplayName, normalizeAcpFallbacksOnPrimarySwitch, stripModelToolCallMarkup, stripRawToolCallJson, type AcpFallbackCandidate, type AcpPromptImageBlock, type AcpPromptStreamEvent, type AssistantAcpConfig, type AssistantTraceStep, type Device, type RpcParams, type RpcResult } from "@herdr-pocket/protocol";
-import type { ContentBlock, Llm, LlmRequest, LlmResult, Msg, ToolDef } from "./llm.ts";
+import type { ContentBlock, Llm, LlmRequest, LlmResult, Msg, ToolDef } from "./llmTypes.ts";
 import { buildAcpRecoveryContext, formatAcpRoundPrompt } from "./acpRoundPrompt.ts";
 export { formatAcpRoundPrompt } from "./acpRoundPrompt.ts";
 import { AcpStreamDeadlineError, filterRealAcpToolSteps, formatAcpFailureMessage, formatAcpFallbackBusyLabel, formatAcpFallbackNoticeReason, resolveAcpFirstTokenTimeoutMs, runAcpPromptWithHeartbeat, selectNextAcpFallbackCandidate } from "./acpStreamDeadline.ts";

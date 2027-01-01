@@ -45,7 +45,7 @@ export async function completePairing(serverInput: string, code: string, name: s
   const res = await pairDevice(server, code, name.trim() || defaultDeviceName(), Platform.OS, previous?.server === server ? previous.token : undefined);
   const { server: linkedServer, deviceId: linkedDevice } = useSettings.getState();
   const restart = pairingMustRestartLink({ server: linkedServer, deviceId: linkedDevice }, { server, deviceId: res.device.id });
-  const { getMobileServerProfilesManager } = await import("./mobileServerProfiles");
+  const { getMobileServerProfilesManager } = await import("./mobileServerProfileRuntime");
   const profiles = getMobileServerProfilesManager();
   if (previous) {
     await profiles.archiveProfile({
@@ -78,7 +78,7 @@ export async function signOut(): Promise<void> {
   stopLink();
   runMobileDeliverySignOutCleanups();
   if (previous) {
-    const { getMobileServerProfilesManager } = await import("./mobileServerProfiles");
+    const { getMobileServerProfilesManager } = await import("./mobileServerProfileRuntime");
     await getMobileServerProfilesManager().removeProfile(previous.server, { allowActive: true }).catch(() => undefined);
   }
   await forget(previous);

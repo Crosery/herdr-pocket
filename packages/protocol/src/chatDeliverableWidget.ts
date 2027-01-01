@@ -9,7 +9,7 @@ import {
   CHAT_DELIVERABLE_BRIDGE_NAMESPACE,
   CHAT_DELIVERABLE_LIMITS,
   clampWidgetHeightPx,
-} from "./chatDeliverables.ts";
+} from "./chatWidgetProtocol.ts";
 
 // ---------------------------------------------------------------------------
 // Sandboxed widget prompt redaction & postMessage bridge validation

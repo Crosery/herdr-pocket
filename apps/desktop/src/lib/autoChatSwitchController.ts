@@ -1,5 +1,5 @@
 import type { Agent } from "@herdr-pocket/protocol";
-import * as agentInfoMod from "../shell/agentInfo";
+import * as agentInfoMod from "./chatEligibility";
 const { canUseChatUi, shouldDeferChatToTermForStartupGate } = agentInfoMod;
 const shouldAutoSwitchShellToChat =
   typeof agentInfoMod.shouldAutoSwitchShellToChat === "function"

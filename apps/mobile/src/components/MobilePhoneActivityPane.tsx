@@ -13,7 +13,7 @@ import { currentActivityContext, sessionActivity } from "../lib/mobilePhoneSessi
 import { formatJournalDateSpine } from "../lib/mobilePhoneSkins";
 import { PhoneFeedActions, PhoneFeedSources, usePhoneSubscriptions } from "./MobilePhoneFeed";
 import { fonts } from "../theme/tokens";
-import type { MobilePhoneJournalTabProps } from "./MobilePhoneJournalTab";
+import type { MobilePhoneJournalTabProps } from "./mobilePhoneJournalContract";
 
 const filters = [
   ["all", "全部"], ["work", "工作"], ["messages", "沟通"], ["mine", "我的操作"], ["subscriptions", "订阅"],

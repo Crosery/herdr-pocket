@@ -4,8 +4,8 @@
  * - `ExperimentalWorkspaceSheet`: live workspace sessions / browser / desktop / files drawer
  * - `ExpSheet` + `warmPocketSheetModule`: lazy `PocketSheet` wrapper preserving first-paint latency
  */
-import { memo, useEffect, useMemo, useState, type ComponentType, type ReactNode } from "react";
-import { Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { memo, useMemo } from "react";
+import { Pressable, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import type { Href } from "expo-router";
 import { mobileRouter as router } from "../../lib/routerReadiness";
@@ -26,54 +26,10 @@ import { QUICK_EDIT_BUTTON_LABEL, buildQuickEditPrompt } from "../../lib/quickEd
 import { pendingSchedule, sessionPreview } from "../../lib/sessionAttention";
 import { allAgents, useLive } from "../../lib/store";
 import { effectiveAgentStatus, fonts, radius, space, type Palette } from "../../theme/tokens";
+import { ExpSheet, warmPocketSheetModule, type ExpPocketSheetProps } from "./ExpSheet";
 import { reviewSchedule } from "./useSessionInbox";
 
-export type ExpPocketSheetProps = {
-  visible: boolean;
-  onDismiss: () => void;
-  title?: string;
-  sub?: string;
-  children: ReactNode;
-};
-
-let cachedPocketSheet: ComponentType<ExpPocketSheetProps> | null = null;
-let pocketSheetLoadPromise: Promise<ComponentType<ExpPocketSheetProps> | null> | null = null;
-
-export function warmPocketSheetModule(): Promise<ComponentType<ExpPocketSheetProps> | null> {
-  if (cachedPocketSheet) return Promise.resolve(cachedPocketSheet);
-  if (!pocketSheetLoadPromise) {
-    pocketSheetLoadPromise = import("../pocket")
-      .then((m) => {
-        if (m?.PocketSheet) cachedPocketSheet = m.PocketSheet as ComponentType<ExpPocketSheetProps>;
-        return cachedPocketSheet;
-      })
-      .catch(() => null);
-  }
-  return pocketSheetLoadPromise;
-}
-
-export function ExpSheet({ palette: fallbackPalette, ...props }: ExpPocketSheetProps & { palette?: Palette }) {
-  const [SheetImpl, setSheetImpl] = useState<ComponentType<ExpPocketSheetProps> | null>(() => cachedPocketSheet);
-  useEffect(() => {
-    if (!props.visible || SheetImpl) return;
-    let alive = true;
-    void warmPocketSheetModule().then((impl) => {
-      if (alive && impl) setSheetImpl(() => impl);
-    });
-    return () => { alive = false; };
-  }, [props.visible, SheetImpl]);
-  if (!props.visible) return null;
-  if (SheetImpl) return <SheetImpl {...props} />;
-  return (
-    <View style={[styles.fallbackSheet, { backgroundColor: fallbackPalette?.scrim ?? "rgba(0, 0, 0, 0.45)" }]}>
-      <Pressable onPress={props.onDismiss} style={{ flex: 1 }} />
-      <View style={[styles.fallbackSheetCard, { backgroundColor: fallbackPalette?.surface ?? "#16171C", borderTopWidth: StyleSheet.hairlineWidth, borderColor: fallbackPalette?.divider ?? "#2A2D37" }]}>
-        {props.title ? <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16, marginBottom: space.sm, color: fallbackPalette?.ink ?? "#F4F5F8" }}>{props.title}</Text> : null}
-        <ScrollView keyboardShouldPersistTaps="handled">{props.children}</ScrollView>
-      </View>
-    </View>
-  );
-}
+export { ExpSheet, warmPocketSheetModule, type ExpPocketSheetProps };
 
 export const WS_TABS = [
   { id: "sessions", label: "活跃会话" },
@@ -234,8 +190,6 @@ export const ExperimentalWorkspaceSheet = memo(function ExperimentalWorkspaceShe
 });
 
 const styles = StyleSheet.create({
-  fallbackSheet: { position: "absolute", left: 0, right: 0, bottom: 0, top: 0, justifyContent: "flex-end", zIndex: 40 },
-  fallbackSheetCard: { maxHeight: "76%", borderTopLeftRadius: radius.xl, borderTopRightRadius: radius.xl, padding: space.lg },
   sheetCard: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: 12, borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth },
   createBox: { padding: 14, borderRadius: 16, borderWidth: StyleSheet.hairlineWidth, gap: 10 },
   miniBtn: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: radius.pill },

@@ -1,11 +1,13 @@
-import type { Agent, ModelSwitchTarget, PendingSwitchState, RpcParams, RpcResult } from "./index.ts";
-import { normalizeSwitchHarness, parseTerminalModelAndThinking, sameModelId, stripModelEffortSuffix, extractModelExplicitEffort, type AgentThinkingLevel } from "./modelsMeta.ts";
+import { formatEffortLabel } from "./modelEffort.ts";
+import type { AgentModelsResult } from "./modelCatalogContracts.ts";
+export type { ModelCatalogEntry, AgentModelOption, AgentModelsResult } from "./modelCatalogContracts.ts";
 
-/** Published by the host for a single verified in-place process handoff.
- * Not a write credential: commands still pin the current foreground PID. */
-export type ModelSwitchHandoff =
-  | { phase: "resuming" }
-  | { phase: "resumed"; fromPid: number; toPid: number; sessionKey: string; sessionClearedAt?: number };
+import type { Agent, ModelSwitchTarget, PendingSwitchState } from "./agentIdentity.ts";
+import type { ModelSwitchVerificationStatus, ModelSwitchRpc, ModelSwitchReceipt, ModelSwitchOutcome } from "./modelSwitchContract.ts";
+export type { ModelSwitchVerificationStatus, ModelSwitchReceipt, ModelSwitchOutcome } from "./modelSwitchContract.ts";
+import { normalizeSwitchHarness, parseTerminalModelAndThinking, sameModelId, stripModelEffortSuffix, extractModelExplicitEffort } from "./modelsMeta.ts";
+
+export type { ModelSwitchHandoff } from "./agentIdentity.ts";
 
 export function hasVerifiedModelHandoff(target: ModelSwitchTarget, agent: Partial<Agent>): boolean {
   const h = agent.modelHandoff;
@@ -35,37 +37,6 @@ export function ownsSwitchReceipt(sw: { target?: ModelSwitchTarget; modelId?: st
   const desired = sw.modelId || sw.target.model;
   return matchesSwitchTarget(sw.target, agent) || Boolean(desired && sameModelId(desired, agent.model));
 }
-
-export type ModelSwitchVerificationStatus = "confirmed" | "fallback" | "dispatched_unconfirmed" | "rejected" | "failed";
-
-export interface ModelSwitchOutcome {
-  ok: boolean;
-  status: ModelSwitchVerificationStatus;
-  requestedModel?: string;
-  appliedModel?: string;
-  requestedEffort?: string;
-  appliedEffort?: string;
-  reason?: string;
-  fallbackFrom?: string;
-  /** Local diagnostic only. Do not forward terminal buffers to viewers. */
-  observedText?: string;
-  verifiedAt?: number;
-}
-
-export interface ModelCatalogEntry {
-  id: string;
-  label?: string;
-  provider?: string;
-  verified?: boolean;
-  supportedEfforts?: string[];
-  defaultEffort?: string;
-  legacy?: boolean;
-}
-
-/** Keep the legacy transport acknowledgement separate from actual application. */
-export type ModelSwitchReceipt = Partial<Omit<ModelSwitchOutcome, "ok" | "observedText">> & {
-  outcome?: Omit<ModelSwitchOutcome, "observedText">;
-};
 
 export function modelSwitchReceipt(result: ModelSwitchOutcome): ModelSwitchReceipt {
   const { observedText: _localOnly, ok, ...receipt } = result;
@@ -190,33 +161,6 @@ export function parseModelSwitchTerminalVerdict(
   return { ...pending, ok: true, status: "confirmed", appliedModel, appliedEffort };
 }
 
-export interface AgentModelOption extends ModelCatalogEntry {
-  id: string;
-  label: string;
-  contextWindow?: number;
-  reasoning?: boolean;
-  thinkingLevels?: string[];
-  effortModelMap?: Partial<Record<AgentThinkingLevel, string>>;
-  source: "current" | "recent" | "catalog";
-}
-
-export interface AgentModelsResult {
-  catalogPending?: boolean;
-  catalogStale?: boolean;
-  stale?: boolean;
-  pending?: boolean;
-  harness: string;
-  currentModel?: string;
-  currentThinking?: string;
-  thinkingLevels?: string[];
-  canSwitchThinking?: boolean;
-  thinkingLabel?: string;
-  canSwitch: boolean;
-  reason?: string;
-  modelRoles?: Record<string, string>;
-  models: AgentModelOption[];
-}
-
 /** Compare only the dimensions selected by the user, preserving provider, variant and role. */
 export function isModelSelectionCurrent(
   request: { modelId?: string; thinkingLevel?: string },
@@ -235,8 +179,8 @@ export function isModelSelectionCurrent(
 
 /** A picker submission can precede the terminal repaint. Never echo the request as evidence. */
 export function isModelSwitchConfirmed(
-  request: Pick<RpcParams<"agent.setModel">, "modelId" | "thinkingLevel">,
-  result: Pick<RpcResult<"agent.setModel">, "application" | "currentModel" | "currentThinking" | "status" | "appliedModel" | "appliedEffort" | "outcome">,
+  request: Pick<ModelSwitchRpc["params"], "modelId" | "thinkingLevel">,
+  result: Pick<ModelSwitchRpc["result"], "application" | "currentModel" | "currentThinking" | "status" | "appliedModel" | "appliedEffort" | "outcome">,
 ): boolean {
   const status = result.status ?? result.outcome?.status;
   if (status == null) return result.application === "observed" && isModelSelectionCurrent(request, result);
@@ -247,10 +191,10 @@ export function isModelSwitchConfirmed(
 }
 
 type QueuedSwitch = { agentKey: string; modelId?: string; thinkingLevel?: string };
-type WriteSelection = (params: RpcParams<"agent.setModel">) => Promise<RpcResult<"agent.setModel">>;
+type WriteSelection = (params: ModelSwitchRpc["params"]) => Promise<ModelSwitchRpc["result"]>;
 type LiveSelection = Pick<AgentModelsResult, "currentModel" | "currentThinking" | "stale" | "pending">;
 
-function terminalFailure(result: RpcResult<"agent.setModel">) {
+function terminalFailure(result: ModelSwitchRpc["result"]) {
   const status = result.status ?? result.outcome?.status;
   if (status === "failed" || status === "rejected" || status === "fallback") {
     return result.reason || result.outcome?.reason || "未能应用所选模型或思考等级";
@@ -307,7 +251,7 @@ export async function runQueuedHarnessSwitch(
   onStatus?: (status: ModelSwitchVerificationStatus) => void,
 ): Promise<string | undefined> {
   const { agentKey: agent, modelId, thinkingLevel } = sw;
-  let response: RpcResult<"agent.setModel">;
+  let response: ModelSwitchRpc["result"];
   try {
     response = await write({ agent, modelId, thinkingLevel });
   } catch (error) {
@@ -343,4 +287,13 @@ export async function runQueuedHarnessSwitch(
     return "终端报告的模型或思考等级与切换回执不一致";
   }
   onStatus?.(matchesRefresh(sw, observed) ? "confirmed" : "dispatched_unconfirmed");
+}
+
+/** Formats a user-facing single-line summary for a `model_switch` timeline pill. */
+export function formatModelSwitchSummary(sw: { model?: string; thinking?: string }): string {
+  const effort = sw.thinking ? formatEffortLabel(sw.thinking) : undefined;
+  if (sw.model && effort) return `已切换模型为 ${sw.model} · 思考 ${effort}`;
+  if (sw.model) return `已切换模型为 ${sw.model}`;
+  if (effort) return `已切换思考等级为 ${effort}`;
+  return "已切换模型配置";
 }

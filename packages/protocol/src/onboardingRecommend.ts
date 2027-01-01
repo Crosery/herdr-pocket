@@ -11,16 +11,16 @@ import {
   getCommonAcpHarnessEntry,
 } from "./acpCatalog.ts";
 import { canonicalUnifloHarnessId } from "./harnessRegistry.ts";
+import type { AcpFallbackCandidate } from "./acpPrompt.ts";
 import type {
-  AcpFallbackCandidate,
   AcpHarnessInfoView,
-  Agent,
   AssistantAcpConfig,
   AssistantExecutionMode,
-  AssistantOnboardingStepId,
   ModelRef,
   ProviderView,
-} from "./index.ts";
+} from "./providerContracts.ts";
+import type { Agent } from "./agentIdentity.ts";
+import type { AssistantOnboardingStepId } from "./assistantConfiguration.ts";
 
 /** Two-step minimal onboarding order: Engine + Auto failover first, then Avatar & Name. */
 export const MINIMAL_ONBOARDING_STEPS: readonly AssistantOnboardingStepId[] = [

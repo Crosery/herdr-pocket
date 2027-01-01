@@ -1,9 +1,30 @@
 import type {
-  PhoneTeamSummary, SocialPhoneAccount, SocialPhoneActivityEvent, SocialPhoneThread,
+  PhoneTeamSummary, PhoneTeamMessage, SocialPhoneAccount, SocialPhoneActivityEvent, SocialPhoneThread,
 } from "@herdr-pocket/protocol";
-import type { ActivityInput, PhoneActivityEntry } from "./mobilePhoneActivity.ts";
+import type { MobilePhonePartnerThread } from "./mobilePhoneSkins.ts";
 
-type CommunicationEntry = Omit<PhoneActivityEntry, "category">;
+export interface CommunicationInput {
+  assistantName: string;
+  assistantId: string;
+  generationUid?: string;
+  teamRooms?: readonly PhoneTeamSummary[];
+  teamMessagesByRoom?: ReadonlyMap<string, readonly PhoneTeamMessage[]>;
+  recentActivity?: readonly SocialPhoneActivityEvent[];
+  remoteSocialThreads?: readonly SocialPhoneThread[];
+  remoteAccounts?: readonly SocialPhoneAccount[];
+  partnerThreads?: readonly MobilePhonePartnerThread[];
+}
+
+export interface CommunicationEntry {
+  id: string;
+  at: number;
+  title: string;
+  status: string;
+  source: string;
+  detail: string;
+  target: { kind: "thread"; id: string } | { kind: "team"; id: string };
+}
+
 const phases = {
   reading: "读取消息", drafting: "起草回复", pending_approval: "请求确认",
   sending: "尝试发送", sent: "已发送", failed: "发送失败", unverified: "送达未核实",
@@ -11,7 +32,7 @@ const phases = {
 
 /** A matching role or platform alone does not identify the account. */
 export function boundAccount(
-  input: Pick<ActivityInput, "assistantId" | "remoteAccounts">, thread: SocialPhoneThread,
+  input: Pick<CommunicationInput, "assistantId" | "remoteAccounts">, thread: SocialPhoneThread,
   purpose: "activity" | "history" = "activity",
 ): SocialPhoneAccount | undefined {
   if (!thread.id || !thread.bindingId || !thread.roomId || thread.assistantId !== input.assistantId) return;
@@ -32,7 +53,7 @@ export function boundAccount(
   return match;
 }
 
-function socialRows(input: ActivityInput, push: (entry: CommunicationEntry) => void) {
+function socialRows(input: CommunicationInput, push: (entry: CommunicationEntry) => void) {
   const byId = new Map<string, SocialPhoneThread | null>();
   for (const t of input.remoteSocialThreads ?? []) byId.set(t.id, byId.has(t.id) ? null : t);
   const ops = new Map<string, SocialPhoneActivityEvent>();
@@ -89,7 +110,7 @@ function socialRows(input: ActivityInput, push: (entry: CommunicationEntry) => v
   }
 }
 
-function authorizedRoom(room: PhoneTeamSummary, input: ActivityInput) {
+function authorizedRoom(room: PhoneTeamSummary, input: CommunicationInput) {
   const members = room.members;
   return !!room.roomId && room.sequence > 0 && members.length > 1 &&
     new Set(members.map(m => m.id)).size === members.length &&
@@ -97,7 +118,7 @@ function authorizedRoom(room: PhoneTeamSummary, input: ActivityInput) {
       m.generationUid === (input.assistantId === "main" ? undefined : input.generationUid));
 }
 
-function internalRows(input: ActivityInput, push: (entry: CommunicationEntry) => void) {
+function internalRows(input: CommunicationInput, push: (entry: CommunicationEntry) => void) {
   for (const room of input.teamRooms ?? []) {
     if (!authorizedRoom(room, input)) continue;
     const target = { kind: "team", id: room.roomId } as const;
@@ -125,7 +146,7 @@ function internalRows(input: ActivityInput, push: (entry: CommunicationEntry) =>
   }
 }
 
-export function communicationActivity(input: ActivityInput, append: (row: PhoneActivityEntry) => void) {
+export function communicationActivity<T extends CommunicationInput>(input: T, append: (row: CommunicationEntry & { category: "messages" }) => void) {
   const push = (row: CommunicationEntry) => append({ category: "messages", ...row });
   socialRows(input, push);
   internalRows(input, push);

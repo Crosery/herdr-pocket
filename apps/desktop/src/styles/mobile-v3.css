@@ -700,11 +700,19 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
 }
 
 .mp-exp-scope-panel {
-  flex-shrink: 0;
-  padding: 2px 14px 8px;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: var(--mp-exp-scope-max-h, none);
+  padding: 2px 14px 6px;
+}
+
+.mp-exp-scope-panel[hidden] {
+  display: none;
 }
 
 .mp-exp-scope-panel.is-open {
+  display: flex;
+  flex-direction: column;
   animation: mpExpPanelIn 160ms ease-out;
 }
 
@@ -730,14 +738,17 @@ html[data-app-focused="false"] .mp-exp-scope-panel.is-open,
   background: var(--surface);
   border: 1px solid var(--divider);
   box-shadow: var(--shadow);
-  padding: 10px 10px 12px;
+  padding: 8px 10px 10px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
+  flex: 1 1 auto;
   min-height: 0;
-  max-height: min(56vh, 420px);
+  max-height: 100%;
   overflow-y: auto;
   overscroll-behavior: contain;
+  scroll-padding-block: 8px 12px;
+  -webkit-overflow-scrolling: touch;
 }
 
 .mp-exp-scope-head {
@@ -960,10 +971,15 @@ html[data-app-focused="false"] .mp-exp-scope-panel.is-open,
 
 .mp-exp-scroll-stage {
   position: relative;
-  flex: 1;
-  min-height: 0;
+  flex: 1 1 0;
+  min-height: var(--mp-exp-stage-min-h, 0);
   display: flex;
   flex-direction: column;
+}
+
+.mp-exp-scroll-stage > .mp-scroll {
+  padding-bottom: 16px;
+  scroll-padding-block: 8px 16px;
 }
 
 .mp-exp-queue-pill-wrap {

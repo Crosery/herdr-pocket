@@ -9,12 +9,8 @@
 import { isActionableUnreadNotice } from "./assistantUnread.ts";
 import { deriveMeaningfulDetailLabel } from "./assistantProseHandles.ts";
 import { stripModelToolCallMarkup } from "./modelToolMarkup.ts";
-import type {
-  AssistantCollapsibleDetail,
-  AssistantItem,
-  AssistantTriageTier,
-  Notice,
-} from "./index.ts";
+import type { AssistantCollapsibleDetail, AssistantTriageTier } from "./assistantTriage.ts";
+import type { AssistantItem, Notice } from "./assistantMessages.ts";
 
 /** Maximum concise inline detail rows rendered directly beneath a notice without folding. */
 export const MAX_INLINE_DETAIL_ROWS = 3;

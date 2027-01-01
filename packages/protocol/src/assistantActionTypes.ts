@@ -2,7 +2,7 @@
  * Assistant action lifecycle & incremental streaming delta types.
  * Split from `packages/protocol/src/index.ts` to preserve protocol module size limits.
  */
-import type { HerdrCommand } from "./index.ts";
+import type { HerdrCommand } from "./sessionContracts.ts";
 
 export type AssistantActionState =
   | "pending"

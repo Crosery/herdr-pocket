@@ -1,13 +1,15 @@
-import type { RpcError, RpcErrorCode, RpcMethod } from "./index.ts";
+import type { RpcError, RpcErrorCode } from "./rpcErrors.ts";
 
 // A paste, assisted task or private message may contain arbitrary user content.
 // Never build a diagnostic payload from its args, result, or an upstream error.
-const PRIVATE_RPC = new Set<string>([
+const PRIVATE_METHODS = [
   "acp.prompt",
   "host.migrateServer",
   "workspace.projectHandoff", "workspace.projectStatus", "workspace.discoverImportable", "workspace.importSpaces", "workspace.undoImport", "terminal.closeIfIdle",
   "agent.peerMessage", "agent.operatorMessage", "cu.act", "cu.status", "actionChain.run", "actionChain.probe",
-] satisfies RpcMethod[]);
+] as const;
+export type PrivateMethod = typeof PRIVATE_METHODS[number];
+const PRIVATE_RPC = new Set<string>(PRIVATE_METHODS);
 
 export function privateRpcPayload(method: string): boolean {
   return PRIVATE_RPC.has(method);

@@ -11,7 +11,7 @@ import {
 import { liveStore } from "../../lib/store";
 import { clientConfigStore, setConfig } from "../../lib/config";
 import { PocketButton, PocketSelect, PocketSwitch, useToast } from "../PocketUI";
-import type { AssistantTool } from "./PhoneAssistantSettingsWeb";
+import type { AssistantTool } from "../../mobile/mobileNavigationTypes";
 
 function useCatalog(cfg: AssistantConfigView | null) {
   const [harnesses, setHarnesses] = useState<AcpHarnessInfoView[]>([]);

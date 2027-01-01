@@ -7,14 +7,12 @@ import { usePalette } from "../../theme/theme";
 import { fonts, radius, space } from "../../theme/tokens";
 import { PocketButton } from "../pocket";
 
+import type { ProfileBodyProps } from "./PhoneProfileEditor";
+export type { ProfileBodyProps } from "./PhoneProfileEditor";
 type Subject = ProfileSection | "original";
 const sections = Object.keys(PROFILE_SECTIONS) as ProfileSection[];
 const icons = { identity: "account-outline", memory: "book-open-outline", model: "tune-variant" } as const;
 
-export type ProfileBodyProps = {
-  subject: Subject;
-  open: (page: "models" | "voice" | "memories" | "prompts" | "portrait", promptId?: string) => void;
-};
 let loaded: ComponentType<ProfileBodyProps> | null = null;
 
 /** The capability switches stay live even before models and prompts load.

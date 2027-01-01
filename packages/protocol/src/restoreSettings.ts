@@ -1,15 +1,19 @@
-import type { RpcMethod, RpcParams, RpcResult } from "./index.ts";
-
 // No UI or platform imports. Both desktop and mobile clients edit the same per-computer policy.
 type RestoreMode = "working_first" | "working_only";
 type Policy = { autoResume: boolean; autoResumeMode: RestoreMode; autoContinueOnRestart: boolean };
 type Settings = Policy & { autoResumeLocked?: boolean; autoResumeModeLocked?: boolean; autoContinueLocked?: boolean };
 type Snapshot = { settings: Settings | null; busy: boolean; legacy: boolean; error: string };
-type Method = "restore.settings.get" | "restore.settings.set" | "restore.list";
-type Request = (host: string, method: Method, params: Partial<Policy> | { includeUnifloRecent: false }) => Promise<unknown>;
+// The controller can only issue recovery reads and policy patches. The caller
+// supplies transport and the existing parser validates unknown legacy replies.
+interface RestoreInput {
+  "restore.settings.get": Record<string, never>;
+  "restore.settings.set": Partial<Policy>;
+  "restore.list": { includeUnifloRecent: false };
+}
+type Request = <M extends keyof RestoreInput>(host: string, method: M, params: RestoreInput[M]) => Promise<unknown>;
 
-export function restoreRequest(send: <M extends RpcMethod>(host: string, method: M, params: RpcParams<M>) => Promise<RpcResult<M>>): Request {
-  return (host, method, params) => send(host, method as RpcMethod, params as RpcParams<RpcMethod>);
+export function restoreRequest(send: Request): Request {
+  return (host, method, params) => send(host, method, params);
 }
 
 export const restoreCopy = {

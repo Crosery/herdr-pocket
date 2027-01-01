@@ -5,4 +5,4 @@ export {
   sessionExtras,
   sessionPreview,
   type SessionPreviewOptions,
-} from "../../../../packages/protocol/src/phone/sessionAttention.ts";
+} from "../../../../packages/protocol/src/public/phone-shell.ts";

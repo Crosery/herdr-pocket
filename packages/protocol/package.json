@@ -7,7 +7,17 @@
   "main": "src/index.ts",
   "types": "src/index.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./kitty-placeholder": "./src/kittyPlaceholder.ts",
+    "./conversation": "./src/public/conversation.ts",
+    "./viewer": "./src/public/viewer.ts",
+    "./appearance": "./src/public/appearance.ts",
+    "./demo": "./src/public/demo.ts",
+    "./phone-activity": "./src/public/phone-activity.ts",
+    "./phone-assistant": "./src/public/phone-assistant.ts",
+    "./phone-shell": "./src/public/phone-shell.ts",
+    "./plugin-readiness": "./src/public/plugin-readiness.ts",
+    "./plugin-sdk": "./src/public/plugin-sdk.ts"
   },
   "scripts": {
     "typecheck": "tsc -p .",

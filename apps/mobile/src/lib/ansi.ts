@@ -5,6 +5,11 @@
  * with wide (CJK / fullwidth) characters split into their own runs so the renderer can give them
  * exactly two cells.
  */
+import {
+  KITTY_MAX_DIACRITICS,
+  KITTY_VIRTUAL_PLACEHOLDER,
+  isKittyDiacritic,
+} from "../../../../packages/protocol/src/kittyPlaceholder.ts";
 
 export interface Sgr {
   fg?: string;
@@ -26,6 +31,8 @@ export interface TermLine {
   runs: Run[];
   /** Width in cells. */
   cells: number;
+  /** Subset of cells occupied by Kitty graphics, excluding indentation and padding. */
+  imageCells?: number;
 }
 
 /** Dark terminal palette (normal 0-7, bright 8-15); every colour is ≥4.5:1 on `TERM_BG`. */
@@ -142,6 +149,7 @@ export function parseAnsi(input: string): TermLine[] {
   const { lines } = parseLines(input, {});
   while (
     lines.length > 1 &&
+    !lines[lines.length - 1]!.imageCells &&
     lines[lines.length - 1]!.runs.every((r) => !r.text || (!r.text.trim() && !r.bg && !r.inverse))
   ) {
     lines.pop();
@@ -165,26 +173,34 @@ function parseLines(input: string, start: Sgr): { lines: TermLine[]; end: Sgr } 
   const lines: TermLine[] = [];
   let runs: Run[] = [];
   let cells = 0;
+  let imageCells = 0;
+  let lastImageEnd = 0;
+  let marksLeft = 0;
   let st: Sgr = start;
 
-  const push = (text: string, wide: boolean, n: number) => {
+  const push = (text: string, wide: boolean, n: number, style = st) => {
+    marksLeft = 0;
     const last = runs[runs.length - 1];
-    if (last && !!last.wide === wide && sameStyle(last, st)) last.text += text;
-    else runs.push({ ...st, text, wide: wide || undefined });
+    if (last && !!last.wide === wide && sameStyle(last, style)) last.text += text;
+    else runs.push({ ...style, text, wide: wide || undefined });
     cells += wide ? 2 * n : n;
   };
   const endLine = () => {
-    // Trailing spaces without a background draw nothing.
+    // Trailing padding may share a run with an image. Keep the image's last cell.
     const last = runs[runs.length - 1];
     if (last && !last.bg && !last.inverse) {
-      const trimmed = last.text.replace(/ +$/, "");
-      cells -= last.text.length - trimmed.length;
-      if (trimmed) last.text = trimmed;
-      else runs.pop();
+      let end = last.text.length;
+      while (cells > lastImageEnd && end > 0 && last.text[end - 1] === " ") {
+        cells--;
+        end--;
+      }
+      if (!end) runs.pop();
+      else if (end < last.text.length) last.text = last.text.slice(0, end);
     }
-    lines.push({ runs, cells });
+    lines.push(imageCells ? { runs, cells, imageCells } : { runs, cells });
     runs = [];
     cells = 0;
+    imageCells = lastImageEnd = marksLeft = 0;
   };
 
   const s = input;
@@ -248,6 +264,20 @@ function parseLines(input: string, start: Sgr): { lines: TermLine[]; end: Sgr } 
     const glyph = String.fromCodePoint(cp);
     i += glyph.length;
     if (cp < 0x20 || cp === 0x7f) continue; // other C0 controls
+    if (cp === KITTY_VIRTUAL_PLACEHOLDER) {
+      // The foreground encodes an image ID, not a glyph colour. Keep SGR for real text.
+      push(" ", false, 1, {});
+      imageCells++;
+      lastImageEnd = cells;
+      marksLeft = KITTY_MAX_DIACRITICS;
+      continue;
+    }
+    // Zero-width escape sequences can separate the cell from its metadata.
+    if (marksLeft && isKittyDiacritic(cp)) {
+      marksLeft--;
+      continue;
+    }
+    marksLeft = 0;
     if ((cp >= 0x300 && cp <= 0x36f) || cp === 0x200d || (cp >= 0xfe00 && cp <= 0xfe0f)) {
       // Combining marks / ZWJ / variation selectors: attach without taking a cell.
       const last = runs[runs.length - 1];

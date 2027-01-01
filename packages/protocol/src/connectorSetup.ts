@@ -3,7 +3,7 @@
  * human-readable Chinese capability labels, and strict redaction/validation helpers
  * for inline Assistant Connector Setup Cards & deterministic `connector.ready` events.
  */
-import type { AssistantConnectorConfig, AssistantConnectorKind, SocialQrPlatform } from "./index.ts";
+import type { AssistantConnectorConfig, AssistantConnectorKind, SocialQrPlatform } from "./connectorContracts.ts";
 import {
   CONNECTOR_QUICK_AUTH_METADATA,
   sanitizeConnectorQuickAuthPresets,

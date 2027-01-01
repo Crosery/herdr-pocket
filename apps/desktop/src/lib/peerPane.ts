@@ -1,4 +1,4 @@
-import type { SplitNode } from "../shell/splitTree.ts";
+import type { SplitNode } from "./workspaceModel.ts";
 
 /** Only the first split separating the two unique leaves determines their relative side. */
 export function peerPane(root: SplitNode | undefined, origin: string, sender: string) {

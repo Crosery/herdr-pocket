@@ -256,6 +256,19 @@ importers:
         specifier: ^5.9.0
         version: 5.9.3
 
+  packages/viewer-core:
+    dependencies:
+      '@herdr-pocket/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+    devDependencies:
+      '@types/node':
+        specifier: ^24.0.0
+        version: 24.19.2
+      typescript:
+        specifier: ^5.9.0
+        version: 5.9.3
+
 packages:
 
   '@cedar-policy/cedar-wasm@4.16.0':

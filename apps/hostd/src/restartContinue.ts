@@ -5,8 +5,8 @@ import { launcherName, matchesPty, returnedShell, waitingForAgent } from "./agen
 import { boundedMap } from "./boundedMap.ts";
 import { LOADING, QUESTION } from "./firsttask.ts";
 import { detectScreenInteraction, endsInPanel, HcAdapter, isInteractiveApprovalOrQuestion, type HcTerminal } from "./hc.ts";
-import type { RestartEchoGuard } from "./pasteEnterGuard.ts";
-import type { SessionRestorerDeps } from "./sessionRestore.ts";
+import type { SessionRestorerDeps, TailEvent } from "./sessionRestoreContract.ts";
+export type { RestartContinueOptions } from "./sessionRestoreContract.ts";
 
 // Boot budgets are wall-clock ceilings, including slow or unresponsive probes.
 const CRASH_DISCOVERY_MS = 3_000;
@@ -25,36 +25,6 @@ const TAIL_CONCURRENCY = 4;
 const TAIL_EVENTS = 24;
 const TAIL_LINES = 14; // Match the terminal approval detector's visible tail.
 const CONTINUE_PROMPT = "Herdr restarted while you were in the middle of a task, and this conversation was restored. Check what already completed or is still running before redoing anything, then continue the unfinished work until done or genuinely blocked.";
-
-interface TailEvent {
-  kind: string;
-  ts?: number;
-  text?: string;
-  session?: string;
-  subtype?: string;
-  reason?: string;
-  partial?: boolean;
-  synthetic?: boolean;
-}
-
-interface DeliveryGuard {
-  restartEcho?: RestartEchoGuard;
-  checkInspected: (current: HcTerminal) => void;
-  target: HcTerminal;
-  checkTarget: () => void;
-  verifyForeground: () => Promise<void>;
-}
-
-export interface RestartContinueOptions {
-  autoContinueEnabled?: () => boolean;
-  sendContinuePrompt?: (address: string, text: string, harness: string, guard: DeliveryGuard) => Promise<void>;
-  readSessionTailEvents?: (sessionKey: string, limit: number) => Promise<readonly TailEvent[]>;
-  /** Shorter deadlines and a virtual clock for recovery simulations. */
-  continueReadyTimeoutMs?: number;
-  continueConfirmTimeoutMs?: number;
-  crashCutTimeoutMs?: number;
-  sleep?: (ms: number) => Promise<void>;
-}
 
 /** Cancel a whole phase, including its queued work. Late reads cannot start a write. */
 async function bounded<T>(stop: AbortSignal, ms: number, run: (signal: AbortSignal) => Promise<T>): Promise<T | undefined> {

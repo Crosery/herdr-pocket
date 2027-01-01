@@ -21,7 +21,7 @@ import { normalizeAssistantItemSetupCard, readMobilePluginSetupCard } from "./mo
 import { nextAssistantDraftAfterSend } from "./almaMobile";
 import { clearMobileAssistantAttachmentCache, stripWarmAttachmentPreviewUrls, syncMobileAssistantAttachmentScope } from "./assistantAttachments";
 import { clearMobileAssistantStateEtag, consumeOwnedMobileAssistantLoadError, fetchMobileAssistantStateConditional, recordMobileAssistantLoadError } from "./mobileAssistantEtag";
-import type { Attachment } from "./attach";
+import type { Attachment } from "./attachmentTypes";
 import { resolveMobileCompanionCharacter } from "./mobileCompanion";
 import { safeAsyncStorage, useSettings } from "./store";
 import { loadToken } from "./auth";
@@ -41,13 +41,14 @@ import {
   isLocalAssistantOnboardingDismissed,
   markLocalAssistantOnboardingDismissed,
 } from "./mobileAssistantOnboarding";
-import { extractWorkspaceTasks } from "./mobileCalendar";
 import {
   MOBILE_ONBOARDING_PRESETS,
   buildMobileDailyPresetRecurrence,
   planMobilePresetSeedAndHeal,
 } from "./mobileCalendarFilter";
-import { updateWorkspaceItem, useAssistantWorkspace } from "./assistantWorkspace";
+import { assistantRequest as api, ASSISTANT_API_TIMEOUT_MS } from "./assistantTransport";
+import { activeMobileWorkspace } from "./mobileWorkspaceActions";
+export { applyMobileOnboardingPresets } from "./mobileWorkspaceActions";
 import {
   MOBILE_SOCIAL_PLATFORMS,
   brandForMobileConnector,
@@ -353,7 +354,6 @@ export const useAssistantDraft = create<AssistantDraftStore>()((set, get) => {
 const OPTIMISTIC_ITEM_PREFIX = OPTIMISTIC_ASSISTANT_ITEM_PREFIX;
 const DEFAULT_OPTIMISTIC_BUSY_LABEL = "正在思考";
 const CANONICAL_HISTORY_LIMIT = 200;
-const ASSISTANT_API_TIMEOUT_MS = 15_000;
 /** Extended HTTP upload timeout when sending multimodal image attachments over cellular/Wi-Fi uplinks. */
 const ASSISTANT_UPLOAD_TIMEOUT_MS = 45_000;
 const MAX_RENDER_KEY_ALIASES = 256;
@@ -1462,7 +1462,7 @@ export function onAssistantFrame(f: ServerFrame): boolean {
       return true;
     }
     case "assistant_workspace":
-      void import("./assistantWorkspace").then((m) => m.invalidateAssistantWorkspace(f.version)).catch(() => {});
+      activeMobileWorkspace().invalidateAssistantWorkspace(f.version);
       return true;
     case "assistant_reset":
       resetAssistantThreadFences("remote-reset");
@@ -1535,45 +1535,6 @@ export function onAssistantFrame(f: ServerFrame): boolean {
     }
     default: return false;
   }
-}
-
-async function api<T>(
-  path: string,
-  init: { method?: string; body?: unknown; signal?: AbortSignal; timeoutMs?: number } = {},
-): Promise<T> {
-  const { server, deviceId } = useSettings.getState();
-  if (!server) throw new Error("还没连上服务器");
-  const token = await loadToken();
-  if (server !== useSettings.getState().server || deviceId !== useSettings.getState().deviceId) throw new Error("连接已切换");
-  const abort = new AbortController();
-  let timedOut = false;
-  const onExternalAbort = () => abort.abort();
-  if (init.signal) {
-    if (init.signal.aborted) abort.abort();
-    else init.signal.addEventListener("abort", onExternalAbort, { once: true });
-  }
-  const timer = setTimeout(() => {
-    timedOut = true;
-    abort.abort();
-  }, init.timeoutMs ?? ASSISTANT_API_TIMEOUT_MS);
-  let res: Response;
-  try {
-    res = await fetch(`${server}${path}`, {
-      method: init.method ?? (init.body ? "POST" : "GET"),
-      signal: abort.signal,
-      headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
-      body: init.body ? JSON.stringify(init.body) : undefined,
-    });
-  } catch (err) {
-    if (abort.signal.aborted && !timedOut) throw err;
-    throw new Error("连不上服务器，检查一下网络");
-  } finally {
-    clearTimeout(timer);
-    init.signal?.removeEventListener("abort", onExternalAbort);
-  }
-  const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } } & T;
-  if (!res.ok) throw new Error(body.error?.message ?? (res.status === 404 ? "服务器还没有助理功能，需要先更新服务器" : `出错了（${res.status}）`));
-  return body;
 }
 
 export async function loadAssistant(opts?: { force?: boolean; bypassEtag?: boolean }): Promise<void> {
@@ -2065,29 +2026,6 @@ export async function probeActionChainBackend(opts: ActionChainProbeRequest): Pr
     "/v1/assistant/action-chain/probe",
     { body: opts },
   );
-}
-
-/**
- * Idempotently seeds or heals daily recurring onboarding preset tasks inside Mobile's
- * synced workspace (used for Demo mode and legacy-relay fallback when `/v1/assistant/onboarding/apply`
- * is unavailable). Every seeded preset carries `{ kind: "daily", times: [HH:MM] }` and `triggerAssistant: true`.
- */
-export async function applyMobileOnboardingPresets(
-  presetIds: readonly string[],
-  now: number = Date.now(),
-): Promise<{ seededTasks: number; existingPresets: string[] }> {
-  const existingTasks = extractWorkspaceTasks(useAssistantWorkspace.getState().entries);
-  const plan = planMobilePresetSeedAndHeal(existingTasks, presetIds, now);
-  for (const delId of plan.deleteIds) {
-    await updateWorkspaceItem(delId, { kind: "task", value: null });
-  }
-  for (const task of plan.upserts) {
-    await updateWorkspaceItem(task.id, { kind: "task", value: task });
-  }
-  return {
-    seededTasks: plan.createdIds.length,
-    existingPresets: plan.existingIds,
-  };
 }
 
 export { api as assistantRequest };

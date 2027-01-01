@@ -5,12 +5,8 @@
  */
 
 import { canonicalUnifloHarnessId } from "./harnessRegistry.ts";
-import type { QuotaFocusTier } from "./accountRegistry.ts";
-import type {
-  AgentQuotaBar,
-  HostSubscriptionAccount,
-  HostSubscriptionAccountStatus,
-} from "./index.ts";
+import type { QuotaFocusTier } from "./usageContracts.ts";
+import type { AgentQuotaBar, HostSubscriptionAccount, HostSubscriptionAccountStatus } from "./usageContracts.ts";
 
 export const DEFAULT_QUOTA_WARN_REMAINING_PCT = 20;
 export const DEFAULT_QUOTA_CRITICAL_REMAINING_PCT = 10;

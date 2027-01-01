@@ -191,7 +191,17 @@ export function createHostRelayCutoverHandlers(
         const old = prevWs;
         prevWs = null;
         prevWelcomed = null;
-        if (old) setTimeout(() => bridge.detachSocket(old), 150).unref?.();
+        if (old) {
+          // The migration RPC replies through the captured old socket when this
+          // promise chain resolves. Retire inbound work now, then queue a normal
+          // close *after* that reply instead of guessing when TCP has drained.
+          old.removeAllListeners("message");
+          setImmediate(() => {
+            if (old.readyState !== WebSocket.OPEN) return bridge.detachSocket(old);
+            try { old.close(1000, "migration-complete"); }
+            catch { bridge.detachSocket(old); }
+          });
+        }
       } catch (err) {
         const failed = bridge.getWs();
         bridge.setWs(null, null);

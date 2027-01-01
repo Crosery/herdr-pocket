@@ -194,7 +194,7 @@ import { bumpKeyboardShowSeq, useKeyboardState } from "../lib/useKeyboardState";
 import { TermKeyboard } from "./TermKeyboard";
 import { MobileTerminalQuickBar } from "./MobileTerminalQuickBar";
 import { computeMobileTerminalViewport, computeTerminalCursorScrollX } from "../lib/mobileTerminalUx";
-import { EmptyState, IconTile, PocketToast, SendPill } from "./ui";
+import { EmptyState, PocketToast, SendPill } from "./ui";
 import { PocketActionSheet, PocketButton, PocketCheck, PocketChip, PocketDialog, PocketProgress, PocketSearch, PocketSheet, PocketSpinner, RowAction, type PocketIcon, type SheetAction } from "./pocket";
 import { createPostSwitchModelRefresher } from "../lib/postSwitchModelRefresh";
 
@@ -1704,7 +1704,6 @@ export const Composer = memo(function Composer({
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const { keyboardOpen, keyboardHeight } = useKeyboardState();
-  const mobileUiV3 = useSettings((x) => x.mobileUiV3);
   const reducedMotion = useReducedMotionFlag();
   const [v3PlusOpen, setV3PlusOpen] = useState(false);
   const [v3Expanded, setV3Expanded] = useState(false);
@@ -1757,7 +1756,7 @@ export const Composer = memo(function Composer({
   const lastSendRef = useRef<{ sig: string; at: number } | null>(null);
   const v3InputRef = useRef<ComponentRef<typeof RNTextInput>>(null);
   const v3InputFocusedRef = useRef(false);
-  const classicInputRef = useRef<ComponentRef<typeof RNTextInput>>(null);
+  const terminalInputRef = useRef<ComponentRef<typeof RNTextInput>>(null);
   const [toast, setToast] = useState<string | null>(null);
   /** The host cannot take direct typing: fall back to the one-line box. */
   const [boxOnly, setBoxOnly] = useState(false);
@@ -4092,11 +4091,11 @@ export const Composer = memo(function Composer({
         keyboardOpen,
         keyboardHeight,
         keyboardConsumedByAncestor: true,
-        composerHeight: mobileUiV3 ? 104 : 96,
+        composerHeight: 104,
         queueStripHeight: totalQueued > 0 ? 72 : 0,
         waitingCardHeight: showWaitingCard ? 160 : 0,
       }),
-    [bottomInset, height, keyboardHeight, keyboardOpen, mobileUiV3, showWaitingCard, totalQueued],
+    [bottomInset, height, keyboardHeight, keyboardOpen, showWaitingCard, totalQueued],
   );
 
   const composerViewportBudget = useMemo(
@@ -4903,7 +4902,7 @@ export const Composer = memo(function Composer({
         </View>
       ) : null}
       {showInput ? (
-      mobileUiV3 && mode === "chat" ? (() => {
+      mode === "chat" ? (() => {
         const ctxSub = [usedPct !== null ? `已用 ${contextLabel}` : contextTokens ? contextLabel : "查看上下文占用", tps !== null && speed].filter(Boolean).join(" · ");
         const canSendV3 = online && (isBtwDraft ? /^\/btw\s+\S/i.test(text.trim()) : Boolean(text.trim() || pictures.length));
         const showV3Stop = online && workingEffective && !text.trim() && !pictures.length;
@@ -4981,19 +4980,18 @@ export const Composer = memo(function Composer({
       })() : (
       <View
         style={{
-          // Chat: the words get the full width and a toolbar sits under them. Terminal box: one row.
-          flexDirection: mode === "chat" ? "column" : "row",
-          gap: mode === "chat" ? 2 : space.sm,
+          flexDirection: "row",
+          gap: space.sm,
           marginLeft: padLeft,
           marginRight: padRight,
           marginTop: space.xs,
           backgroundColor: p.surface,
           borderRadius: radius.xl,
           // The send button stays at the bottom while a long line grows upward.
-          alignItems: mode === "chat" ? "stretch" : "flex-end",
-          paddingLeft: mode === "chat" ? metrics.cardPadX : space.lg,
+          alignItems: "flex-end",
+          paddingLeft: space.lg,
           paddingRight: metrics.cardPadX,
-          paddingTop: mode === "chat" ? 2 : 6,
+          paddingTop: 6,
           paddingBottom: 6,
           borderWidth: 1,
           borderColor: p.divider,
@@ -5005,243 +5003,23 @@ export const Composer = memo(function Composer({
         }}
       >
         <RNTextInput
-          ref={classicInputRef}
+          ref={terminalInputRef}
           value={text}
           onChangeText={setText}
           onFocus={bumpKeyboardShowSeq}
           blurOnSubmit={false}
-          submitBehavior={mode === "terminal" ? "submit" : undefined}
-          placeholder={!online ? "这台电脑离线了" : mode === "chat" ? (workingEffective ? "正在忙，发送会加入排队…" : agent.isShell ? "输入终端命令（如 ls、git status）…" : "回它一句（输入 / 调用命令）…") : "输入到终端，发送时带回车"}
+          submitBehavior="submit"
+          placeholder={online ? "输入到终端，发送时带回车" : "这台电脑离线了"}
           placeholderTextColor={p.faint}
           editable={online}
-          multiline={mode === "chat"}
-          autoFocus={mode === "terminal"}
-          autoCapitalize={mode === "terminal" || agent.isShell || text.startsWith("/") ? "none" : undefined}
-          autoCorrect={mode === "chat" && !agent.isShell && !text.startsWith("/")}
-          onSubmitEditing={mode === "terminal" ? send : undefined}
-          style={
-            mode === "chat"
-              ? // Dynamically caps height when keyboard/attachments are active so chat remains readable.
-                { fontFamily: fonts.body, fontSize: 15.5 * textScale, color: p.ink, minHeight: 44, maxHeight: composerViewportBudget.inputMaxHeight, paddingHorizontal: 10, paddingTop: keyboardOpen ? 7 : 10, paddingBottom: keyboardOpen ? 5 : 8, textAlignVertical: "top" }
-              : { flex: 1, minWidth: 0, fontFamily: fonts.mono, fontSize: 14, color: p.ink, maxHeight: 120, paddingVertical: 9 }
-          }
+          autoFocus
+          autoCapitalize="none"
+          autoCorrect={false}
+          onSubmitEditing={send}
+          style={{ flex: 1, minWidth: 0, fontFamily: fonts.mono, fontSize: 14, color: p.ink, maxHeight: 120, paddingVertical: 9 }}
           accessibilityLabel="发送给 agent 的内容"
         />
-        {mode === "chat" ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: rowFit.gap }}>
-            {/* Fixed left action icons: keyboard + image attachment */}
-            <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: rowFit.gap }}>
-              <IconTile
-                icon={extra ? "keyboardDown" : "keyboard"}
-                size={rowFit.iconSize}
-                active={extra}
-                onPress={() => setExtra((v) => !v)}
-                a11y={extra ? "收起快捷按键" : "显示回车、Esc、方向键等快捷按键"}
-              />
-              <IconTile icon="image" size={rowFit.iconSize} disabled={!online || picking} onPress={() => setAttachSheetOpen(true)} a11y="添加图片或文件，和消息一起发给它" />
-            </View>
-            {/* Strictly budgeted middle metadata strip: ZERO horizontal clipping behind Send across 320-430dp+ */}
-            <View
-              style={{
-                flex: 1,
-                minWidth: 0,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: rowFit.gap,
-              }}
-            >
-              {hasModelControl ? (
-                <>
-                  <Pressable
-                    disabled={!online}
-                    onPress={() => (modelOpen === "model" ? setModelOpen(false) : openModelPicker("model"))}
-                    accessibilityRole="button"
-                    accessibilityLabel={effectiveCurrentModel ? `当前模型 ${effectiveCurrentModel}，点击切换` : "切换模型"}
-                    style={({ pressed }) => ({
-                      flexShrink: 1,
-                      flexGrow: 1,
-                      minWidth: rowFit.modelMinWidth,
-                      maxWidth: rowFit.modelMaxWidth,
-                      height: rowFit.pillHeight,
-                      overflow: "hidden",
-                      paddingHorizontal: rowFit.pillPadX,
-                      borderRadius: Math.round(rowFit.pillHeight / 2),
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 4,
-                      backgroundColor: pressed ? p.surface3 : modelOpen === "model" ? p.surface3 : p.surface2,
-                      borderWidth: 1,
-                      borderColor: modelOpen === "model" ? p.ink : p.divider,
-                      opacity: online ? 1 : 0.45,
-                    })}
-                  >
-                    {rowFit.showModelIcon ? (
-                      <ModelBrandIcon model={effectiveCurrentModel} provider={agent.harness} size={14} color={p.ink} />
-                    ) : null}
-                    <Text
-                      numberOfLines={1}
-                      ellipsizeMode="middle"
-                      style={{
-                        flex: 1,
-                        minWidth: 0,
-                        fontFamily: fonts.mono,
-                        fontSize: rowFit.showModelIcon ? 12 : 11.5,
-                        color: p.ink,
-                      }}
-                    >
-                      {effectiveCurrentModel ? effectiveCurrentModel.split("/").pop() : "模型"}
-                    </Text>
-                    <MaterialCommunityIcons
-                      name={modelOpen === "model" ? "chevron-up" : "chevron-down"}
-                      size={13}
-                      color={modelOpen === "model" ? p.ink : p.muted}
-                      style={{ flexShrink: 0 }}
-                    />
-                  </Pressable>
-                  {hasThinkingControl ? (
-                    <Pressable
-                      disabled={!online}
-                      onPress={() => (modelOpen === "thinking" ? setModelOpen(false) : openModelPicker("thinking"))}
-                      accessibilityRole="button"
-                      accessibilityLabel="切换思考等级"
-                      style={({ pressed }) => ({
-                        flexShrink: 0,
-                        height: rowFit.pillHeight,
-                        paddingHorizontal: rowFit.pillPadX,
-                        borderRadius: Math.round(rowFit.pillHeight / 2),
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 4,
-                        backgroundColor: pressed ? p.surface3 : modelOpen === "thinking" ? p.surface3 : p.surface2,
-                        borderWidth: 1,
-                        borderColor: modelOpen === "thinking" ? p.ink : p.divider,
-                        opacity: online ? 1 : 0.45,
-                      })}
-                    >
-                      <MaterialCommunityIcons name="brain" size={13} color={modelOpen === "thinking" ? p.ink : p.muted} style={{ flexShrink: 0 }} />
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          fontFamily: fonts.bodySemi,
-                          fontSize: 11.5,
-                          color: p.ink,
-                        }}
-                      >
-                        {effectiveEffortText}
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                </>
-              ) : null}
-              {!agent.isShell ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="查看上下文窗口与用量"
-                  onPress={() => {
-                    if (usageOpen) setUsageOpen(false);
-                    else openUsageCard();
-                  }}
-                  style={({ pressed }) => ({
-                    flexShrink: 0,
-                    height: rowFit.pillHeight,
-                    ...(rowFit.usageMode === "icon"
-                      ? { width: rowFit.pillHeight, paddingHorizontal: 0 }
-                      : { paddingHorizontal: rowFit.pillPadX }),
-                    borderRadius: Math.round(rowFit.pillHeight / 2),
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    gap: 4,
-                    backgroundColor: pressed ? p.surface3 : usageOpen ? p.surface3 : p.surface2,
-                    borderWidth: 1,
-                    borderColor: usageOpen ? p.ink : p.divider,
-                  })}
-                >
-                  {rowFit.usageMode === "icon" ? (
-                    <MaterialCommunityIcons name="gauge" size={15} color={usageOpen ? p.ink : p.muted} />
-                  ) : (
-                    <>
-                      <Text numberOfLines={1} style={{ fontFamily: fonts.monoBold, fontSize: 11, color: usageOpen ? p.ink : p.muted }}>
-                        {contextLabel}
-                      </Text>
-                      {rowFit.usageMode === "full" && tps !== null ? (
-                        <Text numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 10.5, color: p.muted }}>
-                          {speed}
-                        </Text>
-                      ) : null}
-                    </>
-                  )}
-                </Pressable>
-              ) : null}
-            </View>
-            {/* Fixed right primary action: Stop / Send */}
-            <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 5 }}>
-              {stopOnly ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="中断当前运行"
-                  disabled={stopping}
-                  onPress={stopAgent}
-                  style={({ pressed }) => ({
-                    width: rowFit.actionHeight,
-                    height: rowFit.actionHeight,
-                    borderRadius: Math.round(rowFit.actionHeight / 2),
-                    alignItems: "center",
-                    justifyContent: "center",
-                    backgroundColor: pressed ? p.primaryPressed : p.primary,
-                    opacity: stopping ? 0.55 : 1,
-                  })}
-                >
-                  <View style={{ width: 11, height: 11, borderRadius: 2.5, backgroundColor: p.onPrimary }} />
-                </Pressable>
-              ) : (
-                <>
-                  {stopBesideSend ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel="中断当前运行"
-                      disabled={stopping}
-                      onPress={stopAgent}
-                      style={({ pressed }) => ({
-                        width: rowFit.stopWidth,
-                        height: rowFit.stopWidth,
-                        borderRadius: Math.round(rowFit.stopWidth / 2),
-                        alignItems: "center",
-                        justifyContent: "center",
-                        backgroundColor: pressed ? p.surface3 : p.surface2,
-                        borderWidth: 1,
-                        borderColor: p.divider,
-                        opacity: stopping ? 0.55 : 1,
-                      })}
-                    >
-                      <View style={{ width: 9, height: 9, borderRadius: 2, backgroundColor: p.ink }} />
-                    </Pressable>
-                  ) : null}
-                  <SendPill
-                    width={rowFit.sendWidth}
-                    height={rowFit.actionHeight}
-                    disabled={
-                      !online ||
-                      (isBtwDraft
-                        ? !/^\/btw\s+\S/i.test(text.trim())
-                        : !text.trim() && !pictures.length)
-                    }
-                    onPress={send}
-                    a11y={
-                      isBtwDraft
-                        ? "发送旁路提问（不打断主线）"
-                        : workingEffective
-                          ? "发送（运行中将自动排队）"
-                          : "发送"
-                    }
-                  />
-                </>
-              )}
-            </View>
-          </View>
-        ) : (
-          <SendPill width={rowFit.sendWidth} height={rowFit.actionHeight} disabled={!text.trim() || !online} onPress={send} />
-        )}
+        <SendPill width={rowFit.sendWidth} height={rowFit.actionHeight} disabled={!text.trim() || !online} onPress={send} />
       </View>
       )
       ) : null}

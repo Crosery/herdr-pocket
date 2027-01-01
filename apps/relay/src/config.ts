@@ -4,7 +4,7 @@
  * value; an empty variable counts as unset. docs/config.md describes every key.
  */
 import { readFileSync } from "node:fs";
-import type { AuthStyle, LlmTarget, Protocol } from "./assistant/llm.ts";
+import type { AuthStyle, LlmTarget, Protocol } from "./assistant/llmTypes.ts";
 import type { LiveConfig } from "./assistant/live.ts";
 import { MOSS_DEFAULTS, REALTIME_DEFAULTS, TEXT_PRESETS, VOICE_PROVIDERS, type VoiceProvider } from "./assistant/providers.ts";
 import { DEFAULT_TIME_ZONE, validTimeZone } from "./assistant/timezone.ts";

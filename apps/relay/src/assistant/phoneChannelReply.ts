@@ -1,13 +1,16 @@
 /** Shared outbound gate for explicit IM tools. A ChatUI turn additionally requires an authenticated phone route. */
 import { randomUUID } from "node:crypto";
-import { ASSISTANT_MEDIA_ASSET_ID_RE, channelDisplayLabel, type AssistantOrigin, type SocialPhoneChannel } from "@herdr-pocket/protocol";
-import type { AssistantOptions } from "./assistant.ts";
+import { ASSISTANT_MEDIA_ASSET_ID_RE, channelDisplayLabel, type AssistantOrigin, type SocialPhoneActivityEvent, type SocialPhoneChannel } from "@herdr-pocket/protocol";
 import { CHANNEL_REPLY_TOOL_MAP } from "./channelTools.ts";
 import { isStructuralGroupThreadId } from "./outboundFormatters.ts";
 import type { OutboundMediaAttachment, SingleOutboundGateway } from "./outboundGateway.ts";
 import type { PhoneAppTurn } from "./phoneAppTools.ts";
 import type { AssistantPluginRuntime } from "./pluginRuntime.ts";
 import type { OwnerDeliveryIntent } from "./smartOutreachPolicy.ts";
+
+export type SocialActivitySink = (event: Pick<SocialPhoneActivityEvent,
+  "turnId" | "channel" | "threadId" | "phase" | "targetLabel" | "detail"
+> & { opId?: string }) => void;
 
 type ReplyTurn = {
   appPhone?: PhoneAppTurn;
@@ -35,7 +38,7 @@ function media(id: string, runtime?: AssistantPluginRuntime): OutboundMediaAttac
 
 export async function executeChannelReply(
   name: string, input: Record<string,unknown>, turn: ReplyTurn, gateway: SingleOutboundGateway,
-  emit?: AssistantOptions["onSocialActivity"], runtime?: AssistantPluginRuntime,
+  emit?: SocialActivitySink, runtime?: AssistantPluginRuntime,
 ) {
   const text = trim(input.text);
   const asset = trim(input.mediaAssetId) || trim(input.assetId);

@@ -5,4 +5,4 @@ export {
   PHONE_PAPER_CSS,
   PHONE_PRESETS,
   phoneTheme,
-} from "../../../../packages/protocol/src/phone/phoneAppearance.ts";
+} from "../../../../packages/protocol/src/public/phone-shell.ts";

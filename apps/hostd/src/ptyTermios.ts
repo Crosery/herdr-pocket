@@ -5,7 +5,7 @@ import { join, posix } from "node:path";
 import { promisify } from "node:util";
 import { SHELL_HARNESSES } from "@herdr-pocket/protocol";
 import { launcherName, returnedShell } from "./agentPty.ts";
-import type { HcTerminal } from "./hc.ts";
+import type { HcTerminal } from "./hcContract.ts";
 
 const execFileAsync = promisify(execFile);
 

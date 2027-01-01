@@ -1,4 +1,4 @@
-import type { AcpHarnessInfoView, AcpModelOptionView } from "./index.ts";
+import type { AcpHarnessInfoView, AcpModelOptionView } from "./providerContracts.ts";
 import {
   acpCatalogIssue,
   acpIssueLabel,

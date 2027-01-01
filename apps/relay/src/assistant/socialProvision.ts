@@ -13,7 +13,7 @@ import {
   type SocialProvisionStatus,
   type SocialQrPlatform,
 } from "@herdr-pocket/protocol";
-import type { ConnectorSecretRecord } from "./configstore.ts";
+import type { ConnectorSecretRecord } from "./configContract.ts";
 import {
   FEISHU_QR_ADDONS,
   QQ_AES_KEY_BYTES,

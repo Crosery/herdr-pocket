@@ -1,0 +1,235 @@
+/* Model priority and provider status respond to the actual work area, not the device. */
+.models-workspace {
+  container: models / inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.models-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "order" "profile" "providers";
+  gap: 12px;
+  align-items: start;
+}
+
+.models-grid .panel {
+  padding: 14px;
+  border-radius: var(--r-sm);
+  box-shadow: none;
+  min-width: 0;
+}
+
+.model-order-panel { grid-area: order; }
+.model-profile { grid-area: profile; }
+.model-providers { grid-area: providers; container: providers / inline-size; }
+
+.model-warning {
+  margin-bottom: 12px;
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.model-heading, .models-grid .panel-title, .model-controls,
+.model-promote, .model-suggestions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.model-heading { justify-content: space-between; }
+.models-grid .panel-title { margin: 0; font-size: 15px; }
+.models-grid .panel-title svg { color: var(--accent-text); }
+.model-caption, .model-empty {
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.model-order table, .model-order tbody {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.model-order tr {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 10px;
+  padding: 10px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+}
+
+.model-order tr.model-primary {
+  background: color-mix(in srgb, var(--accent-soft) 50%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent-text) 20%, var(--divider));
+}
+
+.model-order :is(th, td) {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+
+.model-order th, .model-order .model-timing {
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.model-reference, .model-provider, .model-preview, .model-catalog {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+}
+
+.model-order .model-reference {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+
+/* Keep the live region mounted without reserving a result row before a test. */
+.model-order .model-timing:empty { position: absolute; }
+.model-order .model-controls, .model-order .model-timing {
+  grid-column: 1 / -1;
+  white-space: normal;
+}
+
+.model-order .model-controls { justify-content: end; }
+.model-order .model-controls .pk-btn:first-child { margin-right: auto; }
+.model-success { color: var(--mint-text); }
+.model-error { color: var(--blush-text); }
+.model-add, .model-profile-form, .model-fields {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  align-items: center;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.model-profile-form { grid-template-columns: 1fr auto; }
+.model-profile-form .pk-input-wrap { grid-column: 1 / -1; }
+.model-promote { font-size: 13px; cursor: pointer; }
+.model-suggestions { margin-top: 8px; }
+.model-suggestions .slot-chip {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  height: auto;
+}
+
+:is(.models-grid, .model-editor) :is(.pk-select-trigger, .pk-input-wrap, .pk-input, .field) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+:is(.models-grid, .model-editor) .pk-select-trigger span:first-child {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.models-grid .pk-card-head { margin-bottom: 0; gap: 6px; }
+.model-provider {
+  margin-top: 12px;
+  border-top: 1px solid var(--divider);
+  padding-top: 12px;
+}
+
+.model-provider .model-controls { margin-top: 6px; }
+.model-catalog {
+  max-height: 60dvh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.model-catalog .prompt-item { display: flex; justify-content: space-between; flex: none; overflow-wrap: anywhere; }
+.model-catalog .prompt-item svg { flex: none; }
+
+.pk-dialog-content:has(> .model-editor) > .pk-seg {
+  flex: none;
+  margin-bottom: 10px;
+  border-radius: var(--r-sm);
+}
+
+.pk-dialog-content:has(> .model-editor) .pk-seg-btn {
+  flex: auto;
+  padding-inline: 6px;
+  border-radius: var(--r-xs);
+}
+
+.model-editor {
+  gap: .625rem;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  padding: 4px;
+}
+
+.model-editor > * { flex: none; }
+.model-editor .pk-btn { height: auto; min-height: 38px; white-space: normal; }
+.model-editor .model-suggestions .slot-chip {
+  font-family: inherit;
+  padding: 6px 10px;
+  border-radius: var(--r-xs);
+}
+
+.model-profile-form .pk-btn { padding-inline: 10px; }
+.model-editor .grow { min-width: 0; }
+.model-editor .model-suggestions, .model-editor .model-fields { margin-top: 0; }
+.model-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); }
+.model-preview { background: var(--surface-2); padding: 12px; border-radius: var(--r-xs); }
+.model-editor + .provider-actions { flex: none; }
+
+@container models (min-width: 44rem) {
+  .models-grid {
+    grid-template-areas: "order providers" "profile providers";
+    grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+  }
+}
+
+@container models (32rem <= width < 44rem) or (min-width: 58rem) {
+  .model-profile-form { grid-template-columns: minmax(0, 1fr) auto auto; }
+  .model-profile-form .pk-input-wrap { grid-column: auto; }
+}
+
+/* Where there is room for two fields and both actions, editing is one
+   horizontal operation. On a phone keep the natural two-row form. */
+@container models (36rem <= width < 44rem) or (min-width: 68rem) {
+  .model-add { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto auto; }
+}
+
+/* In the single-column phone layout use a byline. Larger model lists
+   keep the provider on its own line for scanning aligned names. */
+@container models (width < 32rem) {
+  .model-order .model-reference {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 3px 10px;
+  }
+}
+
+@container providers (min-width: 36rem) {
+  /* Pin controls beside the provider they affect when the metadata and
+     toolbar can fit side by side. Let both columns wrap independently. */
+  .model-provider { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 12px; }
+  .model-provider .model-controls {
+    grid-column: 2;
+    grid-row: 1 / span 3;
+    margin-top: 0;
+    justify-content: flex-end;
+    align-self: center;
+  }
+}

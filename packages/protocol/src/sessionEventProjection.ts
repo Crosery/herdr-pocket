@@ -1,5 +1,5 @@
-import { compareConvEvents } from "./index.ts";
-import type { ConvEvent } from "./index.ts";
+import { compareConvEvents } from "./eventOrder.ts";
+import type { ConvEvent } from "./eventOrder.ts";
 import {
   extractAskQuestionAnswers,
   isAskQuestionResultOutput,

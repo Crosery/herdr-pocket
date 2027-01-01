@@ -1,15 +1,7 @@
-import type { Agent, ConvEvent, PeerAgentRef } from "./index.ts";
+import type { Agent, PeerAgentRef } from "./agentIdentity.ts";
+import type { ConvEvent, PeerDelivery } from "./eventOrder.ts";
 
-export interface PeerDelivery {
-  id: string;
-  sender: PeerAgentRef;
-  alias?: string;
-  requiresReply?: boolean;
-  /** True when this card represents an automatic `peer_reply` receipt rather than an initial dispatch. */
-  isReply?: boolean;
-  /** Optional channel badge (e.g. "HRP 协作回复", "Uniflo 协作"). */
-  channelLabel?: string;
-}
+export type { PeerDelivery } from "./eventOrder.ts";
 export interface PeerRow {
   id: string;
   ts: number;

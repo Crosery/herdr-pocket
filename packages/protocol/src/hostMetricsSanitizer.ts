@@ -5,7 +5,7 @@ import type {
   HostMemoryMetrics,
   HostMetrics,
   HostTemperatureSensor,
-} from "./index.ts";
+} from "./hostMeasurements.ts";
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

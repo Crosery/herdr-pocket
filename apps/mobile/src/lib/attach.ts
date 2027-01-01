@@ -26,7 +26,7 @@ import {
   type RpcResult,
 } from "@herdr-pocket/protocol";
 import { buildMobileRpcFenceParams } from "./mobileDeliveryGuard";
-import { PocketNative, type PickedFile, type PickedImage } from "../../modules/pocket-native";
+import { PocketNative, type PickedFile } from "../../modules/pocket-native";
 import { applog } from "./applog";
 import { bytesToBase64, decodeBase64ToBytes } from "./filePreview";
 import {
@@ -52,32 +52,8 @@ const BYTES_PER_MIB = 1024 * 1024;
 const SMALL_PUT_LIMIT_MIB = Math.floor(PUT_LIMITS.totalBytes / BYTES_PER_MIB);
 const LARGE_PUT_LIMIT_MIB = Math.floor(LARGE_PUT_LIMITS.maxFileBytes / BYTES_PER_MIB);
 
-export type AttachmentKind = "image" | "file";
-
-export interface ImageAttachment extends Omit<PickedImage, "mime"> {
-  id: string;
-  /** Defaults to `"image"` when omitted for backward compatibility with legacy image attachments. */
-  kind?: "image";
-  mime: string;
-  uri?: string;
-}
-
-export interface FileAttachment {
-  id: string;
-  kind: "file";
-  name: string;
-  mime: string;
-  /** Standard Base64 without line breaks for inline small files; empty string for large URI-backed files. */
-  data: string;
-  /** Local staged URI (`file://...`) used for chunked reading or direct HTTP streaming. */
-  uri?: string;
-  bytes: number;
-  width?: number;
-  height?: number;
-}
-
-export type Attachment = ImageAttachment | FileAttachment;
-
+import type { ImageAttachment, FileAttachment, Attachment } from "./attachmentTypes";
+export type { AttachmentKind, ImageAttachment, FileAttachment, Attachment } from "./attachmentTypes";
 export function isFileAttachment(att: Attachment): att is FileAttachment {
   return att.kind === "file";
 }

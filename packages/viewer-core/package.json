@@ -1,0 +1,23 @@
+{
+  "name": "@herdr-pocket/viewer-core",
+  "version": "0.3.46-beta.32",
+  "license": "AGPL-3.0-only",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./host-metrics": "./src/hostMetrics.ts",
+    "./stream-step": "./src/streamStep.ts",
+    "./stream-markdown": "./src/streamMarkdown.ts"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc -p ."
+  },
+  "dependencies": {
+    "@herdr-pocket/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

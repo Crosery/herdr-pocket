@@ -1,5 +1,5 @@
 import { useRef, useState, type PointerEvent } from "react";
-import { Bot, CalendarDays, ChevronDown, ChevronRight, ChevronUp, GripHorizontal, Laptop, LayoutGrid, MessageSquareText, MonitorDown, Settings } from "lucide-react";
+import { Bot, CalendarDays, ListChecks, Users, ChevronDown, ChevronRight, ChevronUp, GripHorizontal, Laptop, LayoutGrid, MessageSquareText, MonitorDown, Settings } from "lucide-react";
 import {
   dragSlot, movePhoneTab, normalizePhoneOrder, PHONE_LABELS, PHONE_TABS, phoneBadge,
   phoneSlots, PINNED_SLOTS, type PhoneBadges, type PhoneSlot, type PhoneTab,
@@ -7,7 +7,7 @@ import {
 import { PocketButton, PocketIconButton, PocketModal } from "../components/PocketUI";
 import { allAgents, liveStore } from "../lib/store";
 import { recordLocalFocusPosition, syncedUiStateStore } from "../lib/uiStateSync";
-import type { MobileTabId } from "./MobileAppShell";
+import type { MobileTabId } from "./mobileNavigationTypes";
 import { PhoneCalendarWeb } from "./PhoneCalendarWeb";
 import { useWebSessionInbox } from "./useWebSessionInbox";
 
@@ -76,10 +76,15 @@ interface Gesture {
   to: number;
 }
 
-function MoreDrawer({ active, order, counts, handoff, save, select, dismiss }: StripProps & {
+interface MoreActions {
+  openTasksCount?: number;
+  partners?: { unread: number; open: () => void };
+}
+
+function MoreDrawer({ active, order, counts, handoff, save, select, dismiss, openTasksCount, partners }: StripProps & MoreActions & {
   handoff: string | null;
   save: (order: PhoneTab[]) => void;
-  select: (id: PhoneTab | "settings" | "handoff") => void;
+  select: (id: PhoneTab | "settings" | "handoff" | "tasks") => void;
   dismiss: () => void;
 }) {
   const gesture = useRef<Gesture | null>(null);
@@ -165,6 +170,19 @@ function MoreDrawer({ active, order, counts, handoff, save, select, dismiss }: S
               <MonitorDown size={21} /><span>接续电脑会话</span><ChevronRight size={18} />
             </button>
           ) : null}
+          <button type="button" className="phone-setting-row" data-testid="phone-more-tasks" onClick={() => select("tasks")}>
+            <ListChecks size={21} /><span>任务</span>
+            {openTasksCount ? <small>{openTasksCount} 项待完成</small> : null}
+            <ChevronRight size={18} />
+          </button>
+          {partners ? (
+            <button type="button" className="phone-setting-row" data-testid="phone-more-partners"
+              onClick={() => { dismiss(); partners.open(); }}>
+              <Users size={21} /><span>伙伴</span>
+              {partners.unread > 0 ? <small>{partners.unread} 条未读</small> : null}
+              <ChevronRight size={18} />
+            </button>
+          ) : null}
           <button type="button" className="phone-setting-row" data-testid="phone-more-settings" onClick={() => select("settings")}>
             <Settings size={21} /><span>设置</span><ChevronRight size={18} />
           </button>
@@ -179,7 +197,7 @@ function MoreDrawer({ active, order, counts, handoff, save, select, dismiss }: S
   );
 }
 
-export function PhoneNavigationWeb({ active, unread, onTab, onOpenAgent, onSettings }: {
+export function PhoneNavigationWeb({ active, unread, onTab, onOpenAgent, onSettings, openTasksCount, partners }: MoreActions & {
   active: MobileTabId;
   unread: number;
   onTab: (id: MobileTabId) => void;
@@ -195,7 +213,7 @@ export function PhoneNavigationWeb({ active, unread, onTab, onOpenAgent, onSetti
     setOrder(next);
     try { localStorage.setItem(KEY, JSON.stringify(next)); } catch { /* Private mode keeps the in-memory order. */ }
   }
-  function select(id: PhoneSlot | "handoff" | "settings") {
+  function select(id: PhoneSlot | "handoff" | "settings" | "tasks") {
     if (id === "more") return setDrawer({ handoff: getHandoff() });
     setDrawer(null);
     if (id === "settings") return onSettings();
@@ -217,6 +235,7 @@ export function PhoneNavigationWeb({ active, unread, onTab, onOpenAgent, onSetti
       {drawer ? (
         <MoreDrawer
           active={active} order={order} counts={counts} save={save}
+          openTasksCount={openTasksCount} partners={partners}
           handoff={drawer.handoff} select={select} dismiss={() => setDrawer(null)}
         />
       ) : null}

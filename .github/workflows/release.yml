@@ -63,6 +63,7 @@ jobs:
       CHANNELS: ${{ inputs.channels || 'auto' }}
     outputs:
       tag: ${{ steps.v.outputs.tag }}
+      previous: ${{ steps.prev.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
       prerelease: ${{ steps.v.outputs.prerelease }}
       build_bundle: ${{ steps.ch.outputs.build_bundle }}
@@ -99,6 +100,11 @@ jobs:
           else
             prev_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" --jq '[.[] | select(.draft == false and .prerelease == false and .tag_name != env.TAG)][0].tag_name // ""' || true)
           fi
+          if ! [[ "$prev_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::No valid published comparison baseline"
+            exit 1
+          fi
+          echo "tag=$prev_tag" >> "$GITHUB_OUTPUT"
           rm -f prev-manifest.json prev.sums
           if [ -n "$prev_tag" ]; then
             if gh release download "$prev_tag" --repo "$GITHUB_REPOSITORY" --pattern "RELEASE-MANIFEST.json" --output prev-manifest.json 2>/dev/null; then
@@ -120,9 +126,16 @@ jobs:
           path: prev-manifest.json
           if-no-files-found: ignore
 
+  quality:
+    needs: meta
+    uses: ./.github/workflows/quality.yml
+    with:
+      ref: ${{ needs.meta.outputs.tag }}
+      published: ${{ needs.meta.outputs.previous }}
+
   gate:
     name: Core CI release gate
-    needs: meta
+    needs: [meta, quality]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -166,7 +179,7 @@ jobs:
         run: |
           set -euo pipefail
           pids=()
-          (pnpm --filter @herdr-pocket/protocol test && pnpm --filter @herdr-pocket/update test) & pids+=($!)
+          (pnpm --filter @herdr-pocket/protocol test && pnpm --filter @herdr-pocket/viewer-core test && pnpm --filter @herdr-pocket/update test) & pids+=($!)
           (pnpm --filter @herdr-pocket/relay test) & pids+=($!)
           (pnpm --filter @herdr-pocket/hostd test) & pids+=($!)
           fail=0

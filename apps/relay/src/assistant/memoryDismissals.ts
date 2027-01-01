@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { ConfigError, type Sealer } from "./configstore.ts";
+import { ConfigError } from "./configContract.ts";
+import type { Sealer } from "../sealer.ts";
 import {
   detectNegationPolarity,
   extractDistinctiveIdentifiers,

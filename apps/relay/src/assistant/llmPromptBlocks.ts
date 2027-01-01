@@ -3,8 +3,8 @@
  * and byte-locked system prompt assembly shared by HTTP (`llm.ts`) and ACP (`acpLlmBridge.ts`).
  */
 import { estimateTextTokens } from "./contextHandoff.ts";
-import type { Llm, LlmConfig, LlmRequest, LlmResult, Msg, ToolDef } from "./llm.ts";
-import { escapeTagPayload, type CompiledSystemPrompt } from "./promptCompiler.ts";
+import type { Llm, LlmConfig, LlmRequest, LlmResult, Msg, ToolDef } from "./llmTypes.ts";
+import { escapeTagPayload, type CompiledSystemPrompt } from "./promptBoundary.ts";
 
 /**
  * Anthropic Messages prompt-caching minimum standalone system-block threshold (1,024 tokens,

@@ -18,7 +18,7 @@ import {
   type Device,
 } from "@herdr-pocket/protocol";
 import { AssistantAttachmentError, type AssistantAttachmentStore } from "./attachments.ts";
-import { ConfigError } from "./configstore.ts";
+import { ConfigError } from "./configContract.ts";
 import { inlinePluginCredential } from "./pluginChatIntent.ts";
 import {
   MailboxError,

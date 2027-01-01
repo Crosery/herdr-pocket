@@ -21,7 +21,7 @@ import { FeishuBindingStore, FeishuBindingStoreError } from "./feishuBindingStor
 import type { FeishuBridgeManager } from "./feishuBridge.ts";
 import type { ArbiterModelCapabilityDescriptor } from "./feishuReplyArbiter.ts";
 import { FeishuScenarioCoordinator } from "./feishuScenario.ts";
-import type { Llm } from "./llm.ts";
+import type { Llm } from "./llmTypes.ts";
 import type { SocialPhoneService } from "./socialPhoneService.ts";
 import { isSocialQrPlatform, type SocialProvisioner } from "./socialProvision.ts";
 import type { Store } from "../store.ts";

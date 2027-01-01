@@ -15,7 +15,7 @@ import {
   type OfficialAssistantPluginCatalogEntry,
   type PluginSetupCard,
 } from "@herdr-pocket/protocol";
-import { isMockServer } from "./mock";
+import { isMockServer } from "./mockFlag.ts";
 import {
   resolvePluginAutoReuseState,
   resolvePluginOptionalEnhancement,

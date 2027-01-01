@@ -30,16 +30,13 @@ import type { StructuredMemoryStore } from "./structuredMemory.ts";
 import type { MemoryMeshStore } from "./memoryStore.ts";
 import type { UnifiedMemoryService } from "./unifiedMemoryService.ts";
 import { systemPrompt, type Occasion } from "./prompts.ts";
+import { escapeTagPayload, type CompiledSystemPrompt, type DynamicTurnContext, type StaticSystemPrefix } from "./promptBoundary.ts";
 import { clip, oneLine } from "./speech.ts";
 
 export const EMPTY_USER_MEMORY_STABLE_BLOCK =
   "# 关于你我记着的事\n目前还没记下你的个人偏好或日常习惯；聊到合适的空档时，可以像熟悉你的朋友那样自然了解一下，再用 remember_about_user 记下来。";
 
-declare const STATIC_PREFIX_BRAND: unique symbol;
-declare const DYNAMIC_CTX_BRAND: unique symbol;
-
-export type StaticSystemPrefix = string & { readonly [STATIC_PREFIX_BRAND]: true };
-export type DynamicTurnContext = string & { readonly [DYNAMIC_CTX_BRAND]: true };
+export { escapeTagPayload, type CompiledSystemPrompt, type DynamicTurnContext, type StaticSystemPrefix };
 
 /**
  * Compile-time static prefix inputs. Physically excludes `now`, `board`, `query`,
@@ -71,11 +68,6 @@ export interface DynamicTurnInputs {
   readonly recalledMemory?: string;
   readonly triageVolatile?: string;
   readonly goalDynamicContext?: string;
-}
-
-export interface CompiledSystemPrompt {
-  readonly stable: StaticSystemPrefix;
-  readonly dynamic?: DynamicTurnContext;
 }
 
 export interface TurnMemoryContext {
@@ -132,22 +124,6 @@ export function stripInternalMemoryMarkers(raw: string): string {
     .replace(INTERNAL_MEMORY_HOP_TAG_RE, "")
     .replace(/[ \t]+\n/g, "\n")
     .trim();
-}
-
-const PROMPT_BOUNDARY_TAG_RE =
-  /<\s*(\/?)\s*(system(?:-reminder)?|assistant|user|instructions|tool_call|tool_use|tool_result|function_calls|pocket_[a-z0-9_]+)(\s[^>]*?)?\s*(\/?)\s*>/gi;
-const CHATML_BOUNDARY_TOKEN_RE = /<\|(im_start|im_end|endoftext|system|user|assistant)\|>/gi;
-
-/**
- * Escapes XML-like & ChatML prompt boundary tags (including whitespace and self-closing
- * variants) inside untrusted dynamic and core-memory payloads so external messages,
- * terminal lines, or recalled notes cannot inject synthetic role/system tags.
- */
-export function escapeTagPayload(raw: string): string {
-  if (!raw) return "";
-  return raw
-    .replace(PROMPT_BOUNDARY_TAG_RE, (full) => `&lt;${full.slice(1, -1)}&gt;`)
-    .replace(CHATML_BOUNDARY_TOKEN_RE, (_all, tok: string) => `&lt;|${tok}|&gt;`);
 }
 
 const CASUAL_CHAT_PURE_RE =

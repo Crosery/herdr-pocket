@@ -1,9 +1,15 @@
 import {
-  clampAcpModelEffort, formatAcpHarnessLabel, formatEffortLabel, formatUserModelDisplayName,
-  mergeAcpHarnessModelChoices, resolveAcpModelThinkingLevels, resolveHttpModelThinkingLevels,
-  type AcpHarnessInfoView, type AcpModelOptionView, type AssistantConfigChange, type AssistantConfigView,
-  type Device, type ModelRef, type VoiceOption, type VoiceView,
-} from "../index.ts";
+  clampAcpModelEffort,
+  formatAcpHarnessLabel,
+  formatUserModelDisplayName,
+  mergeAcpHarnessModelChoices,
+  resolveAcpModelThinkingLevels,
+} from "../acpCatalog.ts";
+import { formatEffortLabel } from "../modelEffort.ts";
+import { resolveHttpModelThinkingLevels } from "../modelsMeta.ts";
+import type { AcpHarnessInfoView, AcpModelOptionView, ModelRef, VoiceOption, VoiceView } from "../providerContracts.ts";
+import type { AssistantConfigChange, AssistantConfigView } from "../assistantConfiguration.ts";
+import type { Device } from "../deviceContracts.ts";
 
 export type EnginePatch = Omit<AssistantConfigChange, "rev">;
 export type EngineChoice = {

@@ -1,5 +1,6 @@
 /** The two demo viewers share one in-memory model of the host's update RPCs. */
-import type { HostTools, HostToolId, RpcParams, ToolUpdateItemResult, ToolUpdateJobSnapshot } from "./index.ts";
+import type { HostTools, HostToolId, ToolUpdateItemResult, ToolUpdateJobSnapshot } from "./deviceContracts.ts";
+import type { ToolUpdateMethods } from "./toolUpdateContracts.ts";
 
 const components: HostToolId[] = ["hc", "herdr", "app", "uniflo", "hostd"];
 
@@ -39,7 +40,7 @@ export function createDemoToolUpdates(initial: Record<string, HostTools>) {
     return { hostVersion, tools: inventory(id) };
   }
 
-  function status(id: string, { jobId }: RpcParams<"tools.updateStatus"> = {}): ToolUpdateJobSnapshot | null {
+  function status(id: string, { jobId }: ToolUpdateMethods["tools.updateStatus"]["params"] = {}): ToolUpdateJobSnapshot | null {
     const job = jobs.get(id);
     if (!job || (jobId && job.jobId !== jobId)) return null;
     return {
@@ -50,7 +51,7 @@ export function createDemoToolUpdates(initial: Record<string, HostTools>) {
     };
   }
 
-  function update(hostId: string, hostVersion: string, { targets: requested, mode }: RpcParams<"tools.update"> = {}) {
+  function update(hostId: string, hostVersion: string, { targets: requested, mode }: ToolUpdateMethods["tools.update"]["params"] = {}) {
     if (mode === "automatic") throw new Error("这台电脑未开启自动安装");
     if (mode !== undefined && mode !== "fleet") throw new Error("未知的更新模式");
     const tools = inventory(hostId);

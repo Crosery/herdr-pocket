@@ -18,10 +18,10 @@ import type {
 import { assetUrl } from "./bridge";
 import { collectSocialPhonePages, readPhoneHistoryPage, visiblePhoneMessageIds } from "@herdr-pocket/protocol";
 import { defaultBotAvatarIdForRole, getBotAvatarOption } from "./botAvatars";
-import { isMockServer } from "./mock";
+import { isMockServer } from "./demoIdentity";
 import { getActiveToken, normalizeServer, RelayError, restRequest } from "./relay";
 import { settingsStore } from "./store";
-import { phoneSyncEpoch, phoneSyncFailure, phoneSyncStore } from "./phoneSyncState";
+import { phoneSyncEpoch, phoneSyncFailure, phoneSyncStore } from "./phoneSyncStatus";
 import { threadAccount } from "./phoneInbox";
 import { currentPhoneOwner, hasPhoneReplyTarget, isPhoneTopic } from "./phoneReplyAccess";
 import { phoneNavigationStore } from "./phoneNavigation";

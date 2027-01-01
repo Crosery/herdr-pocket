@@ -13,7 +13,8 @@ import {
   type ClaimAssistantActionResult,
   type StoredActionItemShape,
 } from "./assistant/actionStore.ts";
-import { Sealer } from "./assistant/configstore.ts";
+import type { EventQuery, EventRow } from "./eventTypes.ts";
+import { Sealer } from "./sealer.ts";
 import { PluginSetupStore } from "./assistant/pluginSetupStore.ts";
 import { TeaStore } from "./teaStore.ts";
 import { ensureEventDedupTableSql, hasEventDedupSql, pruneEventDedupSql, putEventsAtomicSql } from "./eventStoreSql.ts";
@@ -44,34 +45,7 @@ export interface PairCodeRow {
   createdBy: string | null;
 }
 
-export interface EventRow {
-  ts: number;
-  source: string;
-  device?: string;
-  kind: string;
-  level: string;
-  msg: string;
-  /** JSON object, already clipped. */
-  data?: string;
-  /** Optional idempotency key (`_run:_seq`) persisted atomically with the event row. */
-  dedupKey?: string;
-  platform?: string;
-  appVersion?: string;
-}
-
-export interface EventQuery {
-  since?: number;
-  until?: number;
-  after?: number;
-  device?: string;
-  source?: string;
-  kind?: string;
-  levels?: string[];
-  text?: string;
-  platform?: string;
-  appVersion?: string;
-  limit?: number;
-}
+export type { EventQuery, EventRow };
 
 interface DeviceRow {
   id: string;

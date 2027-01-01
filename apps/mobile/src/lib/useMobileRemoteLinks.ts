@@ -29,7 +29,7 @@ export interface MobileRemoteLinksDeps {
   };
 }
 
-type PocketDialogComponent = ComponentType<{
+export type PocketDialogComponent = ComponentType<{
   visible: boolean;
   onDismiss: () => void;
   title: string;
@@ -37,21 +37,7 @@ type PocketDialogComponent = ComponentType<{
   actions: Array<{ label: string; onPress: () => void }>;
 }>;
 
-let cachedPocketDialog: PocketDialogComponent | null = null;
-let pocketDialogLoader: Promise<PocketDialogComponent> | null = null;
-
-function ensurePocketDialog(): Promise<PocketDialogComponent> {
-  if (cachedPocketDialog) return Promise.resolve(cachedPocketDialog);
-  if (!pocketDialogLoader) {
-    pocketDialogLoader = import("../components/pocket").then((mod) => {
-      cachedPocketDialog = mod.PocketDialog as unknown as PocketDialogComponent;
-      return cachedPocketDialog;
-    });
-  }
-  return pocketDialogLoader;
-}
-
-type PortalModalComponent = ComponentType<{
+export type PortalModalComponent = ComponentType<{
   visible: boolean;
   agent: Agent;
   items: PortalItem[];
@@ -60,6 +46,13 @@ type PortalModalComponent = ComponentType<{
   onChanged: () => void;
   initialNotice?: string;
 }>;
+
+/** The view owns component imports and caching; the controller only owns navigation state. */
+export interface MobileRemoteLinkSurfaces {
+  cachedDialog(): PocketDialogComponent | null;
+  loadDialog(): Promise<PocketDialogComponent>;
+  loadPortal(): Promise<PortalModalComponent>;
+}
 
 type LinkPanel = {
   scope: object;
@@ -79,6 +72,7 @@ export function useMobileRemoteLinks(
   active: boolean,
   context: string,
   deps: MobileRemoteLinksDeps,
+  surfaces: MobileRemoteLinkSurfaces,
 ) {
   const { call, getDirectTransportInfo, useLive, useSettings } = deps;
   const { key, deviceId, sessionKey, sessionClearedAt, programPid } = agent;
@@ -93,7 +87,7 @@ export function useMobileRemoteLinks(
   const live = useRef<{ scope: typeof scope; guard: ReturnType<typeof watchMobileRemoteSource> } | null>(null);
   const pending = useRef<object | null>(null);
   const [panel, setPanel] = useState<LinkPanel | null>(null);
-  const [dialogComp, setDialogComp] = useState<PocketDialogComponent | null>(() => cachedPocketDialog);
+  const [dialogComp, setDialogComp] = useState<PocketDialogComponent | null>(surfaces.cachedDialog);
   const dismiss = useCallback(() => {
     pending.current = null;
     setPanel(null);
@@ -178,7 +172,7 @@ export function useMobileRemoteLinks(
           return;
         }
         if (result.kind === "opened") {
-          const mod = await import("../components/MobilePortalModal");
+          const modal = await surfaces.loadPortal();
           if (!current() || !claim.valid()) return;
           setPanel({
             scope,
@@ -188,7 +182,7 @@ export function useMobileRemoteLinks(
               item: result.item,
               items: [result.item],
               valid: claim.valid,
-              modal: mod.MobilePortalModal as unknown as PortalModalComponent,
+              modal,
             },
           });
           return;
@@ -197,7 +191,7 @@ export function useMobileRemoteLinks(
       });
       return false;
     },
-    [ask, call, current, deviceId, key, scope],
+    [ask, call, current, deviceId, key, scope, surfaces],
   );
   const openRemote = useCallback((raw: string) => request(raw), [request]);
   const shown = active && panel?.scope === scope ? panel : null;
@@ -205,11 +199,11 @@ export function useMobileRemoteLinks(
   useEffect(() => {
     if (!needsDialog || dialogComp) return;
     let alive = true;
-    void ensurePocketDialog().then((comp) => {
+    void surfaces.loadDialog().then((comp) => {
       if (alive) setDialogComp(() => comp);
     });
     return () => { alive = false; };
-  }, [needsDialog, dialogComp]);
+  }, [needsDialog, dialogComp, surfaces]);
   if (!shown) return { openRemote, remotePanel: null, mediaScope };
   const { raw, content } = shown;
   if (content.kind === "browser") {

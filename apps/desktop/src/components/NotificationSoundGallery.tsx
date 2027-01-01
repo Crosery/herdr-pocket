@@ -23,11 +23,18 @@ import {
   soundWaveformBars,
   type AlertSoundCategory,
 } from "../lib/alertSound";
+import {
+  ALERT_SOUND_SCENES as SCENES,
+  ALERT_VOLUME_STEPS as VOLUME_STEPS,
+  filterAlertSoundCards,
+  nearestAlertVolumeStep as nearestVolumeStep,
+  shouldShowCustomAlertSoundCard,
+  type SoundFilterTab,
+} from "../lib/alertSoundStudioLayout";
+import "../styles/r3-desktop-h5-layout.css";
 import { isTauri } from "../lib/bridge";
 import { native, type SoundCatalog } from "../lib/native";
 import { settingsStore, updateSettings } from "../lib/store";
-
-type SoundFilterTab = "all" | "featured" | "system" | "custom";
 
 interface SoundCardModel {
   id: string;
@@ -40,42 +47,11 @@ interface SoundCardModel {
   muted?: boolean;
 }
 
-const VOLUME_STEPS: ReadonlyArray<{ label: string; value: number }> = [
-  { label: "25%", value: 0.25 },
-  { label: "50%", value: 0.5 },
-  { label: "75%", value: 0.75 },
-  { label: "100%", value: 1.0 },
-];
-
-const SCENES: ReadonlyArray<{
-  id: AlertSoundCategory;
-  title: string;
-  shortDesc: string;
-  settingKey: "alertSoundBlocked" | "alertSoundDone" | "alertSoundError";
-}> = [
-  { id: "blocked", title: "审批 / 提问", shortDesc: "等待授权或输入", settingKey: "alertSoundBlocked" },
-  { id: "done", title: "任务完成", shortDesc: "后台任务结束", settingKey: "alertSoundDone" },
-  { id: "error", title: "异常报错", shortDesc: "运行中断告警", settingKey: "alertSoundError" },
-];
-
 const PLATFORM_BADGE: Record<string, { label: string; tone: "sky" | "lav" | "mint" }> = {
   macos: { label: "macOS", tone: "lav" },
   windows: { label: "Win", tone: "sky" },
   linux: { label: "Linux", tone: "mint" },
 };
-
-function nearestVolumeStep(vol: number): number {
-  let best = 0.75;
-  let minDiff = Number.POSITIVE_INFINITY;
-  for (const step of VOLUME_STEPS) {
-    const diff = Math.abs(vol - step.value);
-    if (diff < minDiff) {
-      minDiff = diff;
-      best = step.value;
-    }
-  }
-  return best;
-}
 
 function SceneIcon({ id }: { id: AlertSoundCategory }) {
   if (id === "blocked") return <ShieldAlert size={14} />;
@@ -239,12 +215,9 @@ export function NotificationSoundGallery({
     return out;
   }, [catalog]);
 
-  const visibleCards = useMemo(() => {
-    if (filterTab === "all") return cards;
-    return cards.filter((c) => c.category === filterTab);
-  }, [cards, filterTab]);
+  const visibleCards = useMemo(() => filterAlertSoundCards(cards, filterTab), [cards, filterTab]);
 
-  const showCustomCard = filterTab === "all" || filterTab === "custom";
+  const showCustomCard = shouldShowCustomAlertSoundCard(filterTab);
   const customSelected = activeSelectedId === "custom";
   const customPlaying = playingId === "custom";
 

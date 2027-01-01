@@ -1,6 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { PortalInputAction, RemoteWindowInfo } from "@herdr-pocket/protocol";
-import type { CaptureExecResult } from "./osCapture.ts";
+import type { CaptureExecResult } from "./captureContract.ts";
 import { watchChild, type X11Spawn } from "./x11Workers.ts";
 
 const ACK_MS = 1_500; // Same deadline as a one-shot mouse operation.

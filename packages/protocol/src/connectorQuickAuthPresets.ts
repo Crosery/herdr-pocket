@@ -2,7 +2,7 @@
  * Zero-friction quick-auth presets, official HTTPS host pinning rules, and
  * cross-process quick-auth attempt / discovery view contracts for all 14 connectors.
  */
-import type { AssistantConnectorKind } from "./index.ts";
+import type { AssistantConnectorKind } from "./connectorContracts.ts";
 
 export const CONNECTOR_QUICK_AUTH_MODES = [
   "qr", "device_flow", "oauth_link", "auto_discover", "managed_webhook", "vault_form", "oauth",

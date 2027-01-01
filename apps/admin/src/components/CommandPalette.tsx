@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { type ReactNode, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Bot,
@@ -17,6 +17,57 @@ import { resolveVendor } from "./MascotAndVendor";
 import { PocketDialog, PocketInput, StatusPill } from "./ui/PocketUI";
 
 export type RouteId = "overview" | "devices" | "models" | "voice" | "prompts" | "logs";
+
+// Keep the search box in view. Flexbox supplies the available height; stop in the
+// gap after the last whole result even when labels wrap or the font changes.
+function CommandResults({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const list = ref.current;
+    if (!list) return;
+    const fit = () => {
+      list.style.removeProperty("max-height");
+      list.style.removeProperty("padding-block-end");
+      const available = list.clientHeight;
+      if (list.scrollHeight <= available) return;
+      const halfGap = parseFloat(getComputedStyle(list).rowGap) / 2;
+      const rows = Array.from(list.querySelectorAll<HTMLButtonElement>(":scope > button"));
+      for (const item of [...rows].reverse()) {
+        const boundary = item.offsetTop + item.offsetHeight + halfGap;
+        if (boundary <= available) {
+          list.style.maxHeight = `${boundary}px`;
+          // At the other end align the viewport to the next gap, not halfway
+          // through a command. Group captions and multiline rows vary in height.
+          const top = list.scrollHeight - list.clientHeight;
+          const partial = rows.find(row => row.offsetTop < top && top < row.offsetTop + row.offsetHeight);
+          if (partial) {
+            const remainder = partial.offsetTop + partial.offsetHeight - top;
+            list.style.paddingBlockEnd = `${halfGap * 3 + remainder}px`;
+          }
+          break;
+        }
+      }
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    for (const row of list.children) observer.observe(row);
+    window.addEventListener("resize", fit);
+    return () => {
+      window.removeEventListener("resize", fit);
+      observer.disconnect();
+    };
+  }, [children]);
+
+  return (
+    <div className="stack command-results" ref={ref} onFocus={event => {
+      const results = event.currentTarget;
+      if (event.target === results.lastElementChild) results.scrollTop = results.scrollHeight;
+      if (event.target === results.firstElementChild) results.scrollTop = 0;
+    }}>
+      {children}
+    </div>
+  );
+}
 
 export function CommandPalette({
   open,
@@ -89,14 +140,14 @@ export function CommandPalette({
         </>
       }
     >
-      <div className="stack" style={{ gap: 12 }}>
+      <div className="stack command-body">
         <PocketInput
           autoFocus
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="搜索页面、Agent、设备或操作…"
         />
-        <div style={{ maxHeight: 360, overflowY: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
+        <CommandResults>
           {filteredActions.map((item) => (
             <button
               key={item.id}
@@ -165,7 +216,7 @@ export function CommandPalette({
               没有找到匹配项
             </div>
           ) : null}
-        </div>
+        </CommandResults>
       </div>
     </PocketDialog>
   );

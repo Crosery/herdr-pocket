@@ -15,7 +15,7 @@
  * - Upstream KV Prompt Cache prefix structure (system prompt & tool declarations) stays 100%
  *   unchanged; only the per-request effort wire parameter converges downward.
  */
-import type { Msg } from "./llm.ts";
+import type { Msg } from "./llmTypes.ts";
 import type { Occasion } from "./prompts.ts";
 
 /** High thinking tiers eligible for single-turn lightweight convergence. */

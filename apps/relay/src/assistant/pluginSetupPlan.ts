@@ -4,7 +4,7 @@ import {
   type PluginSetupApplyRequest, type PluginSetupApplyResult, type PluginSetupDiagnosis, type PluginSetupPlan,
   type PluginSetupPrepareRequest, type PluginSetupStep,
 } from "@herdr-pocket/protocol";
-import { ConfigError } from "./configstore.ts";
+import { ConfigError } from "./configContract.ts";
 import { LOCAL_SDK_FEATURES } from "./pluginCredentialScope.ts";
 import type { PluginChatIntent } from "./pluginChatIntent.ts";
 import { CLOUD_MEDIA_PLUGINS } from "./pluginInheritance.ts";

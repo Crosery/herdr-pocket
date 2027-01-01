@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { sniffJpegDimensions } from "../jpeg.ts";
-import type { CaptureWindowResult } from "./osCapture.ts";
+import type { CaptureWindowResult } from "./captureContract.ts";
 
 export type X11Spawn = (
   cmd: "ffmpeg" | "xdotool",

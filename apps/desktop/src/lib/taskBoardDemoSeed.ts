@@ -1,4 +1,4 @@
-import type { TaskBoardState } from "./taskBoardStore";
+import type { TaskBoardState } from "./taskBoardModel";
 
 export function buildTaskBoardDemoSeed(
   formatDateKey: (date?: Date | number) => string,

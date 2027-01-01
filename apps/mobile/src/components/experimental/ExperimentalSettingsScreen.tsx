@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } fr
 import * as Native from "react-native";
 import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { Href } from "expo-router";
 import { mobileRouter as router } from "../../lib/routerReadiness";
 import { PHONE_PRESETS } from "../../lib/phoneAppearance";
@@ -35,13 +36,13 @@ import { findPendingPluginRepairCta, type MobilePluginConfigWithReuse } from "..
 import type { PhoneSetting } from "../../lib/phoneSettings";
 import { isMockServer } from "../../lib/mockFlag";
 import { resolveAssistantDisplayName } from "../../lib/mobileCompanion";
+import { solveMobileNavClearance } from "../../lib/mobileNavClearance";
 import { classifyMobileServerMode } from "../../lib/mobileUiHelpers";
 import { call, pingNow } from "../../lib/relay";
 import { selectSettingsHostSummarySig } from "../../lib/mobileTapPerf";
 import { createRestoreSettings, restoreCopy, restoreRequest } from "../../lib/restoreSettings";
 import { signOut } from "../../lib/session";
 import { useLive, useSettings, type DefaultAgentMode, type ThemeMode } from "../../lib/store";
-import { resolveMobileUiLayoutCopy } from "../../lib/mobileUiDefaultPolicy";
 import { SETTINGS_CORE_SECTIONS, resolveSettingsDisclosure } from "../../lib/settingsDisclosure";
 import { recordMobileAgentViewMode } from "../../lib/uiStateSync";
 import { checkForUpdate, currentVersion, downloadUpdate, installUpdate, updatesSupported, useNewRelease, useUpdate } from "../../lib/update";
@@ -64,16 +65,40 @@ function InlineHostRestore({ host }: { host: Device }) {
   const online = useLive((s) => s.link === "online");
   const id = online && host.online ? host.id : "";
   const client = useMemo(() => createRestoreSettings(id, restoreRequest(call)), [id]);
+  const [choosingMode, setChoosingMode] = useState(false);
   const { settings, legacy, error } = useSyncExternalStore(client.subscribe, client.snapshot, client.snapshot);
   useEffect(() => { void client.load(); }, [client]);
   if (!id) return <Row icon="restart" title={restoreCopy.resume} sub={restoreCopy.offline} dim />;
+  const mode = restoreCopy.modes.find((entry) => entry.value === settings?.autoResumeMode);
   return (
-    <Row
-      icon="restart"
-      title={restoreCopy.resume}
-      sub={legacy ? restoreCopy.legacy : settings ? restoreCopy.about : error || "读取中…"}
-      right={settings ? <Toggle label={restoreCopy.resume} value={settings.autoResume} disabled={client.disabled("autoResume")} onChange={(autoResume) => void client.save({ autoResume })} /> : null}
-    />
+    <>
+      <Row
+        icon="restart"
+        title={restoreCopy.resume}
+        sub={legacy ? restoreCopy.legacy : settings ? restoreCopy.about + (settings.autoResumeLocked ? restoreCopy.locked : "") : error || "读取中…"}
+        right={settings ? <Toggle label={restoreCopy.resume} value={settings.autoResume} disabled={client.disabled("autoResume")} onChange={(autoResume) => void client.save({ autoResume })} /> : null}
+      />
+      {settings && !legacy ? (
+        <>
+          <RowDivider />
+          <Row icon="format-list-checks" title="恢复范围" dim={client.disabled("autoResumeMode")}
+            sub={mode ? mode.label + "。" + mode.about + (settings.autoResumeModeLocked ? restoreCopy.locked : "") : undefined}
+            onPress={client.disabled("autoResumeMode") ? undefined : () => setChoosingMode(open => !open)} />
+          {choosingMode && !client.disabled("autoResumeMode") ? restoreCopy.modes.map(entry => (
+            <Row key={entry.value} icon={entry.value === settings.autoResumeMode ? "check-circle" : "circle-outline"}
+              title={entry.label} sub={entry.about}
+              onPress={() => { setChoosingMode(false); void client.selectMode(entry.value); }} />
+          )) : null}
+          <RowDivider />
+          <Row icon="play-circle-outline" title={restoreCopy.continue}
+            sub={restoreCopy.continueAbout + (settings.autoContinueLocked ? restoreCopy.locked : "")}
+            right={<Toggle label={restoreCopy.continue} value={settings.autoContinueOnRestart}
+              disabled={client.disabled("autoContinueOnRestart")}
+              onChange={(autoContinueOnRestart) => void client.save({ autoContinueOnRestart })} />} />
+        </>
+      ) : null}
+      {error ? <Row icon="refresh" title="重新读取" sub={settings ? error : undefined} onPress={() => void client.load()} /> : null}
+    </>
   );
 }
 
@@ -101,6 +126,21 @@ function Capability({ title, onPress, hint, children }: {
 
 export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } = {}) {
   const p = usePalette();
+  const insets = useSafeAreaInsets();
+  const { height: windowHeight } = Native.useWindowDimensions();
+  const navClearance = useMemo(
+    () =>
+      solveMobileNavClearance({
+        platform: Native.Platform.OS === "ios" ? "ios" : Native.Platform.OS === "android" ? "android" : "web",
+        windowHeight,
+        safeBottomInset: insets.bottom,
+        tabBarMode: "none",
+        keyboardOpen: false,
+        keyboardHeight: 0,
+        keyboardConsumedByAncestor: false,
+      }),
+    [insets.bottom, windowHeight],
+  );
   const [supportError, setSupportError] = useState(false);
   const termView = useSettings(s => s.termViewMode);
   const showShells = useSettings(s => s.showShells);
@@ -116,9 +156,9 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
   const voiceDenoise = useSettings((x) => x.voiceDenoise);
   const voiceFilter = useSettings((x) => x.voiceFilter);
   const voiceprint = useSettings((x) => x.voiceprint);
-  const mobileUiV3 = useSettings((x) => x.mobileUiV3);
   const liveAvatarDiyEnabled = useSettings((x) => x.liveAvatarDiyEnabled);
   const updateChannel = useSettings((x) => x.updateChannel);
+  const updateAutoPrompt = useSettings((x) => x.updateAutoPrompt);
   const assistantCustomName = useSettings((x) => x.assistantCustomName);
   const agentIconTheme = normalizeAgentIconThemeId(useSettings((x) => x.agentIconTheme));
   const statusIndicatorSkin = normalizeStatusIndicatorSkin(useSettings((x) => x.statusIndicatorSkin));
@@ -140,6 +180,7 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
   const alerts = useAlerts();
   const release = useNewRelease();
   const updateState = useUpdate();
+  const updateBusy = updateState.phase === "checking" || updateState.phase === "downloading";
 
   const [openSheet, setOpenSheet] = useState<OpenSheet>(null);
   const [selectedHost, setSelectedHost] = useState<Device | null>(null);
@@ -176,7 +217,6 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
     totalHostCount,
     directLinkCount: directCount,
   });
-  const layoutCopy = resolveMobileUiLayoutCopy(mobileUiV3);
   const openCuEnabled = extPlugins?.computerUse === true;
   const aiBrowserEnabled = extPlugins?.aiBrowser === true || assistantPlugins?.browser === true;
   const enabledPluginCount = Object.values(assistantPlugins ?? {}).filter(Boolean).length;
@@ -205,10 +245,12 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
   };
 
   return (
-    <PageBackground>
+    <PageBackground style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
       <ExperimentalSettingsView
         mode={defaultAgentMode} onMode={handleDefaultModeChange}
         onBack={onBack}
+        bottomPad={navClearance.scrollContentBottomPad}
+        viewportBottomInset={navClearance.scrollViewportBottomMargin}
         embeddedTitles={onBack ? undefined : EXPERIMENTAL_SETTINGS_SECTIONS.map(group => group.title)}
         values={{
           hosts: disclosure.hostsValueLabel,
@@ -221,7 +263,7 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
           chat: `${CHAT_MODE_LABEL[chatDisplayMode]} · ${SCALE_LABEL[textScale] ?? Math.round(textScale * 100) + "%"}字号`,
           browser: confirmLinks ? "打开前确认" : "直接打开",
           assistant: assistantName,
-          labs: layoutCopy.activeValueLabel,
+          labs: [liveAvatarDiyEnabled && "动态形象工坊", teaHouseEnabled && "伙伴"].filter(Boolean).join("、") || "未开启",
           support: "问题反馈",
           about: release ? "有新版本" : `v${currentVersion()}`,
         }}
@@ -279,6 +321,10 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
                 </PocketButton>
               ))}
             </View>
+            <Row icon="palette-outline" title="更多主题" onPress={() => {
+              setOpenSheet(null);
+              router.push("/assistant-config/plugins?tab=themes" as Href);
+            }} />
             {allThemes.filter(({ pack }) => !PHONE_PRESETS.some(preset => preset.id === pack.id)).map(({ pack }) => (
               <Pressable key={pack.id} onPress={() => setActiveTheme(pack.id)} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: 11, borderRadius: radius.md, backgroundColor: pack.id === activeThemeId ? p.accentContainer : p.surface2, borderWidth: 1, borderColor: pack.id === activeThemeId ? p.primary : p.divider }}>
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{pack.nameZh}</Text>
@@ -378,10 +424,8 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
         </PhoneProfileSections>
       </PocketSheet>
 
-      <PocketSheet visible={openSheet === "labs"} onDismiss={() => setOpenSheet(null)} title="布局与实验选项">
+      <PocketSheet visible={openSheet === "labs"} onDismiss={() => setOpenSheet(null)} title="实验选项">
         <View style={{ gap: 2 }}>
-          <Row icon="view-dashboard-outline" title={layoutCopy.title} sub={layoutCopy.switchSubtitle} right={<Toggle label={layoutCopy.rollbackActionLabel} value={mobileUiV3} onChange={v => { setOpenSheet(null); set({ mobileUiV3: v }); }} />} />
-          <RowDivider />
           <Row icon="face-woman-shimmer-outline" title="动态形象工坊" right={<Toggle label="动态形象工坊" value={liveAvatarDiyEnabled} onChange={(v) => { set({ liveAvatarDiyEnabled: v }); void pushGlobalAppearanceSettings({ liveAvatarDiyEnabled: v }); }} />} />
           <RowDivider />
           <Row icon="account-multiple-outline" title="伙伴" right={<Toggle label="伙伴" value={teaHouseEnabled} onChange={(v) => void setTeaHouseEnabled(v)} />} />
@@ -399,10 +443,25 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
           {updatesSupported ? (
             <>
               <Row icon="update" title={release ? `发现新版本 v${release.version}` : "检查应用更新"} sub={updateState.phase === "checking" ? "检查中…" : updateState.note ?? `当前 v${currentVersion()}`} right={updateState.phase === "checking" ? <PocketSpinner size={18} /> : undefined} onPress={() => { if (updateState.phase === "ready") void installUpdate(); else if (release) void downloadUpdate(); else void checkForUpdate(true); }} />
+              <RowDivider />
+              <Row icon="bell-check-outline" title="自动弹出更新提醒"
+                right={<Toggle label="自动弹出更新提醒" value={updateAutoPrompt} disabled={demo}
+                  onChange={(value) => { set({ updateAutoPrompt: value }); if (value) void checkForUpdate(false); }} />} />
               {disclosure.showUpdateChannelToggle ? (
                 <>
                   <RowDivider />
-                  <Row icon="flask-outline" title="接收 Beta 测试版" sub={updateChannel === "beta" ? "已开启测试通道" : "默认仅接收正式版"} right={<Toggle label="接收 Beta 测试版" value={updateChannel === "beta"} onChange={(v) => set({ updateChannel: v ? "beta" : "stable", updateCheckedAt: 0 })} />} />
+                  <Row icon="flask-outline" title="接收 Beta 测试版" sub={updateChannel === "beta" ? "已开启测试通道" : "默认仅接收正式版"}
+                    right={<Toggle label="接收 Beta 测试版" value={updateChannel === "beta"} disabled={demo || updateBusy} onChange={(enabled) => {
+                      const pending = useSettings.getState().updateRelease;
+                      const clearBeta = !enabled && !isPrereleaseVersion(currentVersion()) && pending && isPrereleaseVersion(pending.version);
+                      set({ updateChannel: enabled ? "beta" : "stable", updateCheckedAt: 0, ...(clearBeta ? { updateRelease: null } : {}) });
+                      if (enabled) void checkForUpdate(true, undefined, "beta");
+                      else if (clearBeta) useUpdate.setState({ phase: "idle", note: null });
+                    }} />} />
+                  {updateChannel !== "beta" && !isPrereleaseVersion(currentVersion()) ? (
+                    <Row icon="test-tube" title="手动检查测试版更新" sub="不修改默认更新通道"
+                      dim={demo || updateBusy} onPress={demo || updateBusy ? undefined : () => void checkForUpdate(true, undefined, "beta")} />
+                  ) : null}
                 </>
               ) : null}
             </>
@@ -433,6 +492,11 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
           ) : (
             <Row icon="information-outline" title="当前版本" sub={`v${currentVersion()}${isPrereleaseVersion(currentVersion()) ? "（Beta）" : "（正式版）"}`} />
           )}
+          <RowDivider />
+          <Row icon="compass-outline" title="重温新手引导" onPress={() => {
+            setOpenSheet(null);
+            useLive.setState({ tutorialReplayOpen: true });
+          }} />
         </View>
       </PocketSheet>
 

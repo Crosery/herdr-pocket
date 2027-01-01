@@ -1,4 +1,4 @@
-import type { AssistantPluginDefinition } from "../packages/protocol/src/pluginSdk.ts";
+import type { AssistantPluginDefinition } from "../packages/protocol/src/public/plugin-sdk.ts";
 import { plugin as imageGenSdk } from "./assistant/image-gen/index.ts";
 import { plugin as videoGenSdk } from "./assistant/video-gen/index.ts";
 import { plugin as stickerStudioSdk } from "./assistant/sticker-studio/index.ts";

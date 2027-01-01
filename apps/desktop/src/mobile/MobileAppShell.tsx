@@ -1,11 +1,9 @@
-import { promptStatus } from "../lib/agentPromptEvidence";
 import "../styles/mobile-parity.css";
 import { PHONE_PAPER_CSS } from "@herdr-pocket/protocol";
 import { PeerNavigator } from "../components/PeerMessageRow";
 import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Bot, CalendarDays, ChevronLeft, ChevronRight, Laptop, MessageSquare, PhoneCall, Settings } from "lucide-react";
-import { AssistantPhoneMemoTab } from "../components/AssistantPhoneMemoTab";
-import { EmptyState, PocketButton, PocketIconButton, PocketModal, useToast } from "../components/PocketUI";
+import { ChevronLeft, PhoneCall, Settings } from "lucide-react";
+import { EmptyState, PocketButton, PocketIconButton, useToast } from "../components/PocketUI";
 import { matchLiveAgentForLinkedSpace } from "../lib/collabBotSpaceMatch";
 import * as projectBotClient from "../lib/projectBotClient";
 import type { EnterLinkedSpaceDetail } from "../lib/projectBotClient";
@@ -14,17 +12,13 @@ const COLLAB_BOT_ENTER_SPACE_EVENT_NAME =
 import { canUseChatUi } from "../shell/agentInfo";
 import { loadPersistedMobileLocatorState, savePersistedMobileLocatorState } from "./mobileSessionFilters";
 import { QuotaAlertDock } from "../components/QuotaAlertDock";
-import { ProductBrandAvatar } from "../components/ProductBrandAvatar";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
-import {
-  recordLocalFocusPosition,
-} from "../lib/uiStateSync";
 import { assistantStore, useTeaHouseEnabled } from "../lib/assistant";
-import { assistantPhoneStore, setAssistantPhoneOpen } from "../lib/assistantPhoneState";
+import { assistantPhoneStore } from "../lib/assistantPhoneState";
 import { setPendingPhoneMemoResume } from "../lib/phoneMemoStore";
-import { launchPhoneSection, type AssistantConfigDeepLink } from "../lib/phoneNavigation";
+import type { AssistantConfigDeepLink } from "../lib/phoneNavigation";
 import { getTotalTeaUnread, stopTeaHouse, teaHouseStore } from "../lib/teaHouse";
-import { TeaHouseFullStage, TeaHouseModals } from "../components/TeaHouseSurface";
+import { TeaHouseSideCardPanel, TeaHouseModals } from "../components/TeaHouseSurface";
 import { allAgents, liveStore, settingsStore, updateSettings } from "../lib/store";
 import { taskBoardStore } from "../lib/taskBoardStore";
 import { registerStandaloneTasksHost, selectIncompleteTasksCount } from "../shell/standaloneTasksNav";
@@ -33,27 +27,18 @@ import { ExperimentalAssistantHubWeb } from "./ExperimentalAssistantHubWeb";
 import { PhoneNavigationWeb } from "./PhoneNavigationWeb";
 import { PhoneSettingsWeb } from "./PhoneSettingsWeb";
 import { ExperimentalSessionsHubWeb } from "./ExperimentalSessionsHubWeb";
-import { MobileAgentsTab } from "./MobileAgentsTab";
 import { MobileAgentDetail } from "./MobileAgentDetail";
 import { MobileDevicesTab } from "./MobileDevicesTab";
-import { MobileSettingsTab, type MobileAssistantSettingsDeepLink } from "./MobileSettingsTab";
+import type { MobileAssistantSettingsDeepLink } from "./mobileNavigationTypes";
 import { isEligibleWebQuickSessionAgent, recordWebRecentAgentKey } from "./mobileQuickSessions";
-import { AssistantView } from "../views/AssistantView";
-import type {} from "../lib/bridge";
 import "../styles/mobile-v3.css";
 import "./phoneLayout.css";
-
-declare const __POCKET_TARGET__: string | undefined;
-
-function isH5WebRuntime(): boolean {
-  if (typeof __POCKET_TARGET__ !== "undefined" && __POCKET_TARGET__ === "harmony") return false;
-  return typeof window !== "undefined" && !window.__TAURI_INTERNALS__ && !window.PocketHarmony;
-}
 
 const WorkbenchView = lazy(() => import("../views/WorkbenchView").then((m) => ({ default: m.WorkbenchView })));
 const MobileTasksPane = lazy(() => import("./MobileTasksPane").then((m) => ({ default: m.MobileTasksPane })));
 
-export type MobileTabId = "assistant" | "tasks" | "agents" | "devices" | "workbench" | "settings";
+import type { MobileTabId } from "./mobileNavigationTypes";
+export type { MobileTabId };
 
 function MobileFallback() {
   return (
@@ -89,40 +74,29 @@ export function MobileAppShell({
   fontSize: string;
 }) {
   const agentsMap = liveStore.use((s) => s.agents);
-  const devices = liveStore.use((s) => s.devices);
   const toast = useToast();
-  const mobileUiV3 = settingsStore.use((s) => s.mobileUiV3);
   const teaHouseEnabled = useTeaHouseEnabled();
   const teaUnread = teaHouseStore.use((s) => getTotalTeaUnread(s));
-  const [mobileAssistantSub, setMobileAssistantSub] = useState<"chat" | "teahouse">("chat");
-
+  // Partners is a temporary full-screen destination, not a second assistant layout.
+  const [partnerOrigin, setPartnerOrigin] = useState<MobileTabId | null>(null);
+  const partnersOpen = teaHouseEnabled && partnerOrigin === tab;
   useEffect(() => {
-    if (!teaHouseEnabled) {
-      setMobileAssistantSub("chat");
-      stopTeaHouse();
-    }
-  }, [teaHouseEnabled]);
+    if (!teaHouseEnabled) stopTeaHouse();
+    if (!teaHouseEnabled || partnerOrigin !== tab) setPartnerOrigin(null);
+  }, [teaHouseEnabled, tab, partnerOrigin]);
   const unread = assistantStore.use((s) => s.unread);
-  const assistantItems = assistantStore.use((s) => s.items);
-  const pendingActions = assistantItems.filter((i) => i.action?.state === "pending").length;
   const defaultAgentMode = settingsStore.use((s) => s.defaultAgentMode ?? "chat");
   const callStatus = voiceCallStore.use((s) => s.status);
 
   const [detailInitialTab, setDetailInitialTab] = useState<"chat" | "term">(defaultAgentMode);
-  const [settingsSubOpen, setSettingsSubOpen] = useState(false);
-  const [standaloneMemoOpen, setStandaloneMemoOpen] = useState(false);
-  const [standaloneMemoEditing, setStandaloneMemoEditing] = useState(false);
-  const [v3MemoResumeSeq, setV3MemoResumeSeq] = useState(0);
+  const [memoResumeSeq, setMemoResumeSeq] = useState(0);
   const [assistantSettingsLink, setAssistantSettingsLink] = useState<MobileAssistantSettingsDeepLink | null>(null);
   const openTasksCount = taskBoardStore.use(selectIncompleteTasksCount);
   const tasksReturn = useRef<MobileTabId>("assistant");
   if (tab !== "tasks") tasksReturn.current = tab;
   useLayoutEffect(() => registerStandaloneTasksHost(), []);
-  useEffect(() => {
-    if (tab !== "assistant" || mobileUiV3) { setStandaloneMemoOpen(false); }
-  }, [tab, mobileUiV3]);
   const assistantLinkSeqRef = useRef(0);
-  type MemoGraphReturnTicket = { assistantId: string; memoId?: string; fromPhone: boolean; viewerKey: string; generationUid?: string; generation?: number; explicitBack: boolean };
+  type MemoGraphReturnTicket = { assistantId: string; memoId?: string; viewerKey: string; generationUid?: string; generation?: number; explicitBack: boolean };
   const memoGraphReturnRef = useRef<MemoGraphReturnTicket | null>(null);
   const currentViewerKey = () => { const s = settingsStore.get(); return `${s.server ?? ""}|${s.deviceId ?? ""}`; };
   const resolveSeatIdentity = (aid: string) => {
@@ -142,10 +116,10 @@ export function MobileAppShell({
     memoGraphReturnRef.current = null;
     if (prev) setPendingPhoneMemoResume(prev.assistantId, undefined);
   };
-  const registerMemoGraphReturn = (assistantId: string, memoId: string | undefined, fromPhone: boolean) => {
+  const registerMemoGraphReturn = (assistantId: string, memoId: string | undefined) => {
     const id = resolveSeatIdentity(assistantId);
     memoGraphReturnRef.current = {
-      assistantId, memoId, fromPhone, viewerKey: currentViewerKey(), explicitBack: false,
+      assistantId, memoId, viewerKey: currentViewerKey(), explicitBack: false,
       ...(id.found === true && id.generationUid !== undefined ? { generationUid: id.generationUid } : {}),
       ...(id.found === true && id.generation !== undefined ? { generation: id.generation } : {}),
     };
@@ -179,21 +153,14 @@ export function MobileAppShell({
       }
     }
     setPendingPhoneMemoResume(ret.assistantId, ret.memoId);
-    if (mobileUiV3) {
-      setV3MemoResumeSeq((n) => n + 1);
-    } else if (ret.fromPhone && isH5WebRuntime() && mobileAssistantSub === "chat") {
-      launchPhoneSection("memo", ret.assistantId);
-    } else if (mobileAssistantSub === "chat") {
-      setStandaloneMemoOpen(true);
-    }
-  }, [tab, mobileUiV3, mobileAssistantSub]);
+    setMemoResumeSeq((n) => n + 1);
+  }, [tab]);
   const detailReturn = useRef<MobileTabId>("agents");
   const openSettings = () => {
     if (tab === "settings") return;
     cancelMemoGraphReturn();
     settingsReturn.current = tab;
     setAssistantSettingsLink(null);
-    setSettingsSubOpen(false);
     onTab("settings");
   };
   const openAssistantSettingsTab = (subTab: AssistantConfigDeepLink) => {
@@ -201,7 +168,6 @@ export function MobileAppShell({
     settingsReturn.current = returnTo;
     assistantLinkSeqRef.current += 1;
     setAssistantSettingsLink({ tab: subTab, seq: assistantLinkSeqRef.current, returnTo });
-    setSettingsSubOpen(true);
     onTab("settings");
   };
   const closeAgent = () => {
@@ -211,10 +177,6 @@ export function MobileAppShell({
   };
 
   const all = allAgents(agentsMap);
-  const nonShell = all.filter((a) => !a.isShell);
-  const blockedAgents = nonShell.filter((a) => devices[a.deviceId]?.online && promptStatus(a) === "blocked");
-  const blockedCount = blockedAgents.length;
-  const onlineHostsCount = Object.values(devices).filter((d) => d.kind === "host" && d.online).length;
   const selectedAgent = selectedAgentKey ? all.find((a) => a.key === selectedAgentKey) ?? null : null;
 
   useEffect(() => {
@@ -223,10 +185,6 @@ export function MobileAppShell({
     }
   }, [selectedAgent]);
 
-  const openTasks = () => {
-    if (tab !== "tasks") tasksReturn.current = tab;
-    onTab("tasks");
-  };
   const closeTasks = () => {
     const dest = tasksReturn.current === "tasks" ? "assistant" : tasksReturn.current;
     onTab(dest);
@@ -234,10 +192,17 @@ export function MobileAppShell({
 
   const hideTabs =
     (tab === "agents" && selectedAgent !== null) ||
-    (tab === "settings" && (mobileUiV3 || settingsSubOpen)) ||
-    tab === "workbench";
+    tab === "settings" || tab === "workbench" || tab === "tasks" || partnersOpen;
 
-  const assistantBadge = unread + pendingActions || undefined;
+  const workbenchReturn = useRef<MobileTabId>("agents");
+  const openWorkbench = (key: string) => {
+    workbenchReturn.current = tab;
+    onOpenWorkbench(key);
+  };
+  const closeWorkbench = () => {
+    onTab(workbenchReturn.current);
+    workbenchReturn.current = "agents";
+  };
 
   const openAgent = (key: string, initialTab?: "chat" | "term") => {
     const match = all.find((a) => a.key === key);
@@ -286,15 +251,15 @@ export function MobileAppShell({
     return () => window.removeEventListener(COLLAB_BOT_ENTER_SPACE_EVENT_NAME, onEnterLinkedSpace);
   }, [toast]);
 
-  const showCallBanner = tab !== "assistant" && callStatus !== "idle";
+  const showCallBanner = (tab !== "assistant" || partnersOpen) && callStatus !== "idle";
   const hasTopBanner = Boolean(banner) || showCallBanner;
 
   return (
     <div
-      className={`mp-shell${mobileUiV3 ? " is-v3" : ""}${hasTopBanner ? " has-top-banner" : ""}${hideTabs ? " no-tabs" : ""}`}
+      className={`mp-shell is-v3${hasTopBanner ? " has-top-banner" : ""}${hideTabs ? " no-tabs" : ""}`}
       style={{ fontSize }}
     >
-      {mobileUiV3 ? <style>{PHONE_PAPER_CSS}</style> : null}
+      <style>{PHONE_PAPER_CSS}</style>
       {hasTopBanner ? (
         <div className="mp-top-banners">
           {banner}
@@ -302,7 +267,7 @@ export function MobileAppShell({
             <button
               type="button"
               className="between mp-call-banner"
-              onClick={() => { cancelMemoGraphReturn(); onTab("assistant"); }}
+              onClick={() => { setPartnerOrigin(null); cancelMemoGraphReturn(); onTab("assistant"); }}
             >
               <span className="row" style={{ gap: 6 }}>
                 <PhoneCall size={14} />
@@ -314,48 +279,16 @@ export function MobileAppShell({
       ) : null}
 
       <div className="mp-body">
-        {tab === "assistant" && !mobileUiV3 && teaHouseEnabled ? (
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "center",
-              padding: "6px 12px 4px",
-              borderBottom: "1px solid var(--divider)",
-              background: "var(--surface)",
-              flexShrink: 0,
-            }}
-          >
-            <div className="segmented" role="tablist" aria-label="助理视图切换">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mobileAssistantSub === "chat"}
-                className={mobileAssistantSub === "chat" ? "active" : ""}
-                onClick={() => setMobileAssistantSub("chat")}
-              >
-                对话
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mobileAssistantSub === "teahouse"}
-                className={mobileAssistantSub === "teahouse" ? "active" : ""}
-                data-testid="harmony-assistant-teahouse-tab"
-                onClick={() => setMobileAssistantSub("teahouse")}
-              >
-                伙伴{teaUnread > 0 ? ` (${teaUnread})` : ""}
-              </button>
-            </div>
-          </div>
-        ) : null}
-        {mobileUiV3 && tab === "assistant" ? (
+        {partnersOpen ? (
+          <TeaHouseSideCardPanel onMobileBack={() => setPartnerOrigin(null)} />
+        ) : tab === "assistant" ? (
           <div className="phone-home">
             <ExperimentalAssistantHubWeb
               onOpenAgent={(k, t) => openAgent(k, t)}
-              onOpenWorkbench={(k) => onOpenWorkbench(k)}
-              openMemoSignal={v3MemoResumeSeq}
+              onOpenWorkbench={openWorkbench}
+              openMemoSignal={memoResumeSeq}
               onOpenAdvancedMemories={(ctx) => {
-                registerMemoGraphReturn(ctx?.assistantId || "main", ctx?.memoId, false);
+                registerMemoGraphReturn(ctx?.assistantId || "main", ctx?.memoId);
                 openAssistantSettingsTab("memories");
               }}
             />
@@ -364,76 +297,13 @@ export function MobileAppShell({
             </PocketIconButton>
           </div>
         ) : null}
-        {!mobileUiV3 ? (
-          <div
-            style={
-              tab === "assistant" && teaHouseEnabled && mobileAssistantSub === "teahouse"
-                ? { display: "none" }
-                : { display: "contents" }
-            }
-          >
-            {tab === "assistant" ? <AssistantView
-              parked={standaloneMemoOpen || (teaHouseEnabled && mobileAssistantSub === "teahouse")}
-              onOpenAgent={(k) => openAgent(k, "chat")}
-              onOpenMemories={() => {
-                if (mobileAssistantSub === "chat") {
-                  setStandaloneMemoOpen(true);
-                } else {
-                  openAssistantSettingsTab("memories");
-                }
-              }}
-              onOpenAdvancedMemories={(ctx) => {
-                registerMemoGraphReturn(ctx?.assistantId || assistantPhoneStore.get().activeAssistantId || "main", ctx?.memoId, true);
-                setAssistantPhoneOpen(false);
-                openAssistantSettingsTab("memories");
-              }}
-              onOpenTasks={openTasks}
-              onOpenConfig={() => openAssistantSettingsTab("models")}
-              memoriesOpenMemo={mobileAssistantSub === "chat"}
-              compactPhone={isH5WebRuntime() && mobileAssistantSub === "chat"}
-            /> : null}
-          </div>
-        ) : null}
         {tab === "tasks" ? (
           <Suspense fallback={<MobileFallback />}>
             <MobileTasksPane onBack={closeTasks} />
           </Suspense>
         ) : null}
-        {tab === "assistant" && !mobileUiV3 && teaHouseEnabled && mobileAssistantSub === "teahouse" ? (
-          <TeaHouseFullStage onShrinkToSideCard={() => setMobileAssistantSub("chat")} />
-        ) : null}
         {teaHouseEnabled ? <TeaHouseModals includeFriendConfirm={false} /> : null}
-        {!mobileUiV3 ? (
-          <PocketModal
-            open={standaloneMemoOpen}
-            onOpenChange={(next) => {
-              setStandaloneMemoOpen(next);
-              if (!next) setStandaloneMemoEditing(false);
-            }}
-            title={`${assistantStore.get().settings.customName?.trim() || "小羊"} · 备忘录`}
-            hideHeader={standaloneMemoEditing}
-            width={420}
-          >
-            <div style={{ height: "68vh", maxHeight: 560, display: "flex", flexDirection: "column" }} data-testid="mobile-web-standalone-memo-modal">
-              <AssistantPhoneMemoTab
-                assistantId="main"
-                assistantName={assistantStore.get().settings.customName?.trim() || "小羊"}
-                onEditingModeChange={setStandaloneMemoEditing}
-                onCloseStandalone={() => {
-                  setStandaloneMemoOpen(false);
-                  setStandaloneMemoEditing(false);
-                }}
-                onOpenAdvancedMemories={(ctx) => {
-                  registerMemoGraphReturn(ctx?.assistantId || "main", ctx?.memoId, false);
-                  setStandaloneMemoOpen(false);
-                  setStandaloneMemoEditing(false);
-                  openAssistantSettingsTab("memories");
-                }}
-              />
-            </div>
-          </PocketModal>
-        ) : null}
-        <Suspense fallback={<MobileFallback />}>
+        {!partnersOpen ? <Suspense fallback={<MobileFallback />}>
           {tab === "agents" ? (
             selectedAgentKey ? (
               selectedAgent ? (
@@ -442,7 +312,7 @@ export function MobileAppShell({
                   agent={selectedAgent}
                   initialTab={detailInitialTab}
                   onBack={closeAgent}
-                  onOpenWorkbench={(key) => onOpenWorkbench(key)}
+                  onOpenWorkbench={openWorkbench}
                 />
                 </PeerNavigator.Provider>
               ) : (
@@ -456,18 +326,11 @@ export function MobileAppShell({
                   <EmptyState mood="waiting" title="找不到这个 Agent" body="它可能已关闭，或所在电脑当前离线。" />
                 </div>
               )
-            ) : mobileUiV3 ? (
+            ) : (
               <ExperimentalSessionsHubWeb
                 onSelectAgent={openAgent}
                 onOpenDevices={() => onTab("devices")}
                 onOpenSettings={openSettings}
-                onOpenAssistant={() => onTab("assistant")}
-              />
-            ) : (
-              <MobileAgentsTab
-                onSelectAgent={(key, initialTab) => openAgent(key, initialTab)}
-                onOpenDevices={() => onTab("devices")}
-                onOpenSettings={() => onTab("settings")}
                 onOpenAssistant={() => onTab("assistant")}
               />
             )
@@ -488,7 +351,7 @@ export function MobileAppShell({
             <div className="mp-detail-root">
               <div className="mp-detail-header">
                 <div className="mp-detail-top">
-                  <PocketIconButton size="sm" tooltip="返回" onClick={() => onTab("agents")}>
+                  <PocketIconButton size="sm" tooltip="返回" onClick={closeWorkbench}>
                     <ChevronLeft size={18} />
                   </PocketIconButton>
                   <div className="grow truncate" style={{ fontWeight: 800 }}>工作区文件</div>
@@ -500,7 +363,7 @@ export function MobileAppShell({
             </div>
           ) : null}
 
-          {tab === "settings" && mobileUiV3 ? (
+          {tab === "settings" ? (
             <PhoneSettingsWeb
               onPairPhone={onPairPhone}
               onConnectRelay={onConnectRelay}
@@ -510,8 +373,7 @@ export function MobileAppShell({
                 if (memoGraphReturnRef.current && targetTab === "assistant") memoGraphReturnRef.current.explicitBack = true;
                 else cancelMemoGraphReturn();
                 setAssistantSettingsLink(null);
-                setSettingsSubOpen(false);
-                onTab(targetTab as MobileTabId);
+                onTab(targetTab);
               }}
               onBack={() => {
                 if (memoGraphReturnRef.current && settingsReturn.current === "assistant") memoGraphReturnRef.current.explicitBack = true;
@@ -520,90 +382,17 @@ export function MobileAppShell({
                 onTab(settingsReturn.current);
               }}
             />
-          ) : tab === "settings" ? (
-            <MobileSettingsTab
-              onPairPhone={onPairPhone}
-              onConnectRelay={onConnectRelay}
-              onSubPaneChange={setSettingsSubOpen}
-              assistantDeepLink={assistantSettingsLink}
-              onBackToTab={(targetTab) => {
-                if (memoGraphReturnRef.current && targetTab === "assistant") memoGraphReturnRef.current.explicitBack = true;
-                else cancelMemoGraphReturn();
-                setAssistantSettingsLink(null);
-                setSettingsSubOpen(false);
-                onTab(targetTab);
-              }}
-            />
           ) : null}
-        </Suspense>
+        </Suspense> : null}
       </div>
 
       {!hideTabs ? (
-        mobileUiV3 ? (
-          <PhoneNavigationWeb
-            active={tab} unread={unread}
-            onTab={next => { if (next === "agents") onSelectAgent(null); onTab(next); }}
-            onOpenAgent={openAgent} onSettings={openSettings}
-          />
-        ) : (
-        <nav className="mp-tabbar" aria-label="主导航">
-          {(
-            [
-              { id: "assistant", label: "助理", icon: MessageSquare, badge: assistantBadge },
-              { id: "tasks", label: "任务", icon: CalendarDays, badge: openTasksCount || undefined },
-              { id: "agents", label: "Agents", icon: Bot, badge: blockedCount || undefined },
-              { id: "devices", label: "设备", icon: Laptop },
-              { id: "settings", label: "设置", icon: Settings },
-            ] as const
-          ).map((item) => {
-            const Icon = item.icon;
-            const active = tab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                data-tour={`mp-tab-${item.id}`}
-                data-testid={item.id === "tasks" ? "mp-tab-tasks" : undefined}
-                aria-current={active ? "page" : undefined}
-                className={`mp-tab-btn${active ? " active" : ""}`}
-                onClick={() => {
-                  if (item.id === "settings") {
-                    setAssistantSettingsLink(null);
-                    setSettingsSubOpen(false);
-                  }
-                  if (item.id === "tasks" && tab !== "tasks") {
-                    tasksReturn.current = tab;
-                  }
-                  if (item.id === "agents" && tab === "agents") {
-                    onSelectAgent(null);
-                  }
-                  if (item.id === "assistant") {
-                    recordLocalFocusPosition({ workbenchMode: "assistant" });
-                  } else if (item.id === "agents") {
-                    recordLocalFocusPosition({ workbenchMode: "work" });
-                  }
-                  onTab(item.id);
-                }}
-              >
-                <div className="mp-tab-pill">
-                  {item.id === "assistant" ? (
-                    <ProductBrandAvatar size={20} radius="50%" testId="mobile-shell-product-brand-avatar" />
-                  ) : (
-                    <Icon size={20} />
-                  )}
-                  {"badge" in item && item.badge ? (
-                    <span className="mp-tab-badge num">{item.badge > 99 ? "99+" : item.badge}</span>
-                  ) : null}
-                  {mobileUiV3 && item.id === "devices" && onlineHostsCount > 0 ? (
-                    <span className="mp-tab-online-dot" aria-hidden />
-                  ) : null}
-                </div>
-                <span className="mp-tab-label">{item.label}</span>
-              </button>
-            );
-          })}
-        </nav>
-        )
+        <PhoneNavigationWeb
+          active={tab} unread={unread} openTasksCount={openTasksCount}
+          onTab={next => { if (next === "agents") onSelectAgent(null); onTab(next); }}
+          onOpenAgent={openAgent} onSettings={openSettings}
+          partners={teaHouseEnabled ? { unread: teaUnread, open: () => setPartnerOrigin(tab) } : undefined}
+        />
       ) : null}
 
       <QuotaAlertDock variant="mobile" onOpenQuotas={openSettings} />

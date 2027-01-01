@@ -2,7 +2,19 @@
 import { createHash, randomUUID } from "node:crypto";
 import { linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
-import type { HrpSkillBundle } from "./hrpSkill.ts";
+export interface HrpSkillBundle {
+  name: string;
+  skillMd: string;
+  lines: number;
+  references: Record<string, string>;
+  referenceFiles: string[];
+  indexedPlugins: Array<{
+    id: string;
+    cliName: string;
+    prefix: string;
+    enabled: boolean;
+  }>;
+}
 
 const INDEX = "SKILL.md";
 const REFERENCE = "reference";

@@ -1,0 +1,55 @@
+/* Round-3 Desktop PiP & Settings Alerts layout guardrails.
+ * Pure semantic design tokens, zero hex literals, zero :has(), zero hardcoded device widths. */
+
+/* 1. Desktop collapsed SessionPortalPiP top clearance (prevents overlapping first chat row in narrow splits). */
+[data-pip-collapsed-dock="1"] > .chat-pane-layer.is-active {
+  padding-top: var(--pip-collapsed-clear-top, 52px);
+}
+
+[data-pip-collapsed-dock="1"] > .chat-pane-layer.is-active .chat-scroll {
+  scroll-padding-top: 8px;
+}
+
+/* Keep collapsed PiP capsule crisp inside compact split panes with full >= 24x24 interactive targets. */
+.session-portal-pip.is-collapsed.is-compact-pane:not([style*="left:"]) {
+  left: 8px;
+  right: 8px;
+  top: 10px;
+  width: auto !important;
+  max-width: calc(100% - 16px) !important;
+}
+
+.session-portal-pip.is-collapsed .session-portal-pip-head .session-portal-pip-btn,
+.session-portal-pip.is-collapsed.is-compact-pane .session-portal-pip-head .session-portal-pip-btn {
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.session-portal-pip.is-collapsed .session-portal-pip-head .pk-btn.session-portal-unfold {
+  min-width: 34px;
+  min-height: 24px;
+  padding: 2px 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.session-portal-pip.is-collapsed .session-portal-pip-head .session-portal-pip-title:focus-visible,
+.session-portal-pip.is-collapsed .session-portal-pip-head .session-portal-pip-btn:focus-visible,
+.session-portal-pip.is-collapsed .session-portal-pip-head .pk-btn.session-portal-unfold:focus-visible,
+.session-portal-pip.is-collapsed .session-portal-pip-head .session-portal-pip-count-badge:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+  box-shadow: var(--ring-focus);
+}
+
+/* 2. Settings Alerts scroll ergonomics so bottom sound cards clear scroll-to-bottom cleanly. */
+.settings-frame .sf-body.tinted {
+  scroll-padding-block: 12px 28px;
+}

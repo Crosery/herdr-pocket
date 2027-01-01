@@ -4,7 +4,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { ProjectBotStoreError } from "./botCollaborationProfile.ts";
 import { ASSISTANT_ACTION_TTL_MS } from "./actionGuard.ts";
-import type { AssistantHost } from "./assistant.ts";
+import type { AssistantHost } from "./assistantPorts.ts";
 import type { ProjectBotRuntime } from "./projectBotRuntime.ts";
 import { projectReader } from "./projectProgress.ts";
 import { prepareHandoff, submittedHandoff, type HandoffReview } from "./projectHandoff.ts";

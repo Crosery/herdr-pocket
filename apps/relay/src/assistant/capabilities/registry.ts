@@ -10,7 +10,7 @@
  *  - All channels (desktop, mobile, Feishu DM/group, companion phone, voice)
  */
 import { randomUUID } from "node:crypto";
-import type { ToolDef } from "../llm.ts";
+import type { ToolDef } from "../llmTypes.ts";
 import { evaluateCapabilityAuthority, isChannelAllowedForCapability } from "./authority.ts";
 import type {
   AppCapabilityServices,

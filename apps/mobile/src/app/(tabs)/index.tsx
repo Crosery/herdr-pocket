@@ -1,7 +1,6 @@
-import { firstReplyFrame } from "../../../../../packages/protocol/src/traceStage.ts";
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ComponentRef, type ComponentType, type ReactNode } from "react";
-import { useOptionalQueryClient } from "../../lib/useOptionalQueryClient";
-import { ActivityIndicator, AppState, FlatList, Image, Keyboard, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, TextInput, useWindowDimensions, View, type FlatListProps, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
+import { firstReplyFrame } from "../../../../../packages/protocol/src/public/conversation.ts";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentRef, type ReactNode } from "react";
+import { ActivityIndicator, AppState, FlatList, Image, Keyboard, Platform, Pressable, ScrollView, StyleSheet, TextInput, useWindowDimensions, View, type FlatListProps, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { Text as PaperText } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -9,27 +8,22 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import * as Linking from "expo-linking";
 import Animated, { FadeIn } from "react-native-reanimated";
-import { groupQuietBackgroundNotices, isAssistantChatItem, projectAssistantChat, parseTeaInviteLink, stripRedundantChannelPrefix, type Agent, type AssistantItem, type AssistantItemAttachment, type AssistantTraceStep, type Device, type QuietNoticeGroupEntry } from "@herdr-pocket/protocol";
-import { Card, HarnessAvatar, IconTile, PageBackground, PocketToast, SendPill } from "../../components/ui";
+import { groupQuietBackgroundNotices, projectAssistantChat, parseTeaInviteLink, stripRedundantChannelPrefix, type AssistantItem, type AssistantItemAttachment, type AssistantTraceStep, type QuietNoticeGroupEntry } from "@herdr-pocket/protocol";
+import { IconTile, PageBackground, PocketToast, SendPill } from "../../components/ui";
 import { MobileLightboxModal, type MobileLightboxItem } from "../../components/MobileLightboxModal";
 import { CuteIcon } from "../../components/icons";
 import { CompanionPickerSheet, MobileLivingCompanion } from "../../components/MobileLivingCompanion";
-import { MobileCalendarTab } from "../../components/MobileCalendarTab";
-import { MobileTeaHouseView } from "../../components/MobileTeaHouseView";
+import { assistantDestination } from "../../lib/mobileAssistantDestinations";
 import { openAgent } from "../../components/agents";
-import { MobileHomeQuickResumePill } from "../../components/MobileQuickSessionStrip";
-import { buildMobileQuickSessions, pickHomeQuickResumeSession, type QuickSessionItem } from "../../lib/mobileQuickSessions";
-import { createMobileCloseScope, getMobileSpaceClosingVersion, subscribeMobileSpaceClosing, type SpaceInfoLike } from "../../lib/mobileSpaceDelete";
-import { useSyncedUiState } from "../../lib/uiStateSync";
 import { mdStyles } from "../../components/chat";
 import { Md } from "../../components/md";
 import { MobileTextSelectModal } from "../../components/MobileTextSelectModal";
 import { CallBar, CallScreen } from "../../components/CallScreen";
-import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
+import { AgentLink, MobileInlineExtras, NoticeBubble } from "../../components/notice";
 import { MobileAssistantActionCard } from "../../components/MobileAssistantActionCard";
 import { MobileConnectorSetupCard } from "../../components/MobileConnectorSetupCard";
 import { MobilePluginSetupCard, readMobilePluginSetupCard } from "../../components/MobilePluginSetupCard";
-import { MobileInlineProjectProxyReceipt, MobileProjectOverviewStrip } from "../../components/MobileProjectBotProxyCard";
+import { MobileInlineProjectProxyReceipt } from "../../components/MobileProjectBotProxyCard";
 import { MobileQuietBackgroundNoticeGroup } from "../../components/MobileQuietBackgroundNoticeGroup";
 import { createHeroScroll } from "../../lib/phoneHeroScroll";
 import { hasMeaningfulLayoutHeightChange } from "../../lib/mobileScrollStability";
@@ -38,49 +32,26 @@ import { resolveMobileExecHeaderIcon } from "../../lib/mobileTapPerf";
 import { activeTraceEntry, assistantTraceHeading, shouldFollowTraceEnd } from "../../lib/mobileTraceAppearance";
 import { AssistantTraceAction } from "../../components/AssistantTraceAction";
 import { ExperimentalAssistantHub } from "../../components/experimental/ExperimentalAssistantHub";
-import type { MobileAssistantPhoneSheetProps, MobilePhoneTabId } from "../../components/MobileAssistantPhoneSheet";
-import { MobileDefaultHomeHeader } from "../../components/MobileDefaultHomeHeader";
-import { MobileStandaloneMemoModal } from "../../components/MobileStandaloneMemoModal";
-import { cancelPendingMobileMemoGraphReturn, consumeExplicitMobileMemoGraphReturn, registerMobileMemoGraphReturn, resolveMobileProjectSeatFingerprint, setPendingMobileMemoResume } from "../../lib/mobilePhoneMemoStore";
-import { consumePendingMobilePhoneLaunch, subscribePendingMobilePhoneLaunch } from "../../components/MobileOnboardingPhoneCard";
 import { MobileChannelOriginMicro } from "../../components/MobileChannelOriginMicro";
 import { MobileAssistantMediaAttachments } from "../../components/MobileAssistantMediaAttachments";
 import { formatMobileOriginMicroIndicator } from "../../lib/assistantInlineProse";
 import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
-import { PocketButton } from "../../components/pocket";
 import { useMobileBottomBoundary } from "../../lib/useMobileBottomBoundary";
 import { useFocusEffect, useIsFocused, useLocalSearchParams, type Href } from "expo-router";
 import { mobileRouter as router } from "../../lib/routerReadiness";
 import * as assistantMod from "../../lib/assistant";
-import { clearAssistant, decideAction, getAssistantItemRenderKey, hydrateWarmAssistantSnapshot, loadAssistant, sendToAssistant, setAssistantWatching, stopAssistantTurn, useAssistant, useAssistantDraft } from "../../lib/assistant";
+import { clearAssistant, decideAction, getAssistantItemRenderKey, hydrateWarmAssistantSnapshot, loadAssistant, sendToAssistant, stopAssistantTurn, useAssistant, useAssistantDraft } from "../../lib/assistant";
 import * as assistantConfigMod from "../../lib/assistantConfig";
-import { loadMobileProjectBotOverview, useMobileProjectBots } from "../../lib/mobileProjectBotClient";
-import { isMobileProjectBotDeleted } from "../../lib/mobileDeletionTombstones";
-
-/** Programmatic maintenance reset helper: clears thread & composer draft atomically (no manual header New Chat button). */
-export async function resetMobileAssistantThreadAndDraft(): Promise<void> {
-  await clearAssistant();
-  useAssistantDraft.getState().clearDraft();
-}
+import { loadMobileProjectBotOverview } from "../../lib/mobileProjectBotClient";
 import {
-  ASSISTANT_SEGMENTS,
   computeAlmaWelcomeLayout,
-  formatAlmaTimePeriod,
-  formatAlmaTodayDate,
-  getVisibleAssistantSegments,
-  resolveActiveAssistantSegment,
-  summarizeTodayDigest,
-  type AlmaTodayDigest,
-  type AssistantSegment,
 } from "../../lib/almaMobile";
 import { useTeaHouse } from "../../lib/teaHouse";
 import { normalizeMobileTeaInviteUrl } from "../../lib/teaHouseHelpers";
 import {
   ASSISTANT_THINKING_ELAPSED_SHOW_AFTER_SEC,
-  DEFAULT_MOBILE_LIVE_FOOTER_LABEL,
-  MOBILE_COMPANION_MOOD_META,
-  buildMobileInterleavedTraceTimeline,
+  DEFAULT_MOBILE_LIVE_FOOTER_LABEL, buildMobileInterleavedTraceTimeline,
   deriveMobileCompanionMood,
   extractCompanionConversationContext,
   formatMobileExecStepsSummary,
@@ -92,11 +63,9 @@ import {
   type MobileCompanionMood,
 } from "../../lib/mobileCompanion";
 import { dismissCallMessage, startCall, useVoice } from "../../lib/voice";
-import { allAgents, findAgent, useLive, useSettings } from "../../lib/store";
-import { agentSpace, agentTitle, relTime } from "../../lib/format";
-import { computeComposerBarMetrics, computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
+import { findAgent, useLive, useSettings } from "../../lib/store";
+import { computeComposerBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
 import { isMockServer } from "../../lib/mockFlag";
-import { pingNow } from "../../lib/relay";
 import { loadToken } from "../../lib/auth";
 import { canPickImages, pickImages, type Attachment } from "../../lib/attach";
 import * as assistantAttachmentsMod from "../../lib/assistantAttachments";
@@ -131,7 +100,7 @@ import { countOnlineBlockedEffectiveAgents, countPendingAssistantActions } from 
 import { resolvePlatformTextSelectable } from "../../lib/mobileRenderStability";
 import { usePalette } from "../../theme/theme";
 import { useReducedMotionFlag } from "../../theme/pocketMotion";
-import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, type Palette } from "../../theme/tokens";
+import { fonts, radius, space, type Palette } from "../../theme/tokens";
 import { computeKeyboardCompanionProgress, isAssistantTailLive, shouldRenderBottomThinkingIndicator, type UiRect } from "../../lib/mobileMusePhysics";
 import {
   buildMobileModelSwitchChoices,
@@ -146,7 +115,12 @@ import {
 import { MobileDateDivider, MobileFailedReplyCard, MobileSwitchModelRetrySheet } from "../../components/MobileChatRecoveryElements";
 import { CalmWaitingBubble, ComposerSwipeDismissSurface, FeatheredStreamText, FloatingLiveStatusPill, SpringMessageActionBar } from "../../components/MobileMuseElements";
 
-const TITLE = "助理";
+/** Programmatic maintenance reset helper: clears thread & composer draft atomically (no manual header New Chat button). */
+export async function resetMobileAssistantThreadAndDraft(): Promise<void> {
+  await clearAssistant();
+  useAssistantDraft.getState().clearDraft();
+}
+
 const SUGGESTIONS = ["谁在等我？", "大家都在忙什么？", "最近谁跑完了，结果怎么样？", "帮我把明天上午 10 点的发版加到日历"];
 const ASSISTANT_THINKING_FADE_MS = 140;
 const ASSISTANT_FLATLIST_INITIAL_RENDER = 12;
@@ -200,12 +174,10 @@ export default function AssistantScreen() {
   const insets = useSafeAreaInsets();
   const busy = useAssistant((s) => s.busy);
   const busyLabel = useAssistant((s) => s.busyLabel);
-  const ready = useAssistant((s) => s.ready);
   const voice = useAssistant((s) => s.voice);
   const loaded = useAssistant((s) => s.loaded);
   const error = useAssistant((s) => s.error);
   const reminders = useAssistant((s) => s.reminders);
-  const hasChatItems = useAssistant((s) => s.items.some(isAssistantChatItem));
   const teaHouseEnabled = useAssistant((s) => s.teaHouseEnabled);
   const pendingActionsCount = useAssistant((s) => countPendingAssistantActions(s.items));
   const baseAssistantMood = useAssistant((s) => {
@@ -220,89 +192,36 @@ export default function AssistantScreen() {
       lastNoticeText: slice.lastNoticeText,
     });
   });
-  const teaUnread = useTeaHouse((s) => (teaHouseEnabled ? s.totalUnread : 0));
   const link = useLive((s) => s.link);
   const blockedAgentsCount = useLive((s) => countOnlineBlockedEffectiveAgents(s.agents, s.devices));
   const server = useSettings((s) => s.server);
-  const mobileUiV3 = useSettings((s) => s.mobileUiV3);
   const assistantCustomName = useSettings((s) => s.assistantCustomName);
   const call = useVoice((s) => s.status);
   const callMessage = useVoice((s) => s.message);
 
   const searchParams = useLocalSearchParams<{ segment?: string }>();
   const teaInviteParams = useLocalSearchParams<{ teaInvite?: string }>();
-  const [rawSegment, setSegment] = useState<AssistantSegment>(() =>
-    searchParams.segment === "calendar" || searchParams.segment === "today"
-      ? searchParams.segment
-      : searchParams.segment === "teahouse" && useAssistant.getState().teaHouseEnabled
-        ? "teahouse"
-        : "chat",
-  );
-  useEffect(() => {
-    if (searchParams.segment === "calendar" || searchParams.segment === "today" || searchParams.segment === "chat") {
-      setSegment(searchParams.segment);
-    } else if (searchParams.segment === "teahouse" && teaHouseEnabled) {
-      setSegment("teahouse");
+  // Consume a legacy URL once. Clearing it before push prevents reopening on Back.
+  useFocusEffect(useCallback(() => {
+    const href = assistantDestination(searchParams.segment, teaHouseEnabled);
+    if (href) {
+      router.setParams({ segment: undefined });
+      router.push(href);
     }
-  }, [searchParams.segment, teaHouseEnabled]);
+  }, [searchParams.segment, teaHouseEnabled]));
 
-  // Immediate fallback to "chat" when Tea House is turned OFF while viewing "teahouse".
+  // OS links are handled globally in the root layout. Keep historical query links too.
   useEffect(() => {
-    if (!teaHouseEnabled && rawSegment === "teahouse") {
-      setSegment("chat");
-    }
-  }, [teaHouseEnabled, rawSegment]);
-
-  const segment = resolveActiveAssistantSegment(rawSegment, teaHouseEnabled);
-  const visibleSegments = useMemo(() => teaHouseEnabled ? getVisibleAssistantSegments(true) : ASSISTANT_SEGMENTS, [teaHouseEnabled]);
-
-  // Handle Tea House invite links (`teaInvite` param & deep links), delegating to the global deduped store flow.
-  const handledInviteUrlsRef = useRef(new Set<string>());
-  const routeIncomingTeaInvite = useCallback((rawUrl: string | null | undefined) => {
-    if (!rawUrl) return;
-    const normalized = normalizeMobileTeaInviteUrl(rawUrl);
-    if (!normalized || handledInviteUrlsRef.current.has(normalized)) return;
-    if (!parseTeaInviteLink(normalized)) return;
-    handledInviteUrlsRef.current.add(normalized);
-    const outcome = useTeaHouse.getState().receiveIncomingInviteUrl(normalized);
-    if (outcome === "queued") {
-      setSegment("teahouse");
-    }
-  }, []);
-
-  useEffect(() => {
-    if (teaInviteParams.teaInvite) {
-      routeIncomingTeaInvite(teaInviteParams.teaInvite);
-    }
-  }, [teaInviteParams.teaInvite, routeIncomingTeaInvite]);
-
-  useEffect(() => {
-    let cancelled = false;
-    void Linking.getInitialURL()
-      .then((initialUrl) => {
-        if (!cancelled && initialUrl) routeIncomingTeaInvite(initialUrl);
-      })
-      .catch(() => {});
-    const sub = Linking.addEventListener("url", ({ url }) => {
-      routeIncomingTeaInvite(url);
-    });
-    return () => {
-      cancelled = true;
-      sub.remove();
-    };
-  }, [routeIncomingTeaInvite]);
+    if (!teaInviteParams.teaInvite) return;
+    const url = normalizeMobileTeaInviteUrl(teaInviteParams.teaInvite);
+    if (url && parseTeaInviteLink(url)) useTeaHouse.getState().receiveIncomingInviteUrl(url);
+  }, [teaInviteParams.teaInvite]);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const [sendScrollSeq, setSendScrollSeq] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
   const [showReminders, setShowReminders] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [phoneSheetLaunch, setPhoneSheetLaunch] = useState<{ open: boolean; tab: MobilePhoneTabId; assistantId: string; memoId?: string; expectedGenerationUid?: string }>({ open: false, tab: "messages", assistantId: "main" });
-  const [standaloneMemoOpen, setStandaloneMemoOpen] = useState(false);
-  const [DefaultPhoneSheetComp, setDefaultPhoneSheetComp] = useState<ComponentType<MobileAssistantPhoneSheetProps> | null>(null);
-  const { width: screenWidth } = useWindowDimensions();
-  const [refreshing, setRefreshing] = useState(false);
-  const [now, setNow] = useState(() => Date.now());
   const focused = useIsFocused();
   const list = useRef<FlatList<AssistantListEntry>>(null);
   const atBottomRef = useRef(true);
@@ -321,13 +240,6 @@ export default function AssistantScreen() {
     });
     return () => cancelAnimationFrame(raf);
   }, [screenKeyboardOpen]);
-
-  // Keep relative timestamps & reminder countdowns fresh while viewing Today / Calendar.
-  useEffect(() => {
-    if (segment === "chat" || segment === "teahouse") return;
-    const t = setInterval(() => setNow(Date.now()), 20_000);
-    return () => clearInterval(t);
-  }, [segment]);
 
   const inCall = call === "connecting" || call === "ready";
   // During a call the chat stays reachable: the call folds into a bar above the composer.
@@ -350,43 +262,10 @@ export default function AssistantScreen() {
     if (link === "online" || isMockServer(server)) { void loadAssistant(); void loadMobileProjectBotOverview(); }
   }, [link, server]);
 
-  const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
-  const [chatScrolledUp, setChatScrolledUp] = useState(false);
-  useEffect(() => {
-    const sub = AppState.addEventListener("change", (next) => setAppActive(next === "active"));
-    return () => sub.remove();
-  }, []);
-
-  const mainChatBodyVisible = Boolean(
-    focused && appActive && !mobileUiV3 && segment === "chat" && !phoneSheetLaunch.open && !standaloneMemoOpen && !pickerOpen && !showReminders && !(inCall && callOpen) && !chatScrolledUp && loaded && hasChatItems,
-  );
-  useEffect(() => {
-    setAssistantWatching(mainChatBodyVisible);
-    return () => {
-      setAssistantWatching(false);
-    };
-  }, [mainChatBodyVisible]);
-
-  useFocusEffect(
-    useCallback(() => {
-      releaseAgentOpenGuard();
-      setNow(Date.now());
-      const ret = consumeExplicitMobileMemoGraphReturn({
-        resolveSeatFingerprint: (aid) => resolveMobileProjectSeatFingerprint(aid, useMobileProjectBots.getState().overview?.projects, isMobileProjectBotDeleted),
-      });
-      if (ret) {
-        setPendingMobileMemoResume(ret.assistantId, ret.memoId);
-        if (ret.fromPhone) {
-          setPhoneSheetLaunch({ open: true, tab: "memo", assistantId: ret.assistantId, expectedGenerationUid: ret.generationUid });
-        } else {
-          setStandaloneMemoOpen(true);
-        }
-      }
-      return () => {
-        Keyboard.dismiss();
-      };
-    }, []),
-  );
+  useFocusEffect(useCallback(() => {
+    releaseAgentOpenGuard();
+    return () => Keyboard.dismiss();
+  }, []));
 
   const needsYouCount = blockedAgentsCount + pendingActionsCount;
   const assistantName = useMemo(() => resolveAssistantDisplayName(assistantCustomName), [assistantCustomName]);
@@ -453,15 +332,6 @@ export default function AssistantScreen() {
     }
   }, []);
 
-  const onRefreshDigest = useCallback(() => {
-    setRefreshing(true);
-    setNow(Date.now());
-    pingNow();
-    void loadAssistant().finally(() => {
-      setTimeout(() => setRefreshing(false), 500);
-    });
-  }, []);
-
   const handleStopTurn = useCallback(() => {
     void stopAssistantTurn().catch((e) => {
       setToast((e as Error).message || "停止回复失败");
@@ -471,35 +341,7 @@ export default function AssistantScreen() {
   const handlePickSuggestion = useCallback((s: string) => { void send(s); }, [send]);
   const handleOpenPicker = useCallback(() => setPickerOpen(true), []);
   const handleDismissPicker = useCallback(() => setPickerOpen(false), []);
-  const handleOpenDefaultPhone = useCallback((opts?: { tab?: MobilePhoneTabId; assistantId?: string }) => {
-    Keyboard.dismiss();
-    cancelPendingMobileMemoGraphReturn();
-    setPhoneSheetLaunch({ open: true, tab: opts?.tab ?? "messages", assistantId: opts?.assistantId ?? "main" });
-  }, []);
-  const handleDismissDefaultPhone = useCallback(() => setPhoneSheetLaunch((prev) => ({ ...prev, open: false })), []);
-  const handleOpenDefaultPlugins = useCallback(() => { Keyboard.dismiss(); router.push("/assistant-config/plugins?tab=plugins" as Href); }, []);
-  const handleOpenDefaultMemories = useCallback(() => { Keyboard.dismiss(); setStandaloneMemoOpen(true); }, []);
-  const handleSelectDefaultSegment = useCallback((nextSeg: AssistantSegment) => { Keyboard.dismiss(); setSegment(nextSeg); }, []);
-
-  useEffect(() => {
-    if (mobileUiV3 || !phoneSheetLaunch.open || DefaultPhoneSheetComp) return;
-    let alive = true;
-    void import("../../components/MobileAssistantPhoneSheet")
-      .then((m) => { if (alive) setDefaultPhoneSheetComp(() => m.MobileAssistantPhoneSheet); })
-      .catch(() => {});
-    return () => { alive = false; };
-  }, [mobileUiV3, phoneSheetLaunch.open, DefaultPhoneSheetComp]);
-
-  useEffect(() => {
-    if (mobileUiV3) return;
-    const consumePending = () => {
-      const req = consumePendingMobilePhoneLaunch();
-      if (req) setPhoneSheetLaunch({ open: true, tab: req.tab, assistantId: req.assistantId ?? "main" });
-    };
-    consumePending();
-    return subscribePendingMobilePhoneLaunch(consumePending);
-  }, [mobileUiV3, focused]);
-  const handleOpenV3Task = useCallback(() => setShowReminders(true), []);
+  const handleOpenTask = useCallback(() => setShowReminders(true), []);
   const handleExpandCall = useCallback(() => setCallOpen(true), []);
   const handlePrefillReply = useCallback((prompt: string) => useAssistantDraft.getState().setDraft(prompt), []);
   const call_ = useCallback(async () => {
@@ -515,21 +357,10 @@ export default function AssistantScreen() {
 
   const online = link === "online" || isMockServer(server);
   const voiceAvailable = voice || isMockServer(server);
-  const statusHint = inCall
-    ? "通话中"
-    : busy
-      ? `${busyLabel && busyLabel !== "在想" ? busyLabel : "正在思考"}…`
-      : !online
-        ? "等待重连…"
-        : loaded && !ready
-          ? "尚未选择助理模型"
-          : null;
-
-  const asstBoundary = useMobileBottomBoundary({ tabBarMode: mobileUiV3 ? "floating" : "docked", keyboardConsumedByAncestor: false, active: focused, composerHeight: 68 });
+  const asstBoundary = useMobileBottomBoundary({ tabBarMode: "floating", keyboardConsumedByAncestor: false, active: focused, composerHeight: 68 });
   const asstRoomMdStyles = mdStyles(p, useSettings(s => s.textScale));
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
-  const scrollBottomPad = mobileUiV3 ? asstBoundary.listBottomPadding : space.xxl;
   const currentMood = useMemo<MobileCompanionMood>(() => {
     if (busy || inCall) return deriveMobileCompanionMood({ busy: true, busyLabel });
     if (error) return "alert";
@@ -537,25 +368,25 @@ export default function AssistantScreen() {
     return baseAssistantMood;
   }, [baseAssistantMood, busy, busyLabel, error, inCall, needsYouCount]);
 
-  const renderV3Companion = useCallback(
+  const renderCompanion = useCallback(
     (size: number) => <MobileLivingCompanion mood={currentMood} busy={busy || inCall} size={size} />,
     [busy, currentMood, inCall],
   );
-  const renderV3KeyboardAvoiding = useCallback(
+  const renderKeyboardAvoiding = useCallback(
     (children: ReactNode) => <PocketKeyboardAvoidingView enabled={focused} style={{ flex: 1 }}>{children}</PocketKeyboardAvoidingView>,
     [focused],
   );
-  const renderV3Markdown = useCallback(
+  const renderMarkdown = useCallback(
     (mdText: string) => <Md style={asstRoomMdStyles}>{mdText}</Md>,
     [asstRoomMdStyles],
   );
-  const renderV3ChatBody = useCallback(
+  const renderChatBody = useCallback(
     () => (
-      <AssistantChatBody listRef={list} atBottomRef={atBottomRef} heroScroll={heroScroll} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voiceAvailable} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={handlePickSuggestion} onOpenPicker={handleOpenPicker} onOpenTask={handleOpenV3Task} onPrefillReply={handlePrefillReply} onError={setToast} />
+      <AssistantChatBody listRef={list} atBottomRef={atBottomRef} heroScroll={heroScroll} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voiceAvailable} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={handlePickSuggestion} onOpenPicker={handleOpenPicker} onOpenTask={handleOpenTask} onPrefillReply={handlePrefillReply} onError={setToast} />
     ),
-    [assistantName, busy, busyLabel, currentMood, focused, handleOpenPicker, handleOpenV3Task, handlePickSuggestion, handlePrefillReply, heroScroll, loaded, padLeft, padRight, sendScrollSeq, server, voiceAvailable],
+    [assistantName, busy, busyLabel, currentMood, focused, handleOpenPicker, handleOpenTask, handlePickSuggestion, handlePrefillReply, heroScroll, loaded, padLeft, padRight, sendScrollSeq, server, voiceAvailable],
   );
-  const renderV3Composer = useCallback(
+  const renderComposer = useCallback(
     () => (
       <>
         {inCall && !callOpen ? <CallBar name={assistantName} onExpand={handleExpandCall} /> : null}
@@ -565,335 +396,31 @@ export default function AssistantScreen() {
     [assistantName, busy, callOpen, handleCallPress, handleExpandCall, handleStopTurn, inCall, send, sending, voiceAvailable],
   );
 
-  if (mobileUiV3) {
-    return (
-      <PageBackground>
-        <ExperimentalAssistantHub
-          palette={p} assistantName={assistantName}
-          online={online} coveredByCall={inCall && callOpen}
-          busy={busy} busyLabel={busyLabel}
-          onOpenPicker={handleOpenPicker}
-          onPrefillReply={handlePrefillReply}
-          onError={setToast}
-          onSendFollowUp={send} heroScroll={heroScroll}
-          renderCompanion={renderV3Companion}
-          renderKeyboardAvoiding={renderV3KeyboardAvoiding}
-          renderMarkdown={renderV3Markdown}
-          renderChatBody={renderV3ChatBody}
-          renderComposer={renderV3Composer}
-        />
-        {inCall && callOpen ? <CallScreen boundary={asstBoundary} name={assistantName} onMinimize={foldCall} /> : null}
-        {pickerOpen ? <CompanionPickerSheet visible mood={currentMood} onDismiss={handleDismissPicker} /> : null}
-        <PocketToast visible={!!toast || !!callMessage} message={toast ?? callMessage} tone={!toast && (callMessage === "挂断了" || callMessage === "通话结束了") ? "hangup" : "error"} bottom={asstBoundary.toastBottomOffset} onDismiss={handleDismissToast} />
-      </PageBackground>
-    );
-  }
-
   return (
     <PageBackground>
-      <MobileDefaultHomeHeader
-        palette={p}
-        assistantName={assistantName}
-        segment={segment}
-        visibleSegments={visibleSegments}
-        loaded={loaded}
-        hasChatItems={hasChatItems}
-        busy={busy}
-        windowWidth={screenWidth}
-        topInset={insets.top}
-        padLeft={padLeft}
-        padRight={padRight}
-        needsYouCount={needsYouCount}
-        remindersCount={reminders.length}
-        teaHouseEnabled={teaHouseEnabled}
-        teaUnread={teaUnread}
-        centerCompanion={(
-          <AssistantHeaderCompanion
-            baseMood={currentMood}
-            busy={busy || inCall}
-            busyLabel={busyLabel}
-            blockedCount={needsYouCount}
-            hasError={Boolean(error)}
-            statusHint={statusHint}
-            onPress={handleOpenPicker}
-          />
-        )}
-        onSelectSegment={handleSelectDefaultSegment}
-        onOpenPhone={() => handleOpenDefaultPhone()}
-        onOpenPlugins={handleOpenDefaultPlugins}
-        onOpenMemories={handleOpenDefaultMemories}
-        onOpenReminders={() => setShowReminders(true)}
+      <ExperimentalAssistantHub
+        palette={p} assistantName={assistantName}
+        online={online} coveredByCall={inCall && callOpen}
+        busy={busy} busyLabel={busyLabel}
+        onOpenPicker={handleOpenPicker}
+        onPrefillReply={handlePrefillReply}
+        onError={setToast}
+        onSendFollowUp={send} heroScroll={heroScroll}
+        renderCompanion={renderCompanion}
+        renderKeyboardAvoiding={renderKeyboardAvoiding}
+        renderMarkdown={renderMarkdown}
+        renderChatBody={renderChatBody}
+        renderComposer={renderComposer}
       />
-
-      {segment === "teahouse" ? null : error ? (
-        <Card flat style={{ marginLeft: padLeft, marginRight: padRight, marginTop: space.sm, padding: space.md, backgroundColor: p.errorContainer }}>
-          <Text style={{ color: p.error, fontSize: 13.5 }}>{error}</Text>
-        </Card>
-      ) : !online ? (
-        link === "offline" || link === "unauthorized" || loaded ? (
-          <Card flat style={{ marginLeft: padLeft, marginRight: padRight, marginTop: space.sm, paddingHorizontal: space.md, paddingVertical: space.sm, backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
-            <Text style={{ color: p.muted, fontSize: 12.5, textAlign: "center" }}>等待重连中…</Text>
-          </Card>
-        ) : null
-      ) : loaded && !ready && !isMockServer(server) ? (
-        <Card flat style={{ marginLeft: padLeft, marginRight: padRight, marginTop: space.sm, padding: space.md, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
-          <Text style={{ color: p.ink, fontSize: 13.5 }}>先选一个模型，就可以和助理聊了。</Text>
-        </Card>
-      ) : null}
-
-      {segment === "today" ? (
-        <AlmaTodayTabContainer
-          reminders={reminders}
-          now={now}
-          padLeft={padLeft}
-          padRight={padRight}
-          bottomPad={scrollBottomPad}
-          refreshing={refreshing}
-          companionName={assistantName}
-          mood={currentMood}
-          onRefresh={onRefreshDigest}
-          onJumpChat={() => setSegment("chat")}
-          onOpenAgents={() => router.navigate("/agents")}
-        />
-      ) : segment === "calendar" || segment === "routines" ? (
-        <MobileCalendarTabContainer
-          reminders={reminders}
-          now={now}
-          padLeft={padLeft}
-          padRight={padRight}
-          bottomPad={scrollBottomPad}
-          refreshing={refreshing}
-          onRefresh={onRefreshDigest}
-          onOpenRemindersSheet={() => setShowReminders(true)}
-          onError={setToast}
-        />
-      ) : segment === "teahouse" && teaHouseEnabled ? (
-        <MobileTeaHouseView
-          padLeft={padLeft}
-          padRight={padRight}
-          bottomPad={scrollBottomPad}
-          onToast={setToast}
-        />
-      ) : null}
-
-      <PocketKeyboardAvoidingView enabled={segment === "chat"} style={{ flex: 1, display: segment === "chat" ? "flex" : "none" }}>
-        <HomeQuickResumeSlot palette={p} padLeft={padLeft} padRight={padRight} online={online && !error} />
-        <ClassicProjectOverviewSlot palette={p} padLeft={padLeft} padRight={padRight} />
-        <AssistantChatBody
-          listRef={list}
-          atBottomRef={atBottomRef}
-          scopeKey={server ?? "default"}
-          chatVisible={segment === "chat" && focused}
-          sendScrollSeq={sendScrollSeq}
-          loaded={loaded}
-          busy={busy}
-          busyLabel={busyLabel}
-          voice={voiceAvailable}
-          companionName={assistantName}
-          mood={currentMood}
-          padLeft={padLeft}
-          padRight={padRight}
-          onPickSuggestion={handlePickSuggestion}
-          onOpenPicker={handleOpenPicker}
-          onOpenTask={() => setSegment("routines")}
-          onPrefillReply={handlePrefillReply}
-          onScrolledUpChange={setChatScrolledUp}
-          onError={setToast}
-        />
-
-        {inCall && !callOpen ? <CallBar name={assistantName} onExpand={handleExpandCall} /> : null}
-        <AssistantComposerSlot
-          companionName={assistantName}
-          onSend={send}
-          onStop={handleStopTurn}
-          onCall={handleCallPress}
-          onError={setToast}
-          busy={busy}
-          sending={sending}
-          voice={voiceAvailable}
-          inCall={inCall}
-        />
-      </PocketKeyboardAvoidingView>
-
       {inCall && callOpen ? <CallScreen boundary={asstBoundary} name={assistantName} onMinimize={foldCall} /> : null}
-
+      {pickerOpen ? <CompanionPickerSheet visible mood={currentMood} onDismiss={handleDismissPicker} /> : null}
       {showReminders ? (
         <RemindersSheet visible reminders={reminders} name={assistantName} onEditInChat={handlePrefillReply} onDismiss={() => setShowReminders(false)} />
       ) : null}
-      {pickerOpen ? (
-        <CompanionPickerSheet visible mood={currentMood} onDismiss={handleDismissPicker} />
-      ) : null}
-      <MobileStandaloneMemoModal
-        visible={standaloneMemoOpen}
-        palette={p}
-        assistantId="main"
-        assistantName={assistantName}
-        onDismiss={() => setStandaloneMemoOpen(false)}
-        onOpenAdvancedMemories={(ctx) => {
-          const aid = ctx?.assistantId || "main";
-          const aname = ctx?.assistantName || (aid === "main" ? assistantName : undefined);
-          registerMobileMemoGraphReturn({
-            assistantId: aid,
-            memoId: ctx?.memoId,
-            fromPhone: false,
-            seatFingerprint: resolveMobileProjectSeatFingerprint(aid, useMobileProjectBots.getState().overview?.projects, isMobileProjectBotDeleted),
-          });
-          setStandaloneMemoOpen(false);
-          const qs = new URLSearchParams({ fromMemo: "1", assistantId: aid, ...(aname ? { assistantName: aname } : {}) });
-          router.push(`/assistant-config/memories?${qs.toString()}` as Href);
-        }}
-      />
-      {DefaultPhoneSheetComp && phoneSheetLaunch.open ? (
-        <DefaultPhoneSheetComp
-          visible
-          palette={p}
-          assistantName={assistantName}
-          initialTab={phoneSheetLaunch.tab}
-          initialAssistantId={phoneSheetLaunch.assistantId}
-          expectedGenerationUid={phoneSheetLaunch.expectedGenerationUid}
-          onDismiss={handleDismissDefaultPhone}
-          onOpenAdvancedMemories={(ctx) => {
-            const aid = ctx?.assistantId || phoneSheetLaunch.assistantId || "main";
-            const aname = ctx?.assistantName || (aid === "main" ? assistantName : undefined);
-            registerMobileMemoGraphReturn({
-              assistantId: aid,
-              memoId: ctx?.memoId,
-              fromPhone: true,
-              generationUid: ctx?.generationUid,
-              seatFingerprint: resolveMobileProjectSeatFingerprint(aid, useMobileProjectBots.getState().overview?.projects, isMobileProjectBotDeleted),
-            });
-            handleDismissDefaultPhone();
-            const qs = new URLSearchParams({ fromMemo: "1", assistantId: aid, ...(aname ? { assistantName: aname } : {}) });
-            router.push(`/assistant-config/memories?${qs.toString()}` as Href);
-          }}
-        />
-      ) : null}
-
-      <PocketToast
-        visible={!!toast || !!callMessage}
-        message={toast ?? callMessage}
-        tone={!toast && (callMessage === "挂断了" || callMessage === "通话结束了") ? "hangup" : "error"}
-        bottom={asstBoundary.toastBottomOffset}
-        onDismiss={handleDismissToast}
-      />
+      <PocketToast visible={!!toast || !!callMessage} message={toast ?? callMessage} tone={!toast && (callMessage === "挂断了" || callMessage === "通话结束了") ? "hangup" : "error"} bottom={asstBoundary.toastBottomOffset} onDismiss={handleDismissToast} />
     </PageBackground>
   );
 }
-
-const ClassicProjectOverviewSlot = memo(function ClassicProjectOverviewSlot({
-  palette: p, padLeft, padRight,
-}: { palette: Palette; padLeft: number; padRight: number }) {
-  const items = useAssistant((s) => s.items);
-  return <MobileProjectOverviewStrip palette={p} inlineItems={items} padLeft={padLeft} padRight={padRight} onEnterProject={() => router.navigate("/agents")} />;
-});
-
-/**
- * Isolated header companion slot that subscribes to `useAssistantDraft` so typing
- * live-reacts the companion mood WITHOUT re-rendering AssistantScreen or FlatList!
- */
-const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
-  baseMood,
-  busy,
-  busyLabel,
-  blockedCount,
-  hasError,
-  statusHint,
-  onPress,
-}: {
-  baseMood: MobileCompanionMood;
-  busy: boolean;
-  busyLabel: string | null;
-  blockedCount: number;
-  hasError: boolean;
-  statusHint: string | null;
-  onPress: () => void;
-}) {
-  const p = usePalette();
-  const draft = useAssistantDraft((s) => s.draft);
-  const hasDraft = draft.trim().length > 0;
-  const mood = useMemo(() => {
-    if (!hasDraft) return baseMood;
-    const slice = extractCompanionConversationContext(useAssistant.getState().items);
-    return deriveMobileCompanionMood({
-      busy,
-      busyLabel,
-      userTyping: true,
-      draftText: draft,
-      blockedCount,
-      hasError: hasError || slice.hasError,
-      lastConversationRole: slice.lastConversationRole,
-      lastConversationText: slice.lastConversationText,
-      lastNoticeText: slice.lastNoticeText,
-    });
-  }, [baseMood, blockedCount, busy, busyLabel, draft, hasDraft, hasError]);
-  const moodLabel = MOBILE_COMPANION_MOOD_META[mood]?.label;
-
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={`${TITLE}，${statusHint ?? moodLabel ?? "在线"}，点按切换助理形象`}
-      onPress={onPress}
-      hitSlop={8}
-      style={({ pressed }) => ({
-        alignItems: "center",
-        justifyContent: "center",
-        padding: 3,
-        borderRadius: radius.pill,
-        backgroundColor: pressed ? p.surface2 : "transparent",
-      })}
-    >
-      <MobileLivingCompanion
-        mood={mood}
-        busy={busy}
-        isTyping={false}
-        pauseWhenIdle={false}
-        size={46}
-      />
-    </Pressable>
-  );
-});
-
-const EMPTY_HOME_QUICK_KEYS: readonly string[] = [];
-
-const HomeQuickResumeSlot = memo(function HomeQuickResumeSlot({
-  palette: p,
-  padLeft,
-  padRight,
-  online,
-}: {
-  palette: Palette;
-  padLeft: number;
-  padRight: number;
-  online: boolean;
-}) {
-  const agentsByHost = useLive((s) => s.agents);
-  const devices = useLive((s) => s.devices);
-  const recentAgentKeys = useSettings((s) => s.recentAgentKeys) ?? EMPTY_HOME_QUICK_KEYS;
-  const pinnedAgentKeys = useSettings((s) => s.pinnedAgentKeys) ?? EMPTY_HOME_QUICK_KEYS;
-  const showShells = useSettings((s) => s.showShells) ?? false;
-  const remoteFocusAgentKey = useSyncedUiState((s) => s.pendingRemoteFocus?.selectedAgentKey ?? null);
-  const qc = useOptionalQueryClient();
-  const closeScope = useMemo(() => createMobileCloseScope("home", qc), [qc]);
-  const closeVer = useSyncExternalStore(subscribeMobileSpaceClosing, getMobileSpaceClosingVersion, getMobileSpaceClosingVersion);
-  const topSession = useMemo(() => {
-    if (!online) return null;
-    const list = buildMobileQuickSessions({
-      agentsByHost,
-      devices,
-      recentAgentKeys,
-      pinnedAgentKeys,
-      remoteFocusAgentKey,
-      showShells,
-      getSpaces: (id) => qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", id])?.spaces,
-      scopeToken: `${closeScope}:${closeVer}`,
-    });
-    return pickHomeQuickResumeSession(list);
-  }, [agentsByHost, closeScope, closeVer, devices, online, pinnedAgentKeys, qc, recentAgentKeys, remoteFocusAgentKey, showShells]);
-  const handleOpen = useCallback((item: QuickSessionItem) => {
-    openAgent(item.key, item.agent.isShell ? "terminal" : "chat");
-  }, []);
-  return <MobileHomeQuickResumePill item={topSession} palette={p} padLeft={padLeft} padRight={padRight} onOpen={handleOpen} />;
-});
 
 /** Memoized chat FlatList so composer keystrokes or unrelated agent heartbeats NEVER re-render message rows. */
 export function areAssistantChatBodyPropsEqual(a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean {
@@ -919,7 +446,6 @@ const AssistantChatBody = memo(function AssistantChatBody({
   onOpenPicker,
   onOpenTask,
   onPrefillReply,
-  onScrolledUpChange,
   onError,
 }: {
   listRef: React.RefObject<FlatList<AssistantListEntry> | null>;
@@ -941,7 +467,6 @@ const AssistantChatBody = memo(function AssistantChatBody({
   onOpenPicker: () => void;
   onOpenTask?: (taskId?: string) => void;
   onPrefillReply?: (prompt: string) => void;
-  onScrolledUpChange?: (scrolledUp: boolean) => void;
   onError: (msg: string) => void;
 }) {
   const storeItems = useAssistant((s) => s.items);
@@ -1020,9 +545,8 @@ const AssistantChatBody = memo(function AssistantChatBody({
     scrollFlowRef.current = next;
     heroScroll?.update(next.scrollOffsetY);
     atBottomRef.current = next.stickToBottom;
-    onScrolledUpChange?.(next.showJumpToLatest);
     setShowJumpToLatest((prev) => (prev === next.showJumpToLatest ? prev : next.showJumpToLatest));
-  }, [atBottomRef, heroScroll, onScrolledUpChange]);
+  }, [atBottomRef, heroScroll]);
 
   const freshLiveIds = useMemo(() => {
     const trackerItems: LiveArrivalItem[] = items.map((it) => ({
@@ -1390,486 +914,6 @@ const AssistantComposerSlot = memo(function AssistantComposerSlot({
     </>
   );
 });
-
-/** Mounts `useLive.agents` + `summarizeTodayDigest` ONLY while the `今日` segment is visible. */
-function AlmaTodayTabContainer({
-  reminders,
-  now,
-  padLeft,
-  padRight,
-  bottomPad,
-  refreshing,
-  companionName,
-  mood,
-  onRefresh,
-  onJumpChat,
-  onOpenAgents,
-}: {
-  reminders: readonly import("@herdr-pocket/protocol").Reminder[];
-  now: number;
-  padLeft: number;
-  padRight: number;
-  bottomPad: number;
-  refreshing: boolean;
-  companionName: string;
-  mood: MobileCompanionMood;
-  onRefresh: () => void;
-  onJumpChat: () => void;
-  onOpenAgents: () => void;
-}) {
-  const items = useAssistant((s) => s.items);
-  const devices = useLive((s) => s.devices);
-  const agentsMap = useLive((s) => s.agents);
-  const allAgentList = useMemo(() => allAgents(agentsMap), [agentsMap]);
-  const digest = useMemo(
-    () => summarizeTodayDigest({ agents: allAgentList, devices, items, reminders }),
-    [allAgentList, devices, items, reminders],
-  );
-  return (
-    <AlmaTodayView
-      digest={digest}
-      devices={devices}
-      now={now}
-      padLeft={padLeft}
-      padRight={padRight}
-      bottomPad={scrollBottomPadSafe(bottomPad)}
-      refreshing={refreshing}
-      companionName={companionName}
-      mood={mood}
-      onRefresh={onRefresh}
-      onJumpChat={onJumpChat}
-      onOpenAgents={onOpenAgents}
-    />
-  );
-}
-
-function scrollBottomPadSafe(bottomPad: number): number {
-  return Number.isFinite(bottomPad) && bottomPad > 0 ? bottomPad : space.xxl;
-}
-
-/** Mounts `agentByKey` lookup ONLY while the `日历` segment is visible. */
-function MobileCalendarTabContainer({
-  reminders,
-  now,
-  padLeft,
-  padRight,
-  bottomPad,
-  refreshing,
-  onRefresh,
-  onOpenRemindersSheet,
-  onError,
-}: {
-  reminders: import("@herdr-pocket/protocol").Reminder[];
-  now: number;
-  padLeft: number;
-  padRight: number;
-  bottomPad: number;
-  refreshing: boolean;
-  onRefresh: () => void;
-  onOpenRemindersSheet: () => void;
-  onError: (msg: string) => void;
-}) {
-  const devices = useLive((s) => s.devices);
-  const agentsMap = useLive((s) => s.agents);
-  const agentByKey = useMemo(() => {
-    const m = new Map<string, Agent>();
-    for (const list of Object.values(agentsMap)) {
-      for (const a of list) m.set(a.key, a);
-    }
-    return m;
-  }, [agentsMap]);
-  return (
-    <MobileCalendarTab
-      reminders={reminders}
-      agentByKey={agentByKey}
-      devices={devices}
-      now={now}
-      padLeft={padLeft}
-      padRight={padRight}
-      bottomPad={bottomPad}
-      refreshing={refreshing}
-      onRefresh={onRefresh}
-      onOpenRemindersSheet={onOpenRemindersSheet}
-      onError={onError}
-    />
-  );
-}
-
-/**
- * `今日` (Today) daily digest:
- * Date headline + concise summary counts + grouped hairline sections
- * (`需要你`, `进行中`, `今日完成`, `动态播报`, collapsible quiet footer).
- */
-function AlmaTodayView({
-  digest,
-  devices,
-  now,
-  padLeft,
-  padRight,
-  bottomPad,
-  refreshing,
-  companionName,
-  mood,
-  onRefresh,
-  onJumpChat,
-  onOpenAgents,
-}: {
-  digest: AlmaTodayDigest;
-  devices: Record<string, Device>;
-  now: number;
-  padLeft: number;
-  padRight: number;
-  bottomPad: number;
-  refreshing: boolean;
-  companionName: string;
-  mood: MobileCompanionMood;
-  onRefresh: () => void;
-  onJumpChat: () => void;
-  onOpenAgents: () => void;
-}) {
-  const p = usePalette();
-  const [quietOpen, setQuietOpen] = useState(false);
-  const { dateLabel } = formatAlmaTodayDate(now);
-  const hasAnything =
-    digest.counts.needsYou > 0 ||
-    digest.workingAgents.length > 0 ||
-    digest.doneAgents.length > 0 ||
-    digest.notices.length > 0 ||
-    digest.quietAgents.length > 0;
-
-  return (
-    <ScrollView
-      style={{ flex: 1 }}
-      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
-      contentContainerStyle={{
-        paddingLeft: padLeft,
-        paddingRight: padRight,
-        paddingTop: space.lg,
-        paddingBottom: bottomPad,
-        gap: space.lg,
-      }}
-    >
-      {/* Calendar headline + summary counts */}
-      <View style={{ gap: 4 }}>
-        <Text style={{ fontFamily: fonts.bodyBold, fontSize: 26, lineHeight: 32, letterSpacing: -0.4, color: p.ink }}>
-          {dateLabel}
-        </Text>
-        <Text style={{ fontFamily: fonts.body, fontSize: 13.5, color: p.muted }}>
-          {digest.summaryLine}
-        </Text>
-      </View>
-
-      {!hasAnything ? (
-        <View
-          style={{
-            alignItems: "center",
-            paddingVertical: space.xxl,
-            paddingHorizontal: space.lg,
-            gap: space.md,
-            borderRadius: radius.md,
-            backgroundColor: p.surface2,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: p.divider,
-          }}
-        >
-          <MobileLivingCompanion mood={mood} size={64} staticOnly />
-          <View style={{ alignItems: "center", gap: 4 }}>
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16, color: p.ink }}>今日暂无 Agent 动态</Text>
-            <Text style={{ color: p.muted, fontSize: 13.5, textAlign: "center", lineHeight: 20 }}>
-              连上电脑并启动 Agent 后，需要审批、正在推进和刚完成的任务都会汇总在这里。
-            </Text>
-          </View>
-          <View style={{ flexDirection: "row", gap: space.sm }}>
-            <PocketButton size="sm" variant="primary" onPress={onOpenAgents}>
-              查看 Agents
-            </PocketButton>
-            <PocketButton size="sm" variant="ghost" onPress={onJumpChat}>
-              问问{companionName}
-            </PocketButton>
-          </View>
-        </View>
-      ) : (
-        <>
-          {/* Section 1: Needs You (pending actions + blocked agents) */}
-          {digest.counts.needsYou > 0 ? (
-            <View style={{ gap: 6 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 2 }}>
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>需要你</Text>
-                <View style={{ minWidth: 20, height: 20, borderRadius: 10, paddingHorizontal: 6, backgroundColor: p.almaDotBlocked, alignItems: "center", justifyContent: "center" }}>
-                  <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: "#FFFFFF" }}>{digest.counts.needsYou}</Text>
-                </View>
-              </View>
-              <View style={{ backgroundColor: p.surface, borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, overflow: "hidden" }}>
-                {digest.pendingActions.map((item, idx) => (
-                  <Pressable key={item.id} accessibilityRole="button" onPress={onJumpChat} style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 11, paddingHorizontal: 13, paddingVertical: 12, borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth, borderTopColor: p.divider, backgroundColor: pressed ? p.surface2 : "transparent" })}>
-                    <View style={{ width: 34, height: 34, borderRadius: 17, backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, alignItems: "center", justifyContent: "center" }}>
-                      <MaterialCommunityIcons name="hand-back-right-outline" size={17} color={p.almaDotBlocked} />
-                    </View>
-                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                      <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>{item.action?.summary || "等待确认的操作"}</Text>
-                      <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.muted }}>{item.action?.deviceName ? `${item.action.deviceName} · ` : ""}点按回对话确认执行</Text>
-                    </View>
-                    <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 4 }}>
-                      <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.almaBlockedText }}>去确认</Text>
-                      <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
-                    </View>
-                  </Pressable>
-                ))}
-                {digest.blockedAgents.map((agent, idx) => {
-                  const rowIdx = idx + digest.pendingActions.length;
-                  const meta = [agentSpace(agent), devices[agent.deviceId]?.name].filter(Boolean).join(" · ");
-                  return (
-                    <Pressable key={agent.key} accessibilityRole="button" onPress={() => openAgent(agent.key)} style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 11, paddingHorizontal: 13, paddingVertical: 12, borderTopWidth: rowIdx === 0 ? 0 : StyleSheet.hairlineWidth, borderTopColor: p.divider, backgroundColor: pressed ? p.surface2 : "transparent" })}>
-                      <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={34} />
-                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>{agentTitle(agent)}</Text>
-                        <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.muted }}>{meta || agent.harness}</Text>
-                      </View>
-                      <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 5 }}>
-                        <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: p.almaDotBlocked }} />
-                        <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.almaBlockedText }}>等你处理</Text>
-                        <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
-                      </View>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-          ) : null}
-
-          {/* Section 2: Working */}
-          {digest.workingAgents.length > 0 ? (
-            <View style={{ gap: 6 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 2 }}>
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>进行中</Text>
-                <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.faint }}>{digest.workingAgents.length}</Text>
-              </View>
-              <View style={{ backgroundColor: p.surface, borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, overflow: "hidden" }}>
-                {digest.workingAgents.map((agent, idx) => {
-                  const meta = [agentSpace(agent), devices[agent.deviceId]?.name].filter(Boolean).join(" · ");
-                  return (
-                    <Pressable key={agent.key} accessibilityRole="button" onPress={() => openAgent(agent.key)} style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 11, paddingHorizontal: 13, paddingVertical: 12, borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth, borderTopColor: p.divider, backgroundColor: pressed ? p.surface2 : "transparent" })}>
-                      <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={34} />
-                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>{agentTitle(agent)}</Text>
-                        <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.muted }}>{meta || agent.harness}</Text>
-                      </View>
-                      <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
-                        <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: p.almaDotWorking }} />
-                        <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>{relTime(agent.statusSince ?? agent.updatedAt, now)}</Text>
-                        <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
-                      </View>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-          ) : null}
-
-          {/* Section 3: Settled / Done today (monochrome check — zero green dot) */}
-          {digest.doneAgents.length > 0 ? (
-            <View style={{ gap: 6 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 2 }}>
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>今日完成</Text>
-                <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.faint }}>{digest.doneAgents.length}</Text>
-              </View>
-              <View
-                style={{
-                  backgroundColor: p.surface,
-                  borderRadius: radius.md,
-                  borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: p.divider,
-                  overflow: "hidden",
-                }}
-              >
-                {digest.doneAgents.map((agent, idx) => {
-                  const meta = [agentSpace(agent), devices[agent.deviceId]?.name].filter(Boolean).join(" · ");
-                  return (
-                    <Pressable
-                      key={agent.key}
-                      accessibilityRole="button"
-                      onPress={() => openAgent(agent.key)}
-                      style={({ pressed }) => ({
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 11,
-                        paddingHorizontal: 13,
-                        paddingVertical: 12,
-                        borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth,
-                        borderTopColor: p.divider,
-                        backgroundColor: pressed ? p.surface2 : "transparent",
-                      })}
-                    >
-                      <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={34} />
-                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>
-                          {agentTitle(agent)}
-                        </Text>
-                        <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.muted }}>
-                          {meta || agent.harness}
-                        </Text>
-                      </View>
-                      <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
-                        <MaterialCommunityIcons name="check" size={14} color={p.muted} />
-                        <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
-                          {relTime(agent.statusSince ?? agent.updatedAt, now)}
-                        </Text>
-                        <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
-                      </View>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-          ) : null}
-
-          {/* Section 4: Recent proactive notices */}
-          {digest.notices.length > 0 ? (
-            <View style={{ gap: 6 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 2 }}>
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>动态播报</Text>
-                <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.faint }}>{digest.notices.length}</Text>
-              </View>
-              <View
-                style={{
-                  backgroundColor: p.surface,
-                  borderRadius: radius.md,
-                  borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: p.divider,
-                  overflow: "hidden",
-                }}
-              >
-                {digest.notices.slice(0, 8).map((item, idx) => {
-                  const n = item.notice!;
-                  const look = noticeLook(n, p);
-                  const linkedAgent = n.agent ? findAgent(n.agent) : undefined;
-                  return (
-                    <Pressable
-                      key={item.id}
-                      accessibilityRole="button"
-                      onPress={() => {
-                        if (linkedAgent) openAgent(linkedAgent.key);
-                        else onJumpChat();
-                      }}
-                      style={({ pressed }) => ({
-                        flexDirection: "row",
-                        alignItems: "flex-start",
-                        gap: 11,
-                        paddingHorizontal: 13,
-                        paddingVertical: 12,
-                        borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth,
-                        borderTopColor: p.divider,
-                        backgroundColor: pressed ? p.surface2 : "transparent",
-                      })}
-                    >
-                      <View
-                        style={{
-                          width: 32,
-                          height: 32,
-                          borderRadius: 16,
-                          backgroundColor: look.bg,
-                          alignItems: "center",
-                          justifyContent: "center",
-                          marginTop: 1,
-                        }}
-                      >
-                        <NoticeIcon look={look} size={15} />
-                      </View>
-                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
-                          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
-                            {n.title}
-                          </Text>
-                          <Text style={{ flexShrink: 0, fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>
-                            {formatAlmaTimePeriod(item.ts, now)} {clock(item.ts)}
-                          </Text>
-                        </View>
-                        {n.body ? (
-                          <Text numberOfLines={2} style={{ fontSize: 12.5, lineHeight: 18, color: p.muted }}>
-                            {n.body}
-                          </Text>
-                        ) : null}
-                      </View>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-          ) : null}
-
-          {/* Collapsible quiet footer (idle / offline agents) */}
-          {digest.quietAgents.length > 0 ? (
-            <View
-              style={{
-                backgroundColor: p.surface2,
-                borderRadius: radius.md,
-                borderWidth: StyleSheet.hairlineWidth,
-                borderColor: p.divider,
-                overflow: "hidden",
-              }}
-            >
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ expanded: quietOpen }}
-                onPress={() => setQuietOpen((v) => !v)}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  paddingHorizontal: 14,
-                  paddingVertical: 12,
-                  backgroundColor: pressed ? p.surface3 : "transparent",
-                })}
-              >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  <MaterialCommunityIcons name="sleep" size={16} color={p.faint} />
-                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>
-                    另外 {digest.quietAgents.length} 个暂无新动态
-                  </Text>
-                </View>
-                <MaterialCommunityIcons name={quietOpen ? "chevron-up" : "chevron-down"} size={18} color={p.faint} />
-              </Pressable>
-              {quietOpen
-                ? digest.quietAgents.map((agent) => {
-                    const online = Boolean(devices[agent.deviceId]?.online);
-                    return (
-                      <Pressable
-                        key={agent.key}
-                        accessibilityRole="button"
-                        onPress={() => openAgent(agent.key)}
-                        style={({ pressed }) => ({
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 10,
-                          paddingHorizontal: 14,
-                          paddingVertical: 10,
-                          borderTopWidth: StyleSheet.hairlineWidth,
-                          borderTopColor: p.divider,
-                          backgroundColor: pressed ? p.surface3 : p.surface,
-                          opacity: online ? 0.9 : 0.65,
-                        })}
-                      >
-                        <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={!online} size={28} />
-                        <View style={{ flex: 1, minWidth: 0 }}>
-                          <Text numberOfLines={1} style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.ink }}>
-                            {agentTitle(agent)}
-                          </Text>
-                          <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.faint }}>
-                            {[agentSpace(agent), devices[agent.deviceId]?.name, online ? agentStatusLabel(agent) : "离线"].filter(Boolean).join(" · ")}
-                          </Text>
-                        </View>
-                        <MaterialCommunityIcons name="chevron-right" size={15} color={p.faint} />
-                      </Pressable>
-                    );
-                  })
-                : null}
-            </View>
-          ) : null}
-        </>
-      )}
-    </ScrollView>
-  );
-}
 
 function Welcome({
   onPick,
@@ -3002,13 +2046,12 @@ function Composer({
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const textScale = useSettings((x) => x.textScale);
-  const mobileUiV3 = useSettings((x) => x.mobileUiV3);
   const focused = useIsFocused();
   const { keyboardHeight } = useKeyboardState();
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
   const empty = !value.trim() && pictures.length === 0;
   const metrics = computeComposerBarMetrics(width, textScale);
-  const composerBoundary = useMobileBottomBoundary({ tabBarMode: mobileUiV3 ? "floating" : "docked", keyboardConsumedByAncestor: true, active: focused });
+  const composerBoundary = useMobileBottomBoundary({ tabBarMode: "floating", keyboardConsumedByAncestor: true, active: focused });
   const companionProgress = computeKeyboardCompanionProgress({ imeHeight: keyboardHeight, navInset: insets.bottom });
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
   const padRight = horizontalPad(metrics.outerMargin, insets.right);

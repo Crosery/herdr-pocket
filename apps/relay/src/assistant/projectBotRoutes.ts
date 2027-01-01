@@ -2,14 +2,14 @@
  * Viewer-only HTTP route dispatcher for `/v1/assistant/project-bots*`.
  * Mounted via a single delegation line in `apps/relay/src/server.ts`.
  */
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { ProjectBotRouteDeps } from "./projectBotRouteDeps.ts";
 import {
   PROJECT_BOT_API_PREFIX, PROJECT_BOT_OVERVIEW_PATH, isValidProjectItemStatus,
   type AdvisorRiskTier, type AdvisorTriggerKind, type ProjectAlignmentSpec,
   type ProjectHandoverMessage, type ProjectItemCardKind, type ProjectItemReply,
-  type ProjectItemStatus, type RpcErrorCode,
+  type ProjectItemStatus,
 } from "@herdr-pocket/protocol";
-import type { ProjectBotRuntime } from "./projectBotRuntime.ts";
+export type { ProjectBotRouteDeps };
 import { ProjectBotStoreError, type UpdateProjectBotPatch } from "./projectBotStore.ts";
 import { handleBotCollaborationRoutes } from "./botCollaborationRoutes.ts";
 import { profilePatch, required } from "./botCollaborationProfile.ts";
@@ -32,18 +32,6 @@ const BOT_ADVISOR_RE = /^\/v1\/assistant\/project-bots\/([a-z0-9][a-z0-9_-]{1,63
 
 const VALID_TRIGGERS = new Set<AdvisorTriggerKind>(["direct_mention", "pm_tradeoff", "circuit_breaker", "one_way_door", "attack_premise"]);
 const VALID_RISK_TIERS = new Set<AdvisorRiskTier>(["T0", "T1", "T2", "T3"]);
-
-export interface ProjectBotRouteDeps {
-  req: IncomingMessage;
-  res: ServerResponse;
-  path: string;
-  runtime: ProjectBotRuntime;
-  actorName?: string;
-  authorized?: () => boolean;
-  readJson: (req: IncomingMessage, maxBytes?: number) => Promise<Record<string, unknown> | null | undefined>;
-  sendJson: (res: ServerResponse, status: number, body: unknown) => void;
-  sendError: (res: ServerResponse, status: number, code: RpcErrorCode, message: string) => void;
-}
 
 function parseQueryStatus(reqUrl: string | undefined): ProjectItemStatus | undefined {
   if (!reqUrl?.includes("?")) return undefined;

@@ -21,7 +21,7 @@ import {
   type DirectUdpPunchParams, type DirectUdpPunchResult,
 } from "@herdr-pocket/protocol";
 import { RouterPortMapper, collectPhysicalLanSubnets, detectDefaultLanGateway } from "./portMap.ts";
-import { classifyHostNetworkInterfaces } from "./webrtcAntiTun.ts";
+import { classifyHostNetworkInterfaces } from "./hostNetworkInterfaces.ts";
 
 export const UDP_P2P_MAGIC_0 = 0x48, UDP_P2P_MAGIC_1 = 0x50, UDP_P2P_HEADER_BYTES = 24, UDP_P2P_TAG_BYTES = 16;
 export const UDP_CIPHER_CHACHA20 = 1, UDP_CIPHER_AES256GCM = 2;

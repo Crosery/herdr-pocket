@@ -2,7 +2,7 @@ import {
   ACP_ZERO_STATE_DISCOVERY_TIMEOUT_MS, acpCatalogIssue, acpIssueLabel,
   type AcpCatalogIssue, type AcpHarnessInfoView, type AssistantAcpConfig, type Device,
 } from "@herdr-pocket/protocol";
-import type { AssistantHost } from "./assistant.ts";
+import type { AssistantHost } from "./assistantPorts.ts";
 
 type Directory = readonly AcpHarnessInfoView[];
 type HostSnapshot = { device: Device; rows?: Directory; failed?: boolean; staleCache?: boolean };

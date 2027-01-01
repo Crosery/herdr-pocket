@@ -1,4 +1,4 @@
-import { isInteractiveResizeActive, isSplitMotionActive } from "../shell/splitMotion";
+import { isInteractiveResizeActive, isSplitMotionActive } from "./layoutMotion";
 
 export function ownsTerminalGrid(active: boolean, focused: boolean, doc: Pick<Document, "hidden" | "hasFocus">): boolean {
   return active && focused && !doc.hidden && doc.hasFocus();

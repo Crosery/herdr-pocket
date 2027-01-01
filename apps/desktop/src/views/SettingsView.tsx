@@ -41,19 +41,8 @@ import {
 } from "./settings/settingsGroups";
 import "../styles/onboarding-unified.css";
 
-export type SettingsSection =
-  | "general"
-  | "connection"
-  | "quotas"
-  | "voice"
-  | "notifications"
-  | "plugins"
-  | "browser"
-  | "updates"
-  | "performance"
-  | "logs"
-  | "experimental"
-  | "about";
+import type { SettingsSection } from "../lib/workspaceModel";
+export type { SettingsSection };
 
 const SECTIONS: Array<{ id: SettingsSection; title: string; icon: ComponentType<{ size?: number }> }> = [
   { id: "general", title: SETTINGS_BASIC_LABELS.general, icon: Settings2 },

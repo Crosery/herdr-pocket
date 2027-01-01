@@ -10,7 +10,8 @@ export type PhoneTab = "messages" | "contacts" | "partners" | "memo" | "journal"
 export type PhoneRoute = PhoneTab | "dress";
 export type PhoneSettingsSubPage = "reply" | "models" | "voice" | "guide";
 export type AssistantConfigDeepLink = PhoneSettingsSubPage | "prompts" | "memories";
-export type InboxFilter = "all" | "team" | "partners" | "social" | "updates";
+import type { InboxFilter } from "./phoneInbox";
+export type { InboxFilter };
 export type SourceFocus = "accounts" | "subscriptions";
 export type PartnerPage =
   | { kind: "room"; id: string; from: "partners" | "messages" }

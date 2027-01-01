@@ -1,5 +1,5 @@
 /**
- * Experimental Calm Single-Column Assistant & Multi-Bot Hub for H5 / HarmonyOS (`mobileUiV3`).
+ * Calm Single-Column Assistant & Multi-Bot Hub for H5 / HarmonyOS.
  * Centered identity editing; team, live workspace and attention use independent actions.
  * Delegates Multi-Bot Rooms (`{ roomId, name, memberBotIds, leadBotId, replyMode }`) & 5-source `需要你` to `botCollaborationClient`.
  */

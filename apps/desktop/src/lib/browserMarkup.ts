@@ -9,6 +9,7 @@
 // Data Types
 // ---------------------------------------------------------------------------
 
+import type { DownscaledExportResult } from "./browserMarkupExport";
 export interface MarkupPoint {
   x: number;
   y: number;
@@ -181,14 +182,7 @@ export interface DownscaledExportParams {
   ) => Promise<string> | string;
 }
 
-export interface DownscaledExportResult {
-  dataUrl: string;
-  mimeType: "image/png";
-  width: number;
-  height: number;
-  byteLength: number;
-  stepFactor: number;
-}
+export type { DownscaledExportResult } from "./browserMarkupExport";
 
 // ---------------------------------------------------------------------------
 // Exported Constants

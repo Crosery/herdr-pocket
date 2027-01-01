@@ -1,4 +1,4 @@
-import { planningAfterActions } from "../../../../packages/protocol/src/traceStage.ts";
+import { planningAfterActions } from "../../../../packages/protocol/src/public/conversation.ts";
 import { type MobileTraceTimelineEntry, type MobileTraceTimelineSummary, formatMobileToolCompactPreview } from "./mobileCompanion.ts";
 import { classifyMobileSemanticHeaderIcon, type MobileExecHeaderIconName } from "./mobileTapPerf.ts";
 

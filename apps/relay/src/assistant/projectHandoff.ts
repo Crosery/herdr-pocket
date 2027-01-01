@@ -2,7 +2,7 @@ import {
   isKnownAgentHarness, isSubagentLikeAgent, parseAgentKey, PROJECT_STATUS_RPC_MS,
   type Agent, type ProjectBotRecord, type ProjectHandoffLease, type ProjectHandoffResult,
 } from "@herdr-pocket/protocol";
-import type { AssistantHost } from "./assistant.ts";
+import type { AssistantHost } from "./assistantPorts.ts";
 import { refuse } from "./projectChatBinding.ts";
 import { projectTarget } from "./projectProgress.ts";
 

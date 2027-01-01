@@ -21,7 +21,7 @@ import {
   ASSISTANT_FIVE_LAYER_LIMITS, REDACTED_SECRET_MARKER, RUNTIME_VAULT_KEY_RE, VAULT_REF_PREFIX,
   type AssistantToolRiskClass, type RuntimeVaultSecretRef, type SafetyBoundaryApprovalCard, type SafetyBoundaryDecision,
 } from "@herdr-pocket/protocol";
-import { Sealer } from "./configstore.ts";
+import { Sealer } from "../sealer.ts";
 
 export { VAULT_REF_PREFIX, REDACTED_SECRET_MARKER };
 

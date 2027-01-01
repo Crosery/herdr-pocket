@@ -40,21 +40,23 @@ import { REPO_ROOT, isDirectRun, normalizeCliArgs, runGit } from "./lib.mjs";
 
 const USAGE = `Usage: node scripts/verify/run-benchmarks.mjs [options]
 
-Runs the real 7-scenario product benchmark matrix (S1–S7) and prints a
-Boss-ready Markdown score table while persisting latest & history JSON.
+Rebuilds the previous release and candidate, executes paired quality probes
+and persists a unique evidence directory in dist/benchmarks/runs/. The legacy
+S1–S7 matrix is available separately for diagnostics via --scenarios-only.
 
 Options:
   --json <path>           Write full structured benchmark JSON to <path>
-  --latest <path>         Override latest JSON output (default: ${DEFAULT_LATEST_REL})
-  --history <path>        Override history JSON ledger (default: ${DEFAULT_HISTORY_REL})
+  --latest <path>         Legacy option for diagnostics only
+  --history <path>        Diagnostic scenario history to compare (not release evidence)
   --markdown <path>       Write Markdown score table to <path>
   --html-fragment <path>  Write self-contained HTML <section> table to <path>
+  --scenarios-only        Diagnostic S1–S7 run, no release comparison or gate
   --only <S1,S2,...>      Run only selected scenarios (others marked skipped, incomplete=true, Grade capped C)
   --skip-s6-browser       Skip S6 Headless Chromium probe (marks S6 skipped, incomplete=true, Grade capped C)
   --dist-dir <dir>        Desktop dist directory for S6 Chromium probe (default: apps/desktop/dist)
   --chrome <path>         Explicit Chrome/Chromium binary path
   --version <ver>         Override version label (default: v<package.json version>)
-  --no-persist            Do not write default docs/benchmarks/scenario-benchmark-*.json
+  --no-persist            Do not replace dist/benchmarks/latest.json; raw evidence is retained
   --allow-incomplete      Do not exit non-zero solely because scenarios were skipped via --only/--skip-s6-browser
   --quiet                 Suppress stdout progress and Markdown table
   -h, --help              Show this help message
@@ -160,7 +162,7 @@ export async function runScenarioBenchmarkMatrix(options = {}) {
   const finishedAt = new Date().toISOString();
   const durationMs = Math.round(performance.now() - tStart);
   const historyPath = resolve(rootDir, options.historyPath ?? DEFAULT_HISTORY_REL);
-  const previous = loadPreviousScenarioBenchmark(historyPath, meta.commit);
+  const previous = options.ignoreHistory ? null : loadPreviousScenarioBenchmark(historyPath, meta.commit);
 
   const prelimReport = assembleScenarioBenchmarkReport({
     version: meta.version,
@@ -200,6 +202,7 @@ async function main() {
         history: { type: "string" },
         markdown: { type: "string" },
         "html-fragment": { type: "string" },
+        "scenarios-only": { type: "boolean" },
         only: { type: "string" },
         "skip-s6-browser": { type: "boolean", default: false },
         "dist-dir": { type: "string" },
@@ -223,6 +226,14 @@ async function main() {
   }
 
   const onlySet = parseOnlySet(values.only);
+  if (!values["scenarios-only"] && !onlySet && !values["skip-s6-browser"]) {
+    if (["version", "dist-dir", "chrome", "history", "latest"].some(key => values[key] !== undefined)) {
+      throw new Error("Overrides require --scenarios-only; a paired benchmark always measures fresh builds and real revisions");
+    }
+    const { benchmark } = await import("./quality/benchmark.mjs");
+    process.exitCode = await benchmark(values);
+    return;
+  }
   const { report, markdownTable } = await runScenarioBenchmarkMatrix({
     rootDir: REPO_ROOT,
     onlyIds: onlySet ? [...onlySet] : null,
@@ -232,7 +243,7 @@ async function main() {
     version: values.version,
     latestPath: values.latest ?? DEFAULT_LATEST_REL,
     historyPath: values.history ?? DEFAULT_HISTORY_REL,
-    noPersist: values["no-persist"],
+    noPersist: true, // diagnostics cannot replace the latest full release measurement
     quiet: values.quiet,
   });
 
@@ -273,7 +284,7 @@ async function main() {
   }
   if (!values.quiet) {
     console.log(
-      `[benchmark] ALL PASS: ${report.passedScenarios}/${report.totalScenarios} scenarios, ${report.passedCases}/${report.totalCases} cases | Score ${report.composite.score.toFixed(1)}/100 (Grade ${report.composite.grade}).`,
+      `[benchmark] DIAGNOSTIC (not release evidence): ${report.passedScenarios}/${report.totalScenarios} scenarios, ${report.passedCases}/${report.totalCases} cases | Score ${report.composite.score.toFixed(1)}/100 (Grade ${report.composite.grade}).`,
     );
   }
 }

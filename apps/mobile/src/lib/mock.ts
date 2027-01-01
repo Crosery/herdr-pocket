@@ -88,7 +88,7 @@ import {
   type WorkspaceTask,
 } from "@herdr-pocket/protocol";
 import { useLive, useSettings } from "./store";
-import type { Link } from "./relay";
+import type { Link } from "./relayContract";
 
 import { isMockServer } from "./mockFlag.ts";
 export { isMockServer };
@@ -2311,8 +2311,8 @@ function persistDemoCalendarTask(task: WorkspaceTask): void {
     void Promise.resolve(demoCalendarWriter(task)).catch(() => undefined);
     return;
   }
-  void import("./assistantWorkspace")
-    .then((mod) => mod.updateWorkspaceItem(task.id, { kind: "task", value: task }))
+  void import("./mobileWorkspaceActions")
+    .then(({ activeMobileWorkspace }) => activeMobileWorkspace().updateWorkspaceItem(task.id, { kind: "task", value: task }))
     .catch(() => undefined);
 }
 

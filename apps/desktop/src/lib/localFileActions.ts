@@ -1,6 +1,6 @@
 import type { PlatformKind } from "./bridge";
 import { native } from "./native";
-import { openWebTab } from "../shell/shellStore";
+import { workspace } from "./workspaceAccess";
 
 export interface LocalFileActionOptions {
   nativeAvailable: boolean;
@@ -84,5 +84,5 @@ export async function openLocalFileInBuiltinBrowser(
   const url = await native.registerLocalPreviewUrl(target.path, target.cwd);
   if (!url) throw new Error("当前环境不支持内置浏览器预览本地文件");
   const title = opts.title?.trim() || target.path.split(/[\\/]/).filter(Boolean).pop() || "本地文件";
-  openWebTab(url, title, opts.spaceKey !== undefined ? { spaceKey: opts.spaceKey } : undefined);
+  workspace().openWebTab(url, title, opts.spaceKey !== undefined ? { spaceKey: opts.spaceKey } : undefined);
 }

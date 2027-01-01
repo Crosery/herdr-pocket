@@ -572,17 +572,16 @@ function GroupMemberDrawer({
   );
 }
 
-/**
- * Phone-proportioned Tea Circle Side Companion Panel mounted inside `#assistant-profile`.
- * Supports single-column phone proportion (396px) and 1-click two-column split (640px),
- * plus seamless expansion to the full-stage 4th topbar tab.
- */
+/** Desktop can expand; the phone's single-column companion always has a way back. */
+type TeaSideActions =
+  | { onExpandFull: () => void; onMobileBack?: never }
+  | { onExpandFull?: never; onMobileBack: () => void };
+
 export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
-  onExpandFull,
-}: {
-  onExpandFull: () => void;
-}) {
+  onExpandFull, onMobileBack,
+}: TeaSideActions) {
   const toast = useToast();
+  const inviteFriend = () => void openTeaInviteModal("dm").catch(() => toast("生成邀请链接失败", true));
   const state = teaHouseStore.use((s) => s);
   const assistantCustomName = assistantAvatarStore.use((s) => s.customName);
   const deviceName = settingsStore.use((s) => s.deviceName);
@@ -634,7 +633,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
 
   const threadRoom = state.sideThreadRoomId
     ? state.rooms.find((r) => r.id === state.sideThreadRoomId) ?? null
-    : state.sideExpanded
+    : onExpandFull && state.sideExpanded
       ? state.rooms.find((r) => r.id === state.activeRoomId) ?? state.rooms[0] ?? null
       : null;
 
@@ -649,7 +648,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
 
   const activeInviteValid = Boolean(state.activeInvite && state.activeInvite.invite.expiresAt > now);
   const subView: TeaSideSubView = state.sideSubView;
-  const wideSplit = !state.vaultLocked && state.sideExpanded && subView === "chats";
+  const wideSplit = !!onExpandFull && !state.vaultLocked && state.sideExpanded && subView === "chats";
 
   const copyText = async (text: string, okMsg: string) => {
     try {
@@ -839,7 +838,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
               <UserMinus size={13} />
             </PocketIconButton>
           ) : null}
-          <PocketIconButton
+          {onExpandFull ? <PocketIconButton
             size="sm"
             tooltip="展开全屏伙伴"
             data-testid="tea-side-expand-full-btn"
@@ -849,7 +848,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
             }}
           >
             <Maximize2 size={13} />
-          </PocketIconButton>
+          </PocketIconButton> : null}
         </div>
 
         {room.kind === "dm" && peerMember && confirmUnlinkPeerId === peerMember.identityId ? (
@@ -927,8 +926,12 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
 
   return (
     <div className={`tea-side-panel${wideSplit ? " is-wide" : ""}`} data-testid="tea-side-panel">
-      {/* Top Companion Toolbar: Segmented Switcher (unlocked) or Locked Status + Full Expand */}
       <div className="tea-comp-toolbar" data-testid="tea-comp-toolbar">
+        {onMobileBack ? (
+          <PocketIconButton tooltip="返回" data-testid="phone-partners-back" onClick={onMobileBack}>
+            <ArrowLeft size={16} />
+          </PocketIconButton>
+        ) : null}
         {!state.vaultLocked ? (
           <div className="tea-comp-seg" role="tablist" aria-label="伙伴视图">
             {(
@@ -961,30 +964,24 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
           </span>
         )}
         <div className="tea-comp-actions">
-          {!state.vaultLocked ? (
+          {!state.vaultLocked ? onExpandFull ? (
             <>
-              <PocketButton
-                size="sm"
-                variant="soft"
-                className="tea-mini-action"
-                data-testid="tea-side-toggle-wide-btn"
-                onClick={toggleTeaSideExpanded}
-              >
+              <PocketButton size="sm" variant="soft" className="tea-mini-action"
+                data-testid="tea-side-toggle-wide-btn" onClick={toggleTeaSideExpanded}>
                 <Columns2 size={12} />
                 <span>{state.sideExpanded ? "收为单栏" : "展开双栏"}</span>
               </PocketButton>
-              <PocketButton
-                size="sm"
-                variant="soft"
-                className="tea-mini-action"
-                data-testid="tea-side-quick-invite-btn"
-                onClick={() => void openTeaInviteModal("dm").catch(() => toast("生成邀请链接失败", true))}
-              >
+              <PocketButton size="sm" variant="soft" className="tea-mini-action"
+                data-testid="tea-side-quick-invite-btn" onClick={inviteFriend}>
                 <Link2 size={12} />
                 <span>发邀请</span>
               </PocketButton>
             </>
           ) : (
+            <PocketIconButton tooltip="发邀请" data-testid="tea-side-quick-invite-btn" onClick={inviteFriend}>
+              <Link2 size={16} />
+            </PocketIconButton>
+          ) : onExpandFull ? (
             <PocketButton
               size="sm"
               variant="soft"
@@ -995,7 +992,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
               <Maximize2 size={12} />
               <span>展开全屏</span>
             </PocketButton>
-          )}
+          ) : null}
         </div>
       </div>
 
@@ -1221,7 +1218,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
                   <PocketButton
                     size="sm"
                     variant="primary"
-                    onClick={() => void openTeaInviteModal("dm").catch(() => toast("生成邀请链接失败", true))}
+                    onClick={inviteFriend}
                   >
                     <Link2 size={12} />
                     <span>邀请好友</span>
@@ -1307,14 +1304,14 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
                     <span>好友消息</span>
                     <span className="tea-type-count num">{dmRooms.length}</span>
                   </div>
-                  <PocketIconButton
+                  {onExpandFull ? <PocketIconButton
                     size="sm"
                     tooltip="展开全屏伙伴"
                     data-testid="tea-side-open-full-btn"
                     onClick={onExpandFull}
                   >
                     <Maximize2 size={12} />
-                  </PocketIconButton>
+                  </PocketIconButton> : null}
                 </div>
 
                 {dmRooms.length === 0 ? (
@@ -1325,7 +1322,7 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
                       size="sm"
                       variant="primary"
                       data-testid="tea-dm-empty-jump-invite-btn"
-                      onClick={() => void openTeaInviteModal("dm").catch(() => toast("生成邀请链接失败", true))}
+                      onClick={inviteFriend}
                     >
                       <Link2 size={12} />
                       <span>邀请好友</span>

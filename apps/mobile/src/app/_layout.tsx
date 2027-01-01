@@ -36,6 +36,7 @@ import { MobileTeaInviteEnableGate } from "../components/MobileTeaInviteEnableGa
 import { PocketButton } from "../components/pocket";
 import { useHarnessIconSync } from "../lib/harnessRemote";
 import { recordLastObservedIncomingUrl, useTeaHouse } from "../lib/teaHouse";
+import { assistantDestinations } from "../lib/mobileAssistantDestinations";
 import { TEA_SCAN_TARGET_ROUTE, normalizeMobileTeaInviteUrl } from "../lib/teaHouseHelpers";
 import { syncNativeVoice } from "../lib/voice";
 import { ensureMobileQueueWatcher } from "../lib/chatQueue";
@@ -205,6 +206,8 @@ function Navigator() {
         <Stack.Screen name="join" options={{ title: "让它加入", animation: "fade" }} />
         <Stack.Screen name="pair-new" options={{ title: "邀请设备", animation: "slide_from_bottom" }} />
         <Stack.Screen name="agent/[key]" options={{ title: "" }} />
+        <Stack.Screen name="today" options={{ title: assistantDestinations.today.title, headerTitleAlign: "center" }} />
+        <Stack.Screen name="partners" options={{ title: assistantDestinations.teahouse.title, headerTitleAlign: "center" }} />
         <Stack.Screen name="calendar" options={{ title: "日历", headerTitleAlign: "center" }} />
         <Stack.Screen name="display-settings" options={{ title: "显示与排版" }} />
         <Stack.Screen name="assistant" options={{ headerShown: false, animation: "none" }} />

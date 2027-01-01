@@ -6,7 +6,7 @@ import { deleteCollabBot, readCollabSettings, saveCollabSettings } from "./colla
 import { botId, botIds, conflict, forbidden, invalid, required } from "./botCollaborationProfile.ts";
 import { MAX_PROJECT_BOT_BODY_BYTES } from "./botCollaborationRuntime.ts";
 import { directRequestId } from "./roomContext.ts";
-import type { ProjectBotRouteDeps } from "./projectBotRoutes.ts";
+import type { ProjectBotRouteDeps } from "./projectBotRouteDeps.ts";
 
 function messageCursor(query: URLSearchParams) {
   const read = (key: string) => {

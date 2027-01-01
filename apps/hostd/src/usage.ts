@@ -17,7 +17,8 @@ import {
   type QuotaFocusTier,
   type UsageRow,
 } from "@herdr-pocket/protocol";
-import { windowsQuotaCliCandidates, WINDOWS_EXECUTABLE_EXTS } from "./windowsQuotaCli.ts";
+export type { QuotaCliName } from "./windowsQuotaCli.ts";
+import { windowsQuotaCliCandidates, WINDOWS_EXECUTABLE_EXTS, type QuotaCliName } from "./windowsQuotaCli.ts";
 import { commonBins, findPrograms } from "./create.ts";
 import { harnessId } from "./uniflo.ts";
 import { measureHostStage } from "./hostStages.ts";
@@ -272,8 +273,6 @@ export interface AntigravityOAuthInfo {
   accountKey?: string;
   plan?: string;
 }
-
-export type QuotaCliName = "omp" | "agy" | "gh";
 
 export interface ResolveQuotaCliCandidatesOptions {
   pathEnv?: string;

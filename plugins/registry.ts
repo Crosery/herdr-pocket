@@ -1,5 +1,5 @@
 import type { AssistantPluginId, PluginManifest, PocketPluginId } from "../packages/protocol/src/index.ts";
-import { SDK_PLUGIN_CATEGORIES } from "../packages/protocol/src/pluginSdk.ts";
+import { SDK_PLUGIN_CATEGORIES } from "../packages/protocol/src/public/plugin-sdk.ts";
 import herdrPlugin from "./assistant/herdr/index.ts";
 import unifloPlugin from "./assistant/uniflo/index.ts";
 import browserPlugin from "./assistant/browser/index.ts";

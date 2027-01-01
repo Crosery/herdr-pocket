@@ -17,6 +17,7 @@ import { Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useMobileProjectBots } from "../../lib/mobileProjectBotClient";
+import { resolveDistinctAssistantGlyph } from "../../lib/mobilePhoneAvatars";
 import * as pocketMotion from "../../theme/pocketMotion";
 import { fonts, radius, space, type Palette } from "../../theme/tokens";
 import {
@@ -35,6 +36,7 @@ export interface MobilePartyMember {
   name: string;
   role: string;
   project?: string;
+  avatarId?: string;
   accentColor?: string;
   isMain?: boolean;
   active?: boolean;
@@ -291,7 +293,7 @@ function LazyRosterSheet(props: RosterSheetShellProps & { radio: RadioHudPalette
             <MaterialCommunityIcons name="close" size={18} color={props.radio.ink} />
           </Pressable>
         </View>
-        <ScrollView keyboardShouldPersistTaps="handled">{props.children}</ScrollView>
+        <ScrollView style={{ flexShrink: 1, minHeight: 0 }} keyboardShouldPersistTaps="handled">{props.children}</ScrollView>
       </View>
     </View>
   );
@@ -305,6 +307,7 @@ export interface MobileAssistantPartyRailProps {
   urgentCount: number;
   activeAssistantId?: string;
   renderMainAvatar: (size: number) => ReactNode;
+  renderMemberAvatar?: (member: MobilePartyMember, size: number) => ReactNode;
   onOpenPhone: (opts: { assistantId: string; tab?: MobilePhoneLaunchTab }) => void;
   membersOverride?: readonly MobilePartyMember[];
 }
@@ -332,6 +335,7 @@ export const MobileAssistantPartyRail = memo(function MobileAssistantPartyRail({
   urgentCount,
   activeAssistantId = "main",
   renderMainAvatar,
+  renderMemberAvatar: renderMemberAvatarProp,
   onOpenPhone,
   membersOverride,
 }: MobileAssistantPartyRailProps) {
@@ -367,6 +371,7 @@ export const MobileAssistantPartyRail = memo(function MobileAssistantPartyRail({
         name: bot.name || bot.projectId,
         role: bot.soulSummary?.trim() || "专职助理",
         project: bot.repoPath ? bot.repoPath.split(/[\\/]/).filter(Boolean).pop() || bot.projectId : bot.projectId,
+        avatarId: bot.avatarId,
         accentColor: bot.color,
         active: activeAssistantId === bot.projectId,
         pinned: false,
@@ -395,10 +400,11 @@ export const MobileAssistantPartyRail = memo(function MobileAssistantPartyRail({
 
   const renderMemberAvatar = (member: MobilePartyMember, size: number) => {
     if (member.isMain) return renderMainAvatar(size);
+    if (renderMemberAvatarProp) return renderMemberAvatarProp(member, size);
     const accent = resolveRoleAccentColor(member, radio, hud);
     return (
       <Text style={{ fontFamily: fonts.bodyBold, fontSize: Math.max(11, Math.round(size * 0.5)), color: radio.dark ? accent : radio.ink }}>
-        {member.name.trim().slice(0, 1) || "助"}
+        {resolveDistinctAssistantGlyph(member.name)}
       </Text>
     );
   };
@@ -690,7 +696,7 @@ const styles = StyleSheet.create({
   projectTag: { paddingHorizontal: 7, paddingVertical: 1.5, borderRadius: 999, borderWidth: 1, maxWidth: 112 },
   rosterStatusDot: { width: 6, height: 6, borderRadius: 3 },
   fallbackOverlay: { position: "absolute", left: 0, right: 0, top: 0, bottom: 0, justifyContent: "flex-end", zIndex: 45 },
-  fallbackSheet: { maxHeight: "78%", borderTopLeftRadius: radius.xl, borderTopRightRadius: radius.xl, borderWidth: 1, padding: space.lg, gap: 10 },
+  fallbackSheet: { maxHeight: "78%", borderTopLeftRadius: radius.xl, borderTopRightRadius: radius.xl, borderWidth: 1, padding: space.lg, gap: 10, overflow: "hidden" },
   fallbackHead: { flexDirection: "row", alignItems: "center", gap: 8 },
-  fallbackClose: { width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center" },
+  fallbackClose: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" },
 });

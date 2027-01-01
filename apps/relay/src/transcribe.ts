@@ -7,7 +7,7 @@
  * Neither audio nor text is stored or logged; log lines carry sizes, timings and the service.
  */
 import { TRANSCRIBE_FORMATS, TRANSCRIBE_LIMITS, type TranscribeInfo, type TranscribeResult } from "@herdr-pocket/protocol";
-import type { LlmTarget } from "./assistant/llm.ts";
+import type { LlmTarget } from "./assistant/llmTypes.ts";
 import type { LiveConfig } from "./assistant/live.ts";
 
 export interface TranscribeSettings {

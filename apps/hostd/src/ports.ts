@@ -1,3 +1,5 @@
+import type { ProcessInfo, ExecPsFn } from "./processHelpers.ts";
+export type { ProcessInfo, ExecPsFn } from "./processHelpers.ts";
 import { annotateCodexHelpersInChain, PS_PID_CHAIN_MAX_HOPS, PS_PID_CHAIN_TIMEOUT_MS } from "./processHelpers.ts";
 export { extractInternalHelperToken } from "./processHelpers.ts";
 import { execFile } from "node:child_process";
@@ -26,19 +28,6 @@ export interface RawListener {
   host: string;
   port: number;
   socketId?: string;
-}
-
-export interface ProcessInfo {
-  ppid: number;
-  name: string;
-  pgid?: number;
-  tty?: string;
-  etimeSeconds?: number;
-  commPath?: string;
-  /** Allowlisted internal helper subcommand (e.g. `app-server`, `sandbox`), never raw args/secrets. */
-  helperToken?: string;
-  /** Observed on the app-server command itself, not inferred from path or parent. */
-  managedDaemon?: true;
 }
 
 export interface PortScannerDeps {
@@ -989,8 +978,6 @@ export function parsePsEnvMarkers(
 
 // Timeout and buffer caps sized for busy multi-agent hosts where `ps -axo` scans >1000 processes.
 const PS_PROCESS_TABLE_TIMEOUT_MS = 5_000, PS_PROCESS_TABLE_MAX_BUFFER = 8 * 1024 * 1024;
-export type ExecPsFn = (file: string, args: readonly string[], opts: { timeout: number; maxBuffer: number; windowsHide?: boolean }) => Promise<{ stdout: string }>;
-
 const PS_COLUMNS = "pid=,ppid=,pgid=,tty=,etime=,comm=";
 async function liveProcessRow(pid: number, execFn: ExecPsFn): Promise<ProcessInfo | undefined> {
   if (!Number.isSafeInteger(pid) || pid <= 1) return;

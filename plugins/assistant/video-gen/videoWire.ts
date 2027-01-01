@@ -4,7 +4,7 @@ import {
   type AssistantPluginContext,
   type AssistantPluginFetchInit,
   type AssistantPluginFetchResponse,
-} from "../../../packages/protocol/src/pluginSdk.ts";
+} from "../../../packages/protocol/src/public/plugin-sdk.ts";
 import { getVideoExecMeta } from "./videoIdempotency.ts";
 import { sniffVerifiedVideoMime, validateVideoContainer } from "./videoMediaValidation.ts";
 

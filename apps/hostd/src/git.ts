@@ -12,7 +12,7 @@ import {
   type GitRepoSummary,
   type GitStatusResult,
 } from "@herdr-pocket/protocol";
-import { FilesError, inside, isPrivateName, looksBinary } from "./files.ts";
+import { FilesError, inside, isPrivateName, looksBinary } from "./filePolicy.ts";
 
 const MAX_DIFF_TEXT_BYTES = 512 * 1024;
 const MAX_SUBREPOS = 24;

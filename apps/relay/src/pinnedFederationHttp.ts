@@ -15,7 +15,7 @@ import http, { type IncomingMessage, type RequestOptions } from "node:http";
 import https, { type RequestOptions as HttpsRequestOptions } from "node:https";
 import net from "node:net";
 import type { LookupFn } from "./assistant/plugins.ts";
-import { TeaHttpError } from "./teaStore.ts";
+import { TeaHttpError } from "./teaHttpError.ts";
 
 export interface PinnedAddress {
   readonly address: string;

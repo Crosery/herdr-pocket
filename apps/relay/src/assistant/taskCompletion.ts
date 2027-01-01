@@ -17,7 +17,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { redact } from "../eventlog.ts";
 import { confirmedSnapshotSpace, scopeOpenCalendarTasksForAgent, type CalendarScopeLiveAgent, type SpaceRenameIndex } from "./calendarCandidateScope.ts";
-import type { Llm, LlmResult } from "./llm.ts";
+import type { Llm, LlmResult } from "./llmTypes.ts";
 import type { WakeVerdict } from "./speech.ts";
 
 // ---------------------------------------------------------------------------

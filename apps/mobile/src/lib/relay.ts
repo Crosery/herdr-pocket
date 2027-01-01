@@ -22,6 +22,8 @@ import * as assistantMod from "./assistant";
 import { clearMobileAssistantAttachmentCache } from "./assistantAttachments";
 import { clearMobileAssistantStateEtag } from "./mobileAssistantEtag";
 import { buildFullFileReadViewerScope, clearFullFileReadCache, setFullFileReadViewerScope } from "./mobileFullFileReadCache";
+import type { StreamEvent, StreamSubscription, CallOptions, Link } from "./relayContract";
+export type { StreamEvent, StreamSubscription, CallOptions, Link } from "./relayContract";
 import { clearMobileSessionEventsCache, setMobileSessionEventsCacheScope } from "./mobileSessionEventsCache";
 import { reconcileAgentWithInFlightSeen } from "./agentSeenOptimistic";
 import { runMobileSocketFullSync, type MobileFullSyncReason } from "./mobileReconnectSync";
@@ -261,26 +263,6 @@ export class RelayError extends Error {
     this.code = code;
     this.uncertain = uncertain;
   }
-}
-
-/** Minimal surface both the real socket and the mock implement. */
-export type StreamEvent = (event: any) => void;
-export type StreamSubscription = (() => void) & {
-  /** Updates the stored stream params used when rehoming or reconnecting this subscription. */
-  updateParams?: (nextParams: unknown) => void;
-};
-export interface CallOptions {
-  /** `"interactive"` bypasses background probe deferral (e.g. user-opened HostMetricsSheet). */
-  priority?: "interactive" | "background";
-}
-
-export interface Link {
-  call(to: string, method: RpcMethod, params: unknown, timeoutMs: number, opts?: CallOptions): Promise<unknown>;
-  subscribe(to: string, stream: StreamKind, params: unknown, onEvent: StreamEvent, onState?: StreamEvent): StreamSubscription;
-  directEndpoint?(to: string): { addr: string; port: number } | null;
-  sendViewerActivity?(frame: Omit<ViewerActivityFrame, "type">): boolean;
-  ping(): void;
-  close(): void;
 }
 
 export function normalizeServer(input: string): string {
@@ -1811,7 +1793,10 @@ export function currentLinkLifetime() {
 
 export function startLink(server: string, token: string) {
   stopLink();
-  currentServerUrl = server; currentAuthToken = token; setMobileSessionEventsCacheScope(server); setFullFileReadViewerScope(buildFullFileReadViewerScope(server, token, useSettings.getState().deviceId));
+  currentServerUrl = server;
+  currentAuthToken = token;
+  setMobileSessionEventsCacheScope(server, (device, params) => call(device, "session.events", params));
+  setFullFileReadViewerScope(buildFullFileReadViewerScope(server, token, useSettings.getState().deviceId));
   current = isMockServer(server) ? createLazyMockLink(() => import("./mock").then((m) => m.mockLink())) : new SocketLink(server, token);
   if (isMockServer(server)) {
     void import("./assistant").then((m) => { if (m.hydrateMobileAssistantOnWelcome) m.hydrateMobileAssistantOnWelcome?.(); else void assistantMod.loadAssistant(); }).catch(() => {});

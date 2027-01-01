@@ -19,7 +19,8 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { compareVersions, isReleaseEligibleForChannel, type ToolUpdateItemResult } from "@herdr-pocket/protocol";
 import { extractTarGz, isValidReleaseVersion, sourcesFor, sumFor } from "@herdr-pocket/update";
-import type { ToolUpdateDeps } from "./toolUpdate.ts";
+import type { StageId, ToolUpdateDeps } from "./toolUpdateContract.ts";
+export type { StageId } from "./toolUpdateContract.ts";
 import { releasesUrl, UNIFLO_CHECK_MS, UPSTREAM_REQUEST_MS } from "./upstream.ts";
 
 const VERSION_TIMEOUT_MS = 6_000;
@@ -28,7 +29,6 @@ const DIAGNOSTIC_SNIPPET_MAX_CHARS = 160;
 const UNIFLO_RELEASES = "https://github.com/Crosery/uniflo/releases";
 const BUNDLE_EXECUTABLE = "Contents/MacOS/herdr-core";
 const HERDR_BUNDLE = "Herdr Core.app";
-export type StageId = "hc" | "uniflo";
 type Run = NonNullable<ToolUpdateDeps["runCmd"]>;
 interface Options {
   deps: ToolUpdateDeps;

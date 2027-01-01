@@ -36,7 +36,7 @@ import {
   type PinnedAddress,
   type PinnedFederationRequestOptions,
 } from "./pinnedFederationHttp.ts";
-import { TeaHttpError } from "./teaStore.ts";
+import { TeaHttpError } from "./teaHttpError.ts";
 
 const defaultLookup: LookupFn = (host) => dns.lookup(host, { all: true });
 

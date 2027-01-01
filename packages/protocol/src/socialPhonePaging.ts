@@ -1,4 +1,4 @@
-import type { SocialPhoneMessage, SocialPhoneStateResponse, SocialPhoneThread } from "./socialPhone.ts";
+import type { SocialPhoneMessage, SocialPhoneStateResponse, SocialPhoneThread } from "./socialPhoneContracts.ts";
 
 /** Exact page membership, not a client timestamp or the latest known room id. */
 export function visiblePhoneMessageIds(messages: readonly Pick<SocialPhoneMessage, "id" | "senderKind">[]): string[] {

@@ -66,6 +66,7 @@ import {
 import { SwarmHexIcon, SwarmHiveMapStrip } from "./harnesses/SwarmHiveVisuals";
 import { resolveMixedSubagentPartitions, SubagentMixedRegularSection } from "./harnesses/SubagentMixedSections";
 import { setSwarmSubsSnapshot } from "./harnesses/swarmSubsStore";
+import { OPEN_RUNTIME_INSPECTOR_EVENT, resolveRuntimeAnchorRect } from "./paneHeadOverflowMenu";
 import "../styles/runtime-dock.css";
 
 export type RuntimeTab = "ports" | "processes" | "todos" | "subs";
@@ -1244,11 +1245,10 @@ export function InstanceRuntimePopover({
 
   const computePopoverPos = useCallback(
     (tab: RuntimeTab) => {
-      const el = wrapRef.current;
-      if (!el) return;
-      const prefHeight =
-        tab === "subs" && isSwarmHiveOuter ? SWARM_HIVE_POPOVER_MAX_HEIGHT_PX : undefined;
-      setCoords(clampPopoverPos(el.getBoundingClientRect(), RUNTIME_POPOVER_WIDTH_PX, prefHeight));
+      const rect = resolveRuntimeAnchorRect(wrapRef.current);
+      if (!rect) return;
+      const prefHeight = tab === "subs" && isSwarmHiveOuter ? SWARM_HIVE_POPOVER_MAX_HEIGHT_PX : undefined;
+      setCoords(clampPopoverPos(rect, RUNTIME_POPOVER_WIDTH_PX, prefHeight));
     },
     [isSwarmHiveOuter],
   );
@@ -1513,8 +1513,8 @@ export function InstanceRuntimePopover({
       setOpen(true);
       selectTabInPopover(targetTab);
     };
-    window.addEventListener("pocket:open-runtime-inspector", onOpenInspector);
-    return () => window.removeEventListener("pocket:open-runtime-inspector", onOpenInspector);
+    window.addEventListener(OPEN_RUNTIME_INSPECTOR_EVENT, onOpenInspector);
+    return () => window.removeEventListener(OPEN_RUNTIME_INSPECTOR_EVENT, onOpenInspector);
   }, [agent.key, computePopoverPos, selectTabInPopover]);
 
   if (activeCategoryCount === 0 && activeOverlayCount === 0) return null;
@@ -1650,12 +1650,13 @@ export function InstanceRuntimePopover({
 
   return (
     <>
-      <div ref={wrapRef} className={`inst-triggers${canNarrowFold ? " can-narrow-fold" : ""}`}>
+      <div ref={wrapRef} className={`inst-triggers${canNarrowFold ? " can-narrow-fold" : ""}${activeOverlayCount > 0 ? " has-overlays" : ""}`}>
         {activeOverlayCount > 0 ? (
           <button
             type="button"
             className={`inst-btn overlays${overlaySummary.urgentHandoff ? " is-urgent" : overlaySummary.tucked ? " is-tucked" : ""}`}
             aria-pressed={overlaySummary.tucked}
+            aria-label={overlaySummary.tucked ? `展开 ${activeOverlayCount} 个已收纳悬浮窗口` : `将 ${activeOverlayCount} 个悬浮窗口收入顶栏（0 遮挡）`}
             data-testid="inst-overlays-dock-btn"
             title={
               overlaySummary.tucked

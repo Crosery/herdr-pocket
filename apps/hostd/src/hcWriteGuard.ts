@@ -1,13 +1,18 @@
 import { SHELL_HARNESSES } from "@herdr-pocket/protocol";
 import { launcherName, matchesPty } from "./agentPty.ts";
-import type { HcAdapter, HcTerminal } from "./hc.ts";
+import type { HcTerminal } from "./hcContract.ts";
 import type { HcSendOptions } from "./pasteEnterGuard.ts";
+
+interface TerminalInspection {
+  readonly terminals: ReadonlyMap<string, HcTerminal>;
+  inspectTerminal(address: string): Promise<HcTerminal | undefined>;
+}
 
 export type AgentPasteOptions = HcSendOptions & { checkInspected?: (current: HcTerminal) => void };
 
 /** A subscribed terminal can lag a PTY ownership change. A cached match is
  * only a veto check; each write also needs its own affirmative core reply. */
-export function guardAgentPaste(hc: Pick<HcAdapter, "inspectTerminal" | "terminals">, address: string, target: HcTerminal, opts: AgentPasteOptions, requested?: string): void {
+export function guardAgentPaste(hc: TerminalInspection, address: string, target: HcTerminal, opts: AgentPasteOptions, requested?: string): void {
   const { pid, created_ms, foreground } = target;
   const { pid: agentPid, argv: [executable] = [] } = foreground ?? {};
   const check = (current?: HcTerminal) => {

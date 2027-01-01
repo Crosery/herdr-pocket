@@ -4,7 +4,7 @@
  * 2026-11; docs/config.md lists the sources. Any other endpoint works as a
  * custom provider with its own base URL.
  */
-import type { Protocol } from "./llm.ts";
+import type { Protocol } from "./llmTypes.ts";
 
 export interface TextPreset {
   label: string;

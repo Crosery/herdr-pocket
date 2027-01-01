@@ -11,7 +11,8 @@ import {
   type WorkspaceTask,
   type WorkspaceWrite,
 } from "@herdr-pocket/protocol";
-import { ConfigError, type Sealer } from "./configstore.ts";
+import { ConfigError } from "./configContract.ts";
+import type { Sealer } from "../sealer.ts";
 import { CalendarIdentityStore } from "./calendarIdentityStore.ts";
 
 const record = (v: unknown): v is Record<string, unknown> => v != null && typeof v === "object" && !Array.isArray(v);

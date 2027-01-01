@@ -39,7 +39,7 @@ import { resolveContextConfig, trimBaseUrl } from "./pluginCredentialScope.ts";
 import { CLOUD_MEDIA_PLUGINS, MIN_REDACT_SECRET_LEN } from "./pluginInheritance.ts";
 import { getSdkAssistantPlugin } from "../../../../plugins/sdkRegistry.ts";
 import { redactPluginSecrets, type AssistantPluginRuntime, type PluginRuntimeConfigSlice } from "./pluginRuntime.ts";
-import { assertPublicHttpUrl, type LookupFn } from "./plugins.ts";
+import { assertPublicHttpUrl, type LookupFn } from "./publicWeb.ts";
 
 const PLUGIN_MODEL_CATALOGS_SETTING_KEY = "assistant.pluginModelCatalogs.v1";
 const ENDPOINT_FINGERPRINT_HEX_LEN = 16;

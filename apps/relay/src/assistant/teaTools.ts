@@ -11,7 +11,7 @@
  * Strict privacy boundary: secrets, tokens, keys, passwords, and local absolute paths are
  * deterministically scrubbed from both outgoing questions and incoming peer answers.
  */
-import type { ToolDef } from "./llm.ts";
+import type { ToolDef } from "./llmTypes.ts";
 
 /** Default bounded wait duration when asking a peer assistant synchronously. */
 export const TEA_CONSULT_DEFAULT_WAIT_MS = 12_000;

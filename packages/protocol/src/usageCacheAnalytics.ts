@@ -1,4 +1,4 @@
-import type { UsageRow } from "./index.ts";
+import type { UsageRow } from "./usageContracts.ts";
 import {
   normalizeModelPricingKey,
   type AggregatedUsageAnalytics,
@@ -6,7 +6,7 @@ import {
   type ModelPricingEntry,
   type UnitRateProfile,
   type UsageCacheBreakdown,
-} from "./modelPricing.ts";
+} from "./modelPricingContracts.ts";
 
 /** Official Anthropic 5-minute cache write multiplier when explicit cacheWrite price is omitted. */
 const ANTHROPIC_DEFAULT_CACHE_WRITE_MULTIPLIER = 1.25;

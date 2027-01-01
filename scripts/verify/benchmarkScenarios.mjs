@@ -16,6 +16,8 @@
  *      and `product-scorecard.mjs` can embed them safely.
  */
 import { basename } from "node:path";
+import { inspectRuntime } from "./quality/suite-runtime.mjs";
+import { registeredResults } from "./quality/suite-evidence.mjs";
 import {
   DEFAULT_HISTORY_REL,
   DEFAULT_LATEST_REL,
@@ -38,7 +40,6 @@ import {
 import {
   GRADE_BANDS,
   INCOMPLETE_MAX_GRADE,
-  clamp,
   resolveGrade,
   round2,
 } from "./scorecard/rubric.mjs";
@@ -81,6 +82,9 @@ export const SCENARIO_GRADE_BANDS = GRADE_BANDS;
 
 /**
  * Canonical 7 real product scenarios (`S1`–`S7`), weights sum strictly to 100.
+ * minimumCases is the registered leaf-test inventory per file/filter, not a
+ * target pass count. New cases are welcome; a missing case is not. A positive
+ * floor also makes an already merged optionalUntilMerged entry mandatory.
  */
 export const SCENARIO_SPECS = Object.freeze([
   Object.freeze({
@@ -94,6 +98,7 @@ export const SCENARIO_SPECS = Object.freeze([
     checks: Object.freeze([
       Object.freeze({
         id: "b32-app-capability-registry",
+        minimumCases: 7,
         title: "主助理声明式自注册能力架构与机主零误拦",
         file: "apps/relay/test/b32-app-capability-registry.test.ts",
         mode: "test",
@@ -101,24 +106,28 @@ export const SCENARIO_SPECS = Object.freeze([
       }),
       Object.freeze({
         id: "collab-bots-five-layer",
+        minimumCases: 18,
         title: "协作助理 CRUD、fiveLayer 工具与直聊契约",
         file: "apps/relay/test/v0347-collab-bots-model-and-crud.test.ts",
         mode: "test",
       }),
       Object.freeze({
         id: "collab-bot-space-binding",
+        minimumCases: 4,
         title: "协作助理空间绑定与上下文自动注入",
         file: "apps/relay/test/b32-collab-bot-space-binding.test.ts",
         mode: "test",
       }),
       Object.freeze({
         id: "plugin-sdk-and-media-composition",
+        minimumCases: 5,
         title: "15 插件 SDK v1 能力注册、跨插件联动与红队安全",
         file: "tests/e2e/plugin-sdk-and-media-composition.bench.test.ts",
         mode: "test",
       }),
       Object.freeze({
         id: "task-completion-lifecycle",
+        minimumCases: 1,
         title: "36 场景跨端任务完成闭环、404 容错与零误判防线",
         file: "tests/e2e/task-completion-lifecycle.bench.test.ts",
         mode: "test",
@@ -135,20 +144,30 @@ export const SCENARIO_SPECS = Object.freeze([
     checks: Object.freeze([
       Object.freeze({
         id: "feishu-text-mode-and-avatars",
+        minimumCases: 3,
         title: "飞书默认纯文本（非卡片退化）、超时兜底与头像代理",
         file: "apps/relay/test/b32-feishu-text-mode-and-avatars.test.ts",
         mode: "test",
       }),
       Object.freeze({
         id: "feishu-pairing-routing-arbiter",
+        minimumCases: 3,
         title: "飞书配对交接、机主/外部路由仲裁与项目直聊",
         file: "apps/relay/test/t077-feishu-pairing-routing-arbiter.test.ts",
         mode: "test",
       }),
       Object.freeze({
         id: "feishu-scenario-multibot",
+        minimumCases: 1,
         title: "飞书多助理 B1–B5 真实传输、零信任隐私墙与话题工具调度",
         file: "tests/e2e/feishu-scenario-multibot.bench.test.ts",
+        mode: "test",
+      }),
+      Object.freeze({
+        id: "feishu-owner-dialogue",
+        minimumCases: 2,
+        title: "机主私聊：限制操作、保留指定格式、同会话追问和账号隔离（受控模型）",
+        file: "apps/relay/test/b33-feishu-owner-dialogue.test.ts",
         mode: "test",
       }),
     ]),
@@ -163,18 +182,21 @@ export const SCENARIO_SPECS = Object.freeze([
     checks: Object.freeze([
       Object.freeze({
         id: "ai-browser-real-world",
+        minimumCases: 1,
         title: "真 Headless Chromium 多窗口整站/异步 Feed/多步交互",
         file: "tests/e2e/ai-browser-real-world.bench.test.ts",
         mode: "test",
       }),
       Object.freeze({
         id: "browser-space-ai-gc",
+        minimumCases: 5,
         title: "浏览器空间复用优先、2m 休眠/10m 回收 GC 与保护锁",
         file: "apps/hostd/test/b32-browser-space-ai-gc.test.ts",
         mode: "test",
       }),
       Object.freeze({
         id: "browser-space-governance",
+        minimumCases: 3,
         title: "浏览器空间 Hub 生命周期治理",
         file: "apps/hostd/test/b30-browser-space-governance.test.ts",
         mode: "test",
@@ -191,22 +213,27 @@ export const SCENARIO_SPECS = Object.freeze([
     checks: Object.freeze([
       Object.freeze({
         id: "opencu-workflow",
+        minimumCases: 1,
         title: "OpenCU 真实 MCP JSON-RPC 多步操控与 64 路急停容错",
         file: "tests/e2e/opencu-workflow.bench.test.ts",
         mode: "test",
       }),
       Object.freeze({
         id: "assistant-deep-execution-routing",
+        minimumCases: 3,
         title: "20 步深度执行不截断、动态流恢复、停滞熔断与 16 场景自办/委派",
         file: "tests/e2e/assistant-deep-execution-and-human-likeness.bench.test.ts",
         mode: "test",
-        testNamePattern: "Benchmark A[1-4]",
+        testNamePattern: "^Benchmark A[1-4]\\b",
       }),
       Object.freeze({
         id: "adaptive-problem-solving",
+        minimumCases: 6,
         title: "6 场景通用自适应策略切换与主动检索容错",
         file: "scripts/verify/bench-adaptive-problem-solving.mjs",
         mode: "script",
+        scriptTag: "adaptive-bench",
+        requiredCaseIds: Object.freeze(["A01", "A02", "A03", "A04", "A05", "A06"]),
       }),
     ]),
   }),
@@ -220,24 +247,28 @@ export const SCENARIO_SPECS = Object.freeze([
     checks: Object.freeze([
       Object.freeze({
         id: "unified-memory-engine",
+        minimumCases: 5,
         title: "统一记忆 SQLite FTS5、Tier-1 预算、去重合并与专职席位零泄漏",
         file: "apps/relay/test/b32-unified-memory-engine.test.ts",
         mode: "test",
       }),
       Object.freeze({
         id: "memory-v3-distill-scope-recall",
+        minimumCases: 7,
         title: "记忆作用域蒸馏隔离与跨场景召回契约",
         file: "apps/relay/test/memory-v3-distill-scope-recall.test.ts",
         mode: "test",
       }),
       Object.freeze({
         id: "memory-precision-and-utilization",
+        minimumCases: 3,
         title: "记忆召回精度与利用率基准",
         file: "apps/relay/test/memory-precision-and-utilization.test.ts",
         mode: "test",
       }),
       Object.freeze({
         id: "memo-generation-isolation",
+        minimumCases: 2,
         title: "备忘录代际隔离防串台契约",
         file: "apps/relay/test/t090-memo-generation-isolation.test.ts",
         mode: "test",
@@ -254,6 +285,7 @@ export const SCENARIO_SPECS = Object.freeze([
     checks: Object.freeze([
       Object.freeze({
         id: "desktop-perf-switch-media",
+        minimumCases: 8,
         title: "桌面切屏与媒体播放热路径性能回归",
         file: "apps/desktop/test/perf-switch-and-media-player.test.ts",
         mode: "test",
@@ -270,19 +302,22 @@ export const SCENARIO_SPECS = Object.freeze([
     checks: Object.freeze([
       Object.freeze({
         id: "assistant-human-likeness-rubric",
+        minimumCases: 2,
         title: "CharacterEval + EQ-Bench 反 AI 腔与韵律门禁（A5–A7）",
         file: "tests/e2e/assistant-deep-execution-and-human-likeness.bench.test.ts",
         mode: "test",
-        testNamePattern: "Benchmark A[5-7]",
+        testNamePattern: "^Benchmark A[5-7]\\b",
       }),
       Object.freeze({
         id: "human-factual-copy-and-commitments",
+        minimumCases: 2,
         title: "未核实事实诚实表达与零内部工具名/工程黑话外露",
         file: "tests/e2e/t077-human-factual-copy-and-commitments.bench.test.ts",
         mode: "test",
       }),
       Object.freeze({
         id: "human-daily-briefing-no-shred",
+        minimumCases: 4,
         title: "日常简报自然口吻与无碎片化提示词质量",
         file: "apps/relay/test/p0-human-daily-briefing-no-shred-and-prompt.test.ts",
         mode: "test",
@@ -325,8 +360,15 @@ export function evaluateTestBackedScenario(spec, checkResults = [], options = {}
     };
   }
 
-  const pendingOptional = checkResults.filter((c) => c.pendingOptional);
-  const executed = checkResults.filter((c) => !c.pendingOptional);
+  // Preserve diagnostics for legacy, failed, aggregate-only custom suites.
+  // Such summaries can explain a deduction but can never certify a pass.
+  const legacyFailure = checkResults.some((c) => c?.ok === false) &&
+    checkResults.every((c) => c && !c.cases && !spec.checks.some((ch) => ch.id === c.id));
+  const { checks, unexpected } = !checkResults.length || legacyFailure
+    ? { checks: checkResults, unexpected: [] }
+    : registeredResults(spec, checkResults);
+  const pendingOptional = checks.filter((c) => c.pendingOptional);
+  const executed = checks.filter((c) => !c.pendingOptional);
   const durationMs = executed.reduce((sum, c) => sum + (Number(c.durationMs) || 0), 0);
 
   if (executed.length === 0) {
@@ -354,6 +396,7 @@ export function evaluateTestBackedScenario(spec, checkResults = [], options = {}
     };
   }
 
+  const incomplete = unexpected.length > 0 || executed.some((c) => c.incomplete);
   const totalSuites = executed.length;
   const passedSuites = executed.filter((c) => c.ok).length;
   const failedChecks = executed.filter((c) => !c.ok);
@@ -361,7 +404,7 @@ export function evaluateTestBackedScenario(spec, checkResults = [], options = {}
   const passedCases = executed.reduce((sum, c) => sum + Math.max(0, Number(c.passedCases) || 0), 0);
 
   let score = 0;
-  if (totalCases > 0) {
+  if (!incomplete && totalCases > 0) {
     const caseRate = (passedCases / totalCases) * 100;
     const suiteRate = (passedSuites / totalSuites) * 100;
     const raw = round2(caseRate * TEST_SCORE_CASE_WEIGHT + suiteRate * TEST_SCORE_SUITE_WEIGHT);
@@ -371,13 +414,14 @@ export function evaluateTestBackedScenario(spec, checkResults = [], options = {}
         : raw;
   }
 
-  const ok = failedChecks.length === 0 && totalCases > 0 && passedCases === totalCases;
+  const ok = !incomplete && failedChecks.length === 0 && totalCases > 0 && passedCases === totalCases;
   const { grade, label: gradeLabel } = resolveScenarioGrade(score);
 
   const deductions = failedChecks.map((c) => {
     const detail = c.errorSummary ? `: ${c.errorSummary}` : "";
     return `${c.id} 失败 (${c.passedCases}/${c.totalCases} 用例, exit=${c.exitCode ?? "err"}${detail})`;
   });
+  if (unexpected.length) deductions.push(`存在未注册的测试套件: ${unexpected.join(", ")}`);
   if (totalCases === 0) {
     deductions.push("实跑用例数为 0，判定无效并记 0 分");
   }
@@ -399,6 +443,7 @@ export function evaluateTestBackedScenario(spec, checkResults = [], options = {}
     weight: spec.weight,
     kind: spec.kind,
     status: "measured",
+    incomplete,
     ok,
     score,
     grade,
@@ -452,138 +497,68 @@ export function evaluateS6PerformanceAndUxScenario(spec, probeInput = {}) {
     };
   }
 
-  const { chromeResult, hostdRuntime = null, bundleAssets = null, perfSuiteCheck = null } = probeInput;
-  const d1 = evaluateD1Performance({ chromePerf: chromeResult.performance, hostdRuntime });
-  const d2 = evaluateD2Memory({ chromeMemory: chromeResult.memory, bundleAssets, hostdRuntime });
-  const d3 = evaluateD3UxMatrix(chromeResult.uxMatrix);
+  const { hostdRuntime = null, bundleAssets = null } = probeInput;
+  const { checks: [perfSuiteCheck] } = registeredResults(spec, [probeInput.perfSuiteCheck].filter(Boolean));
+  const probe = inspectRuntime(probeInput);
+  const { ux, perf, mem, cases } = probe;
+  const probePassed = cases.filter((c) => c.status === "passed").length;
+  const probeTotal = cases.length;
+  const passedCases = probePassed + perfSuiteCheck.passedCases;
+  const totalCases = probeTotal + perfSuiteCheck.totalCases;
+  const incomplete = probe.incomplete || Boolean(perfSuiteCheck.incomplete);
 
-  const componentParts = [
-    { key: "ux", weight: S6_COMPONENT_WEIGHTS.ux, dim: d3 },
-    { key: "performance", weight: S6_COMPONENT_WEIGHTS.performance, dim: d1 },
-    { key: "memory", weight: S6_COMPONENT_WEIGHTS.memory, dim: d2 },
-  ].filter((p) => typeof p.dim?.score === "number" && Number.isFinite(p.dim.score));
-
-  const weightSum = componentParts.reduce((s, p) => s + p.weight, 0);
-  let score =
-    weightSum > 0
-      ? round2(componentParts.reduce((s, p) => s + p.dim.score * p.weight, 0) / weightSum)
-      : 0;
-
-  // Build explicit, verifiable S6 probe assertions from real Chromium + hostd + bundle measurements.
-  const ux = chromeResult.uxMatrix;
-  const perf = chromeResult.performance;
-  const mem = chromeResult.memory;
-  const probeChecks = [];
-
-  for (const cell of ux?.cells ?? []) {
-    const label = `${cell.viewportLabel}/${cell.theme}`;
-    probeChecks.push(
-      {
-        id: `s6-ux-clip-${label}`,
-        ok: cell.clippedCount === 0,
-        detail: `${label} 零裁切 (${cell.clippedCount}/${cell.totalControls})`,
-      },
-      {
-        id: `s6-ux-occlusion-${label}`,
-        ok: cell.occludedCount === 0,
-        detail: `${label} 零遮挡 (${cell.occludedCount}/${cell.totalControls})`,
-      },
-      {
-        id: `s6-ux-overflow-${label}`,
-        ok: cell.horizontalOverflowPx <= 1,
-        detail: `${label} 零水平溢流 (${cell.horizontalOverflowPx}px)`,
-      },
-      {
-        id: `s6-ux-errors-${label}`,
-        ok: cell.errorCount === 0,
-        detail: `${label} 零运行时报错 (${cell.errorCount})`,
-      },
-    );
-  }
-
-  probeChecks.push(
-    {
-      id: "s6-chrome-trace-captured",
-      ok: (perf?.traceSummary?.totalEvents ?? 0) > 0,
-      detail: `Chrome Trace (${perf?.traceSummary?.totalEvents ?? 0} 事件)`,
-    },
-    {
-      id: "s6-memory-gc-sampled",
-      ok: Boolean(mem && typeof mem.heapDeltaMB === "number"),
-      detail: `GC 内存增量采样 (Heap Δ+${mem?.heapDeltaMB ?? "N/A"}MB)`,
-    },
-    {
-      id: "s6-hostd-runtime-sampled",
-      ok: Boolean(hostdRuntime?.available),
-      detail: hostdRuntime?.available
-        ? `hostd 实测 (RSS ${hostdRuntime.rssMB}MB, P99 ${hostdRuntime.idleLagP99Ms}/${hostdRuntime.loadLagP99Ms}ms)`
-        : `hostd 未就绪 (${hostdRuntime?.reason ?? "unavailable"})`,
-    },
-    {
-      id: "s6-bundle-gzip-sampled",
-      ok: Boolean(bundleAssets?.available),
-      detail: bundleAssets?.available
-        ? `首屏 gzip ${bundleAssets.initialTotalGzipKB}KB (懒加载 ${bundleAssets.lazyChunkRatioPct}%)`
-        : `桌面产物缺失 (${bundleAssets?.reason ?? "unavailable"})`,
-    },
+  // Never reweight surviving dimensions or treat absent measurements as ideal.
+  const d1 = probe.incomplete ? null : evaluateD1Performance({ chromePerf: perf, hostdRuntime });
+  const d2 = probe.incomplete ? null : evaluateD2Memory({ chromeMemory: mem, bundleAssets, hostdRuntime });
+  const d3 = probe.incomplete ? null : evaluateD3UxMatrix(ux);
+  const runtimeScore = probe.incomplete ? 0 : round2(
+    d1.score * S6_COMPONENT_WEIGHTS.performance +
+    d2.score * S6_COMPONENT_WEIGHTS.memory +
+    d3.score * S6_COMPONENT_WEIGHTS.ux,
   );
-
-  // If the real desktop perf unit test ran and failed any case, penalize S6 proportionally.
-  if (perfSuiteCheck && !perfSuiteCheck.ok) {
-    const ratio =
-      perfSuiteCheck.totalCases > 0 ? perfSuiteCheck.passedCases / perfSuiteCheck.totalCases : 0;
-    score = Math.min(FAILED_SCENARIO_MAX_SCORE, round2(score * clamp(ratio, 0, 1)));
-  }
-
-  const probePassed = probeChecks.filter((p) => p.ok).length;
-  const probeTotal = probeChecks.length;
-  const passedCases = probePassed + (perfSuiteCheck ? Math.max(0, perfSuiteCheck.passedCases || 0) : 0);
-  const totalCases = probeTotal + (perfSuiteCheck ? Math.max(0, perfSuiteCheck.totalCases || 0) : 0);
-
-  const deductions = [];
-  if (d3.score < 99.9 && d3.primaryDeduction) deductions.push(`UX: ${d3.primaryDeduction}`);
-  if (d1.score < 99.9 && d1.primaryDeduction) deductions.push(`性能: ${d1.primaryDeduction}`);
-  if (d2.score < 99.9 && d2.primaryDeduction) deductions.push(`内存/包体: ${d2.primaryDeduction}`);
-  if (!hostdRuntime?.available) deductions.push(`hostd 探针未就绪: ${hostdRuntime?.reason ?? "unavailable"}`);
-  if (!bundleAssets?.available) deductions.push(`桌面包体探针未就绪: ${bundleAssets?.reason ?? "unavailable"}`);
-  if (perfSuiteCheck && !perfSuiteCheck.ok) {
-    deductions.push(`桌面热路径性能单测失败 (${perfSuiteCheck.passedCases}/${perfSuiteCheck.totalCases})`);
-  }
-
-  const uxHardPass =
-    (ux?.occludedCount ?? 1) === 0 &&
-    (ux?.overflowCellFails ?? 1) === 0 &&
-    (ux?.runtimeErrorCount ?? 1) === 0;
-  const probesReady = Boolean(hostdRuntime?.available && bundleAssets?.available);
-  const perfSuiteOk = !perfSuiteCheck || perfSuiteCheck.ok;
-  const ok = uxHardPass && probesReady && perfSuiteOk && score >= S6_MIN_PASS_SCORE;
+  const runtimeOk = probePassed === probeTotal && runtimeScore >= S6_MIN_PASS_SCORE;
+  const hardPass = runtimeOk && perfSuiteCheck.ok;
+  const score = incomplete ? 0 : hardPass ? runtimeScore : Math.min(
+    S6_MIN_PASS_SCORE - 1,
+    round2(runtimeScore * perfSuiteCheck.passedCases / perfSuiteCheck.totalCases),
+  );
+  const ok = !incomplete && hardPass;
   const { grade, label: gradeLabel } = resolveScenarioGrade(score);
 
-  const evidenceSummary = [
-    `UX 零遮挡 ${ux.zeroOcclusionRatePct}% / 零裁切 ${ux.zeroClipRatePct}% (${ux.clippedCount}/${ux.totalControls})`,
-    `首绘 ${perf.loadReadyMs}ms · LongTask ${perf.traceSummary?.longTaskCount ?? 0} · TBT ${perf.traceSummary?.tbtMs ?? 0}ms · ${perf.fps}fps`,
-    `Heap Δ+${mem.heapDeltaMB}MB · DOM Δ+${mem.nodesDelta} · Listeners Δ+${mem.listenersDelta}`,
-    bundleAssets?.available ? `首屏 ${bundleAssets.initialTotalGzipKB}KB gz` : "包体缺失",
-    hostdRuntime?.available ? `hostd RSS ${hostdRuntime.rssMB}MB` : "hostd 缺失",
-  ];
-  if (deductions.length > 0) {
-    evidenceSummary.push(`扣分: ${deductions.slice(0, 2).join("; ")}`);
+  const deductions = [...new Set(cases.filter((c) => c.status !== "passed").map((c) => c.detail))];
+  if (incomplete) deductions.unshift("必测证据不完整，场景计 0 分");
+  else if (!hardPass) deductions.unshift(`未满足 S6 硬门禁，得分低于 ${S6_MIN_PASS_SCORE}`);
+  if (!perfSuiteCheck.ok) {
+    deductions.push(`桌面热路径性能单测失败 (${perfSuiteCheck.passedCases}/${perfSuiteCheck.totalCases}): ${perfSuiteCheck.errorSummary}`);
   }
+  if (d3?.score < 99.9 && d3.primaryDeduction) deductions.push(`UX: ${d3.primaryDeduction}`);
+  if (d1?.score < 99.9 && d1.primaryDeduction) deductions.push(`性能: ${d1.primaryDeduction}`);
+  if (d2?.score < 99.9 && d2.primaryDeduction) deductions.push(`内存/包体: ${d2.primaryDeduction}`);
+  const evidenceSummary = probe.incomplete ? [] : [
+    `UX 零遮挡 ${ux.zeroOcclusionRatePct}% / 零裁切 ${ux.zeroClipRatePct}% (${ux.clippedCount}/${ux.totalControls})`,
+    `首绘 ${perf.loadReadyMs}ms · LongTask ${perf.traceSummary.longTaskCount} · TBT ${perf.traceSummary.tbtMs}ms · ${perf.fps}fps`,
+    `Heap Δ+${mem.heapDeltaMB}MB · DOM Δ+${mem.nodesDelta} · Listeners Δ+${mem.listenersDelta}`,
+    `首屏 ${bundleAssets.initialTotalGzipKB}KB gz`,
+    `hostd RSS ${hostdRuntime.rssMB}MB`,
+  ];
+  if (deductions.length > 0) evidenceSummary.push(`扣分: ${deductions.slice(0, 2).join("; ")}`);
 
   const checks = [
     {
       id: "s6-chromium-hostd-runtime-probe",
       title: "真 Headless Chrome 明暗双主题宽窄视口 + Trace + GC 内存 + hostd 探针",
       file: "scripts/verify/scorecard/chromeProbe.mjs",
-      ok: uxHardPass && probesReady,
+      ok: runtimeOk,
+      cases,
+      incomplete: probe.incomplete,
       passedCases: probePassed,
       totalCases: probeTotal,
       failedCases: probeTotal - probePassed,
       durationMs: Math.round(Number(probeInput.probeDurationMs ?? durationMs) || 0),
-      exitCode: uxHardPass && probesReady ? 0 : 1,
-      errorSummary: deductions.join("; "),
+      exitCode: runtimeOk ? 0 : 1,
+      errorSummary: runtimeOk ? "" : deductions.join("; "),
     },
-    ...(perfSuiteCheck ? [perfSuiteCheck] : []),
+    perfSuiteCheck,
   ];
 
   return {
@@ -593,6 +568,7 @@ export function evaluateS6PerformanceAndUxScenario(spec, probeInput = {}) {
     weight: spec.weight,
     kind: spec.kind,
     status: "measured",
+    incomplete,
     ok,
     score,
     grade,
@@ -606,9 +582,18 @@ export function evaluateS6PerformanceAndUxScenario(spec, probeInput = {}) {
     deductions,
     checks,
     metrics: {
-      uxScore: d3.score,
-      perfScore: d1.score,
-      memoryScore: d2.score,
+      uxScore: d3?.score ?? null,
+      perfScore: d1?.score ?? null,
+      memoryScore: d2?.score ?? null,
+      cells: probe.cells,
+      themeTokens: probeInput.chromeResult.runtimeThemeTokens ?? null,
+      transitions: perf.transitions ?? [],
+      timingFailure: perf.failedStep ?? null,
+      memoryFailure: mem.failedStep ?? null,
+      visitedSurfaces: mem.visitedSurfaces ?? [],
+      traceEvents: perf.traceSummary?.totalEvents ?? null,
+      memoryBefore: mem.before ?? null,
+      memoryAfter: mem.after ?? null,
       zeroClipRatePct: ux.zeroClipRatePct,
       zeroOcclusionRatePct: ux.zeroOcclusionRatePct,
       clippedCount: ux.clippedCount,
@@ -618,8 +603,8 @@ export function evaluateS6PerformanceAndUxScenario(spec, probeInput = {}) {
       runtimeErrorCount: ux.runtimeErrorCount,
       loadReadyMs: perf.loadReadyMs,
       interactionP95Ms: perf.interactionP95Ms,
-      longTaskCount: perf.traceSummary?.longTaskCount ?? 0,
-      tbtMs: perf.traceSummary?.tbtMs ?? 0,
+      longTaskCount: perf.traceSummary?.longTaskCount ?? null,
+      tbtMs: perf.traceSummary?.tbtMs ?? null,
       fps: perf.fps,
       heapDeltaMB: mem.heapDeltaMB,
       nodesDelta: mem.nodesDelta,
@@ -641,16 +626,38 @@ export function evaluateS6PerformanceAndUxScenario(spec, probeInput = {}) {
  *     and caps the composite Grade at `C` (`INCOMPLETE_MAX_GRADE`).
  */
 export function computeScenarioComposite(scenarios) {
-  const totalWeight = scenarios.reduce((sum, s) => sum + (Number(s.weight) || 0), 0);
-  const measured = scenarios.filter(
-    (s) => s.status === "measured" && typeof s.score === "number" && Number.isFinite(s.score),
-  );
+  // Always use the registry, even when a caller omitted a scenario, supplied a
+  // duplicate, or changed its weight. A file may be shared across scenarios
+  // (S4/S7), but a single named test must never be counted twice.
+  const totalWeight = SCENARIO_SPECS.reduce((sum, spec) => sum + spec.weight, 0);
+  const samples = new Map();
+  const invalid = new Set();
+  for (const scenario of scenarios) {
+    for (const check of scenario.checks ?? []) {
+      for (const row of check.cases ?? []) {
+        const key = JSON.stringify([check.file, row.name]);
+        if (samples.has(key)) {
+          invalid.add(samples.get(key));
+          invalid.add(scenario.id);
+        }
+        samples.set(key, scenario.id);
+      }
+    }
+  }
+  const measured = [];
+  const skippedIds = [];
+  for (const spec of SCENARIO_SPECS) {
+    const matches = scenarios.filter((s) => s.id === spec.id);
+    const s = matches[0];
+    if (matches.length === 1 && !invalid.has(spec.id) && !s.incomplete && s.status === "measured" &&
+        s.weight === spec.weight && Number.isFinite(s.score) && s.score >= 0 && s.score <= 100) {
+      measured.push(s);
+    } else {
+      skippedIds.push(spec.id);
+    }
+  }
   const measuredWeight = measured.reduce((sum, s) => sum + s.weight, 0);
-  const skippedIds = scenarios
-    .filter((s) => !(s.status === "measured" && typeof s.score === "number" && Number.isFinite(s.score)))
-    .map((s) => s.id);
-
-  const incomplete = skippedIds.length > 0 || measuredWeight < totalWeight;
+  const incomplete = skippedIds.length > 0 || measuredWeight < totalWeight || scenarios.length !== SCENARIO_SPECS.length;
   if (measuredWeight <= 0 || totalWeight <= 0) {
     return {
       score: 0,
@@ -671,13 +678,17 @@ export function computeScenarioComposite(scenarios) {
   const weightedSum = measured.reduce((sum, s) => sum + s.score * s.weight, 0);
   const score = round2(weightedSum / totalWeight);
   const raw = resolveScenarioGrade(score);
-  const shouldCap = incomplete && (GRADE_RANK[raw.grade] ?? 0) > GRADE_RANK[INCOMPLETE_MAX_GRADE];
+  // A complete measurement can still fail, e.g. clipped UI on only one cell.
+  // Keep the weighted score for comparisons without awarding a passing grade.
+  const failedIds = measured.filter((s) => !s.ok).map((s) => s.id);
+  const shouldCap = (incomplete || failedIds.length > 0) &&
+    (GRADE_RANK[raw.grade] ?? 0) > GRADE_RANK[INCOMPLETE_MAX_GRADE];
   const finalGrade = shouldCap ? INCOMPLETE_MAX_GRADE : raw.grade;
-  const gradeLabel = incomplete
-    ? shouldCap
-      ? `评测不完整（未测场景按 0 分计，封顶 ${INCOMPLETE_MAX_GRADE}）`
-      : `${raw.label}（未测场景按 0 分计）`
-    : raw.label;
+  const issues = [];
+  if (incomplete) issues.push("评测不完整，未测场景按 0 分计");
+  if (failedIds.length) issues.push(`${failedIds.join(", ")} 未通过`);
+  if (shouldCap) issues.push(`等级封顶 ${finalGrade}`);
+  const gradeLabel = issues.join("，") || raw.label;
 
   return {
     score,

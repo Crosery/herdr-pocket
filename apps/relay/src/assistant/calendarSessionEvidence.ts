@@ -1,5 +1,5 @@
 import type { Agent, ConvEvent } from "@herdr-pocket/protocol";
-import type { AssistantHost } from "./assistant.ts";
+import type { AssistantHost } from "./assistantPorts.ts";
 
 /** The session that supplied evidence must still own this exact terminal at commit. */
 export function sameCalendarSession(a: Agent, live: Agent | undefined): boolean {

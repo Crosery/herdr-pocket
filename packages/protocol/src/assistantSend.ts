@@ -1,3 +1,6 @@
+import type { AssistantSendCapabilities } from "./assistantSendContracts.ts";
+export type { AssistantSendCapabilities } from "./assistantSendContracts.ts";
+
 /**
  * Shared protocol contract for Personal Assistant send-chain safety:
  * - Single-source-of-truth message text length validation (ZERO silent truncation, ZERO split UTF-16 surrogates).
@@ -6,7 +9,12 @@
  */
 import { ASSISTANT_QUEUE_LIMITS } from "./assistantQueue.ts";
 import { isAssistantChatItem } from "./assistantConversation.ts";
-import type { AssistantImageUploadInput, AssistantItem, AssistantItemAttachment, AssistantState } from "./index.ts";
+import type {
+  AssistantImageUploadInput,
+  AssistantItem,
+  AssistantItemAttachment,
+  AssistantState,
+} from "./assistantMessages.ts";
 
 /** Single source of truth for maximum owner message characters on upgraded Relays. */
 export const ASSISTANT_MESSAGE_MAX_TEXT_CHARS = ASSISTANT_QUEUE_LIMITS.maxTextChars;
@@ -25,13 +33,6 @@ export const LEGACY_ASSISTANT_STOP_UNCONFIRMED_ERROR =
 
 export const LEGACY_ASSISTANT_RETRY_VERIFY_ERROR =
   "当前中继不支持防重发，且未能刷新确认上一条是否已送达；为避免重复发送已暂缓重发，请稍后刷新后再试";
-
-/** Send-chain capability advertisement returned by upgraded Relays in `GET /v1/assistant`. */
-export interface AssistantSendCapabilities {
-  maxTextChars: number;
-  clientMessageId?: boolean;
-  scopedStop?: boolean;
-}
 
 /** Capabilities advertised by this Relay build. */
 export const RELAY_ASSISTANT_SEND_CAPABILITIES: AssistantSendCapabilities = {

@@ -7,10 +7,10 @@ import {
   type BotThinkingEffort,
 } from "@herdr-pocket/protocol";
 type BotExecutionMode = (typeof BOT_EXECUTION_MODES)[number];
-import type { AssistantHost } from "./assistant.ts";
+import type { AssistantHost } from "./assistantPorts.ts";
 import { AcpDeviceRouter } from "./acpDeviceRouter.ts";
 import type { ProjectBotRuntime } from "./projectBotRuntime.ts";
-import type { CollaborationServices } from "./botCollaborationBridge.ts";
+import type { CollaborationServices } from "./collaborationServices.ts";
 import type { CollabBotModels } from "./collabBotModelResolver.ts";
 import { projectChatRequest, runProjectChat } from "./projectChat.ts";
 import { collabBotOperation } from "./collabBotToolCatalog.ts";

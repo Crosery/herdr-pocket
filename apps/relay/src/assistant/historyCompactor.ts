@@ -39,7 +39,7 @@ import {
   scrubHandoffText,
   type PersistedHandoffCheckpoint,
 } from "./contextHandoff.ts";
-import type { ContentBlock, Msg } from "./llm.ts";
+import type { ContentBlock, Msg } from "./llmTypes.ts";
 import {
   buildReplyLanguageAnchor,
   stripInternalMemoryMarkers,

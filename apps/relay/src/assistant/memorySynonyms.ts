@@ -1,4 +1,4 @@
-import type { MemoryMeshNodeInput } from "./memoryMeshEngine.ts";
+import type { MemoryMeshNodeInput } from "./memoryMeshTypes.ts";
 
 /** ABI 1 built-ins. The fallback must mirror the embedded engine's original lexical weights. */
 export const SYNONYM_CLUSTERS: Readonly<Record<string, string>> = {

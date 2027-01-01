@@ -1,6 +1,6 @@
 import type { Agent, SessionInfo } from "@herdr-pocket/protocol";
 import { HcAdapter, type HcTerminal } from "./hc.ts";
-import type { SessionRestorerDeps } from "./sessionRestore.ts";
+import type { SessionRestorerDeps } from "./sessionRestoreContract.ts";
 
 /** Races an auxiliary async query against a hard timeout, always clearing the timer to avoid handle leaks. */
 async function withBoundedTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {

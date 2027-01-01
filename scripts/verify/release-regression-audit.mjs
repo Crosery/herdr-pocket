@@ -17,12 +17,12 @@
  */
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { posix, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
   collectSurfaceReachableConnectors,
-  extractArrayStringLiterals,
+  stripComments,
   listGitTsFiles,
   readGitFilesBatch,
 } from "./connector-reachability-scanner.mjs";
@@ -30,7 +30,8 @@ import {
 export { collectSurfaceReachableConnectors, extractArrayStringLiterals } from "./connector-reachability-scanner.mjs";
 
 const DEFAULT_REPO_ROOT = resolve(import.meta.dirname, "../..");
-const PROTOCOL_INDEX_PATH = "packages/protocol/src/index.ts";
+const PROTOCOL_SRC_DIR = "packages/protocol/src";
+const PROTOCOL_INDEX_PATH = `${PROTOCOL_SRC_DIR}/index.ts`;
 const DESKTOP_SRC_DIR = "apps/desktop/src";
 const DESKTOP_ROOTS = ["apps/desktop/src/main.tsx", "apps/desktop/src/App.tsx"];
 const DESKTOP_MOBILE_DIR = "apps/desktop/src/mobile";
@@ -57,6 +58,64 @@ function git(repoRoot, args, opts = {}) {
     const stderr = err?.stderr ? String(err.stderr).trim() : String(err?.message ?? err);
     throw new Error(`git ${args.join(" ")} failed: ${stderr}`);
   }
+}
+
+// Keep this gate dependency-free: read declarations as data, never execute code
+// from a candidate ref. Erase quoted text only for matching syntax; retain offsets
+// to read the actual module specifiers and literal array from the same source.
+function protocolModule(source) {
+  const clean = stripComments(source);
+  const syntax = clean.replace(/"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|`(?:[^`\\]|\\[\s\S])*`/g,
+    (literal) => " ".repeat(literal.length));
+  return { clean, syntax };
+}
+
+function exportsConnectors(modules, target) {
+  const pending = new Set([PROTOCOL_INDEX_PATH]);
+  for (const path of pending) {
+    if (path === target) return true;
+    const mod = modules.get(path);
+    if (!mod) continue;
+    for (const match of mod.syntax.matchAll(/\bexport\s*(\*|\{[^}]*\})\s*from\b/g)) {
+      const clause = match[1];
+      if (clause !== "*" && !clause.slice(1, -1).split(",").some((name) => name.trim() === "ASSISTANT_CONNECTOR_KINDS")) continue;
+      const spec = mod.clean.slice(match.index + match[0].length).match(/^\s*(["'])(\.\.?\/[^"']+)\1/);
+      if (spec) pending.add(posix.join(posix.dirname(path), spec[2]));
+    }
+  }
+  return false;
+}
+
+function protocolConnectors(repoRoot, ref, errors) {
+  const invalid = (reason) => {
+    errors.push({ ref, reason: "ASSISTANT_CONNECTOR_KINDS: " + reason });
+    return new Map();
+  };
+  const files = listGitTsFiles(repoRoot, ref, PROTOCOL_SRC_DIR);
+  const modules = new Map();
+  const declarations = [];
+  for (const [path, source] of readGitFilesBatch(repoRoot, ref, files)) {
+    if (path.endsWith(".d.ts")) continue;
+    const mod = protocolModule(source);
+    modules.set(path, mod);
+    for (const match of mod.syntax.matchAll(/\b(?:export\s+)?(?:const|let|var)\s+ASSISTANT_CONNECTOR_KINDS\b/g)) {
+      declarations.push({ path, source: mod.clean.slice(match.index) });
+    }
+  }
+  if (declarations.length !== 1) {
+    const locations = declarations.map((d) => d.path).join(", ") || PROTOCOL_SRC_DIR;
+    return invalid(`expected exactly one declaration; found ${declarations.length} in ${locations}`);
+  }
+  const { path, source } = declarations[0];
+  if (!exportsConnectors(modules, path)) return invalid(path + " is not re-exported from " + PROTOCOL_INDEX_PATH);
+  const array = source.match(/^export\s+const\s+ASSISTANT_CONNECTOR_KINDS\s*(?::[^=;]*)?=\s*\[([^\]]*)\]\s*(?:as\s+const)?[ \t]*(?:;|[\r\n]|$)/);
+  if (!array) return invalid("expected an exported literal array in " + path);
+  const members = array[1].trim().replace(/,$/, "").split(",");
+  const kinds = members.map((item) => item.trim().match(/^(["'])([a-zA-Z0-9_.:-]+)\1$/)?.[2]);
+  if (kinds.includes(undefined) || new Set(kinds).size !== kinds.length) {
+    return invalid("expected nonempty, distinct string literals in " + path);
+  }
+  return new Map(kinds.map((kind) => [kind, path]));
 }
 
 function resolveDefaultBaseRef(repoRoot, headRef) {
@@ -138,30 +197,24 @@ export function runReleaseRegressionAudit(opts = {}) {
   const headSha = git(repoRoot, ["rev-parse", "--short", headRef]).trim();
   const manifest = loadAuditManifest(opts.auditManifest);
 
-  const baseProto = readGitFilesBatch(repoRoot, baseRef, [PROTOCOL_INDEX_PATH]).get(PROTOCOL_INDEX_PATH) ?? "";
-  const headProto = readGitFilesBatch(repoRoot, headRef, [PROTOCOL_INDEX_PATH]).get(PROTOCOL_INDEX_PATH) ?? "";
-  const baseSsot = extractArrayStringLiterals(baseProto, "ASSISTANT_CONNECTOR_KINDS");
-  const headSsot = extractArrayStringLiterals(headProto, "ASSISTANT_CONNECTOR_KINDS");
-  const allSsotUnion = [...new Set([...baseSsot, ...headSsot])];
+  const protocolErrors = [];
+  const baseSsot = protocolConnectors(repoRoot, baseRef, protocolErrors);
+  const headSsot = protocolConnectors(repoRoot, headRef, protocolErrors);
 
   const baseMobileRoots = listGitTsFiles(repoRoot, baseRef, MOBILE_APP_DIR);
   const headMobileRoots = listGitTsFiles(repoRoot, headRef, MOBILE_APP_DIR);
 
   const blockingSpecs = [
-    [
-      "protocol.ASSISTANT_CONNECTOR_KINDS",
-      new Map(baseSsot.map((k) => [k, PROTOCOL_INDEX_PATH])),
-      new Map(headSsot.map((k) => [k, PROTOCOL_INDEX_PATH])),
-    ],
+    ["protocol.ASSISTANT_CONNECTOR_KINDS", baseSsot, headSsot],
     [
       "desktop.reachableConnectors",
-      collectSurfaceReachableConnectors(repoRoot, baseRef, DESKTOP_SRC_DIR, DESKTOP_ROOTS, allSsotUnion),
-      collectSurfaceReachableConnectors(repoRoot, headRef, DESKTOP_SRC_DIR, DESKTOP_ROOTS, allSsotUnion),
+      collectSurfaceReachableConnectors(repoRoot, baseRef, DESKTOP_SRC_DIR, DESKTOP_ROOTS, [...baseSsot.keys()]),
+      collectSurfaceReachableConnectors(repoRoot, headRef, DESKTOP_SRC_DIR, DESKTOP_ROOTS, [...headSsot.keys()]),
     ],
     [
       "mobile.reachableConnectors",
-      collectSurfaceReachableConnectors(repoRoot, baseRef, MOBILE_SRC_DIR, baseMobileRoots, allSsotUnion),
-      collectSurfaceReachableConnectors(repoRoot, headRef, MOBILE_SRC_DIR, headMobileRoots, allSsotUnion),
+      collectSurfaceReachableConnectors(repoRoot, baseRef, MOBILE_SRC_DIR, baseMobileRoots, [...baseSsot.keys()]),
+      collectSurfaceReachableConnectors(repoRoot, headRef, MOBILE_SRC_DIR, headMobileRoots, [...headSsot.keys()]),
     ],
   ];
 
@@ -193,7 +246,8 @@ export function runReleaseRegressionAudit(opts = {}) {
   const testEdits = collectModifiedOrDeletedTests(repoRoot, baseRef, headRef);
   const unapprovedTestEdits = testEdits.filter((e) => !isTestEditApproved(manifest, e));
   const approvedTestEdits = testEdits.filter((e) => isTestEditApproved(manifest, e));
-  const ok = unapprovedMissing.length === 0 && unapprovedTestEdits.length === 0;
+  const gateAOk = protocolErrors.length === 0 && unapprovedMissing.length === 0;
+  const ok = gateAOk && unapprovedTestEdits.length === 0;
 
   return {
     ok,
@@ -202,7 +256,7 @@ export function runReleaseRegressionAudit(opts = {}) {
     baseSha,
     headSha,
     auditManifest: opts.auditManifest ?? null,
-    gateA: { ok: unapprovedMissing.length === 0, catalogs: catalogSummaries, totalMissing: missingAll.length, approvedMissing, unapprovedMissing },
+    gateA: { ok: gateAOk, protocolErrors, catalogs: catalogSummaries, totalMissing: missingAll.length, approvedMissing, unapprovedMissing },
     advisories,
     gateB: { ok: unapprovedTestEdits.length === 0, totalModifiedOrDeleted: testEdits.length, approvedTestEdits, unapprovedTestEdits },
   };
@@ -213,6 +267,7 @@ function formatHumanReport(res) {
     `[release-regression-audit] ${res.base} (${res.baseSha}) -> ${res.head} (${res.headSha})`,
     `Gate A (Protocol SSOT & Functional Reachability): ${res.gateA.ok ? "PASS" : "FAIL"} (${res.gateA.unapprovedMissing.length} unapproved missing / ${res.gateA.totalMissing} total lost)`,
   ];
+  for (const e of res.gateA.protocolErrors) lines.push(`  x [invalid-protocol] ${e.ref}: ${e.reason}`);
   for (const c of res.gateA.catalogs) {
     lines.push(`  - ${c.catalog}: base=${c.baseCount}, head=${c.headCount}, lost=${c.removedCount}`);
   }

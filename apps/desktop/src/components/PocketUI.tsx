@@ -1,3 +1,4 @@
+import type { SelectOption } from "../lib/selectOption";
 import * as React from "react";
 import {
   useCallback,
@@ -405,15 +406,7 @@ export function PocketCheckbox({
   );
 }
 
-export interface SelectOption {
-  value: string;
-  label: string;
-  badge?: string;
-  tone?: "default" | "accent";
-  group?: string;
-  /** Optional color dots (e.g. theme swatches) rendered before the label in trigger & menu items. */
-  swatches?: readonly string[];
-}
+export type { SelectOption } from "../lib/selectOption";
 
 const EMPTY_SENTINEL = "__pk_empty__";
 

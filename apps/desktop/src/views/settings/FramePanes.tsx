@@ -57,7 +57,7 @@ import { IS_MAC, SHORTCUTS, keyChips } from "../../shell/shortcuts";
 import { openSettingsFrame } from "../../shell/shellStore";
 import { RemoveDeviceDialog } from "../DevicesView";
 import { ConfigSwitch, PaneTitle, SetHeading, SetRow } from "./rows";
-import { H5IdentityLockSection, H5LayoutModeRow, SignOutBlock, StartupRows, ThemeRow, linkLabel, useHostdStatus } from "./Panes";
+import { H5IdentityLockSection, H5LayoutModeRow, SignOutBlock, StartupRows, ThemeRow, linkLabel, useHostdStatus } from "./SharedRows";
 import { LookGraduatedControls } from "./LookGraduatedControls";
 import { MachinesGraduatedSection } from "./MachinesGraduatedSection";
 

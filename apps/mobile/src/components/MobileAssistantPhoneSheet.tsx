@@ -8,6 +8,7 @@ import type { AssistantItemAttachment } from "@herdr-pocket/protocol";
 import { useAssistant } from "../lib/assistant";
 import { getCachedMobileAssistantAttachmentUri, loadMobileAssistantAttachmentUri } from "../lib/assistantAttachments";
 import { loadConfig, loadMemories, useAssistantConfig } from "../lib/assistantConfig";
+import { resolveDistinctAssistantGlyph } from "../lib/mobilePhoneAvatars";
 import { loadToken } from "../lib/auth";
 import { scopedLegacyPhoneThreads, scopedPhoneConnectors } from "../lib/mobilePhoneOwnership";
 import { mobilePhoneThreadAccess } from "../lib/mobilePhoneThreadAccess";
@@ -85,7 +86,7 @@ function PhoneModalKeyboardFrame(props: PocketKeyboardAvoidingViewProps) {
 }
 
 export type { MobilePhoneTabId };
-export { MobileSinglePhoneEntryButton, type MobileSinglePhoneEntryButtonProps } from "./MobileOnboardingPhoneCard";
+export { MobileSinglePhoneEntryButton, type MobileSinglePhoneEntryButtonProps } from "./MobileSinglePhoneEntryButton";
 
 export interface MobileAssistantPhoneSheetProps {
   visible: boolean;
@@ -583,8 +584,8 @@ export const MobileAssistantPhoneSheet = memo(function MobileAssistantPhoneSheet
   return (
     <Modal visible transparent animationType="fade" statusBarTranslucent onRequestClose={handleSystemBack}>
       <PhoneModalKeyboardFrame insideModal testID="mobile-assistant-phone-kav" style={[styles.backdrop, { backgroundColor: uiAccents.backdropScrim }]}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={handleDismiss} accessibilityLabel="关闭助理的手机遮罩" />
-        <View testID="mobile-assistant-phone-sheet" style={[styles.chassisWrap, { width: sheetLayout.sheetWidth, marginTop: sheetLayout.topOffset, marginBottom: sheetLayout.bottomOffset }]}>
+        <Pressable accessibilityRole="button" onPress={handleDismiss} accessibilityLabel="关闭助理的手机遮罩" style={{ height: sheetLayout.topOffset, width: "100%" }} />
+        <View testID="mobile-assistant-phone-sheet" style={[styles.chassisWrap, { width: sheetLayout.sheetWidth, marginBottom: sheetLayout.bottomOffset }]}>
           {!isDefaultTheme ? <View pointerEvents="none" style={[styles.sideTickLeftTop, { backgroundColor: skin.bezel }]} /> : null}
           {!isDefaultTheme ? <View pointerEvents="none" style={[styles.sideTickLeftBot, { backgroundColor: skin.bezel }]} /> : null}
           {!isDefaultTheme ? <View pointerEvents="none" style={[styles.sideTickRight, { backgroundColor: skin.bezel }]} /> : null}
@@ -619,7 +620,7 @@ export const MobileAssistantPhoneSheet = memo(function MobileAssistantPhoneSheet
                         {currentAssistant.id === "main" ? (
                           <MobileLivingCompanion mood={assistantBusy ? "thinking" : "idle"} busy={assistantBusy} size={32} staticOnly={reducedMotion} />
                         ) : (
-                          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: skin.online }}>{currentAssistant.name.slice(0, 1)}</Text>
+                          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: skin.online }}>{resolveDistinctAssistantGlyph(currentAssistant.name)}</Text>
                         )}
                       </View>
                       <View style={{ flex: 1, minWidth: 0, gap: 1 }}>

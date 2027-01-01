@@ -17,7 +17,7 @@ import type {
   AssistantConnectorTestResult,
   AssistantOrigin,
 } from "@herdr-pocket/protocol";
-import type { ConnectorSecretRecord, QqConnectorSecret } from "./configstore.ts";
+import type { ConnectorSecretRecord, QqConnectorSecret } from "./configContract.ts";
 import {
   emitBridgeTurnError,
   serveBridgeTurn,

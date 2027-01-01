@@ -1,7 +1,7 @@
 import {
   ACTION_CHAIN_PLUGIN_ID, PLUGIN_SETUP_CARD_IDS, getOfficialAssistantPluginMeta, type PluginSetupGoal,
 } from "@herdr-pocket/protocol";
-import type { ContentBlock } from "./llm.ts";
+import type { ContentBlock } from "./llmTypes.ts";
 
 export const DIAGNOSE_PLUGIN = "diagnose_plugin_setup";
 export const SETUP_PLUGIN = "setup_plugin";

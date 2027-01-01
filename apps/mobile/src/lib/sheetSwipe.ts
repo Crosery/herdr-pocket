@@ -108,3 +108,22 @@ export function computeSheetBackdropOpacity(dragOffset: number, sheetHeight: num
   const progress = Math.min(1, safeOffset / safeHeight);
   return Math.max(SHEET_SWIPE_MIN_BACKDROP_OPACITY, 1 - progress * (1 - SHEET_SWIPE_MIN_BACKDROP_OPACITY));
 }
+
+/**
+ * Derives a bottom sheet's max height from the caller contract (`"${number}%"` or numeric pt)
+ * and the real measured safe height above the soft keyboard and top inset.
+ * Uses zero arbitrary floor/ceiling clamps so short viewports with an open keyboard never overflow.
+ */
+export function resolvePocketSheetMaxHeight(
+  maxHeight: `${number}%` | number,
+  usableHeight: number,
+): number | `${number}%` {
+  if (!Number.isFinite(usableHeight) || usableHeight <= 0) return maxHeight;
+  const cap = Math.floor(usableHeight);
+  if (typeof maxHeight === "number") {
+    return Number.isFinite(maxHeight) && maxHeight > 0 ? Math.min(Math.floor(maxHeight), cap) : cap;
+  }
+  const ratio = Number.parseFloat(maxHeight) / 100;
+  if (!Number.isFinite(ratio) || ratio <= 0) return cap;
+  return Math.floor(cap * Math.min(1, ratio));
+}

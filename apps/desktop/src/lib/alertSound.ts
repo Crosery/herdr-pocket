@@ -1,4 +1,4 @@
-import type { SelectOption } from "../components/PocketUI";
+import type { SelectOption } from "./selectOption";
 import {
   detectPlatform,
   isSystemNotificationRecentlyDeduped,

@@ -1,4 +1,4 @@
-import type { AssistantAttachmentMime } from "./index.ts";
+import type { AssistantAttachmentMime } from "./assistantAttachments.ts";
 
 /** Maximum accepted width/height metadata value (guards malformed/absurd headers). */
 export const ATTACHMENT_MAX_DIMENSION_PX = 65_536;

@@ -308,7 +308,6 @@ export default function DevicesScreen() {
   const self = useLive((s) => s.self);
   const server = useSettings((s) => s.server);
   const isDemo = isMockServer(server);
-  const mobileUiV3 = useSettings((s) => s.mobileUiV3);
   const [target, setTarget] = useState<Device | null>(null);
   const [moreId, setMoreId] = useState<string | null>(null);
   const setMore = useCallback((d: Device | null) => setMoreId(d ? d.id : null), []);
@@ -588,8 +587,8 @@ export default function DevicesScreen() {
           </View>
         }
         ListEmptyComponent={<EmptyState mood="sleepy" title="还没有设备" body="用上面的“扫一扫”或“邀请设备”把电脑和手机加进来。" />}
-        scrollIndicatorInsets={{ bottom: mobileUiV3 ? computeV3TabBarMetrics(insets.bottom).scrollBottomPadding : 0 }}
-        contentContainerStyle={{ paddingLeft: horizontalPad(space.lg, insets.left), paddingRight: horizontalPad(space.lg, insets.right), paddingTop: space.sm, paddingBottom: mobileUiV3 ? computeV3TabBarMetrics(insets.bottom).scrollBottomPadding + space.lg : space.xxl }}
+        scrollIndicatorInsets={{ bottom: computeV3TabBarMetrics(insets.bottom).scrollBottomPadding }}
+        contentContainerStyle={{ paddingLeft: horizontalPad(space.lg, insets.left), paddingRight: horizontalPad(space.lg, insets.right), paddingTop: space.sm, paddingBottom: computeV3TabBarMetrics(insets.bottom).scrollBottomPadding + space.lg }}
       />
       {activeMore ? (
         <DeviceMoreActionSheet

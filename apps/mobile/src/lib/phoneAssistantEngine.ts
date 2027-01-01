@@ -4,4 +4,4 @@ export {
   phoneVoiceChoice,
   type EngineChoice,
   type EnginePatch,
-} from "../../../../packages/protocol/src/phone/phoneAssistantEngine.ts";
+} from "../../../../packages/protocol/src/public/phone-assistant.ts";

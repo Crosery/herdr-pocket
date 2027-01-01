@@ -10,4 +10,4 @@ export {
   type PhoneBadges,
   type PhoneSlot,
   type PhoneTab,
-} from "../../../../packages/protocol/src/phone/phoneNavigation.ts";
+} from "../../../../packages/protocol/src/public/phone-shell.ts";

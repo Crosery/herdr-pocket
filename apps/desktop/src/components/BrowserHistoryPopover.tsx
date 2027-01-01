@@ -2,107 +2,23 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Clock, Globe, RotateCcw, Search, Trash2, X } from "lucide-react";
 import {
-  clearHistoryRange,
-  createBrowserHistoryState,
   groupHistoryEntriesByDay,
   isImeComposingEvent,
-  recordHistoryVisit,
-  removeHistoryEntry,
   searchHistoryEntries,
-  undoRemoveHistoryEntry,
   type BrowserHistoryClearRange,
   type BrowserHistoryDayGroup,
-  type BrowserHistoryEntry,
   type BrowserHistoryState,
 } from "../lib/browserUx";
-import { createStore } from "../lib/store";
 import { PocketButton, PocketIconButton, PocketInput, fs, overlayStore } from "./PocketUI";
 
-const HISTORY_STORAGE_KEY = "herdr-pocket:browser-history:v1";
-
-function loadPersistedHistory(): BrowserHistoryEntry[] {
-  if (typeof window === "undefined") return [];
-  try {
-    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is BrowserHistoryEntry =>
-        typeof item === "object" &&
-        item !== null &&
-        typeof item.url === "string" &&
-        typeof item.title === "string" &&
-        typeof item.visitedAt === "number" &&
-        typeof item.visitCount === "number",
-    );
-  } catch {
-    return [];
-  }
-}
-
-function persistHistory(entries: readonly BrowserHistoryEntry[]): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(entries.slice(0, 500)));
-  } catch {
-    // ignore storage quota errors
-  }
-}
-
-export const sharedBrowserHistoryStore = createStore<BrowserHistoryState>(
-  createBrowserHistoryState(loadPersistedHistory()),
-);
-
-export function recordSharedBrowserHistory(visit: {
-  url: string;
-  title?: string;
-  visitedAt?: number;
-  faviconUrl?: string | null;
-}): void {
-  sharedBrowserHistoryStore.set((prev) => {
-    const next = recordHistoryVisit(prev, {
-      url: visit.url,
-      title: visit.title,
-      visitedAt: visit.visitedAt ?? Date.now(),
-      faviconUrl: visit.faviconUrl,
-    });
-    if (next !== prev) {
-      persistHistory(next.entries);
-    }
-    return next;
-  });
-}
-
-export function removeSharedBrowserHistory(url: string): void {
-  sharedBrowserHistoryStore.set((prev) => {
-    const next = removeHistoryEntry(prev, url);
-    if (next !== prev) {
-      persistHistory(next.entries);
-    }
-    return next;
-  });
-}
-
-export function undoRemoveSharedBrowserHistory(): void {
-  sharedBrowserHistoryStore.set((prev) => {
-    const next = undoRemoveHistoryEntry(prev);
-    if (next !== prev) {
-      persistHistory(next.entries);
-    }
-    return next;
-  });
-}
-
-export function clearSharedBrowserHistory(range: BrowserHistoryClearRange): void {
-  const now = Date.now();
-  const tzOffsetMinutes = -new Date(now).getTimezoneOffset();
-  sharedBrowserHistoryStore.set((prev) => {
-    const next = clearHistoryRange(prev, range, now, tzOffsetMinutes);
-    persistHistory(next.entries);
-    return next;
-  });
-}
+// Keep the existing component import surface for callers during migration.
+export {
+  clearSharedBrowserHistory,
+  recordSharedBrowserHistory,
+  removeSharedBrowserHistory,
+  sharedBrowserHistoryStore,
+  undoRemoveSharedBrowserHistory,
+} from "../lib/browserHistoryStore";
 
 const GROUP_LABELS: Record<BrowserHistoryDayGroup, string> = {
   today: "今天",

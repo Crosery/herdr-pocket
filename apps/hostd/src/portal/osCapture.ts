@@ -14,6 +14,8 @@ import {
 } from "@herdr-pocket/protocol";
 import { stateDir } from "@herdr-pocket/update";
 import { sniffJpegDimensions } from "../jpeg.ts";
+import type { CaptureExecResult, CaptureWindowResult } from "./captureContract.ts";
+export type { CaptureExecResult, CaptureWindowResult } from "./captureContract.ts";
 import { X11Capture, spawnX11, type X11Spawn } from "./x11Workers.ts";
 import { X11Input, validX11Target } from "./x11Input.ts";
 import { buildMacCaptureCliArgs } from "./lowBwProfile.ts";
@@ -21,12 +23,6 @@ import { WIN_CS_SRC, buildWin32InlinePs } from "./osCaptureWin.ts";
 import { PortalTargetBoundsTracker, mapNormalizedToHostBounds } from "./portalCoordMap.ts";
 import { WinLinuxHwEncoderRegistry, tryCaptureWinLinuxHwVideoFrame, type HwEncoderProbeResult } from "./hwEncoderProbe.ts";
 export { probeWinLinuxHardwareEncoders, selectPreferredHardwareEncoder, buildHwCaptureFfmpegArgs, type HwEncoderProbeResult } from "./hwEncoderProbe.ts";
-
-export interface CaptureExecResult {
-  code: number | null;
-  stdout: Buffer;
-  stderr: string;
-}
 
 export interface ProcessParentEntry {
   pid: number;
@@ -2001,26 +1997,6 @@ if cliArgs.first == "serve-bin" {
   exit(1)
 }
 `;
-
-export type CaptureWindowResult = {
-  mime: "image/jpeg" | "image/png" | "video/h264" | "video/hevc";
-  data: string;
-  rawBytes?: Buffer;
-  width: number;
-  height: number;
-  bounds?: RemoteWindowInfo["bounds"];
-  pid?: number;
-  cursorX?: number;
-  cursorY?: number;
-  cursorVisible?: boolean;
-  captureMs?: number;
-  nativeSeq?: string;
-  unchanged?: boolean;
-  codec?: "jpeg" | "png" | "h264" | "hevc";
-  keyframe?: boolean;
-  refinementPass?: number;
-  captureUs?: number;
-};
 
 export interface CaptureWindowOptions {
   maxWidth?: number;

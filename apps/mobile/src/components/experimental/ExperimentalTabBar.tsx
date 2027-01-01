@@ -7,6 +7,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { Agent, AssistantItem, Device, ProjectBotOverviewSnapshot } from "@herdr-pocket/protocol";
 import type { CuteIconName } from "../icons";
 import { computeV3TabBarMetrics } from "../../lib/layoutMetrics";
+import { assistantDestination, type AssistantDestination } from "../../lib/mobileAssistantDestinations";
 import { useAssistant } from "../../lib/assistant";
 import { computeNeedsYouBadgeCount } from "../../lib/mobileBotCollaborationClient";
 import { openAgentGuarded } from "../../lib/mobileNavGuard";
@@ -106,6 +107,7 @@ export const ExperimentalTabBar = memo(function ExperimentalTabBar(
   const set = useSettings(s => s.set);
   const defaultMode = useSettings(s => s.defaultAgentMode);
   const agentsCount = useSessionInboxCount();
+  const partnersEnabled = useAssistant(s => s.teaHouseEnabled);
   const assistantUnread = useAssistant(s => s.unread);
   const counts = useMemo(() => ({ agents: agentsCount, assistant: assistantUnread }), [agentsCount, assistantUnread]);
   const [drawer, setDrawer] = useState<{ handoff: string | null } | null>(null);
@@ -127,7 +129,7 @@ export const ExperimentalTabBar = memo(function ExperimentalTabBar(
     [descriptors, routes, saved],
   );
 
-  const select = useCallback((id: PhoneSlot | "handoff" | "settings") => {
+  const select = useCallback((id: PhoneSlot | AssistantDestination | "handoff" | "settings") => {
     const curProps = propsRef.current;
     const curRoute = curProps.state.routes[curProps.state.index]?.name;
     const findRoute = (name: string) => curProps.state.routes.find(r => r.name === name && curProps.descriptors[r.key]);
@@ -143,9 +145,11 @@ export const ExperimentalTabBar = memo(function ExperimentalTabBar(
       if (key && curProps.getHandoffKey?.(key) === key) openAgentGuarded(router, { key, tab: defaultModeRef.current });
       return;
     }
-    if (id === "calendar") {
+    if (id === "calendar" || id === "today" || id === "teahouse") {
+      const href = assistantDestination(id, id === "teahouse" && useAssistant.getState().teaHouseEnabled);
+      if (!href) return;
       triggerCommitHaptic(reducedRef.current);
-      router.navigate("/calendar");
+      router.navigate(href);
       return;
     }
     const route = findRoute(id === "settings" ? id : phoneRoute(id));
@@ -188,7 +192,7 @@ export const ExperimentalTabBar = memo(function ExperimentalTabBar(
       {drawer ? (
         <ExperimentalMoreSheet
           order={order} active={active} counts={counts} height={metrics.barHeight}
-          canHandoff={!!drawer.handoff}
+          canHandoff={!!drawer.handoff} partnersEnabled={partnersEnabled}
           onCommit={handleCommitOrder}
           onSelect={select}
           onDismiss={handleDismissDrawer}

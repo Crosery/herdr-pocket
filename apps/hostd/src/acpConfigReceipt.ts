@@ -6,18 +6,10 @@
  * notification from write #N (or initial session defaults) arrives while write #(N+1)
  * is in flight and previously discarded #(N+1)'s authoritative confirmation response.
  */
-import type { AcpAttempt, AcpFailureReason, AcpPromptResult } from "./acpAssistantRunner.ts";
+import type { AcpAttempt, AcpFailureReason, AcpPromptResult } from "./acpContracts.ts";
 
+export type { AcpFailureStage } from "./acpContracts.ts";
 type Json = Record<string, unknown>;
-
-export type AcpFailureStage =
-  | "configure_model_mismatch"
-  | "configure_effort_mismatch"
-  | "configure_effort_unsupported"
-  | "cooldown_skip"
-  | "session_load"
-  | "prompt_rpc"
-  | "rpc_error";
 
 export type AcpConfigWriteExpect =
   | { readonly kind: "model"; readonly value: string }

@@ -9,7 +9,7 @@
  * continues seamlessly in a clean session with zero drift or stalls.
  */
 import { redact } from "../eventlog.ts";
-import type { ContentBlock, Msg } from "./llm.ts";
+import type { ContentBlock, Msg } from "./llmTypes.ts";
 import { clip, oneLine } from "./speech.ts";
 
 /** Proactive handoff threshold: compact and rotate once usage reaches 75% of the context window. */

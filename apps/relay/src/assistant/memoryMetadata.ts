@@ -3,7 +3,7 @@ import {
   isMemoryNodeActive, type AssistantMemoryKind, type AssistantMemoryMetadata,
   type AssistantMemoryNode, type AssistantMemoryTemporalKind, type AssistantMemoryValidity,
 } from "@herdr-pocket/protocol";
-import { ConfigError } from "./configstore.ts";
+import { ConfigError } from "./configContract.ts";
 
 type Context = AssistantMemoryMetadata & Partial<Pick<AssistantMemoryNode, "sources" | "category" | "temporalKind" | "validity">>;
 type Stored = Omit<AssistantMemoryNode, "attention" | "tier">;

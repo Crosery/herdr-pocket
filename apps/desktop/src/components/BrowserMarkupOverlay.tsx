@@ -61,7 +61,6 @@ import {
   startEraseGesture,
   textHaloColor,
   undoSession,
-  type DownscaledExportResult,
   type MarkupDragShape,
   type MarkupPoint,
   type MarkupSessionState,
@@ -80,9 +79,8 @@ import {
   type SelectOption,
 } from "./PocketUI";
 
-export interface BrowserMarkupExport extends DownscaledExportResult {
-  shapeCount: number;
-}
+import type { BrowserMarkupExport } from "../lib/browserMarkupExport";
+export type { BrowserMarkupExport } from "../lib/browserMarkupExport";
 
 export interface BrowserMarkupOverlayProps {
   /** Base screenshot data URL or object URL to annotate. */

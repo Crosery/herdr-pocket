@@ -1,4 +1,4 @@
-import type { ConvEvent } from "./index.ts";
+import type { ConvEvent } from "./eventOrder.ts";
 
 /**
  * Pure protocol helpers for mathematically verified incremental `session.events` delta sync.

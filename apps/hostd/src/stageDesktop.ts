@@ -16,7 +16,7 @@ import { cp, mkdtemp, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { compareVersions, isReleaseEligibleForChannel, type GuardedUpdateMode, type ToolUpdateItemResult } from "@herdr-pocket/protocol";
 import { extractTarGz, isValidReleaseVersion } from "@herdr-pocket/update";
-import type { AppLatestTarget, ToolUpdateDeps } from "./toolUpdate.ts";
+import type { AppLatestTarget, ToolUpdateDeps } from "./toolUpdateContract.ts";
 import { downloadVerified, secureUrl, verifySignature } from "./stageTool.ts";
 
 const UNPACK_TIMEOUT_MS = 60_000;

@@ -2,8 +2,7 @@ import {
   ACP_MAX_IMAGE_BASE64_CHARS, ACP_MAX_PROMPT_IMAGES, ACP_RECOVERY_CONTEXT_MAX_CHARS,
   type AcpPromptImageBlock, type AcpPromptParams,
 } from "@herdr-pocket/protocol";
-import type { AcpFailureReason, AcpPromptRequest, AcpSavedSession } from "./acpAssistantRunner.ts";
-import type { AcpFailureStage } from "./acpConfigReceipt.ts";
+import type { AcpFailureReason, AcpFailureStage, AcpPromptRequest, AcpSavedSession } from "./acpContracts.ts";
 
 type Json = Record<string, unknown>;
 type ResumeMethod = "session/load" | "session/resume";

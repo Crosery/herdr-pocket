@@ -26,8 +26,10 @@ import {
   type AssistantMemoryTemporalKind,
 } from "@herdr-pocket/protocol";
 import { Card, PageBackground, PocketToast } from "../../components/ui";
+import { CONFIG_SCROLL_FRAME_STYLE, MobileConfigKeyboardFrame, useConfigScrollBottomPad } from "../../components/MobileConfigKeyboardFrame";
+import { EmptyMemoryState } from "../../components/EmptyMemoryState";
 import { MobileUnifiedMemoryView } from "../../components/MobileUnifiedMemoryView";
-import { getMobileUnifiedMemoryClient } from "../../lib/mobileUnifiedMemories";
+import { getMobileUnifiedMemoryClient } from "../../lib/mobileUnifiedMemoryRuntime";
 import { ConfigSnackbar, Field, Input, LoadState } from "../../components/configParts";
 import {
   PocketButton,
@@ -90,6 +92,7 @@ const DETAIL_NEIGHBOR_LIMIT = 40;
 
 export default function AssistantMemoriesScreen() {
   const p = usePalette();
+  const scrollBottomPad = useConfigScrollBottomPad();
   const routeParams = typeof expoRouter.useLocalSearchParams === "function"
     ? expoRouter.useLocalSearchParams<{ fromMemo?: string; assistantId?: string; assistantName?: string }>()
     : {};
@@ -356,9 +359,11 @@ export default function AssistantMemoriesScreen() {
   const totalEdges = memoryStats?.totalEdges ?? memoryEdges.length;
 
   return (
-    <PageBackground>
+    <PageBackground style={CONFIG_SCROLL_FRAME_STYLE}>
       {header}
+      <MobileConfigKeyboardFrame>
       <ScrollView
+        style={CONFIG_SCROLL_FRAME_STYLE}
         contentInsetAdjustmentBehavior="automatic"
         keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
         keyboardShouldPersistTaps="handled"
@@ -366,7 +371,7 @@ export default function AssistantMemoriesScreen() {
         contentContainerStyle={{
           paddingHorizontal: space.lg,
           paddingTop: space.md,
-          paddingBottom: space.xxxl + 24,
+          paddingBottom: scrollBottomPad,
           gap: space.md,
         }}
       >
@@ -615,6 +620,7 @@ export default function AssistantMemoriesScreen() {
           />
         )}
       </ScrollView>
+      </MobileConfigKeyboardFrame>
 
       {/* Calm Minimal Swipe-Down Memory Detail Sheet (auto-yields native modal slot whenever editor/link/delete opens) */}
       <MemoryDetailSheet
@@ -683,32 +689,6 @@ export default function AssistantMemoriesScreen() {
       <ConfigSnackbar message={null} onDismiss={() => undefined} />
       <PocketToast visible={Boolean(toast)} message={toast} bottom={36} onDismiss={() => setToast(null)} />
     </PageBackground>
-  );
-}
-
-function EmptyMemoryState({
-  title,
-  body,
-  actionLabel,
-  onAction,
-}: {
-  title: string;
-  body: string;
-  actionLabel: string;
-  onAction: () => void;
-}) {
-  const p = usePalette();
-  return (
-    <Card style={{ padding: space.xl, alignItems: "center", gap: space.sm }}>
-      <MaterialCommunityIcons name="graph-outline" size={26} color={p.faint} />
-      <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink, textAlign: "center" }}>{title}</Text>
-      <Text style={{ fontSize: 13, lineHeight: 19, color: p.muted, textAlign: "center" }}>{body}</Text>
-      <View style={{ paddingTop: space.xs }}>
-        <PocketButton size="sm" onPress={onAction}>
-          {actionLabel}
-        </PocketButton>
-      </View>
-    </Card>
   );
 }
 

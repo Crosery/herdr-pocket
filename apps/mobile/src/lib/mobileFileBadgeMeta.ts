@@ -4,7 +4,10 @@
  */
 import { formatMobileByteSize } from "./filePreview.ts";
 import type { Palette } from "../theme/tokens";
-import type { PocketIcon } from "../components/pocket";
+import type { ComponentProps } from "react";
+import type { MaterialCommunityIcons } from "@expo/vector-icons";
+
+type PocketIcon = ComponentProps<typeof MaterialCommunityIcons>["name"];
 
 export type MobileFileCategory =
   | "dir"

@@ -1,5 +1,5 @@
 import type { Agent } from "@herdr-pocket/protocol";
-import { openFileTab } from "../shell/shellStore";
+import { workspace } from "./workspaceAccess";
 import { logAction } from "./log";
 
 export interface ParsedFileTarget {
@@ -412,7 +412,7 @@ export function openAgentFileTarget(agent: Pick<Agent, "key" | "cwd"> | undefine
     ext,
     hasLine: parsed.line !== undefined,
   });
-  openFileTab(agent.key, parsed.path, parsed.title, {
+  workspace().openFileTab(agent.key, parsed.path, parsed.title, {
     absPath: parsed.absPath,
     line: parsed.line,
     endLine: parsed.endLine,

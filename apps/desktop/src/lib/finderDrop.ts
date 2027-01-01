@@ -3,36 +3,8 @@ import { dropKindOf, mediaTypeFor, shouldSkipVideoPreview, type DropKind, type S
 import { native } from "./native";
 export { filterTrustedOsDraggedItems, shouldTrustOsDraggedItems } from "./osDragMatch";
 
-export interface DraggedOsItem {
-  path: string;
-  name: string;
-  isDir: boolean;
-  size: number;
-}
-
-export interface SafeDroppedFiles {
-  files: File[];
-  folderNames: string[];
-  skippedDirs: string[];
-}
-
-export interface DropEntryLike {
-  isFile: boolean;
-  isDirectory: boolean;
-  name: string;
-  file?: (success: (file: File) => void, error?: (err: unknown) => void) => void;
-  createReader?: () => {
-    readEntries: (
-      success: (entries: readonly DropEntryLike[]) => void,
-      error?: (err: unknown) => void,
-    ) => void;
-  };
-}
-
-export interface DroppedDataSnapshot {
-  entries: DropEntryLike[];
-  files: File[];
-}
+import type { DraggedOsItem, SafeDroppedFiles, DropEntryLike, DroppedDataSnapshot } from "./osDragMatch";
+export type { DraggedOsItem, SafeDroppedFiles, DropEntryLike, DroppedDataSnapshot };
 
 export interface ClipboardPasteProbeInput {
   files?: ArrayLike<unknown> | null;

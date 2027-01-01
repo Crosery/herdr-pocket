@@ -16,12 +16,13 @@ import { H5InstallAppCard } from "./components/H5InstallAppCard";
 const H5PasskeyPromptModal = lazy(() => import("./components/H5PasskeyPromptModal").then((m) => ({ default: m.H5PasskeyPromptModal })));
 import { classifyAccountServerTarget } from "./lib/entryScreenMeta";
 import { TutorialSandboxStage, closeInteractiveTutorialReplay, tutorialReplayStore } from "./components/TutorialSandboxStage";
+import "./lib/desktopRelayFeatures";
+import { SourceLinkViewer } from "./components/SourceLinkViewer";
 import { UpdatePrompt } from "./components/UpdatePrompt";
 import { VoiceHud } from "./components/VoiceInput";
 import { OnboardingView, type OnboardStep } from "./views/OnboardingView";
 import type { SettingsSection } from "./views/SettingsView";
-import {
-  assistantConfigStore, assistantOnboardingModalStore, assistantStore,
+import { assistantConfigStore, assistantOnboardingModalStore, assistantStore,
   closeAssistantOnboardingModal, shouldAutoOpenDesktopAssistantOnboarding,
 } from "./lib/assistant";
 import { useBotCollaborationLifecycle } from "./lib/botLifecycle";
@@ -87,7 +88,6 @@ import { startDesktopPerfTelemetry } from "./lib/perfTelemetry";
 import { dispatchPaneFind, extractSingleLineSelection, isAnyPaneFindOpen } from "./lib/paneFind";
 import { terminalOwnsCtrlK } from "./lib/termKeys";
 import { attachHudToVoiceCall, dismissVoiceMessage, hangupVoiceCall, setVoiceMuted, startVoiceCall, voiceCallStore } from "./lib/voiceCall";
-
 declare const __FIRST_CHAT__: boolean;
 const firstChat = typeof __FIRST_CHAT__ !== "undefined" && __FIRST_CHAT__;
 const FirstEntry = lazy(()=>import("./components/first/FirstEntry"));
@@ -1319,7 +1319,7 @@ export function App() {
   return (
     <ToastProvider>
       <PocketErrorBoundary title="界面渲染出错">
-        <PocketAppShell />
+        <SourceLinkViewer><PocketAppShell /></SourceLinkViewer>
       </PocketErrorBoundary>
     </ToastProvider>
   );

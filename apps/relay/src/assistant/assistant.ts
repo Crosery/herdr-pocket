@@ -52,7 +52,6 @@ import {
   stripRedundantChannelPrefix,
   validateAssistantUserText,
   verdictToAnchorStatus,
-  type AcpHarnessInfoView,
   type AssistantCollapsibleDetail,
   type AssistantInlineAction,
   type AssistantInlineAnchor,
@@ -94,7 +93,6 @@ import {
   type AssistantState,
   type AssistantWebhookTool,
   type HostQuotasResult,
-  type LogEntry,
   type ConvEvent,
   type Device,
   type HerdrCommand,
@@ -106,7 +104,6 @@ import {
   type RpcMethod,
   type RpcParams,
   type RpcResult,
-  type ServerFrame,
   type SessionInfo,
   type StatusIndicatorSkin,
   type TaskCompletionReceipt,
@@ -118,12 +115,15 @@ import {
 } from "@herdr-pocket/protocol";
 import { phoneActivityNotice, phoneIncidentKey } from "./phoneIncident.ts";
 import { PhoneAppTurn, isImReply, privatePhoneTool } from "./phoneAppTools.ts";
-import { executeChannelReply } from "./phoneChannelReply.ts";
+import { executeChannelReply, type SocialActivitySink } from "./phoneChannelReply.ts";
 import { CHATUI_REPLY, cleanPhoneReply, draftPhoneReply, finalReplyInput, phonePartitionToken, phoneTurnIdentity } from "./phoneReply.ts";
 import { buildPhoneTeamTools } from "./phoneTeamTools.ts";
 import type { SocialPhoneService } from "./socialPhoneService.ts";
-import type { EventQuery, Store } from "../store.ts";
-import type { EventInput } from "../eventlog.ts";
+import type { Store } from "../store.ts";
+import type { InboundChannelMessage, PromotedSocialExcerpt } from "./channelAssistant.ts";
+import type { AssistantHost, AssistantSettingsPatch, Script, VoiceSink } from "./assistantPorts.ts";
+export type { AssistantHost, Script, VoiceSink };
+import type { EventInput } from "../eventTypes.ts";
 import { claimsDelivery, guardClaims, newFacts, type RunFacts } from "./guard.ts";
 import { accumulateTurnUsage, usageLogSuffix, usageTelemetryData } from "./turnUsage.ts";
 import { chatPluginTool, takePluginChat, type PluginChatTurn } from "./pluginChatSetup.ts";
@@ -343,7 +343,7 @@ import { executeValidatedSetReminder, isProseOnlyNoWriteRequest, markReminderJou
 import { createCalendarTurnWriteLedger, executeValidatedCreateCalendarTask, markCalendarJournalTurnErrored, resolveCalendarWriteReplyGuard, validateCalendarTaskAgainstUserQuery, type CalendarTurnWriteLedger } from "./calendarTaskValidation.ts";
 import {
   ChannelContextBoundarySeam, buildChannelContextPartitionId, filterToolsForChannelPartition,
-  resolveChannelIsolationPolicy, type BoundedChannelContext, type ChannelPartitionThreadScope,
+  resolveChannelIsolationPolicy, type ChannelPartitionThreadScope,
 } from "./channelContextBoundary.ts";
 import {
   BACKGROUND_WAKE_TOOLS, LOCAL_WAKE_TOOLS,
@@ -357,7 +357,7 @@ import {
 } from "./toolRegistry.ts";
 import { isDynamicConnectorToolName, resolveDynamicConnectorToolDefs, type ConnectorSetupFlow } from "./connectorSetupFlow.ts";
 import type { ConnectorReadyEvent } from "@herdr-pocket/protocol";
-import type { Sealer } from "./configstore.ts";
+import type { Sealer } from "../sealer.ts";
 import { evaluateToolSafetyBoundaryForTurn, createFiveLayerRuntime, executeFiveLayerTool, FIVE_LAYER_TOOL_DEFS, type FiveLayerRuntime } from "./fiveLayerTools.ts";
 import { APP_CAPABILITY_TOOL_DEFS, APP_CAPABILITY_TOOL_NAMES, createAssistantCapabilityRegistry, resolveAssistantTurnAuthority, type AppCapabilityRegistry, type CapabilityFeishuBridgeLike } from "./capabilities/index.ts";
 import {
@@ -406,22 +406,6 @@ import { NoticeRuns, batchEvidence, isErrorStop, type BatchEntry, type Stop, typ
 
 export { clip, noEmoji } from "./speech.ts";
 
-export interface AssistantHost {
-  devices(): Device[];
-  agents(): Agent[];
-  call<M extends RpcMethod>(deviceId: string, method: M, params: RpcParams<M>, timeoutMs?: number): Promise<RpcResult<M>>;
-  toViewers(frame: ServerFrame): void;
-  log(msg: string): void;
-  /** Structured event log (journal + table); falls back to `log`. */
-  event?(e: EventInput): void;
-  /** Reads the event log, for the `read_logs` tool. */
-  logs?(q: EventQuery): LogEntry[];
-  /** Optional cached probed local engines for automatic backup failover selection. */
-  acpHarnesses?(deviceId: string): readonly AcpHarnessInfoView[] | undefined;
-  /** Optional lazy single-flight host probe when Auto failover is ON and cache is cold. */
-  resolveAcpHarnesses?(deviceId: string, recheck?: boolean): Promise<readonly AcpHarnessInfoView[]>;
-}
-
 export interface AssistantOptions {
   store: Store;
   collabTargets?: CollabTargets;
@@ -464,7 +448,7 @@ export interface AssistantOptions {
   /** Live enriched snapshot of all external IM connectors (aggregated from active bridge runtimes). */
   getSocialChannelSnapshots?: () => AssistantConnectorConfig[];
   /** Optional observer invoked when assistant executes external IM channel tools (pushes live social_phone_event frames). */
-  onSocialActivity?: (ev: { opId?: string; turnId?: string; channel: "feishu" | "wechat" | "qq" | "dingtalk" | "wecom"; threadId: string; phase: "reading" | "drafting" | "pending_approval" | "sending" | "sent" | "failed" | "unverified"; targetLabel: string; detail?: string }) => void;
+  onSocialActivity?: SocialActivitySink;
   /** Shared Relay live owner presence & activity tracker. */
   ownerActivity?: OwnerActivityTracker;
   /** Optional provider summarizing Tea House online peers & specialties for the Unified Source Atlas. */
@@ -520,19 +504,6 @@ export interface AssistantOptions {
 
 /** Sink for proactive notices: phone push channel and an open voice call. */
 export type NoticeSink = (notice: Notice) => void;
-
-/** One live call's hooks into the assistant. */
-export interface VoiceSink {
-  notice(notice: Notice): void;
-  /** Agent statuses changed: the snapshot the voice answers from is stale. */
-  board?(): void;
-}
-
-/** What the voice gets back from a task: the line to say and silent notes for follow-ups. */
-export interface Script {
-  say: string;
-  keep: string;
-}
 
 /** Who asked, for the log. */
 export interface Asker {
@@ -2174,11 +2145,7 @@ export class Assistant {
   }
 
   updateSettings(
-    patch: Partial<Pick<AssistantSettings,
-      "confirm" | "busyMessageMode" | "plugins" | "avatarId" | "customName" |
-      "statusIndicatorSkin" | "agentIconTheme" | "liveAvatarDiyEnabled" | "liveAvatarRig" |
-      "teaHouseEnabled" | "actionChainEnabled" | "actionChainBackend"
-    >> & { webhooks?: unknown; actionChainApiKey?: string | null },
+    patch: AssistantSettingsPatch,
     by: string,
     afterCommit: (publish: () => void) => void = publish => publish(),
   ): AssistantSettings {
@@ -2525,7 +2492,7 @@ export class Assistant {
   handleQueueAction(body: Record<string, unknown>, ctx?: AssistantQueueHttpContext): AssistantQueueActionResponse { return dispatchAssistantQueueAction(this.queueController(), body, ctx); }
   handleProjectBotHttp(deps: Omit<ProjectBotRouteDeps, "runtime">): Promise<boolean> { return handleProjectBotRoutes({ ...deps, runtime: this.projectBots }); }
   /** Explicitly appends ONLY an owner-confirmed excerpt from an isolated external IM thread to the main chat timeline. */
-  appendPromotedSocialExcerpt(input: { threadId: string; channelLabel: string; title: string; excerpt: string; note?: string; actor?: string }): AssistantItem {
+  appendPromotedSocialExcerpt(input: PromotedSocialExcerpt): AssistantItem {
     const body = input.note?.trim() ? `[来自${input.channelLabel} · ${input.title}] ${input.note.trim()}\n> ${input.excerpt.trim()}` : `[来自${input.channelLabel} · ${input.title}]\n> ${input.excerpt.trim()}`;
     return this.put({ id: newId("sp"), ts: this.now(), role: "user", text: body, ...(input.actor ? { by: input.actor } : {}), via: "text" });
   }
@@ -2761,19 +2728,7 @@ export class Assistant {
    * per-conversation serial lock, first-class origin metadata, autonomous-first 3-tier triage,
    * and cross-channel Ack-Stop.
    */
-  async ingestChannelMessage(req: {
-    text: string;
-    origin: AssistantOrigin;
-    senderRole?: "owner" | "external" | "system";
-    isMentioned?: boolean;
-    coalesceWindowMs?: number;
-    flushImmediately?: boolean;
-    bypassSideJudge?: boolean;
-    priorPartitionContext?: BoundedChannelContext;
-    phoneActive?: () => boolean;
-    phoneConsultAllowed?: () => boolean;
-    phoneSignal?:AbortSignal;
-  }): Promise<{
+  async ingestChannelMessage(req: InboundChannelMessage): Promise<{
     handled: boolean;
     suppressed: boolean;
     coalescedParts: number;
@@ -3082,12 +3037,12 @@ export class Assistant {
           ? this.createAcpLlmForSession("assistant:phone:" + partitionId, { permissionModeOverride:"ask", fallbackLlm:this.llm })
           : this.llm;
         if (!llm) throw new Error("phone_model_unavailable");
-        const phoneCaps = isOwnerDm ? this.capabilities.createPhoneAdapter(resolveAssistantTurnAuthority({
+        const createCapabilities = isOwnerDm ? () => this.capabilities.createPhoneAdapter(resolveAssistantTurnAuthority({
           occasion: "text", origin: turnOrigin, senderRole: req.senderRole, userQuery: cleanBody,
           askFirst: this.confirmMode() === "always", isExternalPartition: false, items: this.items,
         })) : undefined;
         return await draftPhoneReply({
-          assistantName:this.name, llm, origin:turnOrigin, boundary, partitionId, signal, team, capabilities: phoneCaps, maxTokens:TEXT_MAX_OUTPUT_TOKENS,
+          assistantName:this.name, llm, origin:turnOrigin, boundary, partitionId, signal, team, createCapabilities, maxTokens:TEXT_MAX_OUTPUT_TOKENS,
         });
       } catch (err) {
         if (signal.aborted || this.closed) return "";

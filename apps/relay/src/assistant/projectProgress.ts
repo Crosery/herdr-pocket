@@ -4,8 +4,8 @@ import {
   type AssistantSubagentJob, type ProjectBotRecord, type ProjectItemStatus,
   type ProjectStatusResult, type ProjectStatusTarget,
 } from "@herdr-pocket/protocol";
-import type { CollaborationServices } from "./botCollaborationBridge.ts";
-import type { LlmResult, ToolDef } from "./llm.ts";
+import type { CollaborationServices } from "./collaborationServices.ts";
+import type { LlmResult, ToolDef } from "./llmTypes.ts";
 import type { ProjectBotStore } from "./projectBotStore.ts";
 import type { SubagentRunOutput } from "./subagentEngine.ts";
 import { markRoomProjectRead } from "./botRoomLive.ts";

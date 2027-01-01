@@ -26,7 +26,7 @@ import {
 } from "./accountRecoveryTools.ts";
 import { COLLAB_BOT_TOOLS } from "./collabBotToolCatalog.ts";
 import { APP_CAPABILITIES_INVOKE_TOOL, APP_CAPABILITIES_LIST_TOOL, APP_CAPABILITY_READ_ONLY_TOOLS } from "./capabilities/registry.ts";
-import type { ToolDef } from "./llm.ts";
+import type { ToolDef } from "./llmTypes.ts";
 import { PLUGIN_READ_ONLY_TOOLS } from "./plugins.ts";
 import { FIVE_LAYER_READ_ONLY_TOOLS } from "./fiveLayerTools.ts";
 import { isCasualChatQuery, isShortContinuationQuery } from "./promptCompiler.ts";

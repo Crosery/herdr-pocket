@@ -25,13 +25,8 @@ import { visibleAgentKeys } from "./agentAlertContext";
 import { hasPromptEvidence, promptIdentity } from "./agentPromptEvidence";
 import { rpcCall } from "./relay";
 import { agentSpace, allAgents, createStore, findAgent, liveStore, settingsStore, spacedTitle } from "./store";
-import {
-  openAgentTab,
-  shellStore,
-  tabLeaves,
-  toggleZoomTabPane,
-  type ShellState,
-} from "../shell/shellStore";
+import { currentWorkspace, whenWorkspaceReady } from "./workspaceAccess";
+import type { ShellState } from "./workspaceModel";
 
 export type AttentionCategory = "approval" | "question" | "error" | "completed";
 
@@ -639,6 +634,7 @@ export function isRuntimeAgentAttentionDismissed(
 }
 
 export function resetAttentionRuntimeForTest(opts?: { keepStorage?: boolean }): void {
+  cancelDeferredJump?.();
   clearPeekTimer();
   runtimeTracker.seeded = false;
   runtimeTracker.seededDevices?.clear();
@@ -707,7 +703,7 @@ function syncAttentionFromRuntime(): void {
     if (isSubagentLikeAgent(a)) rememberSubagentKey(a.key);
     else forgetSubagentKey(a.key);
   }
-  const focused = visibleAgentKeys(shellStore.get(), byKey, live.spaces);
+  const focused = visibleAgentKeys(currentWorkspace()?.store.get(), byKey, live.spaces);
   const prevState = attentionStore.get();
   const settings = settingsStore.get();
   const notifOn = settings.notifications;
@@ -908,6 +904,13 @@ export function clearAllAttentionItems(rendered?: readonly AttentionItem[]): voi
   savePersistedDismissedSigs(runtimeTracker.dismissedSigByKey);
 }
 
+let cancelDeferredJump: (() => void) | undefined;
+function sendAttentionReceipt(agent: Agent): void {
+  void rpcCall(agent.deviceId, "agent.seen", {
+    agent: agent.key, ...(typeof agent.turn === "number" ? { turn: agent.turn } : {}),
+  }).catch(() => {});
+}
+
 /** Re-read both the actual card and the live agent before navigation, and again
  * after the synchronous shell listeners run, before sending a seen receipt. */
 export function jumpToAttentionAgent(agentKey: string, expected?: AttentionItem): boolean {
@@ -919,20 +922,22 @@ export function jumpToAttentionAgent(agentKey: string, expected?: AttentionItem)
   if (!agentKey.startsWith("demo/")) {
     const agent = findAgent(agentKey);
     if (!agent || (target && !sameIncident(target, agent))) return false;
-    openAgentTab(agentKey, undefined, { trigger: "attention" });
-    for (const tab of shellStore.get().tabs) {
-      const leaf = tabLeaves(tab).find(l => l.content.kind === "agent" && l.content.agentKey === agentKey);
-      if (leaf && tab.split?.zoomedPaneId && tab.split.zoomedPaneId !== leaf.id) {
-        toggleZoomTabPane(tab.id, leaf.id);
-        break;
-      }
+    cancelDeferredJump?.();
+    const view = currentWorkspace();
+    if (view) view.revealAttentionAgent(agentKey);
+    else {
+      // Record the click locally right away, but never post a seen receipt
+      // until the actual workspace has opened the same, still-current agent.
+      cancelDeferredJump = whenWorkspaceReady(ready => {
+        if (findAgent(agentKey) !== agent || (target && !sameIncident(target, agent))) return;
+        ready.revealAttentionAgent(agentKey);
+        if (findAgent(agentKey) === agent && (!target || sameIncident(target, agent))) sendAttentionReceipt(agent);
+      });
     }
     if (target && !sameIncident(target, findAgent(agentKey))) return false;
     acknowledgeAgentAttention(agent.key, agent);
     if (target && !sameIncident(target, findAgent(agentKey))) return false;
-    void rpcCall(agent.deviceId, "agent.seen", {
-      agent: agent.key, ...(typeof agent.turn === "number" ? { turn: agent.turn } : {}),
-    }).catch(() => {});
+    if (view) sendAttentionReceipt(agent);
   }
   if (target) {
     if (attentionStore.get().peek?.id === target.id) clearPeekTimer();
@@ -1012,10 +1017,13 @@ export function startAttentionCenter(): () => void {
       runtimeTracker.dismissedSigByKey.set(k, v);
     }
   }
-  syncAttentionFromRuntime();
-
+  if (!currentWorkspace()) syncAttentionFromRuntime();
   const unsubLive = liveStore.subscribe(syncAttentionFromRuntime);
-  const unsubShell = shellStore.subscribe(syncAttentionFromRuntime);
+  let unsubShell: (() => void) | undefined;
+  const cancelAttach = whenWorkspaceReady(view => {
+    unsubShell = view.store.subscribe(syncAttentionFromRuntime);
+    syncAttentionFromRuntime();
+  });
 
   const onFocus = () => {
     attentionStore.set({ windowFocused: true });
@@ -1038,7 +1046,9 @@ export function startAttentionCenter(): () => void {
 
   return () => {
     unsubLive();
-    unsubShell();
+    cancelAttach();
+    unsubShell?.();
+    cancelDeferredJump?.();
     clearPeekTimer();
     if (typeof window !== "undefined") {
       window.removeEventListener("focus", onFocus);

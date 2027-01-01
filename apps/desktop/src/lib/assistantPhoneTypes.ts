@@ -5,11 +5,40 @@
  * Strictly isolates external social channel threads from the owner<->assistant timeline unless
  * the owner explicitly confirms "带到主对话".
  */
-import type { AssistantConnectorConfig, AssistantItem } from "@herdr-pocket/protocol";
-import { threadAccount } from "./phoneInbox";
-import type { SocialBrandId } from "../components/SocialBrandIcons";
+import type { AssistantConnectorConfig, AssistantConnectorKind, AssistantItem, SocialQrPlatform } from "@herdr-pocket/protocol";
+export function threadAccount(thread: AssistantPhoneThread, accounts: readonly AssistantPhoneAccount[]) {
+  const matches = accounts.filter(a => a.assistantId === thread.assistantId && a.channel === thread.channel);
+  const binding = thread.bindingId?.trim();
+  const connector = thread.connectorId?.trim();
+  if (!binding && !connector) return matches.length === 1 ? matches[0] : undefined;
+  const same = connector ? matches.filter(a => (a.connectorId ?? a.id) === connector) : [];
 
-export type AssistantPhoneChannel = "feishu" | "wechat" | "qq" | "dingtalk" | "wecom";
+  // A distinct binding is authoritative. A legacy mirror has only one identifier,
+  // carried in both fields; it can still address a bound account by that binding.
+  if (binding) {
+    const exact = matches.filter(a => a.bindingId === binding);
+    if (exact.length) {
+      if (exact.length !== 1) return;
+      const account = exact[0]!;
+      if (!connector || account.connectorId === connector) return account;
+      if (same.length) return same.includes(account) ? account : undefined;
+      return connector === binding || !account.connectorId ? account : undefined;
+    }
+  }
+  // Never fall through a revoked binding to another bound account on the same connector.
+  const legacy = binding ? matches.filter(a => !a.bindingId && (a.id === binding || a.connectorId === binding)) : [];
+  if (!connector) return legacy.length === 1 ? legacy[0] : undefined;
+  if (same.length !== 1 || (binding && same[0]!.bindingId)) return;
+  if (legacy.length && (legacy.length !== 1 || legacy[0] !== same[0])) return;
+  return same[0];
+}
+
+export type PhoneSyncState = {
+  phase: "idle" | "loading" | "ready" | "error";
+  reason: string;
+};
+
+export type AssistantPhoneChannel = SocialQrPlatform;
 
 export type AssistantPhoneStatus = "unreplied" | "replied" | "pending_approval" | "taken_over";
 
@@ -282,7 +311,7 @@ export function computeAssistantPhoneLayout(
 export const SOCIAL_PHONE_CHANNELS: ReadonlyArray<{
   id: AssistantPhoneChannel;
   label: string;
-  brand: SocialBrandId;
+  brand: AssistantConnectorKind;
 }> = [
   { id: "feishu", label: "飞书", brand: "feishu" },
   { id: "wechat", label: "微信", brand: "wechat" },

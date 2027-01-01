@@ -540,7 +540,7 @@ export function auditAiBenchmark(rootDir = REPO_ROOT, options = {}) {
     try {
       const res = spawnSync(
         process.execPath,
-        [join(rootDir, "scripts", "verify", "run-benchmarks.mjs"), "--json", outJson, "--no-persist"],
+        [join(rootDir, "scripts", "verify", "run-benchmarks.mjs"), "--scenarios-only", "--json", outJson, "--no-persist"],
         {
           cwd: rootDir,
           env: buildWorkspaceTestEnv(process.env, rootDir),

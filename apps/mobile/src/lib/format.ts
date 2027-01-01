@@ -1,6 +1,6 @@
 import { sessionPreview } from "./sessionAttention.ts";
 import type { Agent } from "@herdr-pocket/protocol";
-import { unwrapEnvelopeTitle } from "../../../../packages/protocol/src/peerTimeline.ts";
+import { unwrapEnvelopeTitle } from "../../../../packages/protocol/src/public/conversation.ts";
 
 /** Last part of a path; Windows computers send `C:\...` paths. */
 export function basename(path?: string | null): string {

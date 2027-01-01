@@ -20,7 +20,7 @@ import {
 } from "../lib/mobilePluginZeroBurdenHelper";
 import { resolveCompactToneColors } from "./MobilePluginCompactCard";
 import { MobilePluginDynamicModelField } from "./MobilePluginDynamicModelField";
-import type { MobileSdkPluginCenterUi, MobileSdkPluginPalette } from "./MobileSdkPluginCenter";
+import type { MobileSdkPluginCenterUi, MobileSdkPluginPalette } from "./mobileSdkPluginUi";
 
 export interface MobilePluginFormDraftLike {
   values: Record<string, string | number | boolean>;

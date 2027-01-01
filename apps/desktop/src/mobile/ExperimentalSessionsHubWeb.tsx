@@ -1,5 +1,5 @@
 /**
- * Experimental Sessions Hub for H5 / HarmonyOS (`mobileUiV3`).
+ * Sessions Hub for H5 / HarmonyOS.
  * Mirrors Native B2 `ExperimentalSessionsHub.tsx`:
  * - Clean single-row topbar: interactive `全部会话 ⌄` scope trigger (no persistent stats row or horizontal chip walls),
  *   tap-to-reveal search (with scroll-offset restoration on exit), space/recent grouping toggle, and `+` new session.
@@ -31,6 +31,7 @@ import { agentSpace, agentTitle, allAgents, liveStore, relTime, settingsStore, u
 import { canUseChatUi } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
 import { CreateAgentModal } from "../views/AgentsView";
+import { MobileQuickSessionStrip } from "./MobileQuickSessionStrip";
 import { MobileProjectPickerModal } from "./MobileProjectPickerModal";
 import { MobileQuotaQuickSwitchSheetWeb, MobileQuotaStatusDotWeb } from "./MobileQuotaQuickSwitchWeb";
 import { MOBILE_SEARCH_PLACEHOLDER, MobileSmartSearchPanel } from "./MobileSmartSearchPanel";
@@ -54,6 +55,7 @@ import {
   readWebAgentErrorMeta,
 } from "./mobileSessionFilters";
 import { usePersistedMobileLocator } from "./usePersistedMobileLocator";
+import { applyH5ScopePanelBudget, nextPastQueueState } from "./h5ScopePanelLayout";
 
 export {
   QUEUE_PILL_HIDE_HYSTERESIS_PX,
@@ -66,18 +68,6 @@ export {
   type WebSessionRowMeta,
   type WebSessionSemanticStatus,
 };
-
-function nextPastQueueState(scroll: HTMLElement, queue: HTMLElement | null, prevVisible: boolean): boolean {
-  if (!queue) return false;
-  // Mount as soon as the queue exits the scrollport (0px show offset) while keeping the
-  // 24px hide hysteresis band so small upward reversals never strobe the queue pill.
-  return evaluateQueuePillVisibility(
-    prevVisible,
-    queue.getBoundingClientRect().bottom,
-    scroll.getBoundingClientRect().top,
-    0,
-  );
-}
 const useIsoLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 const recentTs = (a: Agent) => a.statusSince ?? a.updatedAt;
 
@@ -104,6 +94,7 @@ export function ExperimentalSessionsHubWeb({
   const queueRef = useRef<HTMLDivElement>(null);
   const rooms = botCollaborationStore.use((s) => s.rooms);
 
+  const hubRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const queuePillWrapRef = useRef<HTMLDivElement>(null);
   const lastQueuePillHeightRef = useRef(0);
@@ -368,8 +359,17 @@ export function ExperimentalSessionsHubWeb({
 
   const tailSectionLabel = hostFilter ? `其他会话 · ${triage.rest.length}` : `空闲与全部 · ${triage.rest.length}`;
 
+  useIsoLayoutEffect(() => {
+    const el = hubRef.current;
+    if (!el) return;
+    applyH5ScopePanelBudget(el);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => { applyH5ScopePanelBudget(el); }) : null;
+    ro?.observe(el);
+    return () => { ro?.disconnect(); };
+  }, []);
+
   return (
-    <div className="mp-exp-hub" data-testid="experimental-sessions-hub-web">
+    <div ref={hubRef} className="mp-exp-hub" data-testid="experimental-sessions-hub-web">
       <div className="mp-exp-topbar">
         <button
           ref={scopeTriggerRef}
@@ -510,6 +510,10 @@ export function ExperimentalSessionsHubWeb({
             </div>
           ) : null}
 
+          {scopeOpen ? (
+            <MobileQuickSessionStrip agents={all} devices={devices}
+              onSelectAgent={(key, mode) => { closeScopePanel(false); onSelectAgent(key, mode); }} />
+          ) : null}
           {projectDirectory.length > 0 ? (
             <div className="mp-exp-scope-collab">
               <div className="mp-exp-scope-sec-label">按项目定位</div>

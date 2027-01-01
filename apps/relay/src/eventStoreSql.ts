@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { EventRow } from "./store.ts";
+import type { EventRow } from "./eventTypes.ts";
 
 /**
  * Durable SQLite schema & atomic transactional write helpers for the relay event log.

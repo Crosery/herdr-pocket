@@ -4,7 +4,7 @@ import type {
   ComputerUseRuntimeMode,
   ComputerUseSessionSummary,
   ComputerUseUpstreamInfo,
-} from "./index.ts";
+} from "./computerUseContracts.ts";
 
 /** Local capabilities and the last completed slow-probe snapshot, not permission to act. */
 export interface ComputerUseStatus {

@@ -1,6 +1,6 @@
-import { threadAccount } from "./phoneInbox";
-import type { AssistantPhoneIdentityOption, AssistantPhoneState, AssistantPhoneThread } from "./assistantPhoneTypes";
-import type { phoneSyncStore } from "./phoneSyncState";
+import {
+  threadAccount, type AssistantPhoneIdentityOption, type AssistantPhoneState, type AssistantPhoneThread, type PhoneSyncState,
+} from "./assistantPhoneTypes";
 
 // REST addresses threads by id alone, even when the screen is filtered to one assistant.
 export function uniquePhoneThread(threads: readonly AssistantPhoneThread[], threadId: string): AssistantPhoneThread | undefined {
@@ -68,7 +68,7 @@ export function phoneReplyAccess(
   thread: AssistantPhoneThread | null,
   assistant: AssistantPhoneIdentityOption,
   mode: "demo" | "offline" | "live",
-  phase: ReturnType<typeof phoneSyncStore.get>["phase"],
+  phase: PhoneSyncState["phase"],
   action: "reply" | "handoff" = "reply",
 ): "local" | "remote" | "readonly" {
   if (!phone.open || !thread || phone.activeThreadId !== thread.id ||

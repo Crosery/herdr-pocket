@@ -41,7 +41,7 @@ import { agentTitle, canUseMobileChatUi } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { resolveMobileAgentStatusKey } from "../../lib/mobileUiHelpers";
 import { CHAT_SCROLL_EVENT_THROTTLE_MS } from "../../lib/mobileScrollStability";
-import { solveMobileBottomBoundary } from "../../lib/mobileBottomBoundary";
+import { solveMobileNavClearance } from "../../lib/mobileNavClearance";
 import { openAgentGuarded, releaseAgentOpenGuard } from "../../lib/mobileNavGuard";
 import {
   NEEDS_YOU_DEFAULT_ACTIONS,
@@ -52,8 +52,12 @@ import {
 } from "../../lib/mobileBotCollaborationClient";
 import { loadMobileProjectBotOverview } from "../../lib/mobileProjectBotClient";
 import { buildMobileSpaceDeletePayload, createMobileCloseScope, describeMobileSpaceCloseBody, getMobileSpaceClosingVersion, isMobileAgentHiddenBySpaceClose, mobileSpacesCacheSig, observeMobileSpaceFilter, resolveAuthoritativeSpaceId, resolveMobileAgentSpace, runNonBlockingMobileSpaceDelete, shouldClearMobileSpaceFilterOnConfirm, subscribeMobileSpaceClosing, type MobileSpaceDeletePayload, type SpaceInfoLike } from "../../lib/mobileSpaceDelete";
-import { buildOrderedHostList, groupAgentsByHostSpace, partitionSessionsTriageCore, resolveScopedNeedsYouRows, shouldShowRowDeviceName, type ActiveSpaceScope } from "../../lib/mobileProjectLocator";
-import { useMobileProjectScopeView } from "../../lib/usePersistedMobileScope";
+import { buildOrderedHostList, partitionSessionsTriageCore, resolveScopedNeedsYouRows, shouldShowRowDeviceName, type ActiveSpaceScope } from "../../lib/mobileProjectLocator";
+import { MobileSpaceDirectoryBar } from "../MobileAgentsFilterStrip";
+import { useSessionSpaceGroups } from "./useSessionSpaceGroups";
+import { SessionQuickFilters } from "./SessionQuickFilters";
+import { matchesMobileAgentQuickFilter } from "../../lib/mobileQuickSessions";
+import { useMobileProjectScopeView, usePersistedMobileQuickFilter } from "../../lib/usePersistedMobileScope";
 import { call, pingNow } from "../../lib/relay";
 import { allAgents, useLive, useSettings } from "../../lib/store";
 import { recordPhoneProjectVisit } from "../../lib/mobilePhoneSessionActivity";
@@ -181,9 +185,16 @@ export function ExperimentalSessionsHub() {
   const all = useMemo(() => allAgents(agentsByHost).filter((a) => { if (!showShells && a.isShell) return false; const cached = qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId]); const spName = resolveMobileAgentSpace(a, cached?.spaces); return !spName || !isMobileAgentHiddenBySpaceClose(a, spName, resolveAuthoritativeSpaceId(cached?.spaces, spName), closingSpaceVer); }), [agentsByHost, closingSpaceVer, qc, showShells]);
   const hostScoped = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
   const persistSpaceScope = useCallback((activeSpaceScope: ActiveSpaceScope | null) => setSettings({ activeSpaceScope }), [setSettings]);
-  const { duplicateSpaceNames, projectDirectory, activeScope: activeProjectScope, setScope: setPersistedProjectScope, activeLabel: activeProject, scoped } = useMobileProjectScopeView({
+  const { duplicateSpaceNames, projectDirectory, activeScope: activeProjectScope, setScope: setPersistedProjectScope, activeLabel: activeProject, scoped: projectAgents } = useMobileProjectScopeView({
     all, hostScoped, devices, hostFilter, snapshotReady: hasSnapshot !== false && hosts.length > 0, savedScope: savedSpaceScope, isOnline, persist: persistSpaceScope, getSpaceName: resolveAgentSpace,
   });
+  const [filter, setFilter] = usePersistedMobileQuickFilter({
+    savedFilter: useSettings((s) => s.agentQuickFilter),
+    persist: (agentQuickFilter) => setSettings({ agentQuickFilter }),
+  });
+  const scoped = useMemo(() => filter
+    ? projectAgents.filter(a => matchesMobileAgentQuickFilter(a, isOnline(a), filter))
+    : projectAgents, [filter, isOnline, projectAgents]);
   const setProjectScope = useCallback((next: ActiveSpaceScope | null) => {
     if (next?.space && next.space !== activeProjectScope?.space) recordPhoneProjectVisit(next.space);
     setPersistedProjectScope(next);
@@ -198,13 +209,13 @@ export function ExperimentalSessionsHub() {
     () =>
       resolveScopedNeedsYouRows({
         activeScope: activeProjectScope,
-        allNeedsYou: allTriage.needsYou,
+        allNeedsYou: filter ? scopedTriage.needsYou : allTriage.needsYou,
         scopedNeedsYou: scopedTriage.needsYou,
-        extraNeedsYou: rawExtraNeedsYou,
+        extraNeedsYou: filter ? [] : rawExtraNeedsYou,
         allAgentsByKey: allByKey,
         getSpaceName: resolveAgentSpace,
       }),
-    [activeProjectScope, allByKey, allTriage.needsYou, rawExtraNeedsYou, resolveAgentSpace, scopedTriage.needsYou],
+    [activeProjectScope, filter, allByKey, allTriage.needsYou, rawExtraNeedsYou, resolveAgentSpace, scopedTriage.needsYou],
   );
   const triage = useMemo(
     () => ({ needsYou: scopedNeeds.needsYou, working: scopedTriage.working, done: scopedTriage.done, rest: scopedTriage.rest }),
@@ -218,13 +229,18 @@ export function ExperimentalSessionsHub() {
     return map;
   }, [all]);
 
-  const groupedRest = useMemo(
-    () => (grouping === "space" ? groupAgentsByHostSpace(triage.rest, resolveAgentSpace) : null),
-    [grouping, resolveAgentSpace, triage.rest],
+  const { groups: groupedRest, working, done, toggleFold, directory } = useSessionSpaceGroups(
+    grouping === "space" && !activeProjectScope && !filter, scopedTriage, resolveAgentSpace, foldedGroups, setSettings,
   );
 
   const q = query.trim();
-  const smartSearch = useMobileSmartSearch({ query, agents: scoped, devices, hosts, hostFilter, activeSpace: null, statusFilter: null, isOnline });
+  const smartSearch = useMobileSmartSearch({ query, agents: scoped, devices, hosts, hostFilter, activeSpace: activeProjectScope?.space ?? null, statusFilter: filter === "active" ? null : filter, isOnline });
+
+  const searchResults = useMemo(() => {
+    if (!q || (!filter && !activeProjectScope)) return smartSearch.results;
+    const { results, agentByKey } = smartSearch;
+    return { ...results, messages: results.messages.filter(hit => hit.agentKey && agentByKey.has(hit.agentKey)) };
+  }, [q, filter, activeProjectScope, smartSearch.results, smartSearch.agentByKey]);
 
   const openSession = useCallback((agent: Agent, search?: AgentSearchTarget) => {
     openAgentGuarded(router, { key: agent.key, tab: !canUseMobileChatUi(agent) ? "terminal" : search ? "chat" : defaultAgentMode, search });
@@ -239,10 +255,6 @@ export function ExperimentalSessionsHub() {
     const targetPath = agent.cwd;
     void import("expo-clipboard").then((clip) => clip.setStringAsync(targetPath)).then(() => setToast("路径已复制")).catch(() => setToast("复制路径失败"));
   }, []);
-
-  const toggleFold = useCallback((key: string) => {
-    setSettings({ foldedGroups: foldedGroups.includes(key) ? foldedGroups.filter((k) => k !== key) : [...foldedGroups, key] });
-  }, [foldedGroups, setSettings]);
 
   const requestDeleteSpace = useCallback((hostId: string, spaceName: string, _count?: number) => {
     const spaces = qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", hostId])?.spaces;
@@ -294,11 +306,12 @@ export function ExperimentalSessionsHub() {
   const padRight = horizontalPad(space.lg, insets.right);
   const bottomBoundary = useMemo(
     () =>
-      solveMobileBottomBoundary({
+      solveMobileNavClearance({
         platform: Platform.OS === "ios" ? "ios" : Platform.OS === "android" ? "android" : "web",
         windowHeight: winHeight,
         safeBottomInset: insets.bottom,
         tabBarMode: "floating",
+        tabBarBorderWidth: StyleSheet.hairlineWidth,
         keyboardOpen,
         keyboardHeight,
         keyboardScreenY,
@@ -313,7 +326,7 @@ export function ExperimentalSessionsHub() {
         : null,
     [activeProjectScope, devices, duplicateSpaceNames, hostFilter, hosts.length],
   );
-  const showSpaceName = grouping !== "space";
+  const showSpaceName = !groupedRest;
 
   const listItems = useMemo<HubListItem[]>(() => {
     const out: HubListItem[] = [];
@@ -336,25 +349,25 @@ export function ExperimentalSessionsHub() {
         out.push({ id: `extra:${item.id}`, kind: "extraNeedsYou", item, targetAgent, targetOnline: targetAgent ? Boolean(devices[targetAgent.deviceId]?.online) : false, showDivider: rowIdx > 0, firstInCard: rowIdx === 0, lastInCard: rowIdx === totalCardRows - 1 });
       }
     }
-    if (triage.working.length > 0) {
-      out.push({ id: "sec:working", kind: "section", title: `运行中 · ${triage.working.length}`, accent: false });
-      for (let i = 0; i < triage.working.length; i += 1) {
-        const a = triage.working[i]!;
-        out.push({ id: `work:${a.key}`, kind: "session", agent: a, online: isOnline(a), hostName: hostNameFor(a), showSpaceName, showDivider: i > 0, firstInCard: i === 0, lastInCard: i === triage.working.length - 1, accentCard: false });
+    if (working.length > 0) {
+      out.push({ id: "sec:working", kind: "section", title: `运行中 · ${working.length}`, accent: false });
+      for (let i = 0; i < working.length; i += 1) {
+        const a = working[i]!;
+        out.push({ id: `work:${a.key}`, kind: "session", agent: a, online: isOnline(a), hostName: hostNameFor(a), showSpaceName, showDivider: i > 0, firstInCard: i === 0, lastInCard: i === working.length - 1, accentCard: false });
       }
     }
-    if (triage.done.length > 0) {
-      out.push({ id: "sec:done", kind: "section", title: `已完成 · ${triage.done.length}`, accent: false });
-      for (let i = 0; i < triage.done.length; i += 1) {
-        const a = triage.done[i]!;
-        out.push({ id: `done:${a.key}`, kind: "session", agent: a, online: isOnline(a), hostName: hostNameFor(a), showSpaceName, showDivider: i > 0, firstInCard: i === 0, lastInCard: i === triage.done.length - 1, accentCard: false });
+    if (done.length > 0) {
+      out.push({ id: "sec:done", kind: "section", title: `已完成 · ${done.length}`, accent: false });
+      for (let i = 0; i < done.length; i += 1) {
+        const a = done[i]!;
+        out.push({ id: `done:${a.key}`, kind: "session", agent: a, online: isOnline(a), hostName: hostNameFor(a), showSpaceName, showDivider: i > 0, firstInCard: i === 0, lastInCard: i === done.length - 1, accentCard: false });
       }
     }
-    if (triage.rest.length > 0) {
+    if (triage.rest.length > 0 || groupedRest?.length) {
       if (grouping === "space" && groupedRest) {
         out.push({ id: "sec:rest-space", kind: "section", title: "全部会话 · 按空间", accent: false });
         for (const g of groupedRest) {
-          const folded = foldedGroups.includes(g.foldKey);
+          const folded = g.folded;
           out.push({ id: `sph:${g.foldKey}`, kind: "spaceHeader", foldKey: g.foldKey, hostId: g.hostId, spaceName: g.spaceName, count: g.items.length, folded, canDelete: Boolean(g.spaceName && devices[g.hostId]?.online) });
           if (!folded) {
             for (let i = 0; i < g.items.length; i += 1) {
@@ -372,10 +385,14 @@ export function ExperimentalSessionsHub() {
       }
     }
     return out;
-  }, [allByKey, devices, extraNeedsYou, foldedGroups, groupedRest, grouping, hostNameFor, hosts.length, isOnline, scoped.length, selectedHost, showSpaceName, totalNeedsYou, triage.done, triage.needsYou, triage.rest, triage.working]);
+  }, [allByKey, devices, extraNeedsYou, groupedRest, grouping, hostNameFor, hosts.length, isOnline, scoped.length, selectedHost, showSpaceName, totalNeedsYou, done, triage.needsYou, triage.rest, working]);
 
   const renderHubItem = useCallback(({ item }: { item: HubListItem }) => {
     if (item.kind === "empty") {
+      if (filter && !item.noHosts) return (
+        <MobileQuietSessionEmpty palette={p} icon="layers-outline" title="没有符合筛选条件的会话"
+          body="选择「全部」，查看当前范围内的其他会话。" />
+      );
       return (
         <MobileQuietSessionEmpty
           palette={p}
@@ -419,7 +436,7 @@ export function ExperimentalSessionsHub() {
       const label = item.spaceName ?? "未分空间";
       return (
         <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: space.md, paddingVertical: 6, minHeight: 46, gap: 8, backgroundColor: p.surface, borderLeftWidth: StyleSheet.hairlineWidth, borderRightWidth: StyleSheet.hairlineWidth, borderTopWidth: StyleSheet.hairlineWidth, borderBottomWidth: item.folded ? StyleSheet.hairlineWidth : 0, borderColor: p.divider, borderTopLeftRadius: radius.card, borderTopRightRadius: radius.card, borderBottomLeftRadius: item.folded ? radius.card : 0, borderBottomRightRadius: item.folded ? radius.card : 0, marginBottom: item.folded ? space.sm : 0 }}>
-          <Pressable onPress={() => toggleFold(item.foldKey)} style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 36, flexDirection: "row", alignItems: "center", gap: 8, opacity: pressed ? 0.72 : 1 })}>
+          <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ expanded: !item.folded }} onPress={() => toggleFold(item.foldKey, item.folded)} style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 36, flexDirection: "row", alignItems: "center", gap: 8, opacity: pressed ? 0.72 : 1 })}>
             {item.spaceName ? <SpaceBadge name={item.spaceName} size={20} /> : <MaterialCommunityIcons name="folder-outline" size={17} color={p.muted} />}
             <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{label}</Text>
             <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint, flexShrink: 0 }}>{item.count}</Text>
@@ -470,16 +487,16 @@ export function ExperimentalSessionsHub() {
         </View>
       </Pressable>
     );
-  }, [copySessionPath, minuteBucket, openExtra, openSession, openSessionTerminal, p, requestDeleteSpace, toggleFold]);
+  }, [filter, setFilter, copySessionPath, minuteBucket, openExtra, openSession, openSessionTerminal, p, requestDeleteSpace, toggleFold]);
 
   const listContentStyle = useMemo(
-    () => ({ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, paddingBottom: bottomBoundary.listTailPadding }),
-    [bottomBoundary.listTailPadding, padLeft, padRight],
+    () => ({ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, paddingBottom: bottomBoundary.scrollContentBottomPad }),
+    [bottomBoundary.scrollContentBottomPad, padLeft, padRight],
   );
   const NativeFlatList = (ReactNative as { FlatList?: typeof FlatListType }).FlatList;
 
   return (
-    <PageBackground>
+    <PageBackground style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
       <View style={{ paddingTop: insets.top + space.xs }}><ConnectionBanner /></View>
 
       {/* Single clean 52dp top bar: `全部会话 ⌄` (or selected host) | borderless Search, QR Scan, primary `+`; search expands in-place. */}
@@ -586,23 +603,30 @@ export function ExperimentalSessionsHub() {
       </View>
 
       {activeProject && !searching ? (
-        <MobileActiveProjectChip palette={p} projectName={activeProject} sessionCount={scoped.length} padLeft={padLeft} padRight={padRight} onPressSwitch={() => setProjectPickerOpen(true)} onClear={() => setProjectScope(null)} />
+        <MobileActiveProjectChip palette={p} projectName={activeProject} sessionCount={projectAgents.length} padLeft={padLeft} padRight={padRight} onPressSwitch={() => setProjectPickerOpen(true)} onClear={() => setProjectScope(null)} />
       ) : null}
 
+      {!searching ? (
+        <SessionQuickFilters padLeft={padLeft} padRight={padRight} agents={projectAgents} isOnline={isOnline}
+          filter={filter} onFilter={setFilter} projects={projectDirectory} activeProject={activeProject}
+          onProject={setProjectScope} openPicker={() => setProjectPickerOpen(true)} />
+      ) : null}
+      {!searching && directory ? <MobileSpaceDirectoryBar palette={p} padLeft={padLeft} padRight={padRight} {...directory} /> : null}
       {q ? (
         <MobileSmartSearchResults
-          scrollable characterFree results={smartSearch.results} deepLoading={smartSearch.deepLoading} deepError={smartSearch.deepError}
+          scrollable characterFree results={searchResults} deepLoading={smartSearch.deepLoading} deepError={smartSearch.deepError}
           agentByKey={smartSearch.agentByKey} agentBySessionKey={smartSearch.agentBySessionKey} multiHost={hosts.length > 1 && !hostFilter}
-          padLeft={padLeft} padRight={padRight} bottomPad={bottomBoundary.listTailPadding} viewportBottomInset={bottomBoundary.listViewportBottomInset}
+          padLeft={padLeft} padRight={padRight} bottomPad={bottomBoundary.scrollContentBottomPad} viewportBottomInset={bottomBoundary.scrollViewportBottomMargin}
           onSelectSpace={(_sp, deviceId) => { Keyboard.dismiss(); setSettings({ hostFilter: deviceId }); setQuery(""); setSearching(false); }}
           onOpenAgent={openSession} onOpenMessageAgent={openSession}
           onArchivedHit={(hit, reason) => { Keyboard.dismiss(); setToast(reason ?? `历史会话「${hit.title || hit.sessionKey}」当前未在运行中`); }}
         />
       ) : (
-        <View style={{ flex: 1, position: "relative", marginBottom: bottomBoundary.listViewportBottomInset }}>
+        <View style={{ flex: 1, minHeight: 0, overflow: "hidden", position: "relative", marginBottom: bottomBoundary.scrollViewportBottomMargin }}>
           {NativeFlatList ? (
             <NativeFlatList
               ref={flatListRef}
+              style={{ flex: 1, minHeight: 0 }}
               data={listItems}
               keyExtractor={extractHubItemKey}
               renderItem={renderHubItem}
@@ -618,7 +642,7 @@ export function ExperimentalSessionsHub() {
               removeClippedSubviews={Platform.OS === "android"}
               keyboardShouldPersistTaps="handled"
               refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
-              scrollIndicatorInsets={{ bottom: bottomBoundary.listTailPadding }}
+              scrollIndicatorInsets={{ bottom: bottomBoundary.scrollContentBottomPad }}
               contentContainerStyle={listContentStyle}
             />
           ) : (
@@ -630,9 +654,9 @@ export function ExperimentalSessionsHub() {
               onContentSizeChange={onContentSizeChange}
               scrollEventThrottle={CHAT_SCROLL_EVENT_THROTTLE_MS}
               keyboardShouldPersistTaps="handled"
-              style={{ flex: 1 }}
+              style={{ flex: 1, minHeight: 0 }}
               refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
-              scrollIndicatorInsets={{ bottom: bottomBoundary.listTailPadding }}
+              scrollIndicatorInsets={{ bottom: bottomBoundary.scrollContentBottomPad }}
               contentContainerStyle={listContentStyle}
             >
               {listItems.map((item, index) => (<View key={item.id} onLayout={totalNeedsYou > 0 && index === totalNeedsYou ? measureQueueEnd : undefined}>{renderHubItem({ item })}</View>))}
@@ -694,6 +718,8 @@ export function ExperimentalSessionsHub() {
         visible={projectPickerOpen} onDismiss={() => setProjectPickerOpen(false)} palette={p}
         projects={projectDirectory} totalSessions={hostScoped.length} activeProject={activeProjectScope}
         multiHost={hosts.length > 1 && !hostFilter} onSelectProject={setProjectScope}
+        canCloseHost={id => Boolean(devices[id]?.online)}
+        onRequestClose={requestDeleteSpace}
         SheetComponent={PocketSheet} SearchComponent={PocketSearch}
       />
 

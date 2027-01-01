@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
+import { parseSubagentDisplay, subLabel } from "../lib/subtaskPresentation";
+export { parseSubagentDisplay, subLabel, type SubagentDisplayInfo } from "../lib/subtaskPresentation";
 import { subscribeSecondTick } from "../lib/energyClock";
 import {
   ArrowLeft,
@@ -33,95 +35,6 @@ import { SwarmHexIcon, SwarmHiveMapStrip } from "./harnesses/SwarmHiveVisuals";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { PocketButton, overlayStore, useToast } from "./PocketUI";
 import "../styles/subagent-composer.css";
-
-const ROLE_LABELS: Record<string, { label: string; tone: "lav" | "sky" | "mint" | "pink" | "warn" }> = {
-  research: { label: "调研", tone: "lav" },
-  researcher: { label: "调研", tone: "lav" },
-  explore: { label: "探索", tone: "sky" },
-  explorer: { label: "探索", tone: "sky" },
-  review: { label: "审核", tone: "warn" },
-  reviewer: { label: "审核", tone: "warn" },
-  code: { label: "编码", tone: "mint" },
-  coder: { label: "编码", tone: "mint" },
-  worker: { label: "执行", tone: "mint" },
-  task: { label: "任务", tone: "mint" },
-  test: { label: "测试", tone: "sky" },
-  tester: { label: "测试", tone: "sky" },
-  qa: { label: "质检", tone: "warn" },
-  pm: { label: "产品", tone: "lav" },
-  advisor: { label: "顾问", tone: "sky" },
-  "strict-leader": { label: "监督", tone: "warn" },
-  plan: { label: "规划", tone: "lav" },
-  planner: { label: "规划", tone: "lav" },
-  "image-generator": { label: "生图", tone: "pink" },
-  self: { label: "子会话", tone: "pink" },
-  subagent: { label: "子会话", tone: "pink" },
-  general: { label: "通用", tone: "lav" },
-};
-
-function cleanPreviewHeadline(raw?: string): string {
-  if (!raw) return "";
-  let text = raw.replace(/\r\n?/g, "\n").trim();
-  if (!text) return "";
-  // Strip system-injected message wrappers like `[Message] timestamp=... content=...` or `<SYSTEM_MESSAGE>`
-  text = text
-    .replace(/<\/?SYSTEM_MESSAGE>/gi, " ")
-    .replace(/^\[Message\][^\n]*?\bcontent=/i, "")
-    .replace(/^#+\s*/gm, "");
-  const firstLine = text
-    .split("\n")
-    .map((l) => l.trim())
-    .find((l) => l && !/^timestamp=|^sender=|^priority=/i.test(l));
-  if (!firstLine) return "";
-  const cleaned = firstLine.replace(/\s+/g, " ").trim();
-  return cleaned.length > 56 ? `${cleaned.slice(0, 55)}…` : cleaned;
-}
-
-export interface SubagentDisplayInfo {
-  headline: string;
-  roleLabel?: string;
-  roleTone: "lav" | "sky" | "mint" | "pink" | "warn";
-  secondary?: string;
-}
-
-/**
- * Separates generic subagent role slugs (`research`, `explore`, `self`, etc.) into a
- * semantic role badge while promoting the real task prompt / preview into the row headline.
- */
-export function parseSubagentDisplay(
-  s: Pick<SubSession, "key" | "title" | "preview" | "role" | "harness">,
-): SubagentDisplayInfo {
-  const rawTitle = s.title?.trim() ?? "";
-  const rawRole = s.role?.trim() ?? "";
-  const titleSlug = rawTitle.toLowerCase();
-  const roleSlug = rawRole.toLowerCase();
-
-  const matchedRole = ROLE_LABELS[roleSlug] ?? ROLE_LABELS[titleSlug];
-  const isGenericTitle = !rawTitle || Boolean(ROLE_LABELS[titleSlug]) || /^[a-z0-9_-]{2,20}$/.test(rawTitle) && rawTitle === titleSlug;
-  const previewLine = cleanPreviewHeadline(s.preview);
-
-  if (isGenericTitle) {
-    const headline = previewLine || rawTitle || s.key;
-    const roleLabel = matchedRole?.label ?? (rawRole || (rawTitle && rawTitle !== headline ? rawTitle : undefined));
-    return {
-      headline,
-      ...(roleLabel ? { roleLabel } : {}),
-      roleTone: matchedRole?.tone ?? "lav",
-      secondary: rawTitle && rawTitle !== headline && !matchedRole ? rawTitle : undefined,
-    };
-  }
-
-  return {
-    headline: rawTitle.length > 56 ? `${rawTitle.slice(0, 55)}…` : rawTitle,
-    ...(matchedRole ? { roleLabel: matchedRole.label } : rawRole ? { roleLabel: rawRole } : {}),
-    roleTone: matchedRole?.tone ?? "pink",
-    secondary: previewLine && previewLine !== rawTitle ? previewLine : undefined,
-  };
-}
-
-export function subLabel(s: Pick<SubSession, "key" | "title" | "preview" | "role" | "harness">): string {
-  return parseSubagentDisplay(s).headline;
-}
 
 /**
  * Computes honest duration for a subagent:

@@ -3,7 +3,7 @@ import { browserPanelIds } from "../lib/bridge";
 import { isTemporaryWebSpace, isWorkbenchPanel, WORKBENCH_RECENT_LIMIT } from "../lib/browserSpaceArchive";
 import { native } from "../lib/native";
 import { onWorkspaceHydrated } from "../lib/workspacePersist";
-import type { ShellState, ShellTab } from "./shellStore";
+import type { ShellState, ShellTab } from "../lib/workspaceModel";
 import type { SplitLeafNode } from "./splitTree";
 
 type ListLeaves = (tab: ShellTab) => SplitLeafNode[];

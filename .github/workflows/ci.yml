@@ -13,6 +13,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  quality:
+    uses: ./.github/workflows/quality.yml
+    with:
+      ref: ${{ github.sha }}
+      base: ${{ github.event.pull_request.base.sha || github.event.before }}
+
   bundle:
     name: Release bundle
     runs-on: ubuntu-latest
@@ -51,7 +57,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm --filter @herdr-pocket/protocol test
+      - run: pnpm --filter @herdr-pocket/viewer-core test
       - run: pnpm --filter @herdr-pocket/relay test
+      - name: Per-edge architectural ratchet
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: node scripts/verify/architecture.mjs --base "${BASE:-HEAD^}"
       - name: Terminal, relay and streaming performance budgets
         shell: bash
         env:
@@ -75,6 +86,8 @@ jobs:
       - run: pnpm --filter @herdr-pocket/update test
       - name: Cross-package contract tests
         run: node --test tests/contracts/*.test.ts
+      - name: Install locked mobile lint engine for repository guardrails
+        run: pnpm -C apps/mobile install --frozen-lockfile --ignore-scripts
       - name: Repository guardrail tests
         run: node --test tests/guardrails/*.test.ts
       - name: Bug regression tests (protocol, update, relay, hostd)

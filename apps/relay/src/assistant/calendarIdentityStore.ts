@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { WorkspaceDocument, WorkspaceTask } from "@herdr-pocket/protocol";
-import type { Sealer } from "./configstore.ts";
+import type { Sealer } from "../sealer.ts";
 import {
   createSpaceRenameIndex, recordSpaceIdentitySnapshot, stableSpaceKey,
   type CalendarScopeLiveAgent, type CalendarTaskBinding, type SpaceRenameEntry,

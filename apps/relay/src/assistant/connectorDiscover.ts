@@ -16,8 +16,8 @@ import {
   type ConnectorDiscoverResult,
   type ConnectorSetupConfiguredVia,
 } from "@herdr-pocket/protocol";
-import { ConfigError } from "./configstore.ts";
-import { assertPublicHttpUrl, type LookupFn } from "./plugins.ts";
+import { ConfigError } from "./configContract.ts";
+import { assertPublicHttpUrl, type LookupFn } from "./publicWeb.ts";
 
 export const RSS_DISCOVER_TIMEOUT_MS = 8_000;
 export const RSS_DISCOVER_MAX_HTML_BYTES = 512 * 1024;

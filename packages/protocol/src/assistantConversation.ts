@@ -1,4 +1,4 @@
-import type { AssistantItem } from "./index.ts";
+import type { AssistantItem } from "./assistantMessages.ts";
 import { isPhoneConversationItem } from "./socialPhone.ts";
 
 /** Timeline compatibility is deliberately asymmetric. Legacy owner turns can

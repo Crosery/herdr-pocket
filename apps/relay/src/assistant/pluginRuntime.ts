@@ -36,13 +36,14 @@ import {
   type SaveMediaAssetInput,
 } from "@herdr-pocket/protocol";
 import { MIN_REDACT_SECRET_LEN } from "./pluginInheritance.ts";
-import type { ImageLease } from "./imageChat.ts";
+import type { ImageLease, PluginRuntimeConfigSlice } from "./pluginContracts.ts";
+export type { PluginRuntimeConfigSlice };
 import { deriveSafeScenarioTag } from "./pluginMediaScenario.ts";
 import { dependencyConfigured, healthDetails, inheritedGuard, resolveContextConfig } from "./pluginCredentialScope.ts";
 import { ASSISTANT_SDK_PLUGINS } from "../../../../plugins/sdkRegistry.ts";
 import type { Store } from "../store.ts";
-import type { ToolDef } from "./llm.ts";
-import { assertPublicHttpUrl, isBlockedIp, type LookupFn } from "./plugins.ts";
+import type { ToolDef } from "./llmTypes.ts";
+import { assertPublicHttpUrl, isBlockedIp, type LookupFn } from "./publicWeb.ts";
 import {
   attachPluginExecMeta, composeFetchSignal, extractLateJobIdFromResponse, ObservedPluginJobTracker, raceFetchWithAbort,
   readUploadedAttachmentAsMediaAsset, type ObservedPluginJob, type PluginToolExecOptions, type UploadedAttachmentReader,
@@ -444,11 +445,6 @@ export class AssistantMediaStore {
       }
     }
   }
-}
-
-export interface PluginRuntimeConfigSlice {
-  values: Record<string, string | number | boolean>; secrets: Record<string, string>;
-  inheritedFromAssistant?: true; effectiveProviderLabel?: string; assistantSource?: string;
 }
 
 export interface PluginToolOutcomeEvent {

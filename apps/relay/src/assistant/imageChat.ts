@@ -6,14 +6,14 @@ import {
 import { getSdkAssistantPlugin } from "../../../../plugins/sdkRegistry.ts";
 import { ASSISTANT_ACTION_TTL_MS } from "./actionGuard.ts";
 import { ASSISTANT_ATTACHMENT_ID_RE, type AssistantAttachmentStore } from "./attachments.ts";
-import type { ContentBlock, ToolDef } from "./llm.ts";
+import type { ContentBlock, ToolDef } from "./llmTypes.ts";
 import type { PluginSetupContext } from "./pluginSetupState.ts";
-import type { AssistantPluginMap } from "./plugins.ts";
+import type { AssistantPluginMap, ImageLease, ImageOperation as Operation } from "./pluginContracts.ts";
+export type { ImageLease };
 
 const PLUGIN = "image-gen";
 const REVIEW_EDIT = "确认改图";
 const REVIEW_GENERATE = "确认生图";
-type Operation = "image_edit" | "image_generate";
 type ToolUse = Extract<ContentBlock, { type: "tool_use" }>;
 type Request = Operation | "review";
 type Services = Pick<PluginSetupContext, "store" | "assistant" | "config" | "runtime">;
@@ -138,14 +138,6 @@ function fingerprint(job: Job, store?: AssistantAttachmentStore) {
   const source = readSource(job, store);
   return source && createHash("sha256").update(source.bytes).digest("hex");
 }
-
-export type ImageLease = {
-  name: Operation;
-  signal: AbortSignal;
-  check(): void;
-  authorizePost(): void;
-  readSelectedImage?: () => { bytes: Uint8Array; mimeType: string };
-};
 
 export interface ImageChatTurn extends ImageLease {
   prompt: string;

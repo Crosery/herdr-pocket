@@ -23,6 +23,8 @@ import {
   renderDeprecatedHrpSkillMd,
   syncLegacyDeprecatedHrpSkillIfPresent,
 } from "./atmaSkillCompat.ts";
+import type { HrpSkillBundle } from "./hrpSkillFiles.ts";
+export type { HrpSkillBundle } from "./hrpSkillFiles.ts";
 import { inspectSkill, ownedSkill, removeSkill, stampSkill, syncSkill } from "./hrpSkillFiles.ts";
 import { homedir } from "node:os";
 import { dirname, join, posix, win32 } from "node:path";
@@ -51,20 +53,6 @@ export interface IndexedPluginSkillMeta {
   summary: string;
   referenceFile: string;
   verbs: string[];
-}
-
-export interface HrpSkillBundle {
-  name: string;
-  skillMd: string;
-  lines: number;
-  references: Record<string, string>;
-  referenceFiles: string[];
-  indexedPlugins: Array<{
-    id: string;
-    cliName: string;
-    prefix: string;
-    enabled: boolean;
-  }>;
 }
 
 const DEFAULT_AI_BROWSER_VERBS = [

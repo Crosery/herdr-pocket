@@ -43,11 +43,11 @@ import {
   type AssistantMemoryTier,
   type AssistantMemoryValidity,
 } from "@herdr-pocket/protocol";
-import { ConfigError, type Sealer } from "./configstore.ts";
+import { ConfigError } from "./configContract.ts";
+import type { Sealer } from "../sealer.ts";
 import {
   MemoryMeshEngine,
-  type MemoryMeshEdgeInput,
-  type MemoryMeshNodeInput,
+  type MemoryMeshEdgeInput, type MemoryMeshNodeInput,
 } from "./memoryMeshEngine.ts";
 import {
   RECONCILE_NOOP_CONTAINMENT_MIN,

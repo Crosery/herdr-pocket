@@ -1,4 +1,17 @@
-import type { ExecPsFn, ProcessInfo } from "./ports.ts";
+export interface ProcessInfo {
+  ppid: number;
+  name: string;
+  pgid?: number;
+  tty?: string;
+  etimeSeconds?: number;
+  commPath?: string;
+  /** Allowlisted internal helper subcommand (e.g. `app-server`, `sandbox`), never raw args/secrets. */
+  helperToken?: string;
+  /** Observed on the app-server command itself, not inferred from path or parent. */
+  managedDaemon?: true;
+}
+
+export type ExecPsFn = (file: string, args: readonly string[], opts: { timeout: number; maxBuffer: number; windowsHide?: boolean }) => Promise<{ stdout: string }>;
 
 // Cap the second, caller-only probe independently of the host-wide process scan.
 export const PS_PID_CHAIN_TIMEOUT_MS = 2_000;

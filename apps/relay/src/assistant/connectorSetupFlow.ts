@@ -20,8 +20,8 @@ import { ConfigError, type ConfigStore } from "./configstore.ts";
 import { executeDynamicConnectorTool, type ImCredentialVerifyResult } from "./connectorDynamicExecutor.ts";
 import { FEISHU_USER_DYNAMIC_TOOL_CATALOG, executeFeishuUserDynamicTool, type FeishuUserBridgeAdapter } from "./feishuUserIdentity.ts";
 import type { ConnectorTester } from "./connectorTest.ts";
-import type { ToolDef } from "./llm.ts";
-import type { LookupFn } from "./plugins.ts";
+import type { ToolDef } from "./llmTypes.ts";
+import type { LookupFn } from "./publicWeb.ts";
 import type { TurnMailbox } from "./turnMailbox.ts";
 
 export type { ImCredentialVerifyResult };

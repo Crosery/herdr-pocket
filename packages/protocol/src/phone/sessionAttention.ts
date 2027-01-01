@@ -2,7 +2,9 @@
  * The session inbox is a projection, not the assistant's global count. This module is
  * also used by the small-screen web shell; keep it free of client/runtime dependencies.
  */
-import type { Agent, AssistantItem, NeedsYouItem } from "../index.ts";
+import type { Agent } from "../agentIdentity.ts";
+import type { AssistantItem } from "../assistantMessages.ts";
+import type { NeedsYouItem } from "../botCollaboration.ts";
 
 export interface SessionPreviewOptions {
   readonly errored?: boolean;

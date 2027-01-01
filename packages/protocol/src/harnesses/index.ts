@@ -4,7 +4,8 @@
  */
 
 import { canonicalUnifloHarnessId } from "../harnessRegistry.ts";
-import type { Agent, SubSession } from "../index.ts";
+import type { Agent } from "../agentIdentity.ts";
+import type { SubSession } from "../sessionContracts.ts";
 import {
   ANTIGRAVITY_BUILTIN_SUBAGENT_SLUGS,
   SWARM_ROSTER_NAME_RE,

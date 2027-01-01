@@ -65,7 +65,7 @@
 .scp-item-btn:focus-visible,
 .ctms-btn:focus-visible {
   outline: 2px solid color-mix(in srgb, #e2558d 72%, transparent);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 
 .uof-step-num {
@@ -561,10 +561,12 @@
 
 /* --- ChatTerminalModeSwitch (`对话 | 终端` segmented pill) --- */
 .ctms-pill {
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
+  height: 26px;
   gap: 2px;
-  padding: 2px;
+  padding: 0;
   border-radius: 999px;
   border: 1px solid var(--divider);
   background: var(--surface-2);
@@ -572,12 +574,15 @@
 }
 
 .ctms-btn {
+  position: relative;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 3px;
   height: 24px;
-  padding: 0 10px;
+  min-width: 24px;
+  padding: 0 7px;
   border: 0;
   border-radius: 999px;
   background: transparent;
@@ -585,6 +590,7 @@
   font-family: var(--font-body);
   font-size: calc(11.5px * var(--ts, 1));
   font-weight: 700;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
   transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;

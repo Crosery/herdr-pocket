@@ -1,4 +1,4 @@
-import type { AgentStatus } from "./index.ts";
+import type { AgentStatus } from "./agentIdentity.ts";
 
 /** Session-scoped advertisements. Never infer support from a version, a cached device, or the presence of terminal.kill. */
 export interface HostCapabilities {

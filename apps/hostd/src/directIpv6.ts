@@ -13,7 +13,7 @@ import {
   isValidDirectPort,
   type DirectEndpoint,
 } from "@herdr-pocket/protocol";
-import { isPhysicalLanInterface, isVirtualBridgeInterface } from "./direct.ts";
+import { isPhysicalLanInterface, isVirtualBridgeInterface } from "./directInterface.ts";
 
 const TUN_OR_VPN_IFACE_RE = /^(?:utun|tun|tap|wt\d*|nb\d+|netbird|tailscale|wg|zt|ppp|ipsec|wsl|vethernet)/i;
 const FIREWALL_CMD_TIMEOUT_MS = 2_000;

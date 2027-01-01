@@ -13,7 +13,7 @@ import {
   hasDemoReminderIntent,
   parseDemoScheduleRequest,
   resolveDemoAgentDispatch,
-} from "../../../../packages/protocol/src/demoAssistantIntent.ts";
+} from "../../../../packages/protocol/src/public/demo.ts";
 
 export interface DemoAssistantTurnInput {
   text: string;

@@ -1,4 +1,4 @@
-import type { BrowserSpace, BrowserSpacesState, BrowserSpaceTab } from "./browserSpaces";
+import type { BrowserSpace, BrowserSpacesState, BrowserSpaceTab } from "./browserSpaceModel";
 
 /** One native panel budget of newly closed pages. Imported legacy pages do not
  * use this budget: never discard someone's existing work during migration. */

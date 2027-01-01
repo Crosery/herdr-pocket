@@ -25,7 +25,7 @@ import {
   type TaskStatus,
   type WorkspaceTask,
 } from "@herdr-pocket/protocol";
-import { ConfigError } from "./assistant/configstore.ts";
+import { ConfigError } from "./assistant/configContract.ts";
 import { timeZone, utcOffset, zonedDateKey } from "./assistant/timezone.ts";
 
 const TASK_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,159}$/;

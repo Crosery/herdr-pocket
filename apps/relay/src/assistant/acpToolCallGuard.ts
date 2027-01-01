@@ -18,7 +18,7 @@ import {
   type AssistantReachoutChannel,
 } from "@herdr-pocket/protocol";
 import { CHANNEL_REPLY_TOOL_MAP, CHANNEL_TOOL_NAMES } from "./channelTools.ts";
-import type { ContentBlock } from "./llm.ts";
+import type { ContentBlock } from "./llmTypes.ts";
 import { isShortContinuationQuery } from "./promptCompiler.ts";
 import { isExplicitReadOnlyUserQuery } from "./structuredTurnOutcomeVerifier.ts";
 

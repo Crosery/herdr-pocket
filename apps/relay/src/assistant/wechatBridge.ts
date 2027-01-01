@@ -18,7 +18,7 @@ import type {
   AssistantConnectorTestResult,
   AssistantOrigin,
 } from "@herdr-pocket/protocol";
-import type { ConnectorSecretRecord, WechatConnectorSecret } from "./configstore.ts";
+import type { ConnectorSecretRecord, WechatConnectorSecret } from "./configContract.ts";
 import {
   emitBridgeTurnError,
   serveBridgeTurn,

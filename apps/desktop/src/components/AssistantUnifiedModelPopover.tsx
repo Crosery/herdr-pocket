@@ -10,7 +10,7 @@ import {
 import { VendorIcon } from "./MascotAndVendor";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { EffortSliderControl } from "./ModelSwitchDropdown";
-import { mergeAcpHarnessCatalog, type MergedAcpHarnessOption } from "./AcpHarnessGridPicker";
+import { mergeAcpHarnessCatalog, type MergedAcpHarnessOption } from "../lib/acpHarnessCatalog";
 import { useAcpPopoverCatalog } from "./useAcpPopoverCatalog";
 
 type PaneKey = `acp:${string}` | "api-models" | "live-sessions";

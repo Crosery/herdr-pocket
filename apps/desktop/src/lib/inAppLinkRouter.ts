@@ -2,7 +2,7 @@ import * as React from "react";
 import type { ReactNode } from "react";
 const { createContext, createElement, useContext, useMemo, useState } = React;
 const useSafeLayoutEffect = React.useLayoutEffect ?? React.useEffect;
-import type { PortalItem } from "@herdr-pocket/protocol";
+import type { Agent, PortalItem } from "@herdr-pocket/protocol";
 import { localHostIdStore } from "./fonts";
 import { findAgent, liveStore, settingsStore } from "./store";
 import { openAgentFileTarget, parseFileTarget } from "./openFileTarget";
@@ -13,7 +13,7 @@ import {
 import { isTauri, openExternalUrl, copyToClipboard } from "./bridge";
 import { browserSpacesStore, createUserBrowserSpace, openBrowserTab } from "./browserSpaces";
 import { isSafeLinkUrl } from "./markdownHtmlAst";
-import { openAssistantInlineBrowser, openWebTab, shellStore } from "../shell/shellStore";
+import { workspace } from "./workspaceAccess";
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const SCHEME_PREFIX_RE = /^([a-z][a-z0-9+.-]*):/i;
@@ -47,7 +47,7 @@ export interface OpenChatOrDocUrlOptions {
   source?: RemoteLinkSource | null;
   /** Optional readable tab title (falls back to URL host when omitted or equal to raw URL). */
   title?: string;
-  /** Optional workspace scope for `openWebTab`; defaults to `shellStore.get().selectedSpace`. */
+  /** Optional workspace scope for `openWebTab`; defaults to `workspace().store.get().selectedSpace`. */
   spaceKey?: string | null;
   /** Force opening in the external system browser (e.g. explicit "在系统浏览器打开" action). */
   forceExternal?: boolean;
@@ -157,13 +157,13 @@ export function deriveInAppTabTitle(url: string, explicitTitle?: string, fallbac
 }
 
 function openInAssistantInlineBrowser(url: string, title: string): void {
-  const curInline = shellStore.get().assistantInlineBrowser;
+  const curInline = workspace().store.get().assistantInlineBrowser;
   if (
     curInline?.kind === "native-browser" &&
     browserSpacesStore.get().spaces.some((sp) => sp.id === curInline.browserSpaceId)
   ) {
     const webId = openBrowserTab(curInline.browserSpaceId, url, title);
-    openAssistantInlineBrowser({
+    workspace().openAssistantInlineBrowser({
       kind: "native-browser",
       browserSpaceId: curInline.browserSpaceId,
       webId,
@@ -174,7 +174,7 @@ function openInAssistantInlineBrowser(url: string, title: string): void {
     return;
   }
   const created = createUserBrowserSpace(title, url);
-  openAssistantInlineBrowser({
+  workspace().openAssistantInlineBrowser({
     kind: "native-browser",
     browserSpaceId: created.id,
     webId: created.activeTabId,
@@ -186,9 +186,9 @@ function openInAssistantInlineBrowser(url: string, title: string): void {
 
 const DEFAULT_DEPS: InAppLinkRouterDeps = {
   isInAppAvailable: canUseInAppBrowser,
-  getWorkbenchMode: () => shellStore.get().workbenchMode,
-  getSelectedSpace: () => shellStore.get().selectedSpace,
-  openWorkWebTab: (url, title, opts) => openWebTab(url, title, opts),
+  getWorkbenchMode: () => workspace().store.get().workbenchMode,
+  getSelectedSpace: () => workspace().store.get().selectedSpace,
+  openWorkWebTab: (url, title, opts) => workspace().openWebTab(url, title, opts),
   openAssistantWebView: openInAssistantInlineBrowser,
   openExternal: openExternalUrl,
 };
@@ -374,9 +374,16 @@ export function openRemoteSourceFile(
 }
 
 const LinkOwner = typeof createContext === "function" ? createContext<RemoteLinkSource | null>(null) : null;
-const LinkPortal = typeof React.lazy === "function"
-  ? React.lazy(async () => ({ default: (await import("../components/PortalViewerModal")).PortalViewerModal }))
-  : (() => null);
+/** The app owns the modal and its lazy chunk; the router owns only the selected source. */
+type LinkViewer = React.ComponentType<{
+  open: boolean;
+  hostId: string;
+  agent?: Agent;
+  activePortalId: string | null;
+  onOpenChange(open: boolean): void;
+  onSelectPortalId(id: string | null): void;
+}>;
+export const LinkViewerContext = typeof createContext === "function" ? createContext<LinkViewer | null>(null) : null;
 
 /** Manual clicks must land on the requested page even when auto-opened
  * previews are normally collapsed. Never expand a different pane's preview. */
@@ -385,7 +392,8 @@ export function useSourceViewer(deviceId?: string, agentKey?: string, scopeKey?:
   const viewerId = settingsStore.use(s => s.deviceId);
   const [item, present] = useState<PortalItem | null>(null);
   useSafeLayoutEffect(() => { present(null); }, [server, viewerId, deviceId, agentKey, scopeKey, visible]);
-  const modal = visible && item && item.hostId === deviceId && item.agentKey === agentKey
+  const LinkPortal = LinkViewerContext && typeof useContext === "function" ? useContext(LinkViewerContext) : null;
+  const modal = LinkPortal && visible && item && item.hostId === deviceId && item.agentKey === agentKey
     ? createElement(React.Suspense ?? (({ children }: { children?: ReactNode }) => children ?? null), { fallback: null }, createElement(LinkPortal, {
         open: true, hostId: item.hostId, agent: agentKey ? findAgent(agentKey) : undefined,
         activePortalId: item.id,

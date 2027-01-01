@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { canonicalUnifloHarnessId, type Agent, type ConvEvent, type StreamKind } from "@herdr-pocket/protocol";
 import { isFdSupportedHarness, type DarwinFdProbeTarget } from "./sessionhint.ts";
-import type { UnifloSession } from "./uniflo.ts";
+import type { UnifloSession } from "./unifloSession.ts";
 
 /** A newer SSE write, a rotation or an ownership mismatch invalidated this response. */
 export class SupersededSessionRead extends Error {

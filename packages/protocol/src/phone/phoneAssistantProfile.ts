@@ -1,4 +1,4 @@
-import type { PromptView } from "../index.ts";
+import type { PromptView } from "../assistantConfiguration.ts";
 
 /** All three fields travel in the existing base prompt, used by both chat and calls.
  * We own exactly one delimited, human-readable paragraph. Old text, placeholders,

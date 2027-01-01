@@ -17,7 +17,7 @@
  *   cannot decrement a newer session/identity's open refcount after reset.
  */
 import { mergeBotRoomLiveReplies, type BotRoomLiveReply } from "@herdr-pocket/protocol";
-import { isMockServer } from "./mock";
+import { isMockServer } from "./demoIdentity";
 import { createStore, liveStore, settingsStore } from "./store";
 
 export type { BotRoomLiveReply };

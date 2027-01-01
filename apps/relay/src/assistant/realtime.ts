@@ -16,7 +16,7 @@ import { randomUUID } from "node:crypto";
 import { WebSocket, type RawData } from "ws";
 import { formatAssistantSourceDeviceContext, type AssistantSourceDevice, type LiveRelayEvent, type LogLevel, type Notice } from "@herdr-pocket/protocol";
 import type { EventInput } from "../eventlog.ts";
-import type { Assistant } from "./assistant.ts";
+import type { VoiceAssistant } from "./assistantPorts.ts";
 import { claimCall, releaseCall } from "./calls.ts";
 import { personaPrompt, voiceInstructions } from "./prompts.ts";
 import { CaptionPacer } from "./captions.ts";
@@ -852,12 +852,12 @@ export class RealtimeCall {
   private phone: WebSocket;
   private deviceId: string;
   private cfg: RealtimeConfig;
-  private assistant: Assistant;
+  private assistant: VoiceAssistant;
   private log: (m: string) => void;
   private telemetry: CallTelemetry;
   private sourceDevice?: AssistantSourceDevice;
 
-  constructor(phone: WebSocket, deviceId: string, cfg: RealtimeConfig, assistant: Assistant, log: (m: string) => void, event?: (ev: EventInput) => void, sourceDevice?: AssistantSourceDevice) {
+  constructor(phone: WebSocket, deviceId: string, cfg: RealtimeConfig, assistant: VoiceAssistant, log: (m: string) => void, event?: (ev: EventInput) => void, sourceDevice?: AssistantSourceDevice) {
     this.phone = phone;
     this.deviceId = deviceId;
     this.cfg = cfg;

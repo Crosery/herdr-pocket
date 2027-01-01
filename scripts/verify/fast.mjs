@@ -4,7 +4,7 @@
  *
  * Runs:
  *   - Root `pnpm typecheck`
- *   - Workspace package tests: protocol, update, relay, hostd
+ *   - Workspace package tests: protocol, viewer-core, update, relay, hostd
  *   - Desktop (`apps/desktop`) typecheck + TS tests
  *   - Desktop Rust (`apps/desktop/src-tauri`) `cargo test`
  *   - Mobile (`apps/mobile`) typecheck + `node --test test/*.test.ts`
@@ -152,6 +152,15 @@ export function buildFastSteps(options = {}) {
       name: "Workspace tests (@herdr-pocket/protocol)",
       command: "pnpm",
       args: ["--filter", "@herdr-pocket/protocol", "test"],
+      cwd: REPO_ROOT,
+      minExecutedTests: 1,
+      ...(rootFail ? { failReason: rootFail } : {}),
+    },
+    {
+      id: "pkg:viewer-core",
+      name: "Workspace tests (@herdr-pocket/viewer-core)",
+      command: "pnpm",
+      args: ["--filter", "@herdr-pocket/viewer-core", "test"],
       cwd: REPO_ROOT,
       minExecutedTests: 1,
       ...(rootFail ? { failReason: rootFail } : {}),

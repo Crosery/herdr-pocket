@@ -1,0 +1,401 @@
+/*
+ * Narrow-pane adaptive layout for Agent Chat body:
+ * - Keeps AskQuestionDeck header badges horizontal, options scrollable, and footer actions pinned visible
+ *   across narrow split panes and short viewport heights (no clipping or overlap by the composer card).
+ * - Keeps composer toolbar controls (including model + effort combo pill) unclipped with >= 24x24px hit targets
+ *   and visible :focus-visible rings by wrapping cleanly instead of shrinking below intrinsic minimums.
+ *
+ * Scoped strictly to `.v3-pane-body .chat-pane-layer .t3-composer-shell` (and `.ask-deck` inside `.t3-composer-shell`)
+ * so AssistantView and unrelated surfaces are untouched. Uses design tokens only, zero `:has()`, zero `display: none`.
+ */
+
+/* --- Base AskQuestionDeck invariants (inside Agent Chat composer shell) --- */
+
+.t3-composer-shell .ask-deck {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  box-sizing: border-box;
+}
+
+.t3-composer-shell .ask-deck-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  min-width: 0;
+}
+
+.t3-composer-shell .ask-deck-badge-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.t3-composer-shell .ask-deck-pill {
+  flex: 0 0 auto;
+  height: auto;
+  min-height: 22px;
+  max-width: 100%;
+  padding: 2px 8px;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.t3-composer-shell .ask-deck-pill > svg {
+  flex: 0 0 auto;
+}
+
+.t3-composer-shell .ask-deck-pill > span {
+  white-space: nowrap;
+}
+
+.t3-composer-shell .ask-deck-header-tag,
+.t3-composer-shell .ask-deck-counter {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.t3-composer-shell .ask-deck-head-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  max-width: 100%;
+}
+
+.t3-composer-shell .ask-deck-term-link {
+  flex: 0 0 auto;
+  min-height: 24px;
+  padding: 2px 8px;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+
+.t3-composer-shell .ask-deck-close {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  box-sizing: border-box;
+}
+
+.t3-composer-shell .ask-deck-question,
+.t3-composer-shell .ask-deck-sync-hint,
+.t3-composer-shell .ask-deck-writein,
+.t3-composer-shell .ask-deck-foot {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.t3-composer-shell .ask-deck-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.t3-composer-shell .ask-deck-foot-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.t3-composer-shell .ask-deck-foot-btn {
+  flex: 0 0 auto;
+  height: auto;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 3px 9px;
+  line-height: 1.25;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+
+.t3-composer-shell .ask-deck-opt {
+  min-height: 36px;
+  box-sizing: border-box;
+}
+
+.t3-composer-shell .ask-deck-writein-input,
+.t3-composer-shell .ask-deck-writein-submit,
+.t3-composer-shell .ask-deck-writein-cancel {
+  min-height: 28px;
+  box-sizing: border-box;
+}
+
+/* --- Pin AskQuestionDeck head + foot inside desktop split panes; scroll options internally --- */
+
+.v3-pane-body .chat-pane-layer .t3-composer-shell .ask-deck {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(320px, 46cqh);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.v3-pane-body .chat-pane-layer .t3-composer-shell .ask-deck > .ask-deck-options {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 2px;
+  margin: -2px;
+}
+
+/* --- WCAG 2.2 SC 2.4.11 focus-visible rings (tokenized light & dark, unclipped) --- */
+
+.v3-pane-body .chat-pane-layer .t3-composer-shell .ask-deck-term-link:focus-visible,
+.v3-pane-body .chat-pane-layer .t3-composer-shell .ask-deck-close:focus-visible,
+.v3-pane-body .chat-pane-layer .t3-composer-shell .ask-deck-foot-btn:focus-visible,
+.v3-pane-body .chat-pane-layer .t3-composer-shell .ask-deck-writein-submit:focus-visible,
+.v3-pane-body .chat-pane-layer .t3-composer-shell .ask-deck-writein-cancel:focus-visible,
+.v3-pane-body .chat-pane-layer .t3-composer-shell .ask-deck-writein-input:focus-visible,
+.v3-pane-body .chat-pane-layer .t3-composer-shell .composer-tool-btn:focus-visible,
+.v3-pane-body .chat-pane-layer .t3-composer-shell .composer-auto-resume-btn:focus-visible,
+.v3-pane-body .chat-pane-layer .t3-composer-shell .composer-hud-pill:focus-visible,
+.v3-pane-body .chat-pane-layer .t3-composer-shell .composer-model-btn:focus-visible,
+.v3-pane-body .chat-pane-layer .t3-composer-shell .composer-effort-btn:focus-visible,
+.v3-pane-body .chat-pane-layer .t3-composer-shell .composer-send:focus-visible,
+.v3-pane-body .chat-pane-layer .t3-composer-shell .composer-stop-btn:focus-visible,
+.v3-pane-body .chat-pane-layer .t3-composer-shell .composer-steer-pill:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 2px;
+  box-shadow: var(--ring-focus);
+  position: relative;
+  z-index: 2;
+}
+
+.v3-pane-body .chat-pane-layer .t3-composer-shell .ask-deck-opt:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: -2px;
+  box-shadow: var(--ring-focus);
+  position: relative;
+  z-index: 2;
+}
+
+.v3-pane-body .chat-pane-layer .t3-composer-shell .composer-model-combo:focus-within {
+  overflow: visible;
+  border-color: var(--line-pink);
+}
+
+/* --- Reclaim wasted horizontal padding inside narrow split chat stages --- */
+
+@container chat-stage (max-width: 380px) {
+  .v3-pane-body .chat-pane-layer .t3-composer-shell {
+    padding: 4px 8px 8px;
+  }
+}
+
+@container chat-stage (max-width: 260px) {
+  .v3-pane-body .chat-pane-layer .t3-composer-shell {
+    padding: 3px 6px 6px;
+  }
+}
+
+/* --- Short vertical split panes: keep fallback scroll only when height is ultra-cramped --- */
+
+@container pane-body (max-height: 300px) {
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .ask-deck {
+    max-height: min(148px, 44cqh);
+    padding: 6px 9px;
+    gap: 4px;
+    margin-bottom: 5px;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .ask-deck-question {
+    font-size: calc(12px * var(--ts, 1));
+    line-height: 1.3;
+  }
+}
+
+@container pane-body (max-height: 215px) {
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .ask-deck {
+    overflow-y: auto;
+    max-height: min(96px, 40cqh);
+    padding: 5px 8px;
+    gap: 3px;
+  }
+}
+
+/* --- Narrow composer body (180px..420px fluid): wrap cleanly, never clip, never hide, >= 24px targets --- */
+
+@container composer (max-width: 420px) {
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-foot {
+    flex-wrap: wrap;
+    align-items: center;
+    row-gap: 4px;
+    column-gap: 4px;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-tools {
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    align-items: center;
+    min-width: 0;
+    max-width: 100%;
+    gap: 3px 4px;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-telemetry-group {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-actions {
+    flex: 0 0 auto;
+    margin-inline-start: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-model-combo {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-model-combo .composer-model-btn {
+    flex: 0 1 auto;
+    min-width: 24px;
+    min-height: 26px;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-model-combo .composer-effort-btn {
+    flex: 0 0 auto;
+    flex-shrink: 0;
+    min-width: 32px;
+    min-height: 26px;
+    white-space: nowrap;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-tool-btn,
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-auto-resume-btn,
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-hud-pill {
+    min-width: 24px;
+    min-height: 24px;
+    box-sizing: border-box;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-send,
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-stop-btn,
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-steer-pill {
+    min-width: 26px;
+    min-height: 26px;
+    box-sizing: border-box;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-foot.has-steer .composer-telemetry-group,
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-foot.has-steer .composer-auto-resume-btn {
+    display: inline-flex;
+  }
+}
+
+@container composer (max-width: 280px) {
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .ask-deck {
+    padding: 7px 8px;
+    gap: 5px;
+    margin-bottom: 6px;
+    border-radius: 13px;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .ask-deck-question {
+    font-size: calc(12.5px * var(--ts, 1));
+    line-height: 1.35;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .ask-deck-options {
+    gap: 5px;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .ask-deck-opt {
+    padding: 6px 8px;
+    gap: 7px;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-card {
+    margin: 3px 2px 4px;
+    padding: 6px 6px 5px;
+    gap: 4px;
+  }
+}
+
+@container composer (max-width: 250px) {
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-model-combo {
+    flex: 0 0 auto;
+    max-width: 100%;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-tool-btn,
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-foot.has-steer .composer-tool-btn {
+    width: 24px;
+    height: 24px;
+    min-width: 24px;
+    min-height: 24px;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-model-combo .composer-model-btn:not(.composer-effort-btn) {
+    width: 24px;
+    min-width: 24px;
+    min-height: 26px;
+    padding: 0;
+    gap: 0;
+    justify-content: center;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-model-combo .composer-effort-btn {
+    display: inline-flex;
+    flex: 0 0 auto;
+    min-width: 32px;
+    min-height: 26px;
+    padding: 0 6px;
+    justify-content: center;
+    white-space: nowrap;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-hud-pill {
+    display: inline-flex;
+    width: 24px;
+    min-width: 24px;
+    height: 24px;
+    min-height: 24px;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-auto-resume-btn {
+    display: inline-flex;
+    width: 24px;
+    min-width: 24px;
+    height: 24px;
+    min-height: 24px;
+    padding: 0;
+    justify-content: center;
+  }
+}
+
+@container composer (max-width: 175px) {
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-model-combo .composer-effort-btn {
+    display: inline-flex;
+  }
+
+  .v3-pane-body .chat-pane-layer .t3-composer-shell .composer-hud-pill {
+    display: inline-flex;
+  }
+}

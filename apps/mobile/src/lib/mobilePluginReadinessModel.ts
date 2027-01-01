@@ -1,1 +1,22 @@
-export * from "../../../../packages/protocol/src/pluginReadinessModel.ts";
+export {
+  type AssistantModelContextLike,
+  type AssistantProviderSummaryLike,
+  type CompatibleAssistantModelMatch,
+  type PluginConfigFieldsList,
+  type PluginConfigFingerprintInput,
+  PluginConfigOperationFence,
+  type PluginFieldSpecLike,
+  type PluginModelReadinessState,
+  PluginProbeEpochFence,
+  type PluginProbeTicket,
+  type PluginReadinessHealthLike,
+  type PluginReadinessModelInput,
+  type PluginReadinessModelSnapshot,
+  type PluginReadinessVisualTone,
+  type PluginSaveOutcome,
+  type PluginSaveTicket,
+  computePluginConfigFingerprint,
+  detectCompatibleAssistantModel,
+  isPluginEngineeringField,
+  resolvePluginReadinessModel,
+} from "../../../../packages/protocol/src/public/plugin-readiness.ts";

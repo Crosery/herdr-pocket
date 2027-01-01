@@ -8,7 +8,7 @@ import {
   type ManagedAccountProvider, type RegisteredAccountView,
 } from "@herdr-pocket/protocol";
 import { HOST_QUOTAS_TIMEOUT_MS } from "./boardAndAlerts.ts";
-import type { ToolDef } from "./llm.ts";
+import type { ToolDef } from "./llmTypes.ts";
 import { clip, oneLine } from "./speech.ts";
 
 export const LIST_ACCOUNTS_TOOL_NAME = "list_accounts";

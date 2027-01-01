@@ -1,4 +1,4 @@
-import { PLUGIN_AUDIENCE_META, type AssistantPluginConfigView, type OfficialAssistantPluginCatalogEntry } from "./pluginSdk.ts";
+import { PLUGIN_AUDIENCE_META, type AssistantPluginConfigView, type OfficialAssistantPluginCatalogEntry } from "./pluginCatalogContracts.ts";
 
 export type PluginReadinessTone = "mint" | "sky" | "warn" | "blush" | "neutral";
 

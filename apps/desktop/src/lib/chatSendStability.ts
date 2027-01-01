@@ -15,7 +15,7 @@
 
 import { classifySlashAction, type AgentStatus } from "@herdr-pocket/protocol";
 import type { ChatRow } from "./chatFold";
-import type { OutgoingSendLike, ReconcileOutgoingResult } from "./chatQueueLogic";
+import type { OutgoingSendLike, ReconcileOutgoingResult } from "./outgoingSend";
 
 /** Short expiry ONLY for non-turn TUI control slash commands (`/cost`, `/help`, `/status`, `/model`). */
 export const CONTROL_SLASH_SENT_TTL_MS = 8_000;

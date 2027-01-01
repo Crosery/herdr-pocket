@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Linking, Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { Stack, useLocalSearchParams } from "expo-router";
@@ -35,7 +35,6 @@ import {
 import { MobileActionChainProbe, type MobileDecisionNote } from "../../lib/mobileActionChainProbe";
 import {
   BUILT_IN_ASSISTANT_CAPABILITY_IDS,
-  MARKET_TAB_MIN_ITEM_WIDTH_PX,
   MARKET_TABS,
   SOCIAL_QR_POLL_FAST_MS,
   SOCIAL_QR_POLL_NORMAL_MS,
@@ -46,6 +45,8 @@ import {
   type MarketTab,
 } from "../../lib/mobileMarketHelpers";
 import { Card, PageBackground, SectionHeader } from "../../components/ui";
+import { CONFIG_SCROLL_FRAME_STYLE, MobileConfigKeyboardFrame, useConfigScrollBottomPad } from "../../components/MobileConfigKeyboardFrame";
+import { MobileMarketTabBar } from "../../components/MobileMarketTabBar";
 import { MOBILE_COVER_DEFAULT_HEIGHT, MobilePluginCoverArt } from "../../components/MobilePluginCoverArt";
 import { MobileOpenCuRuntimePanel } from "../../components/MobileOpenCuRuntimePanel";
 import {
@@ -63,8 +64,7 @@ import { MobileSettingsQuickConnectSection } from "../../components/MobileSettin
 import { Row, RowDivider, Toggle, type RowIcon } from "../../components/rows";
 import { ConfigSnackbar, Field, Input, Pill } from "../../components/configParts";
 import { PocketButton, PocketChip, PocketChips, PocketSegmented, PocketSheet, RowAction } from "../../components/pocket";
-import type { MobileFeishuBotCardProps } from "../../components/MobileFeishuBotCard";
-import type { MobileFeishuTargetBarProps } from "../../components/MobileFeishuTargetBar";
+import { useFeishuSetup } from "../../components/useFeishuSetup";
 import {
   MOBILE_SOCIAL_PLATFORMS,
   brandForMobileConnector,
@@ -113,6 +113,7 @@ import { fonts, radius, space } from "../../theme/tokens";
 
 export default function PluginsScreen() {
   const p = usePalette();
+  const scrollBottomPad = useConfigScrollBottomPad();
   const params = useLocalSearchParams<{ tab?: string; plugin?: string }>();
   const plugins = useAssistant((s) => s.plugins);
   const pluginConfigs = useAssistant((s) => s.pluginConfigs);
@@ -180,24 +181,10 @@ export default function PluginsScreen() {
   }, [probeWindow, acApiKey, acBaseUrl, acKeyEnv, acModel, acProvider, acSupportsImages, acBypassProxy, assistantCfg,
     assistantModel, actionChainEnabled, actionChainBackend, actionChainHasApiKey, actionChainKeyPreview, actionChainInheritedFromAssistant]);
   const [activeSocial, setActiveSocial] = useState<MobileSocialPlatformSpec | null>(null);
-  const [FeishuCardComp, setFeishuCardComp] = useState<ComponentType<MobileFeishuBotCardProps> | null>(null);
-  const [FeishuTargetBarComp, setFeishuTargetBarComp] = useState<ComponentType<MobileFeishuTargetBarProps> | null>(null);
+  const { FeishuCardComp, FeishuTargetBarComp } = useFeishuSetup(activeSocial?.id === "feishu", setToast) ?? {};
   const [feishuTarget, setFeishuTarget] = useState<string>("main");
   const [feishuMainName, setFeishuMainName] = useState<string>("");
   const [activeBot, setActiveBot] = useState<ProjectBotRecord | null>(null);
-  useEffect(() => {
-    if (activeSocial?.id !== "feishu" || (FeishuCardComp && FeishuTargetBarComp)) return;
-    let alive = true;
-    void Promise.all([
-      import("../../components/MobileFeishuBotCard"),
-      import("../../components/MobileFeishuTargetBar"),
-    ]).then(([cardMod, barMod]) => {
-      if (!alive) return;
-      setFeishuCardComp(() => cardMod.MobileFeishuBotCard);
-      setFeishuTargetBarComp(() => barMod.MobileFeishuTargetBar);
-    }).catch(() => {});
-    return () => { alive = false; };
-  }, [activeSocial?.id, FeishuCardComp, FeishuTargetBarComp]);
   const [socialMode, setSocialMode] = useState<"qr" | "manual">("qr");
   const [socialQr, setSocialQr] = useState<MobileSocialProvisionAttemptView | null>(null);
   const [socialQrStarting, setSocialQrStarting] = useState(false);
@@ -1171,7 +1158,7 @@ export default function PluginsScreen() {
 
   if (activeSdkPlugin) {
     return (
-      <PageBackground>
+      <PageBackground style={CONFIG_SCROLL_FRAME_STYLE}>
         <Stack.Screen
           options={{
             title: groupLabelForPlugin(activeSdkPlugin.group),
@@ -1180,40 +1167,48 @@ export default function PluginsScreen() {
             ),
           }}
         />
-        <ScrollView contentContainerStyle={{ padding: space.lg, paddingBottom: 48, gap: space.md }}>
-          <MobileSdkPluginDetailPage
-            key={activeSdkPlugin.id}
-            palette={p}
-            entry={activeSdkPlugin}
-            plugins={plugins}
-            pluginConfigs={pluginConfigs}
-            savingId={saving}
-            hideTopBar
-            assistantModelSig={assistantModelSig}
-            assistantContext={assistantContext}
-            onRefreshPluginConfigs={async () => (await loadMobilePluginConfigs()).configs}
-            onBack={() => setActiveSdkPluginId(null)}
-            onNavigatePlugin={(depId) => setActiveSdkPluginId(depId)}
-            onTogglePlugin={toggle}
-            onSavePluginConfig={saveMobilePluginConfig}
-            onTestPluginConfig={testMobilePluginConfig}
-            onToast={setToast}
-            ui={{
-              renderInput: ({ value, onChangeText, placeholder, secureTextEntry }) => (
-                <Input
-                  value={value}
-                  onChangeText={onChangeText}
-                  placeholder={placeholder}
-                  secureTextEntry={secureTextEntry}
-                  autoCapitalize="none"
-                />
-              ),
-              renderToggle: ({ value, disabled, label, onChange }) => (
-                <Toggle value={value} disabled={disabled} label={label} onChange={onChange} />
-              ),
-            }}
-          />
-        </ScrollView>
+        <MobileConfigKeyboardFrame>
+          <ScrollView
+            style={CONFIG_SCROLL_FRAME_STYLE}
+            contentInsetAdjustmentBehavior="automatic"
+            keyboardDismissMode="on-drag"
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{ padding: space.lg, paddingBottom: scrollBottomPad, gap: space.md }}
+          >
+            <MobileSdkPluginDetailPage
+              key={activeSdkPlugin.id}
+              palette={p}
+              entry={activeSdkPlugin}
+              plugins={plugins}
+              pluginConfigs={pluginConfigs}
+              savingId={saving}
+              hideTopBar
+              assistantModelSig={assistantModelSig}
+              assistantContext={assistantContext}
+              onRefreshPluginConfigs={async () => (await loadMobilePluginConfigs()).configs}
+              onBack={() => setActiveSdkPluginId(null)}
+              onNavigatePlugin={(depId) => setActiveSdkPluginId(depId)}
+              onTogglePlugin={toggle}
+              onSavePluginConfig={saveMobilePluginConfig}
+              onTestPluginConfig={testMobilePluginConfig}
+              onToast={setToast}
+              ui={{
+                renderInput: ({ value, onChangeText, placeholder, secureTextEntry }) => (
+                  <Input
+                    value={value}
+                    onChangeText={onChangeText}
+                    placeholder={placeholder}
+                    secureTextEntry={secureTextEntry}
+                    autoCapitalize="none"
+                  />
+                ),
+                renderToggle: ({ value, disabled, label, onChange }) => (
+                  <Toggle value={value} disabled={disabled} label={label} onChange={onChange} />
+                ),
+              }}
+            />
+          </ScrollView>
+        </MobileConfigKeyboardFrame>
         <ConfigSnackbar message={toastState?.text ?? null} tone={toastState?.tone} onDismiss={() => setToast(null)} />
       </PageBackground>
     );
@@ -1231,9 +1226,16 @@ export default function PluginsScreen() {
   );
 
   return (
-    <PageBackground>
+    <PageBackground style={CONFIG_SCROLL_FRAME_STYLE}>
       <Stack.Screen options={{ title: "扩展市场" }} />
-      <ScrollView contentContainerStyle={{ padding: space.lg, paddingBottom: 48, gap: space.md }}>
+      <MobileConfigKeyboardFrame>
+      <ScrollView
+        style={CONFIG_SCROLL_FRAME_STYLE}
+        contentInsetAdjustmentBehavior="automatic"
+        keyboardDismissMode="on-drag"
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{ padding: space.lg, paddingBottom: scrollBottomPad, gap: space.md }}
+      >
         {!showSources ? (
           <View
             testID="mobile-marketplace-search"
@@ -1280,19 +1282,14 @@ export default function PluginsScreen() {
           </View>
         ) : null}
 
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ flexGrow: 1 }}
-        >
-          <PocketSegmented
-            compact
-            style={{ minWidth: MARKET_TABS.length * MARKET_TAB_MIN_ITEM_WIDTH_PX, flexGrow: 1 }}
-            segments={MARKET_TABS}
-            value={tab}
-            onChange={(v) => setTab(v as MarketTab)}
-          />
-        </ScrollView>
+        <MobileMarketTabBar
+          segments={MARKET_TABS}
+          value={tab}
+          onChange={(v) => setTab(v as MarketTab)}
+          palette={p}
+          fonts={fonts}
+          radius={radius}
+        />
 
         {showPlugins && queryWords.length === 0 && mobileAudienceCounts.assistant > 0 && mobileAudienceCounts.shared > 0 ? (
           <MobilePluginAudienceBar
@@ -1791,6 +1788,7 @@ export default function PluginsScreen() {
           </>
         ) : null}
       </ScrollView>
+      </MobileConfigKeyboardFrame>
 
       <PocketSheet
         visible={actionChainSheetOpen}

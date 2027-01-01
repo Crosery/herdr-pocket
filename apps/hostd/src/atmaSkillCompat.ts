@@ -9,7 +9,7 @@
  */
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { HrpSkillBundle } from "./hrpSkill.ts";
+import type { HrpSkillBundle } from "./hrpSkillFiles.ts";
 import { inspectSkill, ownedSkill, removeSkill, stampSkill, syncSkill } from "./hrpSkillFiles.ts";
 
 export const ATMA_SKILL_NAME = "atma";

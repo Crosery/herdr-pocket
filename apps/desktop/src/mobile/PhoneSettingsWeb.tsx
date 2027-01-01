@@ -23,7 +23,9 @@ import { UpdatesPane } from "../views/settings/Panes";
 import { PluginsPane } from "../views/settings/PluginsPane";
 import { QuotasPane } from "../views/settings/QuotasPane";
 import type { AssistantConfigDeepLink } from "../lib/phoneNavigation";
-import { resolveMobileUiLayoutCopy } from "./mobileUiDefaultPolicy";
+import { H5InstallAppCard } from "../components/H5InstallAppCard";
+import { openInteractiveTutorialReplay } from "../components/TutorialSandboxStage";
+import type { MobileAssistantSettingsDeepLink, MobileTabId } from "./mobileNavigationTypes";
 import { resolveSettingsDisclosure } from "./settingsDisclosure";
 
 const ICONS = {
@@ -34,10 +36,11 @@ const ICONS = {
 const THEMES = { system: "跟随系统", light: "浅色", dark: "深色" };
 const LINK = { idle: "未连接", connecting: "连接中", online: "已连接", offline: "重连中", unauthorized: "授权失效" };
 const CHAT = { compact: "精简", standard: "标准", expanded: "全展示" };
+const PORTAL_MODES = { collapsed: "默认收起", fan: "叠牌露头", tile: "平铺", cascade: "叠列" };
 const SCALES = { small: 0.85, normal: 1, large: 1.15, larger: 1.3 };
 const DETAILS = {
   themes: "更多主题", "icon-themes": "更多图标",
-  assistant: "助理设置", models: "管理模型", memories: "全部记忆与关联", voice: "语音服务", plugins: "扩展能力", quotas: "额度", labs: "更多实验", logs: "诊断日志", updates: "版本更新",
+  assistant: "助理设置", models: "管理模型", memories: "全部记忆与关联", voice: "语音服务", plugins: "扩展能力", quotas: "额度", labs: SETTING_LABELS.labs, logs: "诊断日志", updates: "版本更新",
 };
 type Detail = keyof typeof DETAILS;
 type Panel = Exclude<PhoneSetting, "pair" | "support"> | "disconnect";
@@ -88,8 +91,8 @@ function MoreAction({ title, children, open }: { title: string; children?: React
 /** Entry screen stays mounted below drill-downs so Back restores both the tap context and the scroll offset. */
 export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevices, assistantDeepLink, onBackToTab }: {
   onBack: () => void; onPairPhone: () => void; onConnectRelay: () => void; onDevices: () => void;
-  assistantDeepLink?: { tab: AssistantConfigDeepLink; seq: number; returnTo?: string } | null;
-  onBackToTab?: (tab: string) => void;
+  assistantDeepLink?: MobileAssistantSettingsDeepLink | null;
+  onBackToTab?: (tab: MobileTabId) => void;
 }) {
   const s = settingsStore.use(value => value);
   const assistantName = assistantStore.use(state => state.settings.customName?.trim() || "小羊");
@@ -121,7 +124,6 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
     totalHostCount: hosts.length,
     directLinkCount: directCount,
   });
-  const layoutCopy = resolveMobileUiLayoutCopy(s.mobileUiV3);
   const scale = (Object.keys(SCALES) as Array<keyof typeof SCALES>).find(key => SCALES[key] === s.textScale);
   const values: SettingSummary = {
     hosts: disclosure.hostsValueLabel,
@@ -134,13 +136,14 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
     chat: `${Math.round(s.textScale * 100)}% · ${CHAT[s.chatDisplayMode]}`,
     browser: isH5Web() || isHarmony() ? (s.h5LayoutMode === "mobile" ? "手机布局" : "自动布局") : undefined,
     assistant: assistantName,
-    labs: layoutCopy.activeValueLabel,
+    labs: "动态形象与伙伴",
     support: "问题反馈",
     about: `v${appVersion()}`,
   };
 
   function open(id: PhoneSetting) {
     if (id === "pair") onPairPhone();
+    else if (id === "labs") setDetail("labs");
     else if (id === "assistant") { setPanel(id); setDetail(id); }
     else if (id === "support") {
       void openExternalUrl(`https://github.com/${RELEASE_REPO}/issues`).catch(() => toast("无法打开问题反馈页", true));
@@ -210,7 +213,7 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
           {detail === "themes" || detail === "icon-themes" ? <PluginsPane embedded initialTab={detail} /> : null}
           {detail === "plugins" ? <PluginsPane embedded initialTab="all" /> : null}
           {detail === "quotas" ? <QuotasPane /> : null}
-          {detail === "labs" ? <ExperimentalPane /> : null}
+          {detail === "labs" ? <ExperimentalPane mobileLayout /> : null}
           {detail === "logs" ? <LogsPane /> : null}
           {detail === "updates" ? <UpdatesPane /> : null}
         </div>
@@ -250,6 +253,9 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
                 <PhoneColorPresets more={() => setDetail("themes")} />
                 <ActiveAgentIconThemeRow compact onOpenMarketplace={() => setDetail("icon-themes")} />
                 <StatusIndicatorSkinPicker />
+                <strong>跨端小窗默认显示</strong>
+                <Choice label="跨端小窗默认显示" values={PORTAL_MODES} selected={s.portalDisplayMode}
+                  onChange={portalDisplayMode => updateSettings({ portalDisplayMode })} />
               </>
             ) : null}
             {panel === "alerts" ? (
@@ -281,18 +287,16 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
                 <p>关闭后按设备和窗口宽度自动选择布局。</p>
               </>
             ) : null}
-            {panel === "labs" ? (
-              <>
-                <Toggle label={layoutCopy.title} value={s.mobileUiV3} set={mobileUiV3 => updateSettings({ mobileUiV3 })} />
-                <p>{layoutCopy.switchSubtitle}</p>
-                <MoreAction title={DETAILS.labs} open={() => setDetail("labs")} />
-              </>
-            ) : null}
             {panel === "about" ? (
               <>
                 <div className="between"><strong>Atmamis</strong><span>{values.about}</span></div>
                 <span>协议 v{PROTOCOL_VERSION}</span>
-                {!isH5Web() ? <MoreAction title={DETAILS.updates} open={() => setDetail("updates")} /> : null}
+                <MoreAction title={isH5Web() ? "版本与电脑端组件" : DETAILS.updates} open={() => setDetail("updates")} />
+                <PocketButton variant="ghost" data-tour="mp-settings-tutorial"
+                  onClick={() => { setPanel(null); openInteractiveTutorialReplay(); }}>
+                  重温新手引导
+                </PocketButton>
+                {isH5Web() ? <H5InstallAppCard compact /> : null}
               </>
             ) : null}
           </div>

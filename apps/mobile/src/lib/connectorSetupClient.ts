@@ -17,7 +17,7 @@ import {
   type SocialProvisionAttemptView,
   type SocialQrPlatform,
 } from "@herdr-pocket/protocol";
-import { isMockServer } from "./mock";
+import { isMockServer } from "./mockFlag.ts";
 import { useSettings } from "./store";
 
 const SETUP_CARD_ENDPOINT = "/v1/assistant/connectors/setup-card";

@@ -20,9 +20,9 @@ import type { ProjectBotRecord, CollabBotProfilePatch } from "@herdr-pocket/prot
 import { collabBotModel } from "./collabBotModelResolver.ts";
 import { CollabBotRoutines } from "./collabBotRoutines.ts";
 import { BotCollaborationRuntime } from "./botCollaborationRuntime.ts";
-import type { CollaborationServices } from "./botCollaborationBridge.ts";
+import type { CollaborationServices } from "./collaborationServices.ts";
 import type { BotExecution } from "./botCollaborationStore.ts";
-import type { Llm } from "./llm.ts";
+import type { Llm } from "./llmTypes.ts";
 import {
   ProjectBotStore, ProjectBotStoreError,
   type CreateProjectBotInput, type CreateProjectItemInput, type UpdateProjectBotPatch,

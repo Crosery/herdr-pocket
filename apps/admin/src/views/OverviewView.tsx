@@ -1,17 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import {
-  AlertTriangle,
-  Bot,
-  CheckCircle2,
-  Coins,
-  Hand,
-  Laptop,
-  Layers,
-  Mic,
-  ShieldCheck,
-  Sparkles,
-  Terminal,
-} from "lucide-react";
+import { useMemo, useState } from "react";
+import { Activity, Bot, Laptop, Mic, ShieldCheck } from "lucide-react";
 import {
   adminApi,
   fmtAgo,
@@ -26,10 +14,8 @@ import {
   EmptyState,
   PocketButton,
   PocketCard,
-  PocketChip,
   PocketSelect,
   PocketSwitch,
-  SettingRow,
   StatusPill,
   useToast,
 } from "../components/ui/PocketUI";
@@ -45,6 +31,7 @@ const STATE_LABEL: Record<string, { label: string; cls: string }> = {
 
 export function OverviewView({
   overview,
+  assistantName,
   devices,
   dark,
   onReload,
@@ -52,6 +39,7 @@ export function OverviewView({
   onGoDevices,
 }: {
   overview: AdminOverview;
+  assistantName: string;
   devices: Device[];
   dark: boolean;
   onReload: () => Promise<void>;
@@ -63,7 +51,6 @@ export function OverviewView({
   const [statusFilter, setStatusFilter] = useState<"" | AgentStatus>("");
   const [showShells, setShowShells] = useState(false);
   const [confirmBusy, setConfirmBusy] = useState(false);
-  const bentoRef = useRef<HTMLDivElement>(null);
 
   const hosts = useMemo(() => devices.filter((d) => d.kind === "host"), [devices]);
 
@@ -88,26 +75,12 @@ export function OverviewView({
       .sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || (b.updatedAt || 0) - (a.updatedAt || 0));
   }, [overview.agentList, showShells, hostFilter, statusFilter]);
 
-  useEffect(() => {
-    if (!bentoRef.current) return;
-    const nums = bentoRef.current.querySelectorAll(".bento-num");
-    nums.forEach((el, idx) => {
-      (el as HTMLElement).animate?.(
-        [
-          { transform: "translateY(6px)", opacity: 0.65 },
-          { transform: "translateY(0)", opacity: 1 },
-        ],
-        { duration: 320, delay: idx * 35, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "both" },
-      );
-    });
-  }, [counts.blocked, counts.working, counts.done]);
-
   const toggleConfirm = async (checked: boolean) => {
     setConfirmBusy(true);
     try {
       await adminApi.setConfirm(checked ? "always" : "never");
       await onReload();
-      toast(checked ? "已切为：动手前先问你" : "已切为：直接去办，办完汇报");
+      toast(checked ? "操作前确认已开启" : "操作前确认已关闭");
     } catch (e) {
       toast((e as Error).message, true);
     } finally {
@@ -121,308 +94,148 @@ export function OverviewView({
     ...hosts.map((h) => ({ value: h.id, label: h.name })),
   ];
 
+  const filters = [
+    { id: "", label: "全部", value: counts.total, tone: "all" },
+    { id: "blocked", label: "待处理", value: counts.blocked, tone: "wait" },
+    { id: "working", label: "工作中", value: counts.working, tone: "work" },
+    { id: "done", label: "已完成", value: counts.done, tone: "done" },
+  ] as const;
+  const { assistant, voice, last24h } = overview;
+
   return (
-    <div className="stack">
-      {/* Hero Bento Row */}
-      <div className="bento-grid" ref={bentoRef}>
-        <button
-          type="button"
-          className={`bento-tile wait${statusFilter === "blocked" ? " active-filter" : ""}`}
-          onClick={() => setStatusFilter((s) => (s === "blocked" ? "" : "blocked"))}
-        >
-          <div className="between">
-            <span className="row" style={{ gap: 6, fontWeight: 800, fontSize: 13.5 }}>
-              <Hand size={16} />
-              <span>需要你</span>
-            </span>
-            <span className="faint" style={{ color: "inherit", opacity: 0.78 }}>
-              {statusFilter === "blocked" ? "已筛选" : "点击筛选"}
-            </span>
-          </div>
-          <div className="bento-num num">{counts.blocked}</div>
-          <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.85 }}>等待拍板或报错停住</div>
-        </button>
-
-        <button
-          type="button"
-          className={`bento-tile work${statusFilter === "working" ? " active-filter" : ""}`}
-          onClick={() => setStatusFilter((s) => (s === "working" ? "" : "working"))}
-        >
-          <div className="between">
-            <span className="row" style={{ gap: 6, fontWeight: 800, fontSize: 13.5 }}>
-              <Sparkles size={16} />
-              <span>工作中</span>
-            </span>
-            <span className="faint" style={{ color: "inherit", opacity: 0.78 }}>
-              {statusFilter === "working" ? "已筛选" : "正在执行"}
-            </span>
-          </div>
-          <div className="bento-num num">{counts.working}</div>
-          <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.85 }}>正在运行与输出代码</div>
-        </button>
-
-        <button
-          type="button"
-          className={`bento-tile done${statusFilter === "done" ? " active-filter" : ""}`}
-          onClick={() => setStatusFilter((s) => (s === "done" ? "" : "done"))}
-        >
-          <div className="between">
-            <span className="row" style={{ gap: 6, fontWeight: 800, fontSize: 13.5 }}>
-              <CheckCircle2 size={16} />
-              <span>已完成</span>
-            </span>
-            <span className="faint" style={{ color: "inherit", opacity: 0.78 }}>
-              {statusFilter === "done" ? "已筛选" : "收工汇总"}
-            </span>
-          </div>
-          <div className="bento-num num">{counts.done}</div>
-          <div style={{ fontSize: 12, fontWeight: 700, opacity: 0.85 }}>本轮已经停稳待查看</div>
-        </button>
-
-        {/* Xiaoyang Pod */}
-        <div className="bento-pod">
-          <XiaoyangOrb mood={mascotMood} size={74} />
-          <div className="grow stack" style={{ gap: 8 }}>
-            <div className="between" style={{ gap: 6 }}>
-              <span style={{ fontWeight: 800, fontSize: 14 }}>小羊实时值守</span>
-              <span className={`pk-pill ${overview.assistant.ready ? "working" : "warn"}`}>
-                <i className="pk-dot pulse" />
-                <span>{overview.assistant.ready ? "在线" : "未配模型"}</span>
-              </span>
-            </div>
-            <div className="row wrap" style={{ gap: 6 }}>
-              <PocketButton variant="soft" size="sm" onClick={onGoVoice}>
-                <Mic size={13} />
-                <span>{overview.voice ? (overview.voice.voice || overview.voice.provider) : "语音关闭"}</span>
-              </PocketButton>
-              <PocketButton variant="ghost" size="sm" onClick={onGoDevices}>
-                <Laptop size={13} />
-                <span className="num">设备 {overview.online}/{overview.devices}</span>
-              </PocketButton>
-            </div>
-            <div className="row wrap" style={{ gap: 8 }}>
-              <span className={`pk-pill ${overview.last24h.warn > 0 ? "warn" : ""}`}>
-                warn {overview.last24h.warn}
-              </span>
-              <span className={`pk-pill ${overview.last24h.error > 0 ? "blocked" : ""}`}>
-                error {overview.last24h.error}
-              </span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Online Agents */}
-      <PocketCard>
-        <div className="pk-card-head">
-          <div className="row wrap">
-            <h3 className="pk-card-title">
-              <Bot size={18} style={{ color: "var(--accent-text)" }} />
-              <span>在线 Agent</span>
-              <span className="pk-pill pink num">{visibleAgents.length}</span>
-            </h3>
-            <div className="row wrap" style={{ gap: 6 }}>
-              <PocketChip active={statusFilter === ""} onClick={() => setStatusFilter("")}>
-                全部 {counts.total}
-              </PocketChip>
-              <PocketChip active={statusFilter === "blocked"} onClick={() => setStatusFilter("blocked")}>
-                需要你 {counts.blocked}
-              </PocketChip>
-              <PocketChip active={statusFilter === "working"} onClick={() => setStatusFilter("working")}>
-                工作中 {counts.working}
-              </PocketChip>
-            </div>
-          </div>
-          <div className="row wrap">
-            <label className="row faint" style={{ gap: 8, cursor: "pointer" }}>
-              <Terminal size={14} />
-              <span>显示普通终端</span>
-              <PocketSwitch checked={showShells} onCheckedChange={setShowShells} label="显示普通终端" />
-            </label>
-            <PocketSelect value={hostFilter} onValueChange={setHostFilter} options={hostOptions} ariaLabel="筛选电脑" />
-          </div>
-        </div>
-
-        {visibleAgents.length ? (
-          <div className="agents-grid">
-            {visibleAgents.map((a) => {
-              const vendor = resolveVendor(a.harness, a.isShell);
-              const title = a.title || a.name || a.localId;
-              const headline = a.where ? `${a.where} · ${title}` : title;
-              const pct =
-                a.contextTokens && a.contextLimit
-                  ? Math.min(100, Math.round((a.contextTokens / a.contextLimit) * 100))
-                  : 0;
-              return (
-                <article key={a.key} className={`agent-card${a.status === "blocked" ? " need" : ""}`}>
-                  <div className="between" style={{ alignItems: "flex-start" }}>
-                    <div className="row grow" style={{ alignItems: "center", gap: 11 }}>
-                      <VendorAvatar harness={a.harness} isShell={a.isShell} dark={dark} size={46} />
-                      <div className="grow">
-                        <div className="truncate" style={{ fontWeight: 800, fontSize: 14.5 }} title={headline}>
-                          {headline}
-                        </div>
-                        <div className="faint truncate">
-                          {vendor.label} · {a.deviceName || a.deviceId}
-                          {a.turn ? ` · 第 ${a.turn} 轮` : ""}
-                        </div>
-                      </div>
-                    </div>
-                    <StatusPill status={a.status} errored={a.errored} />
-                  </div>
-
-                  {a.statusNote ? (
-                    <div
-                      style={{
-                        fontSize: 12.5,
-                        padding: "7px 10px",
-                        borderRadius: 12,
-                        background: a.status === "blocked" ? "var(--blush-soft)" : "var(--surface)",
-                        color: a.status === "blocked" ? "var(--blush-text)" : "var(--muted)",
-                        border: "1px solid var(--divider)",
-                      }}
-                    >
-                      {a.statusNote}
-                    </div>
-                  ) : a.preview ? (
-                    <div className="faint truncate" title={a.preview}>
-                      {a.preview}
-                    </div>
-                  ) : null}
-
-                  <div className="between wrap" style={{ gap: 6 }}>
-                    <div className="row wrap" style={{ gap: 6 }}>
-                      {a.subagents ? (
-                        <span className="pk-pill working">
-                          <Layers size={11} />
-                          <span>子 agent {a.subagents}</span>
-                        </span>
-                      ) : null}
-                      {a.queued ? (
-                        <span className="pk-pill pink">排队中 {a.queued}</span>
-                      ) : null}
-                      {a.costUsd && a.costUsd > 0 ? (
-                        <span className="pk-pill lavender num">
-                          <Coins size={11} />
-                          <span>${a.costUsd.toFixed(2)}</span>
-                        </span>
-                      ) : null}
-                      {a.model ? <span className="pk-pill mono">{a.model}</span> : null}
-                    </div>
-                    <span className="faint num">{fmtAgo(a.updatedAt)}</span>
-                  </div>
-
-                  {pct > 0 ? (
-                    <div className="stack" style={{ gap: 4 }}>
-                      <div className="between faint" style={{ fontSize: 11 }}>
-                        <span>上下文窗口</span>
-                        <span className="mono">{fmtTokens(a.contextTokens)} / {fmtTokens(a.contextLimit)} ({pct}%)</span>
-                      </div>
-                      <div className="ctx-bar">
-                        <span style={{ width: `${pct}%` }} />
-                      </div>
-                    </div>
-                  ) : null}
-                </article>
-              );
-            })}
-          </div>
-        ) : (
-          <EmptyState
-            mood="sleepy"
-            title="暂时没有符合条件的在线 Agent"
-            hint={statusFilter || hostFilter ? "点上面的筛选胶囊即可查看全部在线会话。" : "电脑端 Atmamis 连上来以后，所有会话都会在这里亮起来。"}
-          />
-        )}
-      </PocketCard>
-
-      {/* Assistant Behavior & Recent Actions */}
-      <div className="grid-2">
-        <PocketCard>
+    <div className="workspace-grid">
+      <div className="stack">
+        <PocketCard className="fleet">
           <div className="pk-card-head">
-            <h3 className="pk-card-title">
-              <ShieldCheck size={18} style={{ color: "var(--accent-text)" }} />
-              <span>小羊办事规矩</span>
-            </h3>
+            <h3 className="pk-card-title"><Bot size={18} />在线 Agent</h3>
+            <div className="fleet-controls">
+              <label className="row muted">
+                显示普通终端
+                <PocketSwitch checked={showShells} onCheckedChange={setShowShells} label="显示普通终端" />
+              </label>
+              <PocketSelect value={hostFilter} onValueChange={setHostFilter} options={hostOptions} ariaLabel="筛选电脑" />
+            </div>
           </div>
-          <SettingRow
-            icon={<Sparkles size={20} />}
-            tone="pink"
-            title="小羊动手前先问我"
-            description={
-              overview.assistant.confirm === "always"
-                ? "开着：所有实机动作先发确认卡片等你点头（通话中仍直接办事）"
-                : "关着：收到明确指令直接去办，办完把真实结果告诉你"
-            }
-            right={
-              <PocketSwitch
-                checked={overview.assistant.confirm === "always"}
-                onCheckedChange={toggleConfirm}
-                disabled={confirmBusy}
-                label="小羊动手前先问我"
-              />
-            }
-          />
-          {overview.assistant.models.length ? (
-            <div className="row wrap" style={{ marginTop: 12, gap: 6 }}>
-              <span className="faint">当前文字模型链：</span>
-              {overview.assistant.models.map((m, i) => (
-                <span key={m + i} className={`pk-pill ${i === 0 ? "pink" : "lavender"} mono`}>
-                  {m}
-                </span>
-              ))}
+          <div className="fleet-filters" role="group" aria-label="按状态筛选">
+            {filters.map(({ id, label, value, tone }) => (
+              <PocketButton variant="ghost" key={tone}
+                className={`bento-tile ${tone}${statusFilter === id ? " active-filter" : ""}`}
+                aria-pressed={statusFilter === id} onClick={() => setStatusFilter(s => s === id ? "" : id)}>
+                {label} <span className="num">{value}</span>
+              </PocketButton>
+            ))}
+          </div>
+          {visibleAgents.length ? (
+            <div className="agents-grid">
+              {visibleAgents.map(a => {
+                const title = a.title || a.name || a.localId;
+                const headline = a.where ? a.where + " · " + title : title;
+                const vendor = resolveVendor(a.harness, a.isShell);
+                const note = a.statusNote || a.preview;
+                const pct = a.contextTokens && a.contextLimit
+                  ? Math.max(0, Math.min(100, Math.round(a.contextTokens / a.contextLimit * 100))) : 0;
+                return (
+                  <article key={a.key} className="agent-card" data-status={a.status}>
+                    <VendorAvatar harness={a.harness} isShell={a.isShell} dark={dark} size={36} />
+                    <div className="grow">
+                      <div className="between">
+                        <strong className="truncate" title={headline}>{headline}</strong>
+                        <StatusPill status={a.status} errored={a.errored} />
+                      </div>
+                      <div className="agent-meta">
+                        <span>{vendor.label} · {a.deviceName || a.deviceId}</span>
+                        {a.turn ? <span>第 {a.turn} 轮</span> : null}
+                        <span className="num">{fmtAgo(a.updatedAt)}</span>
+                      </div>
+                      {note && <p className="agent-note">{note}</p>}
+                      <div className="agent-meta">
+                        {a.model && <span>{a.model}</span>}
+                        {!!a.subagents && <span>{a.subagents} 个子任务</span>}
+                        {!!a.queued && <span>{a.queued} 个排队中</span>}
+                        {!!a.costUsd && a.costUsd > 0 && <span className="num">${a.costUsd.toFixed(2)}</span>}
+                        {pct > 0 && <span className="agent-context num">
+                          <meter value={pct} max={100} aria-label="上下文占用" />
+                          {fmtTokens(a.contextTokens)} / {fmtTokens(a.contextLimit)} · {pct}%
+                        </span>}
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
             </div>
           ) : (
-            <div className="row" style={{ marginTop: 12, gap: 6, color: "var(--warn-text)", fontSize: 12.5 }}>
-              <AlertTriangle size={15} />
-              <span>还没有可用的文字模型，请到「模型与服务商」配置。</span>
-            </div>
+            <EmptyState mood="sleepy" title="暂时没有符合条件的在线 Agent"
+              hint={statusFilter || hostFilter ? "选择全部状态或切换电脑查看其他会话。" : "电脑连接后，在线会话会显示在这里。"} />
           )}
         </PocketCard>
 
-        <PocketCard>
+        <PocketCard className="activity-log">
           <div className="pk-card-head">
-            <h3 className="pk-card-title">
-              <Sparkles size={18} style={{ color: "var(--lav-text)" }} />
-              <span>最近派发的动作</span>
-            </h3>
-            <span className="faint num">最近 {overview.actions.length} 条</span>
+            <h3 className="pk-card-title"><Activity size={18} />最近操作</h3>
+            <span className="faint num">{overview.actions.length} 条</span>
           </div>
           {overview.actions.length ? (
-            <div className="table-wrap" style={{ maxHeight: 280, overflowY: "auto" }}>
-              <table>
-                <thead>
-                  <tr>
-                    <th>时间</th>
-                    <th>状态</th>
-                    <th>说明</th>
-                    <th>结果</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {overview.actions.slice(0, 12).map((act) => {
-                    const st = STATE_LABEL[act.state] ?? { label: act.state, cls: "" };
-                    return (
-                      <tr key={act.id}>
-                        <td className="num faint" style={{ whiteSpace: "nowrap" }}>{fmtTime(act.createdAt)}</td>
-                        <td>
-                          <span className={`pk-pill ${st.cls}`}>{st.label}</span>
-                        </td>
-                        <td>{act.summary}</td>
-                        <td className="faint">{act.result || "-"}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <div className="faint" style={{ padding: "18px 4px" }}>
-              小羊今天还没有替你往终端发过操作指令。
-            </div>
-          )}
+            <ol>
+              {overview.actions.map(act => {
+                const state = STATE_LABEL[act.state] ?? { label: act.state, cls: "" };
+                return (
+                  <li key={act.id}>
+                    <span className="num muted">{fmtTime(act.createdAt)}</span>
+                    <span className={"pk-pill " + state.cls}>{state.label}</span>
+                    <div>{act.summary}{act.result && <div className="muted">{act.result}</div>}</div>
+                  </li>
+                );
+              })}
+            </ol>
+          ) : <div className="muted">暂无操作记录</div>}
         </PocketCard>
       </div>
+
+      <PocketCard className="assistant-status">
+        <div className="assistant-identity">
+          <XiaoyangOrb mood={mascotMood} size={50} />
+          <div className="grow">
+            <h3 className="truncate" title={assistantName}>{assistantName}</h3>
+            <div className="row muted">
+              <i className={assistant.ready ? "ready" : "pending"} />
+              {assistant.ready ? "助理在线" : "尚未配置模型"}
+            </div>
+          </div>
+        </div>
+        <div className="assistant-links">
+          <PocketButton variant="ghost" size="sm" onClick={onGoVoice}>
+            <Mic size={14} /><span className="truncate">{voice ? voice.voice || voice.provider : "语音关闭"}</span>
+          </PocketButton>
+          <PocketButton variant="ghost" size="sm" onClick={onGoDevices}>
+            <Laptop size={14} /><span className="num">设备 {overview.online}/{overview.devices}</span>
+          </PocketButton>
+        </div>
+        <section>
+          <div className="between">
+            <h4 className="row"><ShieldCheck size={16} />操作前确认</h4>
+            <PocketSwitch checked={assistant.confirm === "always"} disabled={confirmBusy}
+              label={assistantName + "动手前先问我"} onCheckedChange={toggleConfirm} />
+          </div>
+          <p className="muted">{assistant.confirm === "always"
+            ? "执行设备操作前先请求确认，通话中除外。" : "收到明确指令后直接执行，并汇报结果。"}</p>
+        </section>
+        <section>
+          <h4>模型顺序</h4>
+          {assistant.models.length ? assistant.models.map((model, index) => (
+            <div className="assistant-model" key={model + index}>
+              <span>{index === 0 ? "主模型" : "备用 " + index}</span>
+              <strong>{model}</strong>
+            </div>
+          )) : <p className="muted">请在「模型与服务商」设置主模型。</p>}
+        </section>
+        <section className="between wrap">
+          <h4>过去 24 小时</h4>
+          <div className="assistant-events num">
+            <span className={last24h.warn ? "warn" : ""}>警告 <strong>{last24h.warn}</strong></span>
+            <span className={last24h.error ? "error" : ""}>错误 <strong>{last24h.error}</strong></span>
+          </div>
+        </section>
+      </PocketCard>
     </div>
   );
 }

@@ -11,7 +11,7 @@ import {
   type AssistantConnectorKind,
 } from "@herdr-pocket/protocol";
 import type { ConfigStore, ConnectorSecretRecord } from "./configstore.ts";
-import { assertPublicHttpUrl, type LookupFn } from "./plugins.ts";
+import { assertPublicHttpUrl, type LookupFn } from "./publicWeb.ts";
 
 const MAX_DYNAMIC_RESPONSE_BYTES = 32 * 1024;
 const DEFAULT_DYNAMIC_TIMEOUT_MS = 10_000;

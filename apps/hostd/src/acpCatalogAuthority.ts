@@ -1,6 +1,6 @@
 import { invalidateAcpHarness, type AcpCatalogIssue } from "@herdr-pocket/protocol";
 import { Failure } from "./acpRecovery.ts";
-import type { AcpHarnessConfig, AcpHarnessInfo } from "./acpAssistantRunner.ts";
+import type { AcpHarnessConfig, AcpHarnessInfo } from "./acpContracts.ts";
 import { invalidateAcpCatalogDiskCache, writeAcpCatalogDiskCache } from "./acpCatalogCache.ts";
 
 type Indexed = Map<string, { info: AcpHarnessInfo }>;

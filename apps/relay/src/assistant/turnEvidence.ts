@@ -1,5 +1,5 @@
 import { usageLogSuffix, usageTelemetryData } from "./turnUsage.ts";
-import type { LlmUsage } from "./llm.ts";
+import type { LlmUsage } from "./llmTypes.ts";
 import type { AssistantActionState, AssistantTraceStep } from "@herdr-pocket/protocol";
 import type { EventInput } from "../eventlog.ts";
 import { evaluateHumanLikeness } from "./humanLikeness.ts";

@@ -285,7 +285,8 @@ export function createPortalAudioOutput(runtime: AudioRuntime) {
 type Bindings = Pick<typeof import("./store"), "settingsStore" | "liveStore" | "findAgent"> &
   Pick<typeof import("./portalClient"), "portalStore" | "selectPortalItem"> &
   Pick<typeof import("./relay"), "subscribeStream"> &
-  Pick<typeof import("../components/PocketUI"), "PocketIconButton">;
+  { PocketIconButton: React.ComponentType<React.ComponentPropsWithRef<"button"> &
+    { tooltip?: string; size?: "sm"; active: boolean }> };
 type ButtonProps = {
   item: PortalItem;
   hostId: string;

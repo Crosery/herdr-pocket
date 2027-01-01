@@ -1,5 +1,95 @@
-import type { SpaceInfo } from "./workspaceImport.ts"; import { computeFencedLineMask, isOsAbsoluteRootPath, stripNonCodeInlineImageTags } from "./agentDeliveryFence.ts"; import { resolveAntigravitySwarmRosterName, sanitizeSwarmRosterName } from "./harnesses/antigravity.ts";
-import type { AssistantStopReason, Reminder } from "./assistantWorkspace.ts";
+import type {
+  Agent,
+  AgentListeningPort,
+  AgentProcessDetail,
+  AgentRuntimeInfo,
+  AgentSource,
+  AgentStatus,
+  ModelSwitchTarget,
+  PeerAgentRef,
+  PendingSwitchState,
+  TutorialStatus,
+} from "./agentIdentity.ts";
+import type { AgentUsageReport, HostQuotasResult, UsageRow } from "./usageContracts.ts";
+import type { ConvEvent } from "./eventOrder.ts";
+import type { HerdrCommand, RewindTurnSummary, SubSession, SubSessionKind } from "./sessionContracts.ts";
+import type {
+  Device,
+  DeviceKind,
+  HostTools,
+} from "./deviceContracts.ts";
+import type { HostMetrics } from "./hostMeasurements.ts";
+import type {
+  ComputerUseDeviceSummary,
+  ComputerUseMode,
+  ComputerUseOwnership,
+  ComputerUsePlatform,
+  ComputerUseRuntimeMode,
+  ComputerUseUpstreamInfo,
+  PortalComputerUseState,
+} from "./computerUseContracts.ts";
+import type { AcpHarnessInfoView, AcpModelOptionView, AssistantExecutionMode } from "./providerContracts.ts";
+import {
+  ASSISTANT_ONBOARDING_FLOW_VERSION,
+  ASSISTANT_ONBOARDING_STATUSES,
+  ASSISTANT_ONBOARDING_STEPS,
+  FEATURE_ANNOUNCEMENT_OUTCOMES,
+  MAX_FEATURE_ANNOUNCEMENT_RECEIPTS,
+  STATUS_INDICATOR_SKINS,
+  type AssistantOnboardingPatch,
+  type AssistantOnboardingState,
+  type AssistantOnboardingStatus,
+  type AssistantOnboardingStepId,
+  type AssistantSettings,
+  type FeatureAnnouncementOutcome,
+  type FeatureAnnouncementReceipt,
+  type StatusIndicatorSkin,
+  type UserLifecycleState,
+} from "./assistantConfiguration.ts";
+import type { RpcError } from "./rpcErrors.ts";
+import type { AcpPromptStreamEvent, AssistantItem, Notice } from "./assistantMessages.ts";
+import type { Region, SourceProbe } from "./releaseRouting.ts";
+import { formatEffortLabel } from "./modelEffort.ts";
+
+export * from "./agentIdentity.ts";
+export * from "./deviceContracts.ts";
+export * from "./hostMeasurements.ts";
+export * from "./usageContracts.ts";
+export * from "./sessionContracts.ts";
+export * from "./eventOrder.ts";
+export * from "./agentErrorCategory.ts";
+export * from "./computerUseContracts.ts";
+export * from "./rpcErrors.ts";
+export * from "./providerContracts.ts";
+export * from "./connectorContracts.ts";
+export type AssistantPluginId =
+  | "herdr"
+  | "uniflo"
+  | "browser"
+  | "workspace"
+  | "webfetch"
+  | "webhooks"
+  | "image-gen"
+  | "video-gen"
+  | "sticker-studio"
+  | "audio-tts"
+  | "diagram-craft"
+  | "doc-digest"
+  | "translate-pro"
+  | "rss-radar"
+  | "schedule-brief";
+
+export type PocketPluginId = "ai-browser" | "computer-use";
+
+export * from "./assistantConfiguration.ts";
+export * from "./assistantMessages.ts";
+export * from "./memoryMesh.ts";
+export * from "./releaseRouting.ts";
+export * from "./modelEffort.ts";
+
+import type { SpaceInfo } from "./workspaceImport.ts";
+import { computeFencedLineMask, isOsAbsoluteRootPath, stripNonCodeInlineImageTags } from "./agentDeliveryFence.ts";
+import { resolveAntigravitySwarmRosterName, sanitizeSwarmRosterName } from "./harnesses/antigravity.ts";
 export * from "./workspaceImport.ts";
 export * from "./browserSpaceTypes.ts";
 import type {
@@ -26,18 +116,16 @@ export * from "./projectStatus.ts";
 export * from "./projectHandoff.ts";
 export * from "./guardedIdleClose.ts";
 export * from "./pluginSetup.ts";
-import type { AgentModelOption, AgentModelsResult, ModelSwitchReceipt, ModelSwitchOutcome, ModelSwitchHandoff } from "./modelSwitch.ts";
+import type { AgentModelOption, AgentModelsResult, ModelSwitchOutcome } from "./modelSwitch.ts";
 export * from "./modelSwitch.ts";
 export * from "./botCollaboration.ts";
 export * from "./chatLedger.ts";
 export * from "./streamingMarkdown.ts";
-import type { PeerDelivery } from "./peerTimeline.ts";
 export * from "./peerTimeline.ts";
 import type { DirectEndpoint, DirectTransportRouteKind, DirectUdpPunchOffer, DirectUdpPunchParams, DirectUdpPunchResult } from "./directP2p.ts";
 import type { FileEncoding } from "./fileEncoding.ts";
 export * from "./fileEncoding.ts";
-import type { AcpProbeStatus } from "./acpCatalog.ts";
-import type { AcpPromptParams, AcpPermissionMode, AcpFallbackCandidate } from "./acpPrompt.ts";
+import type { AcpPromptParams } from "./acpPrompt.ts";
 export * from "./acpPrompt.ts";
 export * from "./acpCatalog.ts";
 export * from "./acpHealth.ts";
@@ -49,7 +137,6 @@ import type {
   ActionChainProbeResult,
   ActionChainRunParams,
   ActionChainRunResult,
-  DecisionBackendConfig,
 } from "./actionChain.ts";
 export * from "./actionChain.ts";
 export * from "./actionChainPlugin.ts";
@@ -64,17 +151,9 @@ import type {
   AccountsRemoveResult,
   AccountsSwitchParams,
   AccountSwitchResult,
-  QuotaFocusTier,
 } from "./accountRegistry.ts";
 export * from "./accountRegistry.ts";
 import type {
-  AssistantCollapsibleDetail,
-  AssistantInlineAction,
-  AssistantInlineAnchor,
-  AssistantOrigin,
-  AssistantReachoutChannel,
-  AssistantTriageTier,
-  NoticePresentation,
   ViewerActivityFrame,
 } from "./assistantTriage.ts";
 export * from "./assistantTriage.ts";
@@ -93,7 +172,6 @@ export * from "./assistantTriage.ts";
  * `type` / `kind` values. Clients must ignore what they don't recognise.
  */
 
-import type { TerminalChoiceOption } from "./askQuestion.ts";
 export { collapsedQuestionPrompt, isQuestionCountPrompt } from "./terminalQuestionMenu.ts";
 import { getWasmChaChaKernel } from "./chachaWasm.ts";
 import { canonicalUnifloHarnessId } from "./harnessRegistry.ts";
@@ -106,220 +184,6 @@ import type {
 } from "./teaProtocol.ts";
 
 export const PROTOCOL_VERSION = 1;
-
-// ---------------------------------------------------------------------------
-// Devices
-// ---------------------------------------------------------------------------
-
-export type DeviceKind = "host" | "viewer";
-
-export interface Device {
-  /** Opaque, short-lived invitation correlation, never accepted as a pairing credential. */
-  invitationId?: string;
-  id: string;
-  name: string;
-  kind: DeviceKind;
-  platform?: string; // darwin | linux | ios | android | h5-ios | h5-macos | ...
-  online: boolean;
-  /** Additive presence phase during Relay host-disconnect grace windows (`reconnecting` retains last agents snapshot). */
-  connectionState?: "online" | "reconnecting" | "offline";
-  /** Epoch ms when an active `reconnecting` grace window expires if the host has not returned. */
-  graceExpiresAt?: number;
-  createdAt: number; // epoch ms
-  lastSeenAt: number; // epoch ms
-  /** Agent sources a host can bridge, e.g. ["hc", "herdr", "uniflo"]. */
-  sources?: AgentSource[];
-  version?: string;
-  /** Native app build identifier (e.g. iOS CFBundleVersion / Android versionCode), distinguishing builds with the same version. */
-  appBuild?: string;
-  capabilities?: import("./guardedIdleClose.ts").HostCapabilities;
-  /** Live version inventory only. Query host.info for update policy and handoff receipts. */
-  tools?: Omit<HostTools, "guard">;
-  /** True when the browser/viewer has registered a hardware Passkey or persistent key anchor. */
-  passkeyLinked?: boolean;
-}
-
-// ---------------------------------------------------------------------------
-// Agents (unified view over herdr-core terminals and herdr TUI agents)
-// ---------------------------------------------------------------------------
-
-/** Where the agent lives on its host. */
-export type AgentSource = "hc" | "herdr" | "uniflo";
-
-/**
- * Unified status. Superset of herdr (`idle|working|blocked|done|unknown`) and
- * herdr-core status; Uniflo `work` maps to `working`.
- */
-export type AgentStatus = "working" | "blocked" | "done" | "idle" | "unknown";
-
-export interface AgentListeningPort {
-  port: number;
-  pid: number;
-  processName: string;
-  host: string;
-  protocol: "http" | "tcp";
-  title?: string;
-  url?: string;
-  /** Optional attribution hint; omitted for direct process-tree/env/tty matches and `"cwd"` for detached project-CWD fallbacks. */
-  source?: "cwd";
-}
-
-export type TutorialStatus = 0 | 1 | 2;
-
-/** Host-detected active interactive prompt (Ask menu, approval dialog, or auth gate) across all harnesses. */
-export interface AgentInteraction {
-  kind: "question" | "permission" | "auth";
-  prompt?: string;
-  choices?: TerminalChoiceOption[];
-  multiSelect?: boolean;
-  source: "structured_tool" | "terminal";
-}
-
-export interface PeerAgentRef { agent: string; programPid?: number; sessionKey?: string; sessionClearedAt?: number }
-export interface AgentProcessInfo {
-  pid: number; ppid: number; name: string; command: string;
-  elapsedSec?: number; cpuPct?: number; rssKb?: number; state?: string; ports?: number[];
-}
-export interface AgentProcessStdioTarget {
-  fd: "stdout" | "stderr";
-  target: string;
-}
-export interface AgentProcessDetail {
-  pid: number;
-  ppid: number;
-  name: string;
-  /** Redacted full command line (bounded length). */
-  command: string;
-  cwd?: string;
-  state?: string;
-  elapsedSec?: number;
-  startedAt?: string;
-  cpuPct?: number;
-  rssKb?: number;
-  alive: boolean;
-  ports?: number[];
-  children?: AgentProcessInfo[];
-  /** Redacted stdout/stderr tail or matched command execution output. */
-  output?: string;
-  /** Human-readable label of where `output` was read from (e.g. log file, command result, terminal tail). */
-  outputSource?: string;
-  /** Whether `output` was truncated to fit the wire byte budget. */
-  outputTruncated?: boolean;
-  stdioTargets?: AgentProcessStdioTarget[];
-  capturedAt: number;
-}
-export interface AgentTodoItem {
-  id: string; content: string; status: "pending" | "in_progress" | "completed" | "cancelled";
-  priority?: string; activeForm?: string;
-}
-export interface AgentTodoList {
-  items: AgentTodoItem[]; source: string; harness: string; updatedAt: number;
-  summary: { total: number; completed: number; inProgress: number; pending: number };
-}
-export interface AgentRuntimeInfo { processes: AgentProcessInfo[]; todoList?: AgentTodoList }
-export interface Agent {
-  /** Changes when the runtime projection changes. Under snapshot pressure fetch agent.runtime. */
-  runtimeRevision?: number;
-  runtime?: AgentRuntimeInfo;
-  /** Globally unique: `<deviceId>/<source>:<localId>`. */
-  key: string;
-  deviceId: string;
-  source: AgentSource;
-  /** Address on the host: hc `t42`, herdr terminal id, ... */
-  localId: string;
-  /** Harness / program, e.g. claude-code, omp, codex, sh. */
-  harness: string;
-  /**
-   * Human title: the name given in herdr when there is one, else the Uniflo
-   * session title, else the terminal title.
-   */
-  title?: string;
-  /** Name given to the terminal in herdr (e.g. `hc run --name`); also used as `title`. */
-  name?: string;
-  /** "space / tab" location in the herdr GUI, with the names the desktop app shows. */
-  where?: string;
-  /** Authoritative stable space id on the host (never guessed from `where`); optional for older hosts. */ spaceId?: string;
-  /** Authoritative space display name on the host (never guessed from `where`); optional for older hosts. */ spaceName?: string;
-  /** Authoritative stable tab id on the host (never guessed from `where`); optional for older hosts. */ tabId?: string;
-  /** Authoritative terminal creation timestamp (ms) from hostd (`hc.created_ms`); immutable per terminal generation. */ terminalCreatedMs?: number;
-  /** Authoritative terminal root process PID from hostd (`hc.pid`); immutable per terminal process generation. */ terminalPid?: number;
-  cwd?: string;
-  status: AgentStatus;
-  /** Underlying terminal is still in finished `done` state even after `herdr.seen` lowers `status` to `"idle"`. */ lastTurnDone?: boolean;
-  statusKind?: "permission" | "question" | "auth";
-  statusSince?: number;
-  /**
-   * What the program says about a `blocked` state, when it says something,
-   * e.g. its error message. Older hosts never send it.
-   */
-  statusNote?: string;
-  /** Active non-input terminal subscreen hint detected by hostd. */
-  subscreen?: "viewer" | "pager" | null;
-  /** Host-normalized active interaction (Ask question menu, approval, or auth prompt) across all harnesses. */
-  interaction?: AgentInteraction;
-  /**
-   * The program stopped on an error (a model or connection failure) rather than
-   * on a question. `status` is `blocked` then, so older apps still flag it.
-   */
-  errored?: boolean;
-  errorKind?: "quota" | "rate_limit" | "credits" | "network" | "auth" | "provider" | "error";
-  subagentsFailed?: number;
-  warningNote?: string;
-  turn?: number;
-  /** True for plain shells; the app hides them by default. */
-  isShell: boolean;
-  /** A saved conversation on this terminal, readable before its program starts. */
-  dormant?: boolean;
-  dormantReason?: "reboot" | "exited" | "sleeping";
-  /**
-   * True when hostd quietly auto-restored a previously non-working session in the background.
-   * Clients and the assistant suppress "needs attention" / "completed" popups until the user interacts with it.
-   */
-  restoredQuiet?: boolean;
-  /**
-   * True when an agent tab fell back to a bare shell (e.g. crashed/killed while Herdr metadata
-   * still keeps `harness` and `isShell: false` for tab placement). `agentProgram()` reports `"shell"`.
-   */
-  exitedToShell?: boolean;
-  /** Matching Uniflo session key, when found (enables the chat view). */
-  sessionKey?: string;
-  /** Epoch ms when the agent's active session was last cleared/reset via slash command (e.g. `/clear`, `/new`). */
-  sessionClearedAt?: number;
-  /**
-   * Process id of the agent program in the terminal's foreground, when the host knows it (agents
-   * that report their state; not plain shells). A new id means the terminal runs another program:
-   * apps then show that program's conversation, never the previous one's (`isOtherProgram`).
-   */
-  programPid?: number;
-  modelHandoff?: ModelSwitchHandoff;
-  model?: string;
-  /** Current thinking/reasoning effort inferred from the matched session, when known. */
-  thinkingLevel?: string;
-  /** First human prompt of the matched session. */
-  preview?: string;
-  costUsd?: number;
-  contextTokens?: number;
-  contextLimit?: number;
-  /** Prompt cache hit ratio (`0`–`100`, 1 decimal place) computed from observed session usage. */
-  cacheHitPct?: number;
-  /** Subagent sessions spawned by the matched session (Uniflo `parent`). */
-  subagents?: number; subagentsWorking?: number; swarmWorkers?: number; swarmWorkersWorking?: number;
-  /**
-   * Messages typed into it while it was busy that its program has not taken
-   * yet (Claude Code and the like hold them in the input box until the turn
-   * ends). Absent or 0 when nothing is waiting.
-   */
-  queued?: number;
-  /** Individual message texts waiting in the terminal program's input queue (FIFO). */
-  queuedItems?: string[];
-  /** The oldest waiting message, clipped. */
-  queuedText?: string;
-  /** When the oldest waiting message was typed in (epoch ms). */
-  queuedSince?: number;
-  /** Listening TCP ports started inside this agent's terminal process tree (local service discovery). */
-  listeningPorts?: AgentListeningPort[];
-  updatedAt: number;
-}
 
 /**
  * What runs in an agent's terminal, as far as the chat view cares: `shell` at a shell prompt,
@@ -437,35 +301,6 @@ export interface HerdrDoc {
   [key: string]: unknown;
 }
 
-/**
- * Desktop herdr commands a computer accepts over rpc (`herdr.command`), with the
- * arguments each takes. `confirm`: it ends or starts programs, so the assistant
- * asks first; the others only change the layout and can be undone.
- * Ids come from `herdr.layout`. Nothing here takes a command line.
- */
-export const HERDR_COMMANDS = {
-  "space.rename": { confirm: false, args: ["id", "name"], about: "给空间改名；name 为空字符串时恢复成按文件夹自动命名" },
-  "space.move": { confirm: false, args: ["id", "index"], about: "把空间移到第 index 位，1 是最前" },
-  "space.select": { confirm: false, args: ["id"], about: "让桌面窗口显示这个空间" },
-  "space.close": { confirm: true, args: ["id"], about: "关闭空间，并结束它里面的所有终端" },
-  "tab.rename": { confirm: false, args: ["id", "name"], about: "给标签改名；name 为空字符串时恢复成序号" },
-  "tab.move": { confirm: false, args: ["id", "index"], about: "把标签移到所在空间的第 index 位，1 是最前" },
-  "tab.select": { confirm: false, args: ["id"], about: "让桌面窗口显示这个标签" },
-  "tab.settle": { confirm: false, args: ["id"], about: "把标签收起来：不在列表里显示，但继续运行；里面的 agent 需要人时会自己回来" },
-  "tab.unsettle": { confirm: false, args: ["id"], about: "把收起的标签放回列表" },
-  "tab.close": { confirm: true, args: ["id"], about: "关闭标签，并结束它里面的终端" },
-  "pane.split": { confirm: true, args: ["pane", "direction", "launcher"], about: "把一个窗格向 right 或 down 分开，新窗格里开一个程序（launcher 是 list_launchers 里的 id，不填是普通终端）" },
-  "pane.close": { confirm: true, args: ["pane"], about: "关闭窗格，并结束它的终端" },
-  "pane.zoom": { confirm: false, args: ["pane"], about: "只显示这个窗格，或恢复显示全部" },
-  "pane.focus": { confirm: false, args: ["pane", "terminal"], about: "把焦点放到某个窗格，或显示某个终端的窗格" },
-  "terminal.pin": { confirm: false, args: ["terminal", "pinned"], about: "把 agent 置顶（pinned=true）或取消置顶（false）" },
-  "terminal.keep": { confirm: false, args: ["terminal", "place"], about: "给没有窗格的后台终端（比如子 agent）一个窗格：place 是 tab、right 或 down" },
-  "terminal.park": { confirm: false, args: ["terminal"], about: "收走终端的窗格，它在后台继续运行" },
-  "agent.focus": { confirm: false, args: ["terminal"], about: "在桌面窗口显示这个 agent" },
-} as const satisfies Record<string, { confirm: boolean; args: readonly string[]; about: string }>;
-
-export type HerdrCommand = keyof typeof HERDR_COMMANDS;
-
 /** A recorded agent session on one computer (Uniflo): any program, running or long finished. */
 export interface SessionInfo {
   /** e.g. claude:<id>. */
@@ -526,67 +361,6 @@ export interface HostUsageResult {
   byDay: UsageRow[];
 }
 
-export interface UsageRow {
-  key: string;
-  label: string;
-  sessions: number;
-  steps: number;
-  prompts: number;
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  costUsd: number;
-}
-
-/** A subagent conversation spawned by an agent's session. */
-export const SUBAGENT_STATUS = {
-  working: "工作中", idle: "空闲", waiting: "等待中", approval: "待审批", review: "待审核", failed: "失败", done: "已完成",
-} as const;
-export type WorkerStatus = keyof typeof SUBAGENT_STATUS;
-
-export function subagentState(raw: string): WorkerStatus {
-  if (raw === "work") return "working";
-  if (raw === "completed") return "done";
-  if (raw === "blocked") return "waiting";
-  return Object.hasOwn(SUBAGENT_STATUS, raw) ? raw as WorkerStatus : "idle";
-}
-
-export function prioritizeWorkers<T extends {status: WorkerStatus}>(rows: readonly T[]): T[] {
-  const priority = {approval:0, review:0, failed:0, waiting:0, working:1, done:2, idle:2};
-  return [...rows].sort((a,b) => priority[a.status] - priority[b.status]);
-}
-
-export type SubSessionKind = "swarm_worker" | "subagent";
-
-export interface SubSession {
-  key: string;
-  /** Session key of the direct parent (an agent's session or another subagent). */
-  parent: string;
-  /** tool_call id in the parent that spawned it, links the tool card to this child. */
-  parentCall?: string;
-  harness: string;
-  title?: string;
-  /** First prompt it was given: what it was asked to do. */
-  preview?: string;
-  model?: string;
-  status: WorkerStatus;
-  statusSince?: number;
-  startedAt?: number;
-  updatedAt: number;
-  costUsd?: number;
-  /** Execution steps recorded for this subagent session. */
-  steps?: number;
-  /** Optional role/category extracted from parent tool call or harness metadata. */
-  role?: string;
-  /** Authoritative classification (`swarm_worker` vs regular `subagent`) when known by hostd. */
-  kind?: SubSessionKind;
-  /** Authoritative Swarm roster handle when `kind === "swarm_worker"`. */
-  swarmRosterName?: string;
-  /** Its own subagents. */
-  children: number;
-}
-
 export function agentKey(deviceId: string, source: AgentSource, localId: string): string {
   return `${deviceId}/${source}:${localId}`;
 }
@@ -601,32 +375,6 @@ export function parseAgentKey(key: string): { deviceId: string; source: AgentSou
   if (source !== "hc" && source !== "herdr" && source !== "uniflo") return null;
   return { deviceId: key.slice(0, slash), source, localId: rest.slice(colon + 1) };
 }
-
-// ---------------------------------------------------------------------------
-// Conversation events (Uniflo schema v1 body, trimmed for the wire)
-// ---------------------------------------------------------------------------
-
-export type EventBody =
-  /** `injected`: harness-added blocks stripped from the text, shown folded. */
-  | { kind: "user_message"; text: string; synthetic?: boolean; injected?: string; attachments?: readonly string[] }
-  | { kind: "assistant_message"; text: string; model?: string }
-  | { kind: "reasoning"; text: string }
-  | { kind: "tool_call"; call_id: string; name: string; input: unknown }
-  | { kind: "tool_result"; call_id: string; name?: string; output: string; is_error: boolean }
-  | { kind: "turn_start" }
-  | { kind: "turn_end"; reason?: string }
-  | { kind: "usage"; input?: number; output?: number; cost_usd?: number; model?: string }
-  /** Injected by the harness, not said by anyone. `summary` is the folded one-liner. */
-  | { kind: "system"; subtype?: string; text: string; summary?: string; peer?: PeerDelivery };
-
-export type ConvEvent = EventBody & {
-  id: string;
-  session: string;
-  ts: number;
-  pos?: string;
-  partial?: boolean;
-  truncated?: boolean;
-};
 
 // ---------------------------------------------------------------------------
 // Files sent to an agent (terminal.put)
@@ -942,31 +690,6 @@ export function extractTerminalQueuedMessages(screen: string, _harness?: string)
 
 const STALE_WORKING_AFTER_TURN_END_MS = 5_000;
 const STALE_WORKING_STATUS_SLACK_MS = 1_500;
-
-const QUOTA_OR_RATE_LIMIT_NOTE_RE =
-  /\b(?:quota(?:\s+limit|\s+exceeded|\s+exhausted)?|usage\s+limit|hit\s+your\s+(?:[\w-]+\s+)?limit|out\s+of\s+extra\s+usage|weekly\s+limit\s+reached|5-?hour\s+limit|rate[\s_-]?limit(?:ed|\s+exceeded|\s+reached)?|too\s+many\s+requests|insufficient[\s_-]?(?:quota|credits?|balance)|add\s+ai\s+credits|credit\s+balance\s+is\s+too\s+low|resource_exhausted|exhausted\s+your\s+capacity|429)\b|额度已?(?:耗尽|用尽|上限|超限|受限)|配额已?(?:耗尽|用尽|超限)|积分不足|余额不足|触发限流|请求频率(?:过高|超限)/i;
-
-const RATE_LIMIT_SPECIFIC_NOTE_RE =
-  /\b(?:rate[\s_-]?limit(?:ed|\s+exceeded|\s+reached)?|too\s+many\s+requests|429)\b|触发限流|请求频率(?:过高|超限)/i;
-
-/**
- * Classifies an agent error note/message into `"quota"`, `"rate_limit"`, or generic `"error"`.
- * Shared across hostd, relay assistant, desktop, and mobile so quota/rate-limit recovery cards
- * and immediate notifications agree deterministically.
- */
-export function classifyAgentErrorCategory(note?: string): "quota" | "rate_limit" | "error" {
-  if (typeof note !== "string" || !note.trim()) return "error";
-  if (RATE_LIMIT_SPECIFIC_NOTE_RE.test(note) && !/quota|credits?|额度|配额|余额|积分|usage\s+limit|hit\s+your\s+(?:[\w-]+\s+)?limit/i.test(note)) {
-    return "rate_limit";
-  }
-  if (QUOTA_OR_RATE_LIMIT_NOTE_RE.test(note)) return "quota";
-  return "error";
-}
-
-/** True when an agent's error note indicates quota exhaustion, credits exhaustion, or rate limiting. */
-export function isQuotaOrRateLimitErrorText(note?: string): boolean {
-  return classifyAgentErrorCategory(note) !== "error";
-}
 export { classifyAgentErrorKind, type AgentErrorKind } from "./agentErrorKind.ts";
 
 /**
@@ -1197,15 +920,6 @@ export function getRewindCapabilityInfo(harness: string, agyVersion?: string): R
     return { capability, nativeCommand: "/tree", resetCommand, supportsNativeTui: false, ...extras };
   }
   return { capability, resetCommand, supportsNativeTui: false, ...extras };
-}
-
-export interface RewindTurnSummary {
-  eventId: string;
-  session?: string;
-  text: string;
-  ts: number;
-  /** 1-based chronological turn index among rewindable user messages. */
-  turnIndex: number;
 }
 
 export * from "./rewindTarget.ts";
@@ -1660,14 +1374,7 @@ export interface RpcMethods {
       modelOutcome?: ModelSwitchOutcome;
     };
   };
-  "host.info": {
-    params: Record<string, never>;
-    /**
-     * `tools`: versions of the programs this host works with (see HostTools). `files`: this host
-     * answers `files.list` / `files.read`.
-     */
-    result: { name: string; platform: string; sources: AgentSource[]; version: string; hcVersion?: string; tools?: HostTools; files?: boolean };
-  };
+  "host.info": import("./toolUpdateContracts.ts").ToolUpdateMethods["host.info"];
   /** Owner-only zero-interruption server migration with preflight, WS verification, atomic backup, and auto-rollback. */
   "host.migrateServer": {
     params: import("./serverMigration.ts").HostMigrateServerParams;
@@ -1774,58 +1481,7 @@ export interface RpcMethods {
  * is `binary`: no text; rich media (image, pdf, audio, video) up to `FILES_LIMITS.image` comes
  * as `base64` with its `mime` and `kind`.
  */
-  "files.read": {
-    params: {
-      agent?: string;
-      cwd?: string;
-      path: string;
-      maxBytes?: number;
-      offset?: number;
-      /** Explicit text encoding override for re-opening a file with a chosen charset. */
-      encoding?: FileEncoding | string;
-      /** Request a downscaled raster thumbnail for fast inline previews; older hosts ignore this. */
-      thumbnail?: boolean;
-      /** Desired max longest edge in pixels when `thumbnail` is true (clamped by hostd). */
-      thumbMaxPx?: number;
-      /** Conditional revalidation hints (strong `ifNoneMatchVersion` required for `unchanged: true`). */
-      ifNoneMatchVersion?: string;
-      ifNoneMatchMtime?: number;
-      ifNoneMatchSize?: number;
-    };
-    result: {
-      path: string;
-      size: number;
-      mtime: number;
-      binary: boolean;
-      /** Strong source-file version token (path + dev/ino + size + content digest) for conditional revalidation. */
-      version?: string;
-      /** True when `ifNoneMatchVersion` matched current file content & identity (client keeps cached exact bytes). */
-      unchanged?: boolean;
-      kind?: "text" | "image" | "pdf" | "audio" | "video" | "document" | "spreadsheet" | "presentation" | "binary" | "dir";
-      /** Resolved absolute path on host when smart resolution healed a relative/worktree/artifact link. */
-      resolvedPath?: string;
-      /** Directory listing entries returned when `kind === "dir"` so FileViewer renders a directory view cleanly. */
-      entries?: Array<{ name: string; path: string; kind: "file" | "dir" | "link"; size?: number; mtime?: number }>;
-      /** More of the file after what was sent; ask again with `offset` + the bytes received. */
-      truncated: boolean;
-      offset: number;
-      /** Bytes of the file this answer covers. */
-      bytes: number;
-      text?: string;
-      /** Detected or requested canonical text encoding (e.g. `utf-8`, `utf-8-bom`, `gb18030`, `utf-16le`). */
-      encoding?: FileEncoding;
-      /** True when the file starts with a Byte Order Mark matching its text encoding. */
-      bom?: boolean;
-      base64?: string;
-      mime?: string;
-      /** True when `base64`/`mime` carry a downscaled thumbnail instead of original full-res bytes. */
-      thumbnail?: boolean;
-      /** Optional host-converted HTML preview (e.g. legacy `.doc` / `.rtf` via macOS textutil). */
-      previewHtml?: string;
-      /** Highlighting hint from the extension: ts, tsx, py, rs, go, md, json, sh, ... */
-      language?: string;
-    };
-  };
+  "files.read": import("./fileReadContract.ts").FileReadRpc;
   /**
    * Atomically writes text content to a file inside the agent's working folder.
    * Refuses paths outside the folder, symlinks escaping the folder, private/credential files,
@@ -1966,10 +1622,7 @@ export interface RpcMethods {
     };
   };
   /** Switch an agent's active model, thinking/reasoning effort level, or OMP role slot cleanly per harness. */
-  "agent.setModel": {
-    params: { agent: string; modelId?: string; thinkingLevel?: string; roleSlot?: OmpModelRole; target?: ModelSwitchTarget };
-    result: ModelSwitchReceipt & { ok: true; application?: "observed" | "submitted" | "configured"; currentModel?: string; currentThinking?: string; modelRoles?: Record<string, string>; note?: string };
-  };
+  "agent.setModel": import("./modelSwitchContract.ts").ModelSwitchRpc;
   /** Sidechannel / bypass quick question against an agent's recent context without interrupting its turn. */
   "agent.btw": {
     params: { agent: string; question: string };
@@ -2046,15 +1699,8 @@ export interface RpcMethods {
     params: Record<string, never>;
     result: { tools: HostTools; hostVersion: string };
   };
-  "tools.update": {
-    /** Omit mode for the existing explicit per-component update. Never send a fleet request to a host without tools.guard. */
-    params: { targets?: HostToolId[]; waitMs?: number; mode?: GuardedUpdateMode; force?: boolean };
-    result: ToolUpdateJobSnapshot;
-  };
-  "tools.updateStatus": {
-    params: { jobId?: string };
-    result: ToolUpdateJobSnapshot | null;
-  };
+  "tools.update": import("./toolUpdateContracts.ts").ToolUpdateMethods["tools.update"];
+  "tools.updateStatus": import("./toolUpdateContracts.ts").ToolUpdateMethods["tools.updateStatus"];
   "tools.setAutoUpdate": {
     params: { autoInstall: boolean };
     result: {
@@ -2736,129 +2382,6 @@ export interface RpcMethods {
   "assistant.service.stop": { params: AssistantServiceIdParams; result: AssistantServiceActionResult };
 }
 
-export type ComputerUsePlatform = "macos" | "windows" | "linux" | "android";
-export type ComputerUseRuntimeMode = "pure-swift" | "node" | "native";
-export type ComputerUseMode = "background" | "foreground" | "agent-desktop";
-export type ComputerUseOwnership = "agentWorking" | "agentHandoff" | "user" | "stoppedByPerson";
-
-export interface ComputerUseUpstreamInfo {
-  name: string;
-  author: string;
-  repoUrl: string;
-  license: string;
-  version: string;
-}
-
-export interface ComputerUseDeviceSummary {
-  id: string;
-  kind: "host" | "android";
-  label: string;
-  platform: ComputerUsePlatform;
-  arch?: string;
-  serial?: string;
-  apiLevel?: number;
-  online: boolean;
-  supported: boolean;
-  backgroundControl: boolean;
-  agentDesktop: boolean;
-  note?: string;
-}
-
-export interface ComputerUseSessionSummary {
-  sessionId: string;
-  portalId?: string;
-  target: string;
-  platform: ComputerUsePlatform;
-  mode: ComputerUseMode;
-  ownership: ComputerUseOwnership;
-  agentKey?: string;
-  targetApp?: string;
-  windowId?: string;
-  displayId?: string;
-  androidSerial?: string;
-  statusText?: string;
-  handoffReason?: string;
-  stopCode?: "STOPPED_BY_PERSON" | "USER_STOPPED";
-  createdAt: number;
-  updatedAt: number;
-}
-
-export interface PortalComputerUseState {
-  sessionId: string;
-  platform: ComputerUsePlatform;
-  mode: ComputerUseMode;
-  ownership: ComputerUseOwnership;
-  targetApp?: string;
-  windowId?: string;
-  displayId?: string;
-  androidSerial?: string;
-  statusText?: string;
-  handoffReason?: string;
-  stopCode?: "STOPPED_BY_PERSON" | "USER_STOPPED";
-  consentPending?: {
-    app: string;
-    windowTitle?: string;
-    requiresMove: boolean;
-    expiresAt: number;
-  };
-  cursor?: BrowserCursorOverlay;
-  upstreamVersion?: string;
-  upstreamRepoUrl?: string;
-}
-
-export type HostToolId = "app" | "herdr" | "hc" | "uniflo" | "hostd";
-export type GuardedUpdateMode = "fleet" | "automatic";
-/** Public projection of the supervisor ticket. No process, device or filesystem identifiers. */
-export interface HostdUpdateReceipt {
-  id: string;
-  fromVersion: string;
-  toVersion: string;
-  status: "armed" | "healthy" | "deferred" | "rolled_back" | "failed" | "superseded";
-  /** The old release is selected on disk. A busy replacement must drain before rollback. */
-  rollbackPending?: boolean;
-}
-export interface ToolUpdateGuard {
-  /** Effective per-computer policy. A viewer cannot enable this via tools.update. */
-  autoInstall: boolean;
-  /** False when hostd runs from a git checkout/unmanaged directory and cannot self-upgrade automatically. */
-  managedInstall?: boolean;
-  /** Verified on disk for next launch. This does not change a running daemon's version. */
-  staged: Partial<Record<"hc" | "uniflo", string>>;
-  /** Busy targets retained by this host for the next idle pass. */
-  deferred: HostToolId[];
-  /** Specific live reasons currently blocking idle updates (e.g. "agent:working", "control_rpc:browser.act"). */
-  busyReasons?: string[];
-  /** Last handoff for this installation. Only a matching healthy receipt confirms a restart. */
-  hostd?: HostdUpdateReceipt;
-}
-
-export interface ToolUpdateItemResult {
-  id: HostToolId;
-  ok: boolean;
-  status: "updated" | "up_to_date" | "restarting" | "staged" | "deferred" | "failed";
-  /** Matches the supervisor receipt across process replacement. */
-  handoffId?: string;
-  fromVersion?: string;
-  toVersion?: string;
-  message: string;
-}
-
-export interface ToolUpdateJobSnapshot {
-  jobId: string;
-  /** Reserved by the host as soon as hostd joins. Survives a lost final job response. */
-  handoffId?: string;
-  running: boolean;
-  targets: HostToolId[];
-  completed: ToolUpdateItemResult[];
-  current?: HostToolId;
-  /** Optional human-readable live step message for the currently running target (e.g. downloading/verifying). */
-  currentMessage?: string;
-  tools: HostTools;
-  hostVersion: string;
-  startedAt: number;
-  finishedAt?: number;
-}
-
 export type PortalKind = "file" | "html" | "reveal" | "browser" | "window";
 
 export type PortalDisplaySession =
@@ -3270,119 +2793,6 @@ export interface GitDiffResult {
   truncated?: boolean;
 }
 
-export interface AgentUsageModelRow {
-  model: string;
-  steps: number;
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  costUsd: number;
-  unpricedSteps: number;
-}
-
-export interface AgentQuotaBar {
-  stale?: boolean;
-  provider: string;
-  account?: string;
-  accountKey?: string;
-  workspaceKey?: string;
-  sampledAt?: number;
-  lastSuccessAt?: number;
-  label: string;
-  usedPct: number;
-  resetAt?: number;
-  note?: string;
-  windowMinutes?: number;
-  source?: string;
-  focusTier?: QuotaFocusTier;
-  originProvider?: string;
-  hostId?: string;
-  hostName?: string;
-}
-
-export type HostSubscriptionAccountStatus = "ok" | "no_quota_api" | "needs_cli_upgrade" | "expired" | "error";
-
-export interface HostSubscriptionAccount {
-  stale?: boolean;
-  id: string;
-  provider: string;
-  source: string;
-  account?: string;
-  accountKey?: string;
-  workspaceKey?: string;
-  sampledAt?: number;
-  lastSuccessAt?: number;
-  isActive?: boolean;
-  switchable?: boolean;
-  lastSeenAt?: number;
-  plan?: string;
-  status: HostSubscriptionAccountStatus;
-  statusNote?: string;
-  balanceText?: string;
-  quotaCount: number;
-  hostId?: string;
-  hostName?: string;
-}
-
-export interface UsageTokenBreakdown {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-}
-
-export interface AgentUsageReport {
-  harness: string;
-  sessionKey?: string;
-  model?: string;
-  /** Detected authentication mode for this harness (`"oauth"` subscription vs `"api_key"` consumption). */
-  authMode?: "oauth" | "api_key";
-  session: {
-    turns: number;
-    steps: number;
-    prompts: number;
-    input: number;
-    output: number;
-    cacheRead: number;
-    cacheWrite: number;
-    reasoning: number;
-    costUsd: number;
-    unpricedSteps: number;
-    contextTokens?: number;
-    contextLimit?: number;
-    contextPct?: number;
-    /** Main turn only, from prompt to last metered step. Includes tool and queue time. */
-    turnOutputRate?: { startedAt: number; elapsedMs: number; outputTokens: number };
-    /** Session-scoped usage since local midnight (main session only). */
-    todayCostUsd?: number;
-    todayUnpricedSteps?: number;
-    todaySteps?: number;
-    todayTokens?: UsageTokenBreakdown;
-    /** Aggregated usage across all descendant subagents of this session. */
-    subagentCount?: number;
-    subagentSteps?: number;
-    subagentCostUsd?: number;
-    subagentUnpricedSteps?: number;
-    subagentTokens?: UsageTokenBreakdown;
-    /** Descendant subagent usage since local midnight. */
-    todaySubagentCostUsd?: number;
-    todaySubagentSteps?: number;
-    todaySubagentTokens?: UsageTokenBreakdown;
-  } | null;
-  models: AgentUsageModelRow[];
-  day24h: { harness?: UsageRow; total: UsageRow } | null;
-  day7d: { harness?: UsageRow; total: UsageRow } | null;
-  quotas: AgentQuotaBar[];
-}
-
-export interface HostQuotasResult {
-  quotas: AgentQuotaBar[];
-  accounts?: HostSubscriptionAccount[];
-  updatedAt: number;
-  sources: string[];
-}
-
 export interface HarnessSwitchPlan {
   commands: string[];
   keys?: string[][];
@@ -3591,38 +3001,6 @@ export function buildHarnessSwitchCommands(
   return { commands };
 }
 
-/**
- * Versions of the programs a host works with (`host.info` `tools`), each as the program itself
- * says; missing when not installed. `herdr` is the herdr terminal UI, `app` the Herdr desktop app
- * (dev.herdr.app): two programs with their own version numbers.
- */
-export interface HostTools {
-  herdr?: string;
-  hc?: string;
-  uniflo?: string;
-  app?: string;
-  /** Presence advertises guarded fleet support. Older daemons ignore the optional request mode. */
-  guard?: ToolUpdateGuard;
-  /** What hostd's daily check (`update.checkTools`) found upstream. */
-  latest?: UpstreamLatest;
-}
-
-/**
- * The newest release each installed program can move to. hc: `core/latest.json` of the Herdr
- * release server, only when its `generation` is the installed core's (`hc update` stays within a
- * generation). app: `app/latest.json`. uniflo: `uniflo update --check`. A key is missing when that
- * program is not installed or did not answer yet; an older answer is kept while offline.
- */
-export interface UpstreamLatest {
-  hc?: string;
-  app?: string;
-  herdr?: string;
-  uniflo?: string;
-  hostd?: string;
-  /** When a check last got an answer (ms since epoch). */
-  checkedAt?: number;
-}
-
 /** One entry of `files.list`. */
 export interface FileEntry {
   name: string;
@@ -3680,64 +3058,10 @@ export const FILES_LIMITS = { list: 500, listMax: 2000, read: 256 * 1024, readMa
 export const HARNESS_ICON_MAX = 40;
 
 export type RpcMethod = keyof RpcMethods;
+type CheckedRpcPolicy<M extends RpcMethod> = M;
+export type PrivateRpcMethod = CheckedRpcPolicy<import("./rpcPrivacy.ts").PrivateMethod>;
 export type RpcParams<M extends RpcMethod> = RpcMethods[M]["params"];
 export type RpcResult<M extends RpcMethod> = RpcMethods[M]["result"];
-
-export interface HostCpuMetrics {
-  cores: number;
-  model?: string;
-  /** Whole-host CPU utilization percentage (0..100), derived from consecutive OS tick deltas. */
-  usagePct?: number;
-  loadAvg?: [number, number, number];
-}
-
-export interface HostMemoryMetrics {
-  totalBytes: number;
-  usedBytes: number;
-  availableBytes: number;
-  swapTotalBytes?: number;
-  swapUsedBytes?: number;
-}
-
-export interface HostDiskMetrics {
-  /** Mount label (e.g. "/", "C:", "/Volumes/Data") — never raw user private paths. */
-  mount: string;
-  totalBytes: number;
-  usedBytes: number;
-  availableBytes: number;
-  /** Disk utilization percentage (0..100). */
-  usagePct: number;
-}
-
-export interface HostTemperatureSensor {
-  label: string;
-  celsius: number;
-}
-
-export interface HostGpuMetrics {
-  name: string;
-  /** GPU core utilization percentage (0..100). */
-  usagePct?: number;
-  memoryUsedBytes?: number;
-  memoryTotalBytes?: number;
-  temperatureC?: number;
-}
-
-/**
- * On-demand whole-host hardware & health telemetry returned by `host.metrics` (Issue #57).
- * Missing optional fields mean unavailable on the current OS/hardware; all `*Pct` are 0..100.
- */
-export interface HostMetrics {
-  sampledAt: number;
-  uptimeSec: number;
-  cpu: HostCpuMetrics;
-  memory: HostMemoryMetrics;
-  disks: HostDiskMetrics[];
-  temperatures: HostTemperatureSensor[];
-  gpus: HostGpuMetrics[];
-  batteryPct?: number;
-  thermalState?: string;
-}
 
 /**
  * Read-only or idempotent RPC methods safe to transparently replay over the Relay
@@ -3802,528 +3126,8 @@ export const SAFE_IDEMPOTENT_READ_RPCS: ReadonlySet<RpcMethod> = new Set<RpcMeth
 export function isSafeIdempotentReadRpc(method: RpcMethod | string): boolean {
   return SAFE_IDEMPOTENT_READ_RPCS.has(method as RpcMethod);
 }
-
-export type RpcErrorCode =
-  | "bad_request"
-  | "unauthorized"
-  | "forbidden"
-  | "not_found"
-  | "offline"
-  | "timeout"
-  | "unsupported"
-  /** The thing changed since the caller last read it (e.g. another phone saved settings first). */
-  | "conflict"
-  | "internal";
-
-export interface RpcError {
-  code: RpcErrorCode;
-  message: string;
-}
-
-// ---------------------------------------------------------------------------
-// Assistant (runs on the relay; one shared thread for the owner of all devices)
-// ---------------------------------------------------------------------------
-
-/** Whether the assistant acts at once (`never`, default) or asks first in typed chats (`always`). */
-export type AssistantConfirm = "never" | "always";
 export * from "./assistantQueue.ts";
 export * from "./assistantSend.ts";
-
-export type AssistantPluginId =
-  | "herdr"
-  | "uniflo"
-  | "browser"
-  | "workspace"
-  | "webfetch"
-  | "webhooks"
-  | "image-gen"
-  | "video-gen"
-  | "sticker-studio"
-  | "audio-tts"
-  | "diagram-craft"
-  | "doc-digest"
-  | "translate-pro"
-  | "rss-radar"
-  | "schedule-brief";
-
-export type PocketPluginId = "ai-browser" | "computer-use";
-export type PluginScope = "assistant" | "pocket";
-export type PluginCategory =
-  | "tools"
-  | "cli"
-  | "workflow"
-  | "media"
-  | "creative"
-  | "productivity"
-  | "research"
-  | "dev"
-  | "social"
-  | "automation";
-
-export interface PluginManifestUpstream {
-  name: string;
-  repoUrl: string;
-  license: string;
-  copyright?: string;
-  version?: string;
-}
-
-export interface PluginManifest {
-  sdkVersion?: 1;
-  id: string;
-  scope: PluginScope;
-  category: PluginCategory;
-  name: string;
-  nameZh?: string;
-  version?: string;
-  summary: string;
-  summaryZh?: string;
-  defaultEnabled: boolean;
-  /** Other assistant plugin IDs composed with this plugin when available. */
-  requires?: string[];
-  /** Schema-driven parameter fields rendered in Desktop & Mobile Plugin Center. */
-  configFields?: import("./pluginSdk.ts").PluginConfigField[];
-  /** Tool names exposed to Xiaoyang when `scope === "assistant"`. */
-  tools?: string[];
-  /** CLI commands exposed under `herdr-pocket` when `scope === "pocket"`. */
-  cli?: string[];
-  /** Client config key when `scope === "pocket"` (e.g. `"plugins.aiBrowser"`). */
-  configKey?: string;
-  /** Semantic icon identifier (no emoji). */
-  icon: string;
-  /** Optional upstream open-source project attribution (e.g. Daily-AC/opencu). */
-  upstream?: PluginManifestUpstream;
-}
-
-export interface AssistantWebhookTool {
-  id: string;
-  name: string;
-  description: string;
-  url: string;
-  secretHeader?: string;
-}
-
-export const MAX_SYNCED_AVATAR_ID_LEN = 64;
-import { MAX_SYNCED_ASSISTANT_CUSTOM_NAME_LEN } from "./firstMeetingNotes.ts";
-const SYNCED_AVATAR_ID_RE = /^(?:[a-z0-9][a-z0-9_-]{0,63}|live-rig:[a-z0-9][a-z0-9_-]{0,54})$/i;
-export function normalizeSyncedAvatarId(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > MAX_SYNCED_AVATAR_ID_LEN || !SYNCED_AVATAR_ID_RE.test(trimmed)) return undefined;
-  return trimmed;
-}
-
-export function normalizeSyncedAssistantCustomName(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  return raw.trim().slice(0, MAX_SYNCED_ASSISTANT_CUSTOM_NAME_LEN);
-}
-
-export interface AssistantSettings {
-  confirm: AssistantConfirm;
-  busyMessageMode?: import("./assistantQueue.ts").AssistantBusyMessageMode;
-  /** Xiaoyang tool-pack plugin states (`herdr`/`uniflo` default true; others default false). */
-  plugins?: Partial<Record<AssistantPluginId, boolean>>;
-  /** User-configured HTTP POST webhook tools active when `plugins.webhooks` is enabled. */
-  webhooks?: AssistantWebhookTool[];
-  /** Globally synced assistant companion/avatar ID across Desktop, Mobile, and HarmonyOS. */
-  avatarId?: string;
-  /** Globally synced assistant custom nickname (empty string falls back to default name). */
-  customName?: string;
-  /** Globally synced status indicator skin across Desktop, Mobile, and HarmonyOS. */
-  statusIndicatorSkin?: StatusIndicatorSkin;
-  /** Globally synced agent icon theme ID across Desktop, Mobile, and HarmonyOS (default: `"default"`). */
-  agentIconTheme?: string;
-  /** Experimental 2.5D pure-white-background dynamic avatar DIY studio flag (default false). */
-  liveAvatarDiyEnabled?: boolean;
-  /** Globally synced 2.5D dynamic avatar rig descriptor (active when `liveAvatarDiyEnabled === true`). */
-  liveAvatarRig?: import("./liveAvatar.ts").LiveAvatarRigConfigV1 | null;
-  /** Experimental Tea House E2EE social network toggle (default `false`; zero footprint when OFF). */
-  teaHouseEnabled?: boolean;
-  /** Opt-in experimental fast Action-Chain decision plugin toggle (default: `false`). */
-  actionChainEnabled?: boolean;
-  /** Display-only: inherited credentials must never be returned or persisted by the viewer. */
-  actionChainInheritedFromAssistant?: boolean;
-  actionChainEffectiveProviderLabel?: string;
-  /** Optional synced decision backend parameters when `actionChainEnabled` is active (never stores raw keys). */
-  actionChainBackend?: DecisionBackendConfig | null;
-  /** True when the relay holds an AES-GCM sealed API key for the action-chain decision backend (plaintext is never returned). */
-  actionChainHasApiKey?: boolean;
-  /** Masked preview of the sealed action-chain API key (e.g. `sk-…4f9a`), safe for display. */
-  actionChainKeyPreview?: string;
-  /** Masked SDK v1 per-plugin parameter views (plaintext secrets are never returned). */
-  pluginConfigs?: Record<string, import("./pluginSdk.ts").AssistantPluginConfigView>;
-}
-
-// ---- Assistant configuration: models, keys, voice and prompts, edited from any phone ----
-//
-// The relay keeps it; every phone reads and changes the same copy, and the
-// others are told (`assistant_config`). What the server's environment or
-// POCKET_CONFIG file sets is the starting point: a phone's change overrides
-// it, "reset" goes back to it. Keys go one way: a phone can set or clear one,
-// it never reads one back (only whether one is set and its last characters).
-
-export type ModelProtocol = "openai" | "openai-responses" | "anthropic" | "gemini" | "ollama";
-export type ModelAuth = "bearer" | "x-api-key" | "api-key" | "x-goog-api-key" | "none";
-
-export interface ProviderPresetItem {
-  id: string;
-  label: string;
-  protocol: ModelProtocol;
-  baseUrl: string;
-  auth?: ModelAuth;
-  recommendedModel?: string;
-}
-
-export const PROVIDER_PRESETS: readonly ProviderPresetItem[] = [
-  { id: "mimo", label: "小米 MiMo", protocol: "openai", baseUrl: "https://token-plan-cn.xiaomimimo.com/v1", recommendedModel: "mimo-v2.6-flash" },
-  { id: "deepseek", label: "DeepSeek", protocol: "openai", baseUrl: "https://api.deepseek.com/v1", recommendedModel: "deepseek-chat" },
-  { id: "openai", label: "OpenAI", protocol: "openai", baseUrl: "https://api.openai.com/v1", recommendedModel: "gpt-4.1-mini" },
-  { id: "openai-codex", label: "OpenAI Responses / Codex", protocol: "openai-responses", baseUrl: "https://api.openai.com/v1", recommendedModel: "gpt-5-codex" },
-  { id: "anthropic", label: "Anthropic Claude", protocol: "anthropic", baseUrl: "https://api.anthropic.com", recommendedModel: "claude-sonnet-4-5" },
-  { id: "gemini", label: "Google Gemini 原生", protocol: "gemini", baseUrl: "https://generativelanguage.googleapis.com", recommendedModel: "gemini-2.5-flash" },
-  { id: "qwen", label: "通义千问 (DashScope)", protocol: "openai", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", recommendedModel: "qwen-plus" },
-  { id: "moonshot", label: "Moonshot Kimi", protocol: "openai", baseUrl: "https://api.moonshot.cn/v1", recommendedModel: "kimi-k2-0711-preview" },
-  { id: "zhipu", label: "智谱 GLM", protocol: "openai", baseUrl: "https://open.bigmodel.cn/api/paas/v4", recommendedModel: "glm-4.5-air" },
-  { id: "siliconflow", label: "SiliconFlow", protocol: "openai", baseUrl: "https://api.siliconflow.cn/v1" },
-  { id: "openrouter", label: "OpenRouter", protocol: "openai", baseUrl: "https://openrouter.ai/api/v1" },
-  { id: "ollama", label: "Ollama 本地", protocol: "ollama", baseUrl: "http://localhost:11434", auth: "none" },
-] as const;
-
-/** Where a value comes from: the server's own settings, or a phone. */
-export type ConfigSource = "server" | "phone";
-
-/** A key as phones see it. */
-export interface KeyView {
-  set: boolean;
-  /** Last 4 characters, for telling keys apart; null without a key. */
-  hint: string | null;
-  from: ConfigSource | null;
-}
-
-/** A model provider (an endpoint and its key). */
-export interface ProviderView {
-  /** Lowercase letters, digits and dashes: `custom`, `deepseek`, `my-gateway`. Models name it as `provider:model`. */
-  id: string;
-  label?: string;
-  protocol: ModelProtocol;
-  baseUrl: string;
-  auth?: ModelAuth;
-  key: KeyView;
-  /** Server: defined by the environment or the config file (a phone can override it, not delete it). */
-  from: ConfigSource;
-}
-
-export interface ModelRef {
-  provider: string;
-  model: string;
-  /** Optional reasoning/thinking effort level for this HTTP API model (e.g. "low", "medium", "high", "xhigh", "max"). */
-  effort?: string;
-}
-
-export type VoiceProviderId = "moss-live" | "openai-realtime";
-
-export interface VoiceOption {
-  id: string;
-  label: string;
-  gender?: "female" | "male" | "neutral";
-  hint?: string;
-  recommended?: boolean;
-}
-
-export interface VoiceCatalogResponse {
-  provider: VoiceProviderId;
-  defaultVoice?: string;
-  voices: VoiceOption[];
-}
-
-export const OPENAI_REALTIME_VOICES: readonly VoiceOption[] = [
-  { id: "marin", label: "Marin · 自然女声", gender: "female", hint: "新一代旗舰女声，自然清晰", recommended: true },
-  { id: "shimmer", label: "Shimmer · 轻柔女声", gender: "female", hint: "柔和甜美，适合日常通话", recommended: true },
-  { id: "coral", label: "Coral · 温暖女声", gender: "female", hint: "亲切轻快，聊天感强" },
-  { id: "sage", label: "Sage · 沉稳女声", gender: "female", hint: "清晰柔和，语调平稳" },
-  { id: "cedar", label: "Cedar · 沉稳男声", gender: "male", hint: "新一代旗舰男声，温暖稳重" },
-  { id: "ash", label: "Ash · 磁性男声", gender: "male", hint: "表现力强的自然男声" },
-  { id: "verse", label: "Verse · 明快男声", gender: "male", hint: "节奏利落，适合问答" },
-  { id: "ballad", label: "Ballad · 温和男声", gender: "male", hint: "柔和叙事风格" },
-  { id: "echo", label: "Echo · 清朗男声", gender: "male", hint: "干净标准的男声" },
-  { id: "alloy", label: "Alloy · 中性标准", gender: "neutral", hint: "初代默认中性音色" },
-] as const;
-
-export const MOSS_LIVE_VOICES: readonly VoiceOption[] = [] as const;
-
-export function voiceCatalogFor(provider: VoiceProviderId): VoiceCatalogResponse {
-  if (provider === "openai-realtime") {
-    return { provider, defaultVoice: "marin", voices: OPENAI_REALTIME_VOICES.map((v) => ({ ...v })) };
-  }
-  return { provider: "moss-live", voices: [] };
-}
-
-export interface VoiceView {
-  /** Null: voice calls are off. */
-  provider: VoiceProviderId | null;
-  url?: string;
-  model?: string;
-  voice?: string;
-  speed?: number;
-  key: KeyView;
-}
-
-export type AssistantExecutionMode = "model" | "acp";
-
-export interface AcpModelOptionView {
-  id: string;
-  label?: string;
-  description?: string;
-  isDefault?: boolean;
-  reasoning?: boolean;
-  thinkingLevels?: readonly string[];
-}
-
-export interface AcpHarnessInfoView {
-  health?: AcpHarnessHealth;
-  id: string;
-  label: string;
-  available: boolean;
-  command: string;
-  args: string[];
-  supportsModelSelect: boolean;
-  supportsSessionResume: boolean;
-  supportsEffort?: boolean;
-  version?: string;
-  models?: AcpModelOptionView[];
-  /** True when the local CLI binary exists but requires interactive login before answering. */
-  authRequired?: boolean;
-  /** Structured availability status distinguishing missing binaries from transient probe failures. */
-  probeStatus?: AcpProbeStatus;
-  /** Safe normalized probe failure code (e.g. `"auth_required"`, `"timeout"`, `"cancelled"`). */
-  probeError?: string;
-  /** True on the single silently recommended ready engine inferred from local usage history + availability. */
-  recommended?: boolean;
-}
-
-export interface AssistantAcpConfig {
-  /** Target host device id running the ACP harness; omitted prefers an online host with a healthy matching catalog. */
-  deviceId?: string;
-  /** Primary ACP harness id (e.g. "omp", "claude", "codex", "opencode", "gemini", "cursor"). */
-  harness: string;
-  /** Free-form model id selected for the ACP harness (empty = harness default). */
-  model?: string;
-  /** Optional reasoning effort level. */
-  effort?: string;
-  /** Ordered fallback chain tried automatically when the primary model/harness fails or rate-limits. */
-  fallbacks?: AcpFallbackCandidate[];
-  /** Seamlessly fall back to Relay Model Mode if all local ACP candidates are offline/failed (default true). */
-  fallbackToModel?: boolean;
-  /** Tool permission policy inside ACP ("auto", "full", or "ask"). */
-  permissionMode?: AcpPermissionMode;
-}
-
-export interface AssistantSubAssistantConfig {
-  /** Whether the background sub-assistant ("从助理") triage pipeline is active (default true). */
-  enabled: boolean;
-  /** Independent background model; null/omitted reuses the main assistant model chain. */
-  model?: ModelRef | null;
-  /** Automatically extract, merge, and update durable memories (default true). */
-  autoMemory: boolean;
-  /** Automatically strike completed calendar tasks and create dynamic scheduled tasks (default true). */
-  autoCalendar: boolean;
-  /** Proactively wake the main assistant on urgent/important events with anti-spam discipline (default true). */
-  autoWake: boolean;
-  /** Debounce merge window in ms (centralized default when omitted). */
-  debounceMs?: number;
-}
-
-export const ASSISTANT_CONNECTOR_KINDS = ["feishu", "wechat", "wecom", "dingtalk", "slack", "telegram", "qq", "discord", "email", "rss", "webhook", "github", "calendar", "custom_api"] as const;
-export type AssistantConnectorKind = (typeof ASSISTANT_CONNECTOR_KINDS)[number];
-
-export const SOCIAL_QR_PLATFORMS = ["wechat", "feishu", "qq", "wecom", "dingtalk"] as const;
-export type SocialQrPlatform = (typeof SOCIAL_QR_PLATFORMS)[number];
-
-export type SocialProvisionStatus =
-  | "starting"
-  | "pending"
-  | "scanned"
-  | "slow_down"
-  | "saving"
-  | "connected"
-  | "failed"
-  | "cancelled"
-  | "expired";
-
-export type SocialProvisionStage = "qr.begin" | "qr.poll" | "credentials.save";
-
-export type SocialProvisionErrorCode =
-  | "network_error"
-  | "timeout"
-  | "http_error"
-  | "provider_rejected"
-  | "invalid_qr"
-  | "invalid_response"
-  | "access_denied"
-  | "expired"
-  | "verify_required"
-  | "verify_blocked"
-  | "credentials_invalid"
-  | "credentials_save_failed"
-  | "provision_failed";
-
-export interface SocialProvisionAttemptView {
-  id: string;
-  platform: SocialQrPlatform;
-  status: SocialProvisionStatus;
-  /** Verified platform QR target URL; encoded to PNG/SVG locally by the client UI. */
-  qrUrl?: string;
-  /** Human-friendly scanning instruction. */
-  instruction: string;
-  /** Optional status detail shown under the QR code. */
-  statusText?: string;
-  expiresAt: number;
-  createdAt: number;
-  error?: string;
-  errorCode?: SocialProvisionErrorCode;
-  stage?: SocialProvisionStage;
-  hint?: string;
-  httpStatus?: number;
-  providerCode?: string;
-  referenceId?: string;
-  connectorId?: string;
-  connectorLabel?: string;
-}
-
-export interface AssistantConnectorTestResult {
-  ok: boolean;
-  message: string;
-  testedAt: number;
-}
-
-export type AssistantConnectorLiveState =
-  | "connected"
-  | "connecting"
-  | "reconnecting"
-  | "needs_pairing"
-  | "needs_credentials"
-  | "expired"
-  | "failed"
-  | "paused";
-
-export interface AssistantConnectorConfig {
-  id: string;
-  kind: AssistantConnectorKind;
-  /** Optional for legacy connectors. The delivery role is independent of the provider. */
-  role?: "im" | "subscription";
-  accountHint?: string;
-  lastTestedAt?: number;
-  lastTestOk?: boolean;
-  lastTestMessage?: string;
-  label: string;
-  enabled: boolean;
-  endpoint?: string;
-  /** Optional target calendar routine key / interval for RSS polling. */
-  pollIntervalMin?: number;
-  note?: string;
-  /** Regional endpoint selector for Feishu / Lark channels. */
-  region?: "feishu" | "lark";
-  /** Verified bot display name fetched from the platform API. */
-  botName?: string;
-  /** Whether an owner IM identity has been paired to talk with the assistant. */
-  ownerPaired?: boolean;
-  /** Active one-time pairing code shown only while awaiting owner DM verification. */
-  pairingCode?: string;
-  /** Live bidirectional transport status populated by the relay bridge. */
-  liveState?: AssistantConnectorLiveState;
-  /** Safe diagnostic summary when live transport fails or needs action. */
-  liveError?: string;
-  /** Timestamp (ms) of the last inbound user message received over this channel. */
-  lastInboundAt?: number;
-  /** Timestamp (ms) of the last outbound assistant reply sent over this channel. */
-  lastOutboundAt?: number;
-}
-
-export interface SideAssistantAuditEntry {
-  id: string;
-  ts: number;
-  sourceKind: string;
-  skippedReason?: string;
-  modelUsed?: string;
-  summary: string;
-  memoryOps: Array<{ op: string; title: string; nodeId?: string; evidence?: string }>;
-  calendarOps: Array<{ op: string; title: string; taskId?: string; dueLabel?: string; evidence?: string }>;
-  wokeMain?: { topic: string; reason: string; urgency: string } | null;
-  rejectedOps?: Array<{ kind: string; reason: string }>;
-}
-
-/** Current assistant onboarding flow version. Bump only when a new mandatory onboarding revision is intentionally introduced. */
-export const ASSISTANT_ONBOARDING_FLOW_VERSION = 1;
-
-/** Hard upper bound on persisted feature announcement receipts per relay. */
-export const MAX_FEATURE_ANNOUNCEMENT_RECEIPTS = 64;
-
-export const ASSISTANT_ONBOARDING_STATUSES = ["pending", "in_progress", "completed", "skipped"] as const;
-export type AssistantOnboardingStatus = (typeof ASSISTANT_ONBOARDING_STATUSES)[number];
-
-export const ASSISTANT_ONBOARDING_STEPS = ["identity", "engine", "ready"] as const;
-export type AssistantOnboardingStepId = (typeof ASSISTANT_ONBOARDING_STEPS)[number];
-
-export const FEATURE_ANNOUNCEMENT_OUTCOMES = ["seen", "dismissed", "acted"] as const;
-export type FeatureAnnouncementOutcome = (typeof FEATURE_ANNOUNCEMENT_OUTCOMES)[number];
-
-export interface AssistantOnboardingState {
-  /** Schema & flow revision; if stored `completedVersion < ASSISTANT_ONBOARDING_FLOW_VERSION`, user enters onboarding once. */
-  flowVersion: number;
-  /** Highest flow version the user completed or explicitly skipped. `0` means never finished current onboarding. */
-  completedVersion: number;
-  status: AssistantOnboardingStatus;
-  /** Last visited step for seamless resume across Desktop & Mobile. */
-  lastStep?: AssistantOnboardingStepId;
-  /** Chosen mode during onboarding (`"acp"` | `"model"`). */
-  chosenMode?: AssistantExecutionMode;
-  updatedAt?: number;
-  updatedBy?: string;
-}
-
-/**
- * Extensible ledger for future feature-announcement modals / release highlights.
- * Persisted on relay now; UI rendering of announcements is intentionally out of scope for this milestone.
- */
-export interface FeatureAnnouncementReceipt {
-  /** Announcement campaign id, e.g. `"2026-q4-social-beta"`. */
-  id: string;
-  /** Revision number of that announcement. */
-  version: number;
-  outcome: FeatureAnnouncementOutcome;
-  updatedAt: number;
-  updatedBy?: string;
-}
-
-export interface UserLifecycleState {
-  onboarding: AssistantOnboardingState;
-  /** Keyed by announcement id. Empty object `{}` by default; strictly bounded (max 64 entries). */
-  announcements: Record<string, FeatureAnnouncementReceipt>;
-}
-
-export interface AssistantOnboardingPatch {
-  status?: AssistantOnboardingStatus;
-  lastStep?: AssistantOnboardingStepId;
-  chosenMode?: AssistantExecutionMode;
-  reset?: boolean;
-}
-
-export interface AssistantOnboardingApplyRequest {
-  name?: string;
-  avatarId?: string;
-  /** Optional experimental 2.5D dynamic avatar opt-in toggled during Step 1 of onboarding. */
-  liveAvatarDiyEnabled?: boolean;
-  /** Optional selected 2.5D dynamic avatar rig persisted alongside onboarding completion. */
-  liveAvatarRig?: import("./liveAvatar.ts").LiveAvatarRigConfigV1 | null;
-  executionMode?: AssistantExecutionMode;
-  /** Automatic failover to backup engines / cloud models when the primary engine hits quota or goes offline (default true). */
-  autoFailover?: boolean;
-  acp?: Partial<AssistantAcpConfig>;
-  subAssistant?: Partial<AssistantSubAssistantConfig>;
-  connectors?: AssistantConnectorConfig[];
-  presets?: string[];
-  triggerGreeting?: boolean;
-}
 
 const VALID_ONBOARDING_STATUS_SET = new Set<string>(ASSISTANT_ONBOARDING_STATUSES);
 const VALID_ONBOARDING_STEP_SET = new Set<string>(ASSISTANT_ONBOARDING_STEPS);
@@ -4575,971 +3379,18 @@ export function recordFeatureAnnouncementReceipt(
   return { ...safe, announcements: nextMap };
 }
 
-export interface AssistantConfigView {
-  /** Goes up with every change; a change sent with an older `rev` is refused (someone else changed it first). */
-  rev: number;
-  name: string;
-  firstConversation?: "unnamed" | "established"; // Explicit install evidence. Never infer from a display name.
-  providers: ProviderView[];
-  /** Tried in this order: the first is the main model, the rest step in when one fails or stays silent. */
-  models: ModelRef[];
-  voice: VoiceView;
-  /** Assistant runtime mode: direct cloud/local model mode ("model") or local ACP agent harness ("acp"). */
-  executionMode?: AssistantExecutionMode;
-  /** Automatic failover to backup engines / cloud models when the primary engine hits quota or goes offline (default true). */
-  autoFailover?: boolean;
-  /** ACP harness configuration when `executionMode === "acp"`. */
-  acp?: AssistantAcpConfig;
-  /** Background sub-assistant ("从助理") configuration. */
-  subAssistant?: AssistantSubAssistantConfig;
-  /** External IM & RSS connectors feeding the assistant / sub-assistant pipeline. */
-  connectors?: AssistantConnectorConfig[];
-  /** Backward-compatible mirror of `UserLifecycleState.onboarding.status === "completed"`. */
-  onboardingCompleted?: boolean;
-  /** Whether a phone has changed anything (reset goes back to the server's settings). */
-  edited: boolean;
-  updatedAt?: number;
-  updatedBy?: string;
-  /** Things that keep part of it from working (a provider without a key, an invalid URL). */
-  warnings: string[];
-}
-
-/** A change to one provider. `apiKey`: a string sets it, null removes the phone's key, absent keeps it. */
-export interface ProviderPatch {
-  id: string;
-  label?: string;
-  protocol?: ModelProtocol;
-  baseUrl?: string;
-  auth?: ModelAuth | null;
-  apiKey?: string | null;
-  /** Remove or hide a provider. Send models: [] explicitly to remove the last active provider. */
-  remove?: boolean;
-  /** Reset a server-defined provider back to the server's settings without touching other config. */
-  reset?: boolean;
-}
-
-export interface VoicePatch {
-  provider?: VoiceProviderId | null;
-  url?: string | null;
-  model?: string | null;
-  voice?: string | null;
-  speed?: number | null;
-  apiKey?: string | null;
-}
-
-export interface AssistantConfigChange {
-  rev: number;
-  name?: string;
-  providers?: ProviderPatch[];
-  models?: ModelRef[];
-  voice?: VoicePatch;
-  executionMode?: AssistantExecutionMode;
-  autoFailover?: boolean;
-  acp?: Partial<AssistantAcpConfig> | null;
-  subAssistant?: Partial<AssistantSubAssistantConfig>;
-  connectors?: AssistantConnectorConfig[];
-  onboardingCompleted?: boolean;
-  /** Drop every phone change and go back to the server's settings (keys a phone set are removed too). */
-  reset?: boolean;
-}
-
-/** One short request to a model, to see that it answers and how fast. */
-export interface ModelTestResult {
-  ok: boolean;
-  /** Until the first word of the answer. */
-  firstMs?: number;
-  totalMs?: number;
-  reply?: string;
-  error?: string;
-}
-
-/** The prompts a phone can edit. Wake-up material and tool descriptions stay in code. */
-export type PromptId =
-  | "base"
-  | "act_direct"
-  | "act_ask"
-  | "text"
-  | "cards_direct"
-  | "cards_ask"
-  | "call"
-  | "woken"
-  | "persona"
-  | "voice_rules";
-
-export interface PromptView {
-  id: PromptId;
-  /** Short name, for the list. */
-  title: string;
-  /** What it decides, one sentence. */
-  about: string;
-  /** Group in the list: 性格与规矩, 文字聊天, 通话, 被叫醒. */
-  group: string;
-  /** Placeholders the relay fills in, e.g. `{{name}}`; leaving one out leaves that part out. */
-  slots: Array<{ slot: string; means: string }>;
-  /** What is used now. */
-  text: string;
-  /** The text the relay ships with. */
-  defaultText: string;
-  /** Changed from a phone. */
-  edited: boolean;
-  updatedAt?: number;
-  updatedBy?: string;
-}
-
-import type { AssistantAction, AssistantDeltaServerFrame } from "./assistantActionTypes.ts";
+import type { AssistantDeltaServerFrame } from "./assistantActionTypes.ts";
 import type { AssistantServiceActionResult, AssistantServiceIdParams, AssistantServiceListParams, AssistantServiceListResult, AssistantServiceLogsParams, AssistantServiceLogsResult, AssistantServiceRegisterParams, AssistantServiceRegisterResult } from "./assistantFiveLayer.ts";
 export type { AssistantAction, AssistantActionState, AssistantDeltaServerFrame } from "./assistantActionTypes.ts";
 
-export type NoticeKind = "blocked" | "done" | "reminder";
-
-import type { NoticeCompletionEvidence } from "./noticeCompletion.ts";
 export * from "./noticeCompletion.ts";
-
-/** Something worth telling the person without being asked. */
-export interface Notice extends NoticeCompletionEvidence {
-  /** The instance and turn that triggered this notification. */
-  targetIdentity?: string;
-  id: string;
-  kind: NoticeKind;
-  /** Short headline, e.g. 迁移脚本 · 跑完了. Also the phone notification title. */
-  title: string;
-  /** The one sentence the assistant says about it. Also the phone notification text. */
-  body: string;
-  /** What the assistant found when it looked: ok = done, running = main turn ended while background build/subtask continues, progress = milestone done or earlier context truncated with clean step, decide = waiting for the person, paused = quota/network/external wait, stopped = stopped without clear result, failed = genuine error/failure. */
-  verdict?: NoticeVerdict;
-  /** A few more lines for the chat (plain text or simple markdown); never read aloud. */
-  details?: string;
-  agent?: string;
-  /** Calendar task id when this notice came from a scheduled calendar task trigger. */
-  taskId?: string;
-  /** Wave 2 rendering hint: `inline_prose` renders natural prose + status dot + clickable inline anchors instead of a heavy card. */
-  presentation?: NoticePresentation;
-  /** Autonomous-first 3-tier triage classification (0 = autonomous silent, 1 = routine sync, 2 = urgent human-needed). */
-  triageTier?: AssistantTriageTier;
-  /** True for Tier 2 urgent notifications requiring immediate high-priority phone push + multi-channel reachout. */
-  urgent?: boolean;
-  /** First-class origin metadata (channel, chatType, sender, space, threadId, urgencySignals). */
-  origin?: AssistantOrigin;
-  /** Clickable inline source/task anchors embedded directly inside the natural-prose notice. */
-  anchors?: AssistantInlineAnchor[];
-  /** Optional 1-line collapsible detail rows for multi-task or diagnostic summaries. */
-  collapsibleDetails?: AssistantCollapsibleDetail[];
-  /** Lightweight action buttons attached ONLY when genuine human action or ack is required. */
-  actions?: AssistantInlineAction[];
-  /** Deterministic deduplication key enforced by the Single Outbound Gateway. */
-  dedupKey?: string;
-  /** Incident identifier for cross-channel Ack-Stop tracking. */
-  incidentKey?: string;
-  /** True once the owner has acknowledged or replied on any channel (Ack-Stop). */
-  acknowledged?: boolean;
-  /** Epoch ms when the incident was acknowledged. */
-  acknowledgedAt?: number;
-  /** Channel or actor label that acknowledged the incident. */
-  acknowledgedBy?: string;
-  /** Channels through which this notice was delivered by the Single Outbound Gateway. */
-  deliveredChannels?: AssistantReachoutChannel[];
-  ts: number;
-}
-
-export type NoticeVerdict = "ok" | "running" | "progress" | "decide" | "paused" | "stopped" | "failed";
-
-export interface AssistantTraceStep {
-  id: string;
-  title: string;
-  kind?: string;
-  status: "running" | "done" | "error";
-  detail?: string;
-  /** Full reasoning text for inline chronological thinking segments (`kind === "thinking"`). */
-  content?: string;
-  startedAt?: number;
-  durationMs?: number;
-}
-
-export type AcpPromptStreamEvent =
-  | { kind: "reasoning"; delta: string }
-  | { kind: "delta"; delta: string }
-  | { kind: "tool"; toolCallId: string; title?: string; toolKind?: string; status?: string; detail?: string; toolName?: string }
-  | { kind: "status"; phase: string; detail?: string };
-
-export const ASSISTANT_CLIENT_KINDS = ["desktop", "mobile", "harmony", "web"] as const;
-export type AssistantClientKind = (typeof ASSISTANT_CLIENT_KINDS)[number];
-
-export const ASSISTANT_VIEWER_PLATFORMS = [
-  "macos",
-  "windows",
-  "linux",
-  "ios",
-  "android",
-  "harmony",
-  "web",
-  "unknown",
-] as const;
-export type AssistantViewerPlatform = (typeof ASSISTANT_VIEWER_PLATFORMS)[number];
-
-/** Bounded lengths for sanitized assistant sender-device metadata fields. */
-export const ASSISTANT_SOURCE_DEVICE_LIMITS = {
-  maxDeviceIdChars: 128,
-  maxDeviceNameChars: 120,
-  maxPlatformChars: 32,
-} as const;
-
-/** Verified sender-device metadata attached to user assistant turns (kept strictly outside visible `item.text`). */
-export interface AssistantSourceDevice {
-  /** Authenticated Relay viewer/client device id (verified by Relay from auth token). */
-  viewerDeviceId?: string;
-  /** Authenticated viewer/client display name (verified by Relay). */
-  viewerDeviceName?: string;
-  /** Client platform: macos | windows | linux | ios | android | harmony | web | unknown. */
-  viewerPlatform?: string;
-  /** Client form factor: desktop | mobile | harmony | web. */
-  clientKind?: AssistantClientKind;
-  /** Local computer host device id running on the same machine as the desktop client (verified against Relay host list). */
-  localHostId?: string;
-  /** Verified display name of that local computer host (resolved by Relay from live device registry). */
-  localHostName?: string;
-  /** Whether that local computer host is currently online in Relay. */
-  localHostOnline?: boolean;
-}
-
-/** Lightweight client-supplied sender hint; Relay always verifies viewer identity and localHostId server-side. */
-export interface AssistantSourceDeviceHint {
-  clientKind?: AssistantClientKind;
-  viewerPlatform?: string;
-  localHostId?: string;
-}
-
-const ASSISTANT_CLIENT_KIND_SET = new Set<string>(ASSISTANT_CLIENT_KINDS);
-const SOURCE_DEVICE_CONTROL_RE = /[\u0000-\u001f\u007f]+/g;
-
-function sanitizeSourceDeviceField(raw: unknown, maxChars: number): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const cleaned = raw.replace(SOURCE_DEVICE_CONTROL_RE, " ").replace(/\s+/g, " ").trim();
-  if (!cleaned) return undefined;
-  return cleaned.slice(0, maxChars);
-}
-
-function sanitizeSourceDevicePromptToken(raw: string | undefined, maxChars: number): string {
-  if (!raw) return "";
-  return raw
-    .replace(SOURCE_DEVICE_CONTROL_RE, " ")
-    .replace(/\s+/g, " ")
-    .replace(/"/g, "'")
-    .replace(/\[/g, "（")
-    .replace(/\]/g, "）")
-    .trim()
-    .slice(0, maxChars);
-}
-
-/** Normalizes raw client or OS platform tags (`darwin`, `h5-macos`, `openharmony`, `win32`, etc.) into a canonical viewerPlatform. */
-export function normalizeAssistantViewerPlatform(raw: unknown): AssistantViewerPlatform | undefined {
-  const s = sanitizeSourceDeviceField(raw, ASSISTANT_SOURCE_DEVICE_LIMITS.maxPlatformChars)?.toLowerCase();
-  if (!s) return undefined;
-  const stripped = s.startsWith("h5-") ? s.slice(3) : s;
-  if (stripped === "darwin" || stripped === "macos" || stripped === "mac") return "macos";
-  if (stripped === "win32" || stripped === "windows" || stripped === "win") return "windows";
-  if (stripped === "linux") return "linux";
-  if (stripped === "ios" || stripped === "ipados") return "ios";
-  if (stripped === "android") return "android";
-  if (stripped === "openharmony" || stripped === "harmony" || stripped === "harmonyos") return "harmony";
-  if (stripped === "web") return "web";
-  if (stripped === "unknown") return "unknown";
-  return "unknown";
-}
-
-/** Infers client form factor (`desktop | mobile | harmony | web`) from a Relay-registered Device platform string. */
-export function inferAssistantClientKindFromPlatform(raw: unknown): AssistantClientKind | undefined {
-  const s = sanitizeSourceDeviceField(raw, ASSISTANT_SOURCE_DEVICE_LIMITS.maxPlatformChars)?.toLowerCase();
-  if (!s) return undefined;
-  if (s.startsWith("h5-") || s === "web") return "web";
-  if (s === "openharmony" || s === "harmony" || s === "harmonyos") return "harmony";
-  if (s === "ios" || s === "ipados" || s === "android") return "mobile";
-  if (s === "darwin" || s === "macos" || s === "mac" || s === "windows" || s === "win32" || s === "win" || s === "linux") {
-    return "desktop";
-  }
-  return undefined;
-}
-
-/** Extracts ONLY safe client-hint fields (`clientKind`, `viewerPlatform`, `localHostId`), stripping any spoofed authority fields. */
-export function sanitizeAssistantSourceDeviceHint(raw: unknown): AssistantSourceDeviceHint | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const rec = raw as Record<string, unknown>;
-  const rawKind = typeof rec.clientKind === "string" ? rec.clientKind.trim().toLowerCase() : "";
-  const clientKind = ASSISTANT_CLIENT_KIND_SET.has(rawKind) ? (rawKind as AssistantClientKind) : undefined;
-  const viewerPlatform = normalizeAssistantViewerPlatform(rec.viewerPlatform);
-  const localHostId = sanitizeSourceDeviceField(rec.localHostId, ASSISTANT_SOURCE_DEVICE_LIMITS.maxDeviceIdChars);
-  if (!clientKind && !viewerPlatform && !localHostId) return undefined;
-  return {
-    ...(clientKind ? { clientKind } : {}),
-    ...(viewerPlatform ? { viewerPlatform } : {}),
-    ...(localHostId ? { localHostId } : {}),
-  };
-}
-
-const ASSISTANT_CLIENT_KIND_ZH: Record<AssistantClientKind, string> = {
-  desktop: "桌面端",
-  mobile: "手机端",
-  harmony: "鸿蒙端",
-  web: "网页端",
-};
-
-/**
- * Formats verified `AssistantSourceDevice` metadata as a single concise, high-signal context line
- * for model/ACP prompt injection (never stored in visible `AssistantItem.text`).
- */
-export function formatAssistantSourceDeviceContext(source: AssistantSourceDevice | undefined | null): string {
-  if (!source) return "";
-  const viewerName = sanitizeSourceDevicePromptToken(
-    source.viewerDeviceName || source.viewerDeviceId,
-    ASSISTANT_SOURCE_DEVICE_LIMITS.maxDeviceNameChars,
-  );
-  const viewerPlatform = normalizeAssistantViewerPlatform(source.viewerPlatform) ?? "unknown";
-  const localHostId = sanitizeSourceDevicePromptToken(source.localHostId, ASSISTANT_SOURCE_DEVICE_LIMITS.maxDeviceIdChars);
-  const localHostName = sanitizeSourceDevicePromptToken(
-    source.localHostName || source.localHostId,
-    ASSISTANT_SOURCE_DEVICE_LIMITS.maxDeviceNameChars,
-  );
-  if (!viewerName && !localHostId && !source.clientKind) return "";
-
-  const effectiveKind: AssistantClientKind | undefined =
-    source.clientKind ?? (localHostId ? "desktop" : inferAssistantClientKindFromPlatform(source.viewerPlatform));
-  const kindLabel = effectiveKind ? ASSISTANT_CLIENT_KIND_ZH[effectiveKind] : "客户端";
-  const viewerLabel = viewerName || "未知设备";
-
-  if (localHostId) {
-    const statusLabel = source.localHostOnline === false ? "离线" : "在线";
-    return `[当前消息发送设备：${kindLabel} · viewer="${viewerLabel}"（${viewerPlatform}），所在本机电脑 hostId="${localHostId}"（名称="${localHostName}"，状态=${statusLabel}）。用户说「我目前正在用的电脑 / 本机 / 这台电脑」即指此 hostId]`;
-  }
-  if (effectiveKind === "desktop") {
-    return `[当前消息发送设备：桌面端 · viewer="${viewerLabel}"（${viewerPlatform}），未绑定本机电脑主机]`;
-  }
-  return `[当前消息发送设备：${kindLabel} · viewer="${viewerLabel}"（${viewerPlatform}），非电脑主机]`;
-}
-
-/**
- * Multimodal attachment bounds for Personal Assistant messages (`POST /v1/assistant/messages`
- * and authenticated `GET /v1/assistant/attachments/:id`).
- *
- * Rationale:
- * - `maxImages` (6) aligns with `PUT_LIMITS.files` while covering 4-image ACP turns plus
- *   multi-screenshot cloud turns without overflowing WS or vision budgets.
- * - `maxImageBytes` (5 MiB) aligns with `PUT_LIMITS.fileBytes` and stays below upstream
- *   vision payload ceilings across Anthropic, OpenAI, and Gemini.
- * - `maxTotalBytes` (12 MiB) bounds total decoded attachment disk usage per turn.
- * - `maxRequestBodyBytes` (18 MiB) covers ~12 MiB decoded images after 4/3 base64 expansion
- *   plus message text and JSON envelope overhead.
- * - `allowedImageMimes` strictly permits safe raster formats and excludes scriptable types
- *   such as `image/svg+xml` and `text/html`.
- */
-export const ASSISTANT_ATTACHMENT_LIMITS = {
-  maxImages: 6,
-  maxImageBytes: 5 * 1024 * 1024,
-  maxTotalBytes: 12 * 1024 * 1024,
-  maxRequestBodyBytes: 18 * 1024 * 1024,
-  maxNameChars: 160,
-  allowedImageMimes: ["image/png", "image/jpeg", "image/webp", "image/gif"] as const,
-} as const;
-
-export type AssistantAttachmentMime = (typeof ASSISTANT_ATTACHMENT_LIMITS.allowedImageMimes)[number];
-
-/** Relative REST prefix for authenticated Personal Assistant attachment downloads. */
-export const ASSISTANT_ATTACHMENTS_PREFIX = "/v1/assistant/attachments";
-
-/** Persisted & wire-visible attachment metadata on an `AssistantItem` (never carries raw multi-MB base64 in SQLite/WS). */
-export interface AssistantItemAttachment {
-  /** Opaque random attachment ID (URL-safe; maps to a controlled random filename on Relay disk). */
-  id: string;
-  kind: "image" | "file" | "sticker" | "video" | "audio" | "svg";
-  /** Sanitized display basename (no path separators or traversal sequences). */
-  name: string;
-  mime: string;
-  /** Decoded byte length on Relay disk. */
-  size: number;
-  width?: number;
-  height?: number;
-  /** Optional audio/video playback duration in seconds. */
-  durationSec?: number;
-  /** Optional human-readable caption (e.g. sticker caption or media title). */
-  caption?: string;
-  /** Optional searchable tags (e.g. sticker emotion / style tags). */
-  tags?: string[];
-  /** Optional originating SDK plugin ID (e.g. `image-gen`, `sticker-studio`, `video-gen`). */
-  pluginId?: string;
-  /** Relative authenticated Relay fetch URL (e.g. `/v1/assistant/attachments/<id>` or `/v1/assistant/media/<id>`). */
-  url?: string;
-  /** Ephemeral client-side preview URL for optimistic/mock rendering (never stored by Relay). */
-  previewUrl?: string;
-}
-
-/** Structured image upload item sent inside `POST /v1/assistant/messages`. */
-export interface AssistantImageUploadInput {
-  name: string;
-  mime: string;
-  /** Raw base64 bytes (or `data:<mime>;base64,<payload>` data URI normalized by Relay). */
-  data: string;
-  width?: number;
-  height?: number;
-}
-
-export interface AssistantItem {
-  id: string;
-  ts: number;
-  role: "user" | "assistant" | "notice";
-  text: string;
-  clientMessageId?: string; // Stable client-generated idempotency & reconciliation ID
-  /** How it was said; voice items come from the live call transcript. */
-  via?: "text" | "voice";
-  /** Structured multimodal attachments (images/files) stored on Relay disk and served via authenticated REST. */
-  attachments?: AssistantItemAttachment[];
-  /** Verified sender-device metadata recorded by Relay for user turns (never injected into visible `text`). */
-  sourceDevice?: AssistantSourceDevice;
-  /** First-class channel origin metadata for cross-channel bidirectional timeline mirroring. */
-  origin?: AssistantOrigin;
-  /** Autonomous-first triage tier associated with this item when applicable. */
-  triageTier?: AssistantTriageTier;
-  /** Clickable inline source/task anchors embedded inside natural-prose assistant replies. */
-  anchors?: AssistantInlineAnchor[];
-  /** Optional collapsible detail rows for multi-task inline-prose replies. */
-  collapsibleDetails?: AssistantCollapsibleDetail[];
-  /** Lightweight action buttons attached ONLY when genuine human action or ack is required. */
-  actions?: AssistantInlineAction[];
-  /** Optional incident key linking an ordinary assistant item to Ack-Stop state synchronization. */
-  incidentKey?: string;
-  /** True once the owner has acknowledged this item's incident via Ack-Stop. */
-  acknowledged?: boolean;
-  /** Epoch ms when Ack-Stop was recorded on this item. */
-  acknowledgedAt?: number;
-  /** Human-readable channel/actor label that acknowledged this item. */
-  acknowledgedBy?: string;
-  /** What the assistant looked at or did for this answer, one short label each. */
-  steps?: string[];
-  /** Live or settled model thinking / reasoning trace for expandable inspection. */
-  thinking?: string;
-  /** True while thinking chunks are actively arriving before final answer tokens complete. */
-  thinkingStreaming?: boolean;
-  /** Structured per-step execution trace with live running/done/error status. */
-  traceSteps?: AssistantTraceStep[];
-  /** True while this assistant turn is still actively streaming or executing tools. */
-  streaming?: boolean;
-  stopped?: boolean;
-  stopReason?: import("./assistantWorkspace.ts").AssistantStopReason;
-  action?: AssistantAction;
-  connectorSetupCard?: import("./connectorSetup.ts").ConnectorSetupCardPayload;
-  setupCard?: import("./pluginSetup.ts").PluginSetupCard;
-  notice?: Notice;
-  error?: boolean;
-}
-export type AssistantMessage = AssistantItem;
 export type { AssistantStopReason, Reminder } from "./assistantWorkspace.ts";
-
-export interface AssistantState {
-  items: AssistantItem[];
-  /** True while the assistant is working on an answer. */
-  busy: boolean;
-  /** Whether the relay has a text model configured. */
-  ready: boolean;
-  /** Whether live voice (MOSS-Live) is configured on the relay. */
-  voice: boolean;
-  model?: string;
-  reminders: Reminder[];
-  settings?: AssistantSettings; // Older relays leave it out: they always ask first.
-  sendCapabilities?: import("./assistantSend.ts").AssistantSendCapabilities;
-  /** Lightweight cloud memory mesh counts for quick badges in Personal Assistant UI. */
-  memorySummary?: {
-    totalNodes: number;
-    totalEdges: number;
-    hotCount: number;
-    pinnedCount: number;
-    revision: number;
-  };
-}
 
 // ---------------------------------------------------------------------------
 // Cloud-DB Associative Mesh Memory (HippoRAG PPR + ACT-R / Ebbinghaus + Rust)
 // ---------------------------------------------------------------------------
 
 export type * from "./memoryLifecycle.ts";
-import type {
-  AssistantMemoryAuthority, AssistantMemoryMetadata, AssistantMemoryTemporalKind,
-  AssistantMemoryTier, AssistantMemoryValidity,
-} from "./memoryLifecycle.ts";
-
-/** Typed associative relation between two memory nodes in the cloud mesh. */
-export type AssistantMemoryEdgeRelation =
-  | "related"
-  | "support"
-  | "contradict"
-  | "supplement"
-  | "co_recalled"
-  | "supersedes";
-
-/** Origin of an associative edge. */
-export type AssistantMemoryEdgeOrigin = "auto" | "assistant" | "owner";
-
-/** Channel/surface that originated or reinforced a memory node. */
-export type AssistantMemorySourceKind =
-  | "chat"
-  | "voice"
-  | "agent_turn"
-  | "calendar_task"
-  | "notice"
-  | "manual";
-
-/** Structured provenance link attached to a memory node (supports one-click jump back). */
-export interface AssistantMemorySource {
-  kind: AssistantMemorySourceKind;
-  deviceId?: string;
-  deviceName?: string;
-  spaceName?: string;
-  agentKey?: string;
-  agentTitle?: string;
-  harness?: string;
-  sessionKey?: string;
-  taskId?: string;
-  taskTitle?: string;
-  noticeId?: string;
-  excerpt?: string;
-  at: number;
-}
-
-/** Historical snapshot recorded whenever a memory evolves ("曾觉得… -> 现在觉得…"). */
-export interface AssistantMemoryEvolution {
-  version: number;
-  previousFact: string;
-  reason?: string;
-  at: number;
-}
-
-/** One node in the assistant's cloud-DB associative memory mesh. */
-export interface AssistantMemoryNode extends AssistantMemoryMetadata {
-  id: string;
-  fact: string;
-  summary?: string;
-  category?: string;
-  tags: string[];
-  temporalKind: AssistantMemoryTemporalKind;
-  authority: AssistantMemoryAuthority;
-  validity: AssistantMemoryValidity;
-  /** Epistemic confidence in [0, 1]. Recall count MUST NEVER inflate confidence. */
-  confidence: number;
-  /** Number of independent supporting observations (>= 1). */
-  sourceCount: number;
-  /** Salience / attention in [0, 1] computed from Ebbinghaus decay + graph link mass. */
-  attention: number;
-  /** Computed heat tier from `attention` and `pinned`. */
-  tier: AssistantMemoryTier;
-  pinned: boolean;
-  version: number;
-  recallCount: number;
-  lastRecalledAt?: number;
-  /** Exposed rules are retained in rank without pretending that the reply cited them. */
-  silentExposureCount?: number;
-  /** Number of turns where this memory genuinely contributed to a reply or was explicitly used (never inflates confidence). */
-  usefulCount?: number;
-  lastUsedAt?: number;
-  createdAt: number;
-  updatedAt: number;
-  sourceQuote?: string;
-  appliesTo?: string;
-  falsifiedBy?: string;
-  /** Canonical topic/slot key for in-place evolution (prevents duplicate fragment nodes). */
-  topicKey?: string;
-  /** Structured provenance observations (agent turns, calendar tasks, chat, voice, manual). */
-  sources?: AssistantMemorySource[];
-  /** Calendar task IDs explicitly bound to this memory node. */
-  linkedTaskIds?: string[];
-  evolution?: AssistantMemoryEvolution[];
-}
-
-/** One weighted associative edge linking two memory nodes. */
-export interface AssistantMemoryEdge {
-  id: string;
-  sourceId: string;
-  targetId: string;
-  relation: AssistantMemoryEdgeRelation;
-  /** Normalized strength in (0, 1]. Strengthened via Hebbian co-activation or explicit review. */
-  weight: number;
-  origin: AssistantMemoryEdgeOrigin;
-  reason?: string;
-  createdAt: number;
-  updatedAt: number;
-}
-
-/** One ranked retrieval hit from the Rust associative mesh engine. */
-export interface AssistantMemorySearchHit {
-  node: AssistantMemoryNode;
-  /** Final fused score (lexical BM25 + HippoRAG PPR graph activation + Ebbinghaus recency + pin/authority). */
-  score: number;
-  lexicalScore: number;
-  graphScore: number;
-  recencyScore: number;
-  /** 0 = direct lexical match, 1 = 1-hop associative leap, 2 = 2-hop associative leap. */
-  hop: 0 | 1 | 2;
-  viaNodeIds: string[];
-  viaEdgeIds: string[];
-  matchedTerms: string[];
-}
-
-export interface AssistantMemoryMeshStats {
-  totalNodes: number;
-  totalEdges: number;
-  byTier: Record<AssistantMemoryTier, number>;
-  byValidity: Record<AssistantMemoryValidity, number>;
-  pinnedCount: number;
-  revision: number;
-  engine: "rust-wasm" | "ts-fallback";
-  indexBuildMs: number;
-  lastQueryMs: number;
-  /** Real memory utilization & quality metrics (optional for backwards compatibility). */
-  recalledNodes?: number;
-  neverRecalledNodes?: number;
-  durableNodes?: number;
-  transientNodes?: number;
-  totalRecallHits?: number;
-  recalledRatePct?: number;
-  /** Memory V2 tiered & honest utilization breakdown. */
-  coreNodes?: number;
-  archivalNodes?: number;
-  usefulNodes?: number;
-  totalUsefulHits?: number;
-  effectiveUtilizationPct?: number;
-  admissionBlockedCount?: number;
-  /** Unified hit-rate visualization summary (optional for backwards compatibility). */
-  activeNodes?: number;
-  totalRecalls?: number;
-  totalUseful?: number;
-  utilizationRatePct?: number;
-  highHitNodes?: number;
-  needsVerificationNodes?: number;
-  unhitNodes?: number;
-}
-
-/**
- * Shared thresholds & scaling constants for memory hit-rate classification and sorting.
- * - `percentScale`: converts [0, 1] ratios to integer 0..100 percentages.
- * - `highHitRatePctThreshold`: minimum adoption/recall percentage (>= 50%) considered high-hit.
- * - `attentionTieEpsilon`: float epsilon separating attention scores in canonical ordering.
- */
-export const ASSISTANT_MEMORY_HIT_RATE = {
-  percentScale: 100,
-  highHitRatePctThreshold: 50,
-  attentionTieEpsilon: 1e-6,
-} as const;
-
-export type AssistantMemoryHitBucket = "high_hit" | "needs_verification" | "never_recalled";
-
-export type AssistantMemorySortKey =
-  | "default"
-  | "hit_rate_desc"
-  | "useful_desc"
-  | "recall_desc"
-  | "updated_desc";
-
-export interface AssistantMemoryHitSummary {
-  totalNodes: number;
-  activeNodes: number;
-  recalledNodes: number;
-  neverRecalledNodes: number;
-  usefulNodes: number;
-  unhitNodes: number;
-  highHitNodes: number;
-  needsVerificationNodes: number;
-  totalRecalls: number;
-  totalUseful: number;
-  utilizationRatePct: number;
-  recalledRatePct: number;
-  effectiveUtilizationPct: number;
-}
-
-export function normalizeMemoryHitCount(value: number | undefined): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return 0;
-  return Math.floor(value);
-}
-
-/** Overall or per-item adoption/recall percentage bounded cleanly to [0, 100] with zero-recall safety. */
-export function computeMemoryUtilizationRatePct(totalUseful: number, totalRecalls: number): number {
-  const useful = normalizeMemoryHitCount(totalUseful);
-  const recalls = normalizeMemoryHitCount(totalRecalls);
-  if (recalls <= 0) return 0;
-  return Math.min(
-    ASSISTANT_MEMORY_HIT_RATE.percentScale,
-    Math.round((useful / recalls) * ASSISTANT_MEMORY_HIT_RATE.percentScale),
-  );
-}
-
-/** Returns integer hit-rate percentage [0, 100] for recalled nodes, or `null` when never recalled. */
-export function computeMemoryNodeHitRatePct(
-  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount">,
-): number | null {
-  const recalls = normalizeMemoryHitCount(node.recallCount);
-  if (recalls <= 0) return null;
-  return computeMemoryUtilizationRatePct(node.usefulCount ?? 0, recalls);
-}
-
-/** Classifies a memory node into one of 3 disjoint hit-efficiency buckets. */
-export function classifyMemoryHitBucket(
-  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount">,
-): AssistantMemoryHitBucket {
-  const recalls = normalizeMemoryHitCount(node.recallCount);
-  const useful = normalizeMemoryHitCount(node.usefulCount);
-  if (recalls <= 0) {
-    return useful > 0 ? "high_hit" : "never_recalled";
-  }
-  const ratePct = computeMemoryUtilizationRatePct(useful, recalls);
-  return useful > 0 && ratePct >= ASSISTANT_MEMORY_HIT_RATE.highHitRatePctThreshold
-    ? "high_hit"
-    : "needs_verification";
-}
-
-/** Formats canonical per-item usage pair (`采用 N 次 · 召回 M 次`). */
-export function formatMemoryUsagePair(
-  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount">,
-): string {
-  const useful = normalizeMemoryHitCount(node.usefulCount);
-  const recalls = normalizeMemoryHitCount(node.recallCount);
-  return `采用 ${useful} 次 · 召回 ${recalls} 次`;
-}
-
-/** Formats honest per-item hit-rate label without `NaN%` or misleading `0%` on never-recalled items. */
-export function formatMemoryHitRateBadge(
-  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount">,
-): string {
-  const recalls = normalizeMemoryHitCount(node.recallCount);
-  const useful = normalizeMemoryHitCount(node.usefulCount);
-  if (recalls <= 0) {
-    return useful > 0 ? `已采用 ${useful} 次` : "尚未召回";
-  }
-  const pct = computeMemoryUtilizationRatePct(useful, recalls);
-  return `命中率 ${pct}%`;
-}
-
-/** A pre-V3 record is active unless archived. Unverified candidates never count as active hits. */
-export function isMemoryNodeActive(node: Pick<AssistantMemoryNode, "validity" | "memoryStatus">): boolean {
-  return node.validity !== "historical" && (node.memoryStatus === undefined || node.memoryStatus === "active");
-}
-
-/** Single-source predicate matching hit-efficiency buckets & `unhit` strictly over active nodes. */
-export function matchesMemoryHitFilter(
-  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount" | "validity" | "memoryStatus">,
-  hitFilter: AssistantMemoryHitBucket | "unhit",
-): boolean {
-  if (!isMemoryNodeActive(node)) return false;
-  if (hitFilter === "unhit") return normalizeMemoryHitCount(node.usefulCount) === 0;
-  return classifyMemoryHitBucket(node) === hitFilter;
-}
-
-/**
- * Computes aggregate hit-rate, adoption, recall, and disjoint bucket counts strictly over active
- * (non-`historical`) memory nodes so archived duplicates never double-count or distort denominators.
- * Guarantees:
- * - `highHitNodes + needsVerificationNodes + neverRecalledNodes === activeNodes`
- * - `usefulNodes + unhitNodes === activeNodes`
- */
-export function computeMemoryMeshHitSummary(
-  nodes: Iterable<Pick<AssistantMemoryNode, "recallCount" | "usefulCount" | "validity" | "memoryStatus">>,
-): AssistantMemoryHitSummary {
-  let totalNodes = 0;
-  let activeNodes = 0;
-  let recalledNodes = 0;
-  let neverRecalledNodes = 0;
-  let usefulNodes = 0;
-  let unhitNodes = 0;
-  let highHitNodes = 0;
-  let needsVerificationNodes = 0;
-  let totalRecalls = 0;
-  let totalUseful = 0;
-
-  for (const node of nodes) {
-    totalNodes += 1;
-    if (!isMemoryNodeActive(node)) continue;
-    activeNodes += 1;
-    const rc = normalizeMemoryHitCount(node.recallCount);
-    const uc = normalizeMemoryHitCount(node.usefulCount);
-    totalRecalls += rc;
-    totalUseful += uc;
-    if (rc > 0) recalledNodes += 1;
-    if (uc > 0) usefulNodes += 1;
-    else unhitNodes += 1;
-    const bucket = classifyMemoryHitBucket(node);
-    if (bucket === "high_hit") highHitNodes += 1;
-    else if (bucket === "needs_verification") needsVerificationNodes += 1;
-    else neverRecalledNodes += 1;
-  }
-
-  const scale = ASSISTANT_MEMORY_HIT_RATE.percentScale;
-  const recalledRatePct = activeNodes > 0 ? Number(((recalledNodes * scale) / activeNodes).toFixed(1)) : 0;
-  const effectiveUtilizationPct = activeNodes > 0 ? Number(((usefulNodes * scale) / activeNodes).toFixed(1)) : 0;
-  const utilizationRatePct = computeMemoryUtilizationRatePct(totalUseful, totalRecalls);
-
-  return {
-    totalNodes,
-    activeNodes,
-    recalledNodes,
-    neverRecalledNodes,
-    usefulNodes,
-    unhitNodes,
-    highHitNodes,
-    needsVerificationNodes,
-    totalRecalls,
-    totalUseful,
-    utilizationRatePct,
-    recalledRatePct,
-    effectiveUtilizationPct,
-  };
-}
-
-/** Strict deterministic total-order comparator for memory list sorting across Desktop & Mobile. */
-export function compareMemoryNodesBySort(
-  a: AssistantMemoryNode,
-  b: AssistantMemoryNode,
-  sort: AssistantMemorySortKey,
-): number {
-  const usefulA = normalizeMemoryHitCount(a.usefulCount);
-  const usefulB = normalizeMemoryHitCount(b.usefulCount);
-  const recallA = normalizeMemoryHitCount(a.recallCount);
-  const recallB = normalizeMemoryHitCount(b.recallCount);
-  const rateRawA = computeMemoryNodeHitRatePct(a);
-  const rateRawB = computeMemoryNodeHitRatePct(b);
-  const rateRankA = rateRawA !== null ? rateRawA : usefulA > 0 ? ASSISTANT_MEMORY_HIT_RATE.percentScale : -1;
-  const rateRankB = rateRawB !== null ? rateRawB : usefulB > 0 ? ASSISTANT_MEMORY_HIT_RATE.percentScale : -1;
-
-  if (sort === "hit_rate_desc") {
-    if (rateRankA !== rateRankB) return rateRankB - rateRankA;
-    if (usefulA !== usefulB) return usefulB - usefulA;
-    if (recallA !== recallB) return recallB - recallA;
-    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
-    return a.id.localeCompare(b.id);
-  }
-  if (sort === "useful_desc") {
-    if (usefulA !== usefulB) return usefulB - usefulA;
-    if (rateRankA !== rateRankB) return rateRankB - rateRankA;
-    if (recallA !== recallB) return recallB - recallA;
-    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
-    return a.id.localeCompare(b.id);
-  }
-  if (sort === "recall_desc") {
-    if (recallA !== recallB) return recallB - recallA;
-    if (usefulA !== usefulB) return usefulB - usefulA;
-    if (rateRankA !== rateRankB) return rateRankB - rateRankA;
-    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
-    return a.id.localeCompare(b.id);
-  }
-  if (sort === "updated_desc") {
-    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
-    if (usefulA !== usefulB) return usefulB - usefulA;
-    return a.id.localeCompare(b.id);
-  }
-  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-  const attDiff = b.attention - a.attention;
-  if (Math.abs(attDiff) > ASSISTANT_MEMORY_HIT_RATE.attentionTieEpsilon) return attDiff;
-  const confDiff = b.confidence - a.confidence;
-  if (Math.abs(confDiff) > ASSISTANT_MEMORY_HIT_RATE.attentionTieEpsilon) return confDiff;
-  return a.id.localeCompare(b.id);
-}
-
-export interface AssistantMemoryConsolidationResult {
-  archived: number;
-  merged: number;
-  prunedEdges: number;
-  promoted: number;
-  stats: AssistantMemoryMeshStats;
-}
-
-export interface AssistantMemoryResetResult {
-  removedNodes: number;
-  removedEdges: number;
-  keptNodes: number;
-  seededNodes: number;
-  stats: AssistantMemoryMeshStats;
-}
-
-export interface AssistantMemoryListResponse {
-  nodes: AssistantMemoryNode[];
-  edges: AssistantMemoryEdge[];
-  hits?: AssistantMemorySearchHit[];
-  stats: AssistantMemoryMeshStats;
-}
-
-export interface AssistantMemorySearchResponse {
-  query: string;
-  hits: AssistantMemorySearchHit[];
-  edges: AssistantMemoryEdge[];
-  stats: AssistantMemoryMeshStats;
-}
-
-export interface AssistantMemoryCreateInput extends AssistantMemoryMetadata {
-  fact: string;
-  summary?: string;
-  category?: string;
-  tags?: string[];
-  temporalKind?: AssistantMemoryTemporalKind;
-  authority?: AssistantMemoryAuthority;
-  confidence?: number;
-  pinned?: boolean;
-  sourceQuote?: string;
-  appliesTo?: string;
-  falsifiedBy?: string;
-  topicKey?: string;
-  sources?: AssistantMemorySource[];
-  linkedTaskIds?: string[];
-  evolutionReason?: string;
-  linkTo?: Array<{ targetId: string; relation?: AssistantMemoryEdgeRelation; weight?: number; reason?: string }>;
-}
-
-export interface AssistantMemoryPatchInput extends AssistantMemoryMetadata {
-  fact?: string;
-  summary?: string;
-  category?: string | null;
-  tags?: string[];
-  temporalKind?: AssistantMemoryTemporalKind;
-  validity?: AssistantMemoryValidity;
-  confidence?: number;
-  pinned?: boolean;
-  sourceQuote?: string | null;
-  appliesTo?: string | null;
-  falsifiedBy?: string | null;
-  topicKey?: string | null;
-  sources?: AssistantMemorySource[];
-  linkedTaskIds?: string[];
-  evolutionReason?: string;
-}
-
-export interface AssistantMemoryEdgeInput {
-  sourceId: string;
-  targetId: string;
-  relation?: AssistantMemoryEdgeRelation;
-  weight?: number;
-  origin?: AssistantMemoryEdgeOrigin;
-  reason?: string;
-}
-
-/** Centralized bounded limits for cloud associative memory mesh storage & API. */
-export const ASSISTANT_MEMORY_LIMITS = {
-  maxNodes: 2_000,
-  maxEdges: 12_000,
-  maxFactChars: 480,
-  maxSummaryChars: 160,
-  maxCategoryChars: 32,
-  maxTagsPerNode: 12,
-  maxTagChars: 32,
-  maxQuoteChars: 320,
-  maxTopicKeyChars: 96,
-  maxSourcesPerNode: 12,
-  maxLinkedTaskIds: 12,
-  maxSourceExcerptChars: 200,
-  maxSourceLabelChars: 96,
-  maxEvolutionEntries: 12,
-  maxSearchLimit: 50,
-  defaultSearchLimit: 12,
-  maxAutoLinksPerWrite: 6,
-  halfLifeSec: {
-    current_state: 6 * 3_600,
-    recent_pattern: 3 * 86_400,
-    commitment: 7 * 86_400,
-    episodic: 14 * 86_400,
-    stable_preference: 30 * 86_400,
-    understanding: 30 * 86_400,
-  },
-} as const;
 
 // ---------------------------------------------------------------------------
 // Logs: the relay's own events plus what phones and computers upload
@@ -6559,14 +4410,6 @@ export function shouldAutoPromptUpdate(opts: {
   }
   return isNewerVersion(opts.candidateVersion!, opts.currentVersion);
 }
-
-// ---------------------------------------------------------------------------
-// Regions and download sources. Pure functions: the CLI, the host daemon, the install
-// scripts and the desktop app make the same decision from the same inputs.
-// ---------------------------------------------------------------------------
-
-/** `cn`: mainland China, where GitHub is slow or cut, so mirrors go first. `global`: everywhere else. */
-export type Region = "cn" | "global";
 /** The `update.region` setting: `auto` decides from the time zone. */
 export type RegionSetting = "auto" | Region;
 
@@ -6640,14 +4483,6 @@ export function sourceLabel(prefix: string): string {
   } catch {
     return prefix;
   }
-}
-
-/** One source's answer in a race. `ms` is the time to a usable answer (or to the failure). */
-export interface SourceProbe {
-  source: string;
-  ok: boolean;
-  ms: number;
-  error?: string;
 }
 
 /**
@@ -6727,18 +4562,6 @@ export const CLIENT_CONFIG_VERSION = 1;
 
 export type ChatDisplayMode = "compact" | "standard" | "expanded";
 export type PortalDisplayMode = "collapsed" | "fan" | "tile" | "cascade";
-
-/** Selectable visual skins for live agent status indicators (default: "equalizer"). */
-export const STATUS_INDICATOR_SKINS = [
-  "equalizer",
-  "radar",
-  "beacon",
-  "sector",
-  "arc",
-  "spark",
-] as const;
-
-export type StatusIndicatorSkin = (typeof STATUS_INDICATOR_SKINS)[number];
 
 export const DEFAULT_STATUS_INDICATOR_SKIN: StatusIndicatorSkin = "equalizer";
 
@@ -8446,283 +6269,6 @@ export function utf8Decode(b: Uint8Array): string {
   return s;
 }
 
-// ---------------------------------------------------------------------------
-// Conversation Event Ordering & Model-Switch Parsing
-// ---------------------------------------------------------------------------
-
-const CONV_KIND_RANK: Record<string, number> = Object.assign(Object.create(null) as Record<string, number>, {
-  turn_start: 0,
-  user_message: 1,
-  system: 2,
-  reasoning: 3,
-  assistant_message: 4,
-  tool_call: 5,
-  tool_result: 6,
-  usage: 7,
-  turn_end: 8,
-});
-
-function isDecimalOrScientificSuffix(pos: string, i: number, len: number): boolean {
-  if (i >= len) return false;
-  const c = pos.charCodeAt(i);
-  if (c === 46 /* '.' */) {
-    return i + 1 < len && pos.charCodeAt(i + 1) >= 48 && pos.charCodeAt(i + 1) <= 57;
-  }
-  if (c === 101 /* 'e' */ || c === 69 /* 'E' */) {
-    let j = i + 1;
-    if (j < len && (pos.charCodeAt(j) === 43 /* '+' */ || pos.charCodeAt(j) === 45 /* '-' */)) {
-      j += 1;
-    }
-    return j < len && pos.charCodeAt(j) >= 48 && pos.charCodeAt(j) <= 57;
-  }
-  return false;
-}
-
-function parseConvPosSlow(pos?: string | number | bigint): number | bigint | null {
-  if (typeof pos === "string") {
-    const len = pos.length;
-    if (len === 0) return null;
-    let i = 0;
-    while (i < len) {
-      const c = pos.charCodeAt(i);
-      if (c === 32 || (c >= 9 && c <= 13)) {
-        i += 1;
-        continue;
-      }
-      if (c > 127 && /\s/.test(pos[i]!)) {
-        i += 1;
-        continue;
-      }
-      break;
-    }
-    if (i >= len) return null;
-    const first = pos.charCodeAt(i);
-    if (first < 48 || first > 57) return null;
-    const digitStart = i;
-    i += 1;
-    while (i < len) {
-      const code = pos.charCodeAt(i);
-      if (code < 48 || code > 57) break;
-      i += 1;
-    }
-    if (isDecimalOrScientificSuffix(pos, i, len)) return null;
-    let sigStart = digitStart;
-    while (sigStart < i - 1 && pos.charCodeAt(sigStart) === 48) sigStart += 1;
-    if (i - sigStart <= 15) {
-      let n = 0;
-      for (let k = sigStart; k < i; k += 1) n = n * 10 + (pos.charCodeAt(k) - 48);
-      return n;
-    }
-    return BigInt(pos.slice(sigStart, i));
-  }
-  if (typeof pos === "number") {
-    return Number.isSafeInteger(pos) && pos >= 0 ? (pos === 0 ? 0 : pos) : null;
-  }
-  if (typeof pos === "bigint") {
-    return pos >= 0n ? pos : null;
-  }
-  return null;
-}
-
-function parseConvPosFastInt(pos: unknown): number {
-  if (typeof pos !== "string") return -1;
-  const len = pos.length;
-  if (len === 0 || len > 15) return -1;
-  const c0 = pos.charCodeAt(0);
-  if (c0 >= 49 && c0 <= 57) {
-    let n = c0 - 48;
-    for (let i = 1; i < len; i += 1) {
-      const code = pos.charCodeAt(i);
-      const d = code - 48;
-      if (d < 0 || d > 9) {
-        if (code === 46 /* '.' */ || code === 101 /* 'e' */ || code === 69 /* 'E' */) return -1;
-        break;
-      }
-      n = n * 10 + d;
-    }
-    return n;
-  }
-  return c0 === 48 && len === 1 ? 0 : -1;
-}
-
-/**
- * Parses a Uniflo event `pos` (numeric byte offset / monotonic sequence, including compound
- * strings like `"28639019"`, `"120:c0"`, `"120#1"`, or safe non-negative integers) into a
- * finite non-negative JS safe integer, or `null` when unavailable/unparseable.
- */
-export function parseConvPos(pos: unknown): number | null {
-  const fast = parseConvPosFastInt(pos);
-  if (fast >= 0) return fast;
-  if (typeof pos !== "string" && typeof pos !== "number" && typeof pos !== "bigint") return null;
-  const slow = parseConvPosSlow(pos);
-  if (slow === null) return null;
-  if (typeof slow === "number") return Number.isSafeInteger(slow) && slow >= 0 ? slow : null;
-  if (slow < 0n || slow > BigInt(Number.MAX_SAFE_INTEGER)) return null;
-  return Number(slow);
-}
-
-/**
- * Finds the stem end index (`>= 0`) of a `#<digits>` or `:c<digits>`/`:C<digits>` event ID suffix,
- * or `-1` if `id` does not carry a valid numeric sub-index (zero allocations).
- */
-function findConvIdStemEnd(id: string): number {
-  if (typeof id !== "string") return -1;
-  const len = id.length;
-  if (len < 2) return -1;
-  let digitStart = len;
-  while (digitStart > 0) {
-    const code = id.charCodeAt(digitStart - 1);
-    if (code < 48 || code > 57) break;
-    digitStart -= 1;
-  }
-  if (digitStart === len || digitStart === 0) return -1;
-  const prev = id.charCodeAt(digitStart - 1);
-  let stemEnd = -1;
-  if (prev === 35 /* '#' */) {
-    stemEnd = digitStart - 1;
-  } else if (
-    (prev === 99 /* 'c' */ || prev === 67 /* 'C' */) &&
-    digitStart >= 2 &&
-    id.charCodeAt(digitStart - 2) === 58 /* ':' */
-  ) {
-    stemEnd = digitStart - 2;
-  } else {
-    return -1;
-  }
-  // Ensure numeric sub-index is a safe integer (matching legacy parseConvEventStemAndSub)
-  let sigStart = digitStart;
-  while (sigStart < len - 1 && id.charCodeAt(sigStart) === 48) sigStart += 1;
-  const sigLen = len - sigStart;
-  if (sigLen > 15 && !Number.isSafeInteger(Number(id.slice(sigStart)))) return -1;
-  return stemEnd;
-}
-
-function parseConvIdSub(id: string, stemEnd: number): number {
-  const len = id.length;
-  const digitStart = id.charCodeAt(stemEnd) === 35 ? stemEnd + 1 : stemEnd + 2;
-  let sigStart = digitStart;
-  while (sigStart < len - 1 && id.charCodeAt(sigStart) === 48) sigStart += 1;
-  if (len - sigStart <= 15) {
-    let sub = 0;
-    for (let k = sigStart; k < len; k += 1) {
-      sub = sub * 10 + (id.charCodeAt(k) - 48);
-    }
-    return sub;
-  }
-  return Number(id.slice(sigStart));
-}
-
-function compareStringPrefix(a: string, aLen: number, b: string, bLen: number): number {
-  const minLen = aLen < bLen ? aLen : bLen;
-  for (let i = 0; i < minLen; i += 1) {
-    const ca = a.charCodeAt(i);
-    const cb = b.charCodeAt(i);
-    if (ca !== cb) return ca < cb ? -1 : 1;
-  }
-  return aLen < bLen ? -1 : aLen > bLen ? 1 : 0;
-}
-
-function convToolSamePosSubRank(kind: ConvEvent["kind"]): number {
-  return kind === "tool_call" ? 0 : kind === "tool_result" ? 1 : 2;
-}
-
-function compareConvSamePos(a: ConvEvent, b: ConvEvent): number {
-  const aIsTool = a.kind === "tool_call" || a.kind === "tool_result";
-  const bIsTool = b.kind === "tool_call" || b.kind === "tool_result";
-  const aRank = aIsTool ? (CONV_KIND_RANK.tool_call ?? 2) : (CONV_KIND_RANK[a.kind] ?? 99);
-  const bRank = bIsTool ? (CONV_KIND_RANK.tool_call ?? 2) : (CONV_KIND_RANK[b.kind] ?? 99);
-  if (aRank !== bRank) return aRank - bRank;
-  if (aIsTool && bIsTool) {
-    const aTs = Number.isFinite(a.ts) ? a.ts : 0;
-    const bTs = Number.isFinite(b.ts) ? b.ts : 0;
-    if (aTs !== bTs) return aTs - bTs;
-    const subRankCmp = convToolSamePosSubRank(a.kind) - convToolSamePosSubRank(b.kind);
-    if (subRankCmp !== 0) return subRankCmp;
-  }
-
-  const aId = typeof a.id === "string" ? a.id : "";
-  const bId = typeof b.id === "string" ? b.id : "";
-  if (aId === bId) return 0;
-
-  const aStemEnd = findConvIdStemEnd(aId);
-  const bStemEnd = findConvIdStemEnd(bId);
-  const aStemLen = aStemEnd >= 0 ? aStemEnd : aId.length;
-  const bStemLen = bStemEnd >= 0 ? bStemEnd : bId.length;
-  const stemCmp = compareStringPrefix(aId, aStemLen, bId, bStemLen);
-  if (stemCmp !== 0) return stemCmp;
-
-  const aHasSub = aStemEnd >= 0 ? 1 : 0;
-  const bHasSub = bStemEnd >= 0 ? 1 : 0;
-  if (aHasSub !== bHasSub) return aHasSub - bHasSub;
-
-  if (aStemEnd >= 0 && bStemEnd >= 0) {
-    const aSub = parseConvIdSub(aId, aStemEnd);
-    const bSub = parseConvIdSub(bId, bStemEnd);
-    if (aSub !== bSub) return aSub - bSub;
-  }
-
-  return aId < bId ? -1 : aId > bId ? 1 : 0;
-}
-
-function compareConvEventsSlow(
-  a: ConvEvent,
-  b: ConvEvent,
-  ap: number | bigint | null,
-  bp: number | bigint | null,
-): number {
-  if (ap === null || bp === null) {
-    if (ap !== null) return -1;
-    if (bp !== null) return 1;
-    const aTs = Number.isFinite(a.ts) ? a.ts : 0;
-    const bTs = Number.isFinite(b.ts) ? b.ts : 0;
-    if (aTs !== bTs) return aTs - bTs;
-    const aId = typeof a.id === "string" ? a.id : "";
-    const bId = typeof b.id === "string" ? b.id : "";
-    return aId < bId ? -1 : aId > bId ? 1 : 0;
-  }
-  if (typeof ap === "number" && typeof bp === "number") {
-    if (ap !== bp) return ap - bp;
-    return compareConvSamePos(a, b);
-  }
-  const ab = typeof ap === "bigint" ? ap : Number.isSafeInteger(ap) ? BigInt(ap) : null;
-  const bb = typeof bp === "bigint" ? bp : Number.isSafeInteger(bp) ? BigInt(bp) : null;
-  if (ab === null || bb === null) {
-    return compareConvEventsSlow(a, b, ab, bb);
-  }
-  if (ab !== bb) return ab < bb ? -1 : 1;
-  return compareConvSamePos(a, b);
-}
-
-/**
- * Total, deterministic strict weak ordering over `ConvEvent` across live SSE frames and paged RPC fetches.
- * Bucket 0: events with numeric byte-offset `pos`, ordered by `pos`, logical phase rank (`kind`),
- * parsed ID stem & numeric sub-index (`#0 < #1 < #10`, `:c0 < :c2 < :c10`), and raw `id`.
- * Bucket 1: events without numeric `pos`, ordered by finite numeric `ts` and raw `id`.
- */
-export function compareConvEvents(a: ConvEvent, b: ConvEvent): number {
-  if (a === b) return 0;
-  const rawA = a.pos;
-  const rawB = b.pos;
-  if (rawA === rawB) {
-    if (parseConvPosFastInt(rawA) >= 0) {
-      return compareConvSamePos(a, b);
-    }
-    const p = parseConvPosSlow(rawA);
-    return p !== null ? compareConvSamePos(a, b) : compareConvEventsSlow(a, b, null, null);
-  }
-  const ap = parseConvPosFastInt(rawA);
-  const bp = parseConvPosFastInt(rawB);
-  if (ap >= 0 && bp >= 0) {
-    return ap !== bp ? ap - bp : compareConvSamePos(a, b);
-  }
-  return compareConvEventsSlow(
-    a,
-    b,
-    ap >= 0 ? ap : parseConvPosSlow(rawA),
-    bp >= 0 ? bp : parseConvPosSlow(rawB),
-  );
-}
-
 export interface ParsedModelSwitch {
   model?: string;
   thinking?: string;
@@ -8942,45 +6488,6 @@ export function matchesOptimisticCommandInNotes(
   return command !== null && notes.some(note => note && matchesCommand(command, note, note.kind ?? "system"));
 }
 
-const SWITCH_EFFORT_LABELS: Record<string, string> = {
-  off: "关闭",
-  none: "关闭",
-  disabled: "关闭",
-  minimal: "极简",
-  min: "极简",
-  low: "低",
-  medium: "中",
-  med: "中",
-  high: "高",
-  xhigh: "超高",
-  max: "最大",
-  ultra: "极致",
-  persistent: "持续模式",
-  auto: "自动",
-  default: "默认",
-  enabled: "默认",
-  normal: "标准",
-  fast: "快速",
-  smart: "深度",
-  rush: "极速",
-};
-
-/** Shared by the compact composer, picker and switch history. */
-export function formatEffortLabel(level?: string, compact = false): string {
-  if (!level) return "思考等级";
-  const key = level.trim().toLowerCase();
-  if (compact && key === "persistent") return "持续";
-  return Object.hasOwn(SWITCH_EFFORT_LABELS, key) ? SWITCH_EFFORT_LABELS[key]! : level;
-}
-
-/** A pane can be reused by another Codex process or another thread on the same process. */
-export type ModelSwitchTarget = Pick<Agent, "sessionKey" | "programPid" | "sessionClearedAt" | "model">;
-export interface PendingSwitchState {
-  target?: ModelSwitchTarget;
-  applying?: boolean;
-  failure?: string;
-}
-
 /** An in-flight switch restored after a process exit has no receipt. It must not be replayed. */
 export function restoreSwitchState(raw: {target?: unknown; applying?: unknown; failure?: unknown; harness?: unknown}): PendingSwitchState {
   if (typeof raw.harness !== "string" || normalizeSwitchHarness(raw.harness) !== "codex") {
@@ -9188,14 +6695,6 @@ export function parseModelSwitchEvent(
   return null;
 }
 
-/** Formats a user-facing single-line summary for a `model_switch` timeline pill. */
-export function formatModelSwitchSummary(sw: { model?: string; thinking?: string }): string {
-  const effort = sw.thinking ? formatEffortLabel(sw.thinking) : undefined;
-  if (sw.model && effort) return `已切换模型为 ${sw.model} · 思考 ${effort}`;
-  if (sw.model) return `已切换模型为 ${sw.model}`;
-  if (effort) return `已切换思考等级为 ${effort}`;
-  return "已切换模型配置";
-}
 export {
   EXTENSIONS_REPO_URL, LEGACY_OFFICIAL_THEME_SOURCE_URL, OFFICIAL_EXTENSIONS_SOURCE_URL, compareSemver, isNewerSemver,
   normalizeOfficialExtensionSourceUrl, validatePluginPack, validatePluginRegistryEntry,
@@ -9206,6 +6705,9 @@ export {
 export { clipCodePoints } from "./textPreview.ts";
 export * from "./fileFullLoad.ts";
 export * from "./modelErrors.ts";
+export {
+  KITTY_VIRTUAL_PLACEHOLDER, KITTY_PLACEHOLDER_DIACRITICS, isKittyDiacritic, kittyPlaceholderEnd, stripKittyPlaceholders,
+} from "./kittyPlaceholder.ts";
 export * from "./terminalChat.ts";
 export * from "./slashPresentation.ts";
 export * from "./fileIconThemes.ts";
@@ -9235,17 +6737,41 @@ export { privateRpcPayload, safePrivateRpcError } from "./rpcPrivacy.ts";
 export { openCuRecoveryHint, openCuNeedsFreshObservation } from "./openCuRecovery.ts";
 export * from "./portalVideoCodec.ts";
 export * from "./portalSim.ts";
-export * from "./assistantUnread.ts"; export * from "./assistantProse.ts";
-export * from "./webrtcRouting.ts"; export * from "./directP2p.ts";
-export * from "./connectorSetup.ts"; export * from "./fileTransferTelemetry.ts"; export * from "./e2eeEnvelope.ts"; export * from "./brand.ts"; export * from "./phone/index.ts"; export * from "./modelToolMarkup.ts"; export * from "./feishuScenario.ts"; export * from "./traceSummary.ts"; export * from "./socialPhone.ts";
+export * from "./assistantUnread.ts";
+export * from "./assistantProse.ts";
+// The registry validates leaf policy names, never the other way around.
+import { WEBRTC_SAFE_READ_FAILOVER_RPCS as safeReads } from "./webrtcRouting.ts";
+export const WEBRTC_SAFE_READ_FAILOVER_RPCS: ReadonlySet<RpcMethod> = safeReads;
+export * from "./webrtcRouting.ts";
+export * from "./directP2p.ts";
+export * from "./connectorSetup.ts";
+export * from "./fileTransferTelemetry.ts";
+export * from "./e2eeEnvelope.ts";
+export * from "./brand.ts";
+export * from "./phone/index.ts";
+export * from "./modelToolMarkup.ts";
+export * from "./feishuScenario.ts";
+export * from "./traceSummary.ts";
+export * from "./socialPhone.ts";
 export * from "./phoneTeam.ts";
 export * from "./assistantConversation.ts";
 export * from "./sessionEventProjection.ts";
 export * from "./agentSearchTarget.ts";
 export * from "./hostMetricsSanitizer.ts";
 export * from "./demoAssistantIntent.ts";
-export * from "./pluginReadinessModel.ts"; export * from "./agentDeliveryFence.ts"; export * from "./assistantMemo.ts";
-export * from "./unifiedMemory.ts"; export * from "./sessionDelta.ts"; export * from "./accountRecovery.ts"; export * from "./actionCardCompact.ts"; export * from "./officialRelay.ts"; export * from "./turnDiffStats.ts"; export * from "./chatDeliverables.ts"; export * from "./modelQuotaMatch.ts"; export * from "./collabBotSpaces.ts"; export * from "./crashRecovery.ts";
+export * from "./pluginReadinessModel.ts";
+export * from "./agentDeliveryFence.ts";
+export * from "./assistantMemo.ts";
+export * from "./unifiedMemory.ts";
+export * from "./sessionDelta.ts";
+export * from "./accountRecovery.ts";
+export * from "./actionCardCompact.ts";
+export * from "./officialRelay.ts";
+export * from "./turnDiffStats.ts";
+export * from "./chatDeliverables.ts";
+export * from "./modelQuotaMatch.ts";
+export * from "./collabBotSpaces.ts";
+export * from "./crashRecovery.ts";
 export * from "./phoneFeedSanitizer.ts";
 export * from "./phoneFeedV2.ts";
 export * from "./assistantThreads.ts";

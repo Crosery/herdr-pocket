@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { PHONE_TEAM_TEXT_LIMIT, phoneTeamIdentity } from "@herdr-pocket/protocol";
 import type { BotCollaborationRuntime } from "./botCollaborationRuntime.ts";
 import { ProjectBotStoreError, forbidden, invalid } from "./botCollaborationProfile.ts";
-import type { ToolDef } from "./llm.ts";
+import type { ToolDef } from "./llmTypes.ts";
 import { teamAuthorized } from "./phoneTeamDispatch.ts";
 import { teamText } from "./phoneTeamStore.ts";
 

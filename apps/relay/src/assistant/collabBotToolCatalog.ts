@@ -1,4 +1,4 @@
-import type { ToolDef } from "./llm.ts";
+import type { ToolDef } from "./llmTypes.ts";
 import { BOT_EXECUTION_MODES, BOT_THINKING_EFFORTS, type BotOwnerOperation } from "@herdr-pocket/protocol";
 import type { ProjectRequest } from "./projectChatIntent.ts";
 

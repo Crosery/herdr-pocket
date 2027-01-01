@@ -6,7 +6,7 @@ import type {
   SpaceInfo,
 } from "@herdr-pocket/protocol";
 import { listLeaves, normalizeSplitNode, type PaneContent, type SplitNode } from "./splitTree";
-import type { AgentPaneMode, AgentSpaceRef, ShellTab } from "./shellStore";
+import type { AgentPaneMode, AgentSpaceRef, ShellTab } from "../lib/workspaceModel";
 
 function shellTabRootNode(tab: ShellTab): SplitNode {
   if (tab.split) return tab.split.root;

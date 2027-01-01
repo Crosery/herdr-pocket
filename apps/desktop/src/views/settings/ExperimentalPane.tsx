@@ -36,7 +36,7 @@ import { PaneTitle, SetHeading } from "./rows";
  * All 7 graduated built-in capabilities now live in formal Settings (`外观`, `电脑与中继`, `扩展市场`)
  * and remain accessible inside a default-collapsed compatibility disclosure pointing to the exact same keys.
  */
-export function ExperimentalPane() {
+export function ExperimentalPane({ mobileLayout = false }: { mobileLayout?: boolean } = {}) {
   const toast = useToast();
   const cfg = useClientConfig();
   const inTauri = isTauri();
@@ -77,14 +77,15 @@ export function ExperimentalPane() {
       setTeaHouseBusy(true);
       try {
         await updateAssistantSettings({ teaHouseEnabled: checked });
-        toast(checked ? "已开启伙伴（实验性），可在右侧侧栏与顶部伙伴栏目使用" : "已关闭伙伴（实验性）");
+        const entry = mobileLayout ? "更多 → 伙伴" : "右侧侧栏与顶部伙伴栏目";
+        toast(checked ? `已开启伙伴（实验性），可在${entry}使用` : "已关闭伙伴（实验性）");
       } catch (err) {
         toast((err as Error).message || "更新伙伴开关失败", true);
       } finally {
         setTeaHouseBusy(false);
       }
     },
-    [toast],
+    [mobileLayout, toast],
   );
 
   const handleToggleFlag = useCallback(

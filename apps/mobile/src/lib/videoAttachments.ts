@@ -1,4 +1,4 @@
-import { resolveRelaySubpathUrl } from "../../../../packages/protocol/src/relayUrl.ts";
+import { resolveRelaySubpathUrl } from "../../../../packages/protocol/src/public/viewer.ts";
 
 export const MOBILE_PORTAL_FS_PREFIX = "/v1/portal-fs";
 export const MOBILE_RELAY_MEDIA_STREAM_SESSION_PATH = "/v1/portal-fs/stream-session";

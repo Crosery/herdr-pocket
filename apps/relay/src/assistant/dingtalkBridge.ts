@@ -19,7 +19,7 @@ import {
   type AssistantConnectorTestResult,
   type AssistantOrigin,
 } from "@herdr-pocket/protocol";
-import type { ConnectorSecretRecord, DingtalkConnectorSecret } from "./configstore.ts";
+import type { ConnectorSecretRecord, DingtalkConnectorSecret } from "./configContract.ts";
 import {
   emitBridgeTurnError,
   dingReceipt, serveBridgeTurn,

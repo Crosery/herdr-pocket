@@ -1,4 +1,5 @@
-import type { Agent, RewindTurnSummary } from "./index.ts";
+import type { Agent } from "./agentIdentity.ts";
+import type { RewindTurnSummary } from "./sessionContracts.ts";
 
 type Owner = Pick<Agent, "key" | "deviceId" | "harness" | "sessionKey" | "programPid" | "sessionClearedAt" | "isShell" | "exitedToShell">;
 export interface RewindTarget {

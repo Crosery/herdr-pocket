@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useState,
   type ButtonHTMLAttributes,
@@ -32,8 +33,9 @@ import type { AgentStatus } from "../../lib/api";
 import { PocketBowMark, XiaoyangOrb } from "../MascotAndVendor";
 
 /* ---------------- Toast ---------------- */
+// Keep the existing console reading interval for transient operation results.
+const NOTICE_READING_MS = 3400;
 interface ToastEntry {
-  id: number;
   message: string;
   error?: boolean;
 }
@@ -41,27 +43,29 @@ interface ToastEntry {
 const ToastCtx = createContext<(msg: string, err?: boolean) => void>(() => {});
 
 export function ToastProvider({ children }: { children: ReactNode }) {
-  const [list, setList] = useState<ToastEntry[]>([]);
-
+  // Only the latest operation owns the status line. A superseded timer must
+  // never dismiss its successor, even when the same action is repeated.
+  const [notice, setNotice] = useState<ToastEntry>();
   const push = useCallback((message: string, error = false) => {
-    const id = Date.now() + Math.random();
-    setList((prev) => [...prev.slice(-3), { id, message, error }]);
-    setTimeout(() => {
-      setList((prev) => prev.filter((t) => t.id !== id));
-    }, 3400);
+    setNotice({ message, error });
   }, []);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(undefined), NOTICE_READING_MS);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   return (
     <Tooltip.Provider delayDuration={220}>
       <ToastCtx.Provider value={push}>
         {children}
         <div className="toast-viewport" aria-live="polite">
-          {list.map((t) => (
-            <div key={t.id} className={`toast-item${t.error ? " error" : ""}`}>
-              {t.error ? <AlertCircle size={16} /> : <CheckCircle2 size={16} />}
-              <span>{t.message}</span>
+          {notice && (
+            <div className={`toast-item${notice.error ? " error" : ""}`}>
+              {notice.error ? <AlertCircle size={16} /> : <CheckCircle2 size={16} />}
+              <span>{notice.message}</span>
             </div>
-          ))}
+          )}
         </div>
       </ToastCtx.Provider>
     </Tooltip.Provider>
@@ -103,6 +107,7 @@ export function PocketIconButton({
   ...rest
 }: ButtonHTMLAttributes<HTMLButtonElement> & {
   tooltip?: string;
+  ref?: Ref<HTMLButtonElement>;
   size?: "sm" | "md";
 }) {
   const btn = (

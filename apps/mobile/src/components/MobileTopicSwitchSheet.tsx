@@ -5,11 +5,12 @@
  * switches seamlessly between the main assistant thread, 1-on-1 specialist assistant threads,
  * and multi-assistant collaboration rooms without cluttering the primary stage.
  */
-import { memo, useMemo } from "react";
+import { memo, useMemo, type ReactNode } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { BotRoomRecord, BotRoomReplyMode } from "../lib/mobileBotCollaborationClient";
+import { ProjectPortrait } from "./ProjectPortrait";
 import { PocketSheet } from "./pocket";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
 
@@ -17,6 +18,7 @@ export interface MobileProjectBotEntry {
   readonly bot: {
     readonly projectId: string;
     readonly name: string;
+    readonly avatarId?: string;
     readonly color?: string | null;
     readonly soulSummary?: string | null;
   };
@@ -35,6 +37,7 @@ export interface MobileTopicSwitchEntry {
   readonly subtitle: string;
   readonly badgeText?: string;
   readonly accentColor?: string;
+  readonly avatarId?: string;
   readonly monogram?: string;
   readonly selected: boolean;
   readonly roomId?: string;
@@ -104,6 +107,7 @@ export function buildMobileTopicSwitchEntries(input: {
         : bot.soulSummary?.trim() || "专职协作助理 · 1对1 对话",
       badgeText: needsCount > 0 ? `${needsCount} 待处理` : "1对1",
       accentColor: bot.color?.trim() || undefined,
+      ...(bot.avatarId ? { avatarId: bot.avatarId } : {}),
       monogram: bot.name.trim().slice(0, 1) || "助",
       selected: Boolean(directRoom && input.activeRoomId === directRoom.roomId),
       roomId: directRoom?.roomId,
@@ -131,6 +135,7 @@ export interface MobileTopicSwitchSheetProps {
   readonly activeRoomId: string | null;
   readonly projects: readonly MobileProjectBotEntry[];
   readonly rooms: readonly BotRoomRecord[];
+  readonly renderMainAvatar?: (size: number) => ReactNode;
   readonly onSelectMain: () => void;
   readonly onSelectDirectBot: (botId: string, existingRoomId?: string) => void;
   readonly onSelectRoom: (roomId: string) => void;
@@ -146,6 +151,7 @@ export const MobileTopicSwitchSheet = memo(function MobileTopicSwitchSheet({
   activeRoomId,
   projects,
   rooms,
+  renderMainAvatar,
   onSelectMain,
   onSelectDirectBot,
   onSelectRoom,
@@ -172,12 +178,37 @@ export const MobileTopicSwitchSheet = memo(function MobileTopicSwitchSheet({
     </View>
   );
 
+  const createFooter = onOpenCreateRoom ? (
+    <Pressable
+      testID="mobile-topic-create-room-btn"
+      accessibilityRole="button"
+      onPress={() => {
+        onDismiss();
+        onOpenCreateRoom();
+      }}
+      style={({ pressed }) => [
+        styles.row,
+        { borderRadius: radius.md, backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider },
+      ]}
+    >
+      <View style={[styles.avatarCircle, { backgroundColor: p.accentContainer, borderColor: p.accentBorder }]}>
+        <MaterialCommunityIcons name="plus" size={18} color={p.accentText} />
+      </View>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>新建协作话题房间</Text>
+        <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>挑选专职助理共同推进子话题</Text>
+      </View>
+      <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
+    </Pressable>
+  ) : undefined;
+
   return (
     <PocketSheet
       visible={visible}
       onDismiss={onDismiss}
       title="切换对话与话题"
       sub="在主对话、专职助理 1对1 与协作话题间快速切换"
+      footer={createFooter}
     >
       <View testID="mobile-topic-switch-sheet-body" style={{ gap: space.md, paddingBottom: space.sm }}>
         {/* Main conversation */}
@@ -185,6 +216,7 @@ export const MobileTopicSwitchSheet = memo(function MobileTopicSwitchSheet({
           <Pressable
             testID="mobile-topic-item-main"
             accessibilityRole="button"
+            accessibilityLabel={sections.main.selected ? `${sections.main.title}，主对话` : `返回 ${sections.main.title} 主对话`}
             accessibilityState={{ selected: sections.main.selected }}
             onPress={() => {
               onSelectMain();
@@ -195,8 +227,8 @@ export const MobileTopicSwitchSheet = memo(function MobileTopicSwitchSheet({
               { backgroundColor: sections.main.selected ? p.accentContainer : pressed ? p.surface3 : "transparent" },
             ]}
           >
-            <View style={[styles.avatarCircle, { backgroundColor: p.surface, borderColor: p.accentBorder }]}>
-              <MaterialCommunityIcons name="message-text-outline" size={18} color={p.accentText} />
+            <View style={[styles.avatarCircle, { backgroundColor: p.surface, borderColor: p.accentBorder, overflow: "hidden" }]}>
+              {renderMainAvatar ? renderMainAvatar(36) : <MaterialCommunityIcons name="message-text-outline" size={18} color={p.accentText} />}
             </View>
             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -237,9 +269,7 @@ export const MobileTopicSwitchSheet = memo(function MobileTopicSwitchSheet({
                     ]}
                   >
                     <View style={[styles.avatarCircle, { backgroundColor: p.surface, borderColor: entry.accentColor || p.divider }]}>
-                      <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: entry.accentColor || p.accentText }}>
-                        {entry.monogram || "助"}
-                      </Text>
+                      <ProjectPortrait bot={{ name:entry.title, avatarId:entry.avatarId }} size={space.xxxl} palette={p} />
                     </View>
                     <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                       <Text numberOfLines={1} style={{ fontFamily: fonts.bodySemi, fontSize: 14.5, color: p.ink }}>
@@ -302,34 +332,6 @@ export const MobileTopicSwitchSheet = memo(function MobileTopicSwitchSheet({
           </View>
         ) : null}
 
-        {onOpenCreateRoom ? (
-          <Pressable
-            testID="mobile-topic-create-room-btn"
-            accessibilityRole="button"
-            onPress={() => {
-              onDismiss();
-              onOpenCreateRoom();
-            }}
-            style={({ pressed }) => [
-              styles.row,
-              {
-                borderRadius: radius.md,
-                backgroundColor: pressed ? p.surface3 : p.surface2,
-                borderWidth: StyleSheet.hairlineWidth,
-                borderColor: p.divider,
-              },
-            ]}
-          >
-            <View style={[styles.avatarCircle, { backgroundColor: p.accentContainer, borderColor: p.accentBorder }]}>
-              <MaterialCommunityIcons name="plus" size={18} color={p.accentText} />
-            </View>
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>新建协作话题房间</Text>
-              <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>挑选专职助理共同推进子话题</Text>
-            </View>
-            <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
-          </Pressable>
-        ) : null}
       </View>
     </PocketSheet>
   );

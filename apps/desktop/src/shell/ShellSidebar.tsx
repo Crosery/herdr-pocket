@@ -33,6 +33,7 @@ import { isAgentHiddenBySpaceClose } from "./spaceCloseState";
 import { agentSpace, allAgents, clampSidebarWidth, DEFAULT_SIDEBAR_WIDTH, liveStore, settingsStore, spacedTitle, updateSettings, type SidebarAgentGrouping, type SidebarStyleScheme } from "../lib/store";
 import { setInteractiveResizeActive } from "./splitMotion";
 import { isInScrollingSidebarBody, useSidebarScrollGuard } from "./sidebarScrollGuard";
+import { useSidebarViewportFit } from "./sidebarViewportFit";
 import { isDesktopUpdateBadgeVisible, updateStore } from "../lib/updates";
 import { useVisibleTick } from "../lib/layout";
 import { endPanelDrag, endSpaceDrag, endTabDrag, getActiveSpaceDrag, hasSpaceDrag, hasTabDrag, readSpaceDrag, readTabDrag, startPanelDrag, startSpaceDrag, subscribeSpaceDrag } from "../lib/fileDrag";
@@ -1347,6 +1348,13 @@ export const ShellSidebar = memo(function ShellSidebar({
     }
     return out;
   }, [activeTab]);
+  const {
+    spacesBodyRef, agentsBlockRef, agentsBodyRef, spacesScrollHandlers, agentsScrollHandlers,
+  } = useSidebarViewportFit({
+    listsRef, spacesBlockRef, spacesScrollGuard, agentsScrollGuard, collapsed,
+    hasManualSpacesRatio: spacesRatio !== null, workbenchMode, activeAgentKey,
+    layoutKey: `${machines.length}:${totalSpaces}:${inScope.length}:${grouping}:${folded.length}:${activeSpaceFilterCount}:${spaceQuery}`,
+  });
   const connected = Boolean(server) && link === "online";
   const demo = isMockServer(server);
   const realServer = Boolean(server && !demo);
@@ -1704,7 +1712,7 @@ export const ShellSidebar = memo(function ShellSidebar({
               ) : null}
             </div>
           ) : null}
-          <div className="v3-block-body" onScroll={(e) => spacesScrollGuard.onScroll(e.currentTarget)} onWheel={(e) => spacesScrollGuard.onWheel(e.currentTarget, e.deltaY)} onPointerDown={(e) => spacesScrollGuard.onPointerDown(e.currentTarget)}>
+          <div ref={spacesBodyRef} className="v3-block-body" {...spacesScrollHandlers}>
             {notice && !collapsed ? (
               <div className="v3-notice" role="status">
                 <span className={`v3-dot ${link === "connecting" ? "warn" : "off"}`} />
@@ -2136,6 +2144,7 @@ export const ShellSidebar = memo(function ShellSidebar({
         ) : null}
 
         <section
+          ref={agentsBlockRef}
           className="v3-block v3-block-agents"
           aria-label="Agent"
           data-tour="sidebar-agents-block"
@@ -2170,7 +2179,7 @@ export const ShellSidebar = memo(function ShellSidebar({
               </div>
             </div>
           )}
-          <div className="v3-block-body" onScroll={(e) => agentsScrollGuard.onScroll(e.currentTarget)} onWheel={(e) => agentsScrollGuard.onWheel(e.currentTarget, e.deltaY)} onPointerDown={(e) => agentsScrollGuard.onPointerDown(e.currentTarget)}>
+          <div ref={agentsBodyRef} className="v3-block-body" {...agentsScrollHandlers}>
             {sections.map((g) => {
               const id = `g:${g.groupKey}`;
               const isFolded = folded.includes(id) && g.groupKey !== "recent";

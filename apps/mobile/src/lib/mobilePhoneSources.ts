@@ -1,5 +1,5 @@
 /** Pure source, account, navigation and unified inbox helpers. No React Native runtime imports. */
-import { collectSocialPhonePages } from "../../../../packages/protocol/src/socialPhonePaging.ts";
+import { collectSocialPhonePages } from "../../../../packages/protocol/src/public/phone-activity.ts";
 import { resolveMobileSocialAvatarUrl } from "./mobilePhoneAvatars.ts";
 import type {
   AssistantConnectorConfig,

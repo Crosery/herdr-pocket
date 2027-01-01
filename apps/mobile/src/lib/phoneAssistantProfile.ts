@@ -14,4 +14,4 @@ export {
   type ProfilePatch,
   type ProfileSection,
   type PromptChange,
-} from "../../../../packages/protocol/src/phone/phoneAssistantProfile.ts";
+} from "../../../../packages/protocol/src/public/phone-assistant.ts";

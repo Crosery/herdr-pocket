@@ -22,7 +22,7 @@ import type {
   AssistantOrigin,
   SocialPhoneMessageAttachment,
 } from "@herdr-pocket/protocol";
-import type { ConnectorSecretRecord, FeishuConnectorSecret } from "./configstore.ts";
+import type { ConnectorSecretRecord, FeishuConnectorSecret } from "./configContract.ts";
 import {
   executeFeishuUserReadOnlyQuery,
   executeFeishuUserSendWithGuard,

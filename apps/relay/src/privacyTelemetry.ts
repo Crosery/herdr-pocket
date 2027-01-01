@@ -204,7 +204,18 @@ export function validateTelemetryEvent(raw: unknown, nowMs = Date.now()): Teleme
   };
 }
 
-import type { PrivacyTelemetryStore } from "./telemetryPersistence.ts";
+export interface PrivacyTelemetryHydrationSnapshot {
+  acceptedTotal: number;
+  byEvent: Map<string, { count: number; durationSum: number; errorCount: number }>;
+  byPlatform: Map<string, number>;
+  byVersion: Map<string, number>;
+  recent: SanitizedTelemetryEvent[];
+}
+
+export interface TelemetryPersistence {
+  loadHydrationSnapshot(ringCapacity: number): PrivacyTelemetryHydrationSnapshot;
+  insertBatch(events: readonly SanitizedTelemetryEvent[]): void;
+}
 
 export interface TelemetryAggregateStats {
   readonly acceptedTotal: number;
@@ -215,12 +226,12 @@ export interface TelemetryAggregateStats {
 }
 
 export interface PrivacyTelemetryCollectorOptions {
-  readonly store?: PrivacyTelemetryStore;
+  readonly store?: TelemetryPersistence;
 }
 
 /** Bounded collector (with optional SQLite persistence) accepting only schema-verified content-free telemetry batches. */
 export class PrivacyTelemetryCollector {
-  private readonly store?: PrivacyTelemetryStore;
+  private readonly store?: TelemetryPersistence;
   private readonly ring: SanitizedTelemetryEvent[] = [];
   private acceptedTotal = 0;
   private rejectedTotal = 0;

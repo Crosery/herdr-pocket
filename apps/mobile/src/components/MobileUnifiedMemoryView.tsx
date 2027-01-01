@@ -24,7 +24,7 @@ import {
   type UnifiedMemoryFilterId,
   type UnifiedMemoryItem,
 } from "@herdr-pocket/protocol";
-import { getMobileUnifiedMemoryClient } from "../lib/mobileUnifiedMemories";
+import { getMobileUnifiedMemoryClient } from "../lib/mobileUnifiedMemoryRuntime";
 import { useAssistantConfig } from "../lib/assistantConfig";
 import { relTime } from "../lib/format";
 import { usePalette } from "../theme/theme";

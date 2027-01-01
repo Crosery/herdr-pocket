@@ -9,7 +9,7 @@ import {
   type TaskPriority,
   type TaskStatus,
 } from "./taskBoardStore";
-import { resolveTaskExecutor } from "../components/taskboard/taskCalendarFilter";
+import { resolveTaskExecutor } from "@herdr-pocket/protocol";
 import {
   adoptRemoteFieldInDraft,
   computeDetailSavePlan,

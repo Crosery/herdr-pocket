@@ -114,10 +114,17 @@
   display: grid;
 }
 
-/* Narrow split pane header zero-overlap guard: keep pane title readable and prevent right-side badges spilling left. */
+/* Narrow split pane header zero-overlap & WCAG 2.2 guard:
+ * - `.v3-pane-name` yields cleanly (`flex: 1 1 0; min-width: 0`) so right-side controls
+ *   (including `inst-overlays-dock-btn` and `ChatTerminalModeSwitch`) never clip left.
+ * - Focus rings stay inset so `overflow: hidden` never slices keyboard focus indicators.
+ * - Action targets stay >= 24x24px across every pane-head breakpoint (WCAG 2.2 SC 2.5.8). */
 .v3-pane-head > .v3-pane-name {
-  flex: 1 1 56px;
-  min-width: 48px;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .v3-pane-head > .v3-pane-right {
@@ -126,9 +133,91 @@
   overflow: hidden;
 }
 
+.v3-pane-head .v3-pane-actions .v3-icon-btn.small {
+  width: 24px;
+  height: 24px;
+}
+
+.v3-pane-head :is(.ctms-btn, .inst-btn.overlays, .inst-rail-btn, .v3-pane-tool-btn, .v3-pane-quota-chip, .v3-icon-btn.small, .v3-pane-sub-btn):focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent-text) 78%, transparent);
+  outline-offset: -2px;
+  box-shadow: none;
+}
+
+@container panehead (max-width: 580px) {
+  .v3-pane-head {
+    padding: 0 6px 0 8px;
+  }
+  .v3-pane-head .inst-triggers {
+    gap: 3px;
+  }
+  .v3-pane-head .inst-btn.overlays {
+    padding: 0 5px;
+    gap: 2.5px;
+  }
+  .v3-pane-head .inst-triggers .inst-rail-btn {
+    padding: 0 4.5px;
+    gap: 2px;
+  }
+}
+
+@container panehead (max-width: 520px) {
+  .v3-pane-head > .v3-pane-sub {
+    display: none;
+  }
+  .v3-pane-head > .v3-pane-name {
+    max-width: none;
+  }
+}
+
 @container panehead (max-width: 500px) {
   .v3-pane-head .v3-pane-quota-chip,
   .v3-pane-head .port-pill-extra {
+    display: none;
+  }
+  .v3-pane-head .ctms-pill {
+    gap: 1px;
+  }
+  .v3-pane-head .ctms-btn {
+    padding: 0 5.5px;
+    gap: 2.5px;
+    font-size: calc(11px * var(--ts, 1));
+  }
+}
+
+@container panehead (max-width: 420px) {
+  .v3-pane-head .ctms-btn > span:not(.term-attn-dot) {
+    display: none;
+  }
+  .v3-pane-head .ctms-btn {
+    width: 24px;
+    padding: 0;
+  }
+}
+
+@container panehead (max-width: 360px) {
+  .v3-pane-head .inst-triggers.has-overlays {
+    display: inline-flex;
+  }
+  .v3-pane-head .inst-triggers .inst-seg-rail {
+    display: none;
+  }
+}
+
+@container panehead (max-width: 210px) {
+  .v3-pane-head .inst-triggers,
+  .v3-pane-head .inst-triggers.has-overlays {
+    display: none;
+  }
+  .v3-pane-head .v3-pane-actions .v3-icon-btn.small {
+    width: 24px;
+    height: 24px;
+  }
+}
+
+@container panehead (max-width: 160px) {
+  .v3-pane-head > svg,
+  .v3-pane-head > .vendor-icon {
     display: none;
   }
 }

@@ -33,7 +33,7 @@ import {
   type TeaDeviceKeyGrantEnvelope,
   type TeaPendingDeviceGrantState,
 } from "./teaDeviceGrant.ts";
-import type { TeaTransport } from "./teaEngine.ts";
+import type { TeaTransport } from "./teaPorts.ts";
 
 export interface ActivePendingGrantSession {
   requestId: string;

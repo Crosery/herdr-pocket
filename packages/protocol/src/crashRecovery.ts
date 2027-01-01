@@ -1,4 +1,4 @@
-import type { AgentStatus } from "./index.ts";
+import type { AgentStatus } from "./agentIdentity.ts";
 
 /**
  * Normalized pre-crash activity state persisted in real time so sudden power cuts

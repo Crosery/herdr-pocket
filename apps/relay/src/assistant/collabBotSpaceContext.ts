@@ -2,7 +2,7 @@ import {
   normalizeCollabBotLinkedSpaces, normalizeLinkedSpacePath,
   type Agent, type CollabBotLinkedSpace, type Device, type ProjectBotRecord,
 } from "@herdr-pocket/protocol";
-import type { AssistantHost } from "./assistant.ts";
+import type { AssistantHost } from "./assistantPorts.ts";
 
 export type SpaceContextHost = Pick<AssistantHost, "agents" | "devices">;
 

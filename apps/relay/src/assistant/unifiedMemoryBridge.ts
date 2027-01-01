@@ -23,12 +23,17 @@ import {
   type AssistantMemoryTemporalKind,
   type UnifiedMemoryCategory,
   type UnifiedMemoryMigrationReport,
+  type UnifiedMemorySearchRequest,
+  type UnifiedMemorySearchResponse,
 } from "@herdr-pocket/protocol";
 import type { MemoryMeshStore } from "./memoryStore.ts";
 import type { AssistantMemoStore } from "./memoStore.ts";
 import { resolveMemoryMetadata } from "./memoryMetadata.ts";
 import { decideUnifiedWriteAction } from "./unifiedMemoryConsolidation.ts";
-import type { UnifiedMemoryService } from "./unifiedMemoryService.ts";
+
+interface UnifiedMemorySearch {
+  search(req: UnifiedMemorySearchRequest, opts?: { scopes?: readonly string[]; nowMs?: number }): UnifiedMemorySearchResponse;
+}
 
 export const CHECKLIST_LINE_RE = /^\s*[-*]\s+\[[ xX]\]\s+/m;
 const SUMMARY_MAX_CHARS = 64;
@@ -211,7 +216,7 @@ export function writeOrMergeAssistantMemory(
 
 /** Appends novel SQLite FTS5 hybrid hits into `recall_memories` output without duplicating existing hits. */
 export function blendFtsRecallHits(
-  unifiedMemory: UnifiedMemoryService,
+  unifiedMemory: UnifiedMemorySearch,
   hits: AssistantMemorySearchHit[],
   opts: { query: string; limit: number; scopes: readonly string[]; nowMs: number },
 ): void {

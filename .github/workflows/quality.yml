@@ -1,0 +1,88 @@
+name: Paired product quality
+on:
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+      published:
+        required: false
+        type: string
+      base:
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    # The native-browser scenario includes a real Swift/WebKit test. A Linux
+    # skip is not a successful run of that test.
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            apps/desktop/pnpm-lock.yaml
+            apps/mobile/pnpm-lock.yaml
+      - name: Enforce base-owned policy before running candidate code
+        env:
+          BASE: ${{ inputs.base || inputs.published }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$BASE" ]]; then
+            BASE=$(git describe --first-parent --tags --match 'v[0-9]*' --abbrev=0 HEAD^)
+          fi
+          git merge-base --is-ancestor "$BASE" HEAD
+          echo "POLICY_BASE=$(git rev-parse --verify "$BASE^{commit}")" >> "$GITHUB_ENV"
+          policy=scripts/verify/quality/policy.mjs
+          if git cat-file -e "$BASE:$policy"; then
+            git show "$BASE:$policy" > "$RUNNER_TEMP/policy.mjs"
+            node "$RUNNER_TEMP/policy.mjs" "$BASE"
+          else
+            echo "::warning::First installation: no trusted policy on base. Review bootstrap separately."
+            node "$policy" "$BASE"
+          fi
+      - name: Install frozen project dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm -C apps/desktop install --frozen-lockfile
+          pnpm -C apps/mobile install --frozen-lockfile
+          pnpm -C apps/admin install --frozen-lockfile
+      - name: Verify that the embedded admin matches its sources
+        run: |
+          pnpm -C apps/admin build
+          git diff --exit-code -- apps/relay/src/admin/dist
+          test -z "$(git ls-files --others --exclude-standard -- apps/relay/src/admin/dist)"
+          pnpm -C apps/admin test
+      - name: Check hardcoded values against the policy base
+        id: literals
+        continue-on-error: true
+        run: |
+          mkdir -p dist/benchmarks/runs
+          node scripts/verify/hardcoding.mjs --base "$POLICY_BASE" --json > dist/benchmarks/runs/hardcoding.json
+      - name: Replay previous release and current revision
+        env:
+          QUALITY_PUBLISHED_BASE: ${{ inputs.published }}
+        run: node scripts/verify/run-benchmarks.mjs
+      - name: Require successful hardcoding scan
+        if: always() && steps.literals.outcome != 'success'
+        run: exit 1
+      - name: Preserve evidence including failed runs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: quality-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/benchmarks/runs/
+          if-no-files-found: error

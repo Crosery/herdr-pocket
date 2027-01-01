@@ -1,32 +1,21 @@
 import { randomUUID } from "node:crypto";
-import { formatAssistantReferenceMemosPrompt, type AssistantItem, type AssistantSubagentJob, type BotTurnFailureCode, type ProjectBotRecord, type ProjectItemRecord, type ProjectItemReply } from "@herdr-pocket/protocol";
-import type { AssistantHost } from "./assistant.ts";
-import type { AssistantMemoStore } from "./memoStore.ts";
+import { formatAssistantReferenceMemosPrompt, type AssistantSubagentJob, type BotTurnFailureCode, type ProjectBotRecord, type ProjectItemRecord, type ProjectItemReply } from "@herdr-pocket/protocol";
+import type { CollaborationServices } from "./collaborationServices.ts";
+export type { CollaborationServices };
 import type { ProjectBotStore } from "./projectBotStore.ts";
-import { classifyBotFailureFromReason, collabBotModel, MODEL_ERRORS, safeModelError, type CollabBotModels, type DirectInputs } from "./collabBotModelResolver.ts";
-import { createLlmSubagentRunner } from "./fiveLayerTools.ts";
+import { classifyBotFailureFromReason, collabBotModel, MODEL_ERRORS, safeModelError, type DirectInputs } from "./collabBotModelResolver.ts";
+import { createLlmSubagentRunner } from "./llmSubagentRunner.ts";
 import { raceWithAbortSignal } from "./raceWithAbortSignal.ts";
 import { conflict, forbidden, invalid } from "./botCollaborationProfile.ts";
 import { isRunStoppedByRoom, runQuestionSequence, type DirectRunRecord } from "./botCollaborationRooms.ts";
 import type { BotExecution } from "./botCollaborationStore.ts";
-import { AssistantSubagentEngine, MAX_SUBAGENT_TASK_CHARS, type SubagentRunnerFn } from "./subagentEngine.ts";
+import { AssistantSubagentEngine, MAX_SUBAGENT_TASK_CHARS } from "./subagentEngine.ts";
 import { bindProjectReader } from "./projectProgress.ts";
 import { availableForDelivery, submitHandoff, submittedHandoff, uncertainHandoff, verifyHandoff, type HandoffReview } from "./projectHandoff.ts";
 import { bindDirectContext, type RoomTurn } from "./roomContext.ts";
 import { guardDirectBotUnbackedMemoryClaim } from "./memoryLifecycleGuard.ts";
 import { PhoneTeamDispatch, TEAM_JOB } from "./phoneTeamDispatch.ts";
 import type { RoomLiveFeed } from "./botRoomLive.ts";
-
-export interface CollaborationServices {
-  host?: Pick<AssistantHost, "agents" | "devices" | "call">;
-  items?: () => readonly AssistantItem[];
-  memoStore?: Pick<AssistantMemoStore, "listReferenceableForAssistant">;
-  publishAnswer?: (item: AssistantItem) => void;
-  onRoomChange?: (roomId: string) => void;
-  runner?: SubagentRunnerFn;
-  models?: CollabBotModels;
-  onClose?: () => void;
-}
 
 /** Both channels carry the same untrusted data envelope; never interpolate profile text into system instructions. */
 export function botTask(bot: ProjectBotRecord, request: Record<string, unknown>): string {

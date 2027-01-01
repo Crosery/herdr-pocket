@@ -1,7 +1,7 @@
 import { makeFallbackStore } from "./dirtyFilePanes";
 import * as storeMod from "../lib/store";
 import { listLeaves, removeSplitLeaf, type SplitNode } from "./splitTree";
-import type { ShellTab } from "./shellStore";
+import type { ShellTab } from "../lib/workspaceModel";
 
 const createStore = typeof storeMod.createStore === "function" ? storeMod.createStore : makeFallbackStore;
 

@@ -6,7 +6,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { redactSecretPatterns } from "@herdr-pocket/protocol";
-import type { ToolDef } from "./llm.ts";
+import type { ToolDef } from "./llmTypes.ts";
 import {
   FEISHU_OAUTH_ALLOWED_API_HOSTS,
   FEISHU_OAUTH_API_BASE,

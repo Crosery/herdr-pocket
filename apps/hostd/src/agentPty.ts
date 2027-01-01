@@ -3,7 +3,7 @@ import { posix, win32 } from "node:path";
 import { canonicalUnifloHarnessId, inferHarnessFromArgv, isKnownAgentHarness, SHELL_HARNESSES } from "@herdr-pocket/protocol";
 import { programName } from "./platform.ts";
 import { unwrapCmdLaunchGeneration, unwrapLaunchGeneration, withCmdLaunchGeneration, withLaunchGeneration } from "./hrpLaunch.ts";
-import type { HcTerminal } from "./hc.ts";
+import type { HcTerminal } from "./hcContract.ts";
 
 // Keep this argv layout in sync with desktop's agent_pty.rs. The CLI has the
 // foreground process group. Only after it exits does the PTY owner become $0.

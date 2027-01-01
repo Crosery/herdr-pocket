@@ -1,4 +1,4 @@
-import type { Region, SourceProbe } from "./index.ts";
+import type { Region, SourceProbe } from "./releaseRouting.ts";
 
 const MIRROR_PREFIX_RE = /^(?:https:\/\/[A-Za-z0-9.-]+|http:\/\/(?:localhost|127\.0\.0\.1))(?::\d+)?(?:\/[^\s?#]*)?\/$/;
 

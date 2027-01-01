@@ -12,14 +12,7 @@ import type { VoiceAiTier } from "./voicePresets";
 
 export type { HrpCliStatus, HrpIndexedPluginItem, HrpSkillTargetItem } from "./bridge";
 
-async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  const mod = await import("@tauri-apps/api/core");
-  try {
-    return await mod.invoke<T>(cmd, args);
-  } catch (err) {
-    throw new Error(typeof err === "string" ? err : (err as Error)?.message || String(err));
-  }
-}
+import { invoke, nativeLog } from "./tauriCore";
 
 const inTauri = () => bridge.isTauri();
 
@@ -1090,8 +1083,7 @@ export const native = {
   clearCaches: (): Promise<number> => (inTauri() ? invoke<number>("clear_caches") : Promise.resolve(0)),
 
   // Logs -------------------------------------------------------------------
-  writeLog: (level: string, kind: string, msg: string, data?: Record<string, unknown>): Promise<void> =>
-    inTauri() ? invoke<void>("log_write", { level, kind, msg, data: data ?? null }) : noop(),
+  writeLog: nativeLog.writeLog,
   logInfo: async (): Promise<LogFolderInfo | null> => (inTauri() ? invoke<LogFolderInfo | null>("log_info").catch(() => null) : null),
   openLogFolder: (): Promise<void> => (inTauri() ? invoke("log_open_folder") : noop()),
   /** Path of the written diagnostics file. */

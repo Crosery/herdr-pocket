@@ -9,7 +9,7 @@
  * 3. Single-frame terminal repaint flickers (`isFalseWork=false`) from resetting
  *    `falseWorkingNotedByAgent` and spamming 25k+ duplicate `hc.false_working` events.
  */
-import type { ScreenInlineQuotaError } from "./hc.ts";
+import type { ScreenInlineQuotaError } from "./hcContract.ts";
 
 /**
  * Consecutive non-false-working screen scans required before clearing the `hc.false_working`

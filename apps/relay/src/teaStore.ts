@@ -60,20 +60,12 @@ import {
   type TeaSenderKeyWrapEnvelope,
   type TeaVaultGetResponse,
 } from "@herdr-pocket/protocol";
-import { Sealer } from "./assistant/configstore.ts";
+import { Sealer } from "./sealer.ts";
 import { openConsultText, sealConsultText } from "./teaConsultSeal.ts";
 import { TeaDeviceGrantStore } from "./teaDeviceGrants.ts";
 
-export class TeaHttpError extends Error {
-  readonly status: number;
-  readonly code: string;
-
-  constructor(status: number, code: string, message: string) {
-    super(message);
-    this.status = status;
-    this.code = code;
-  }
-}
+import { TeaHttpError } from "./teaHttpError.ts";
+export { TeaHttpError };
 
 interface IdentityRow {
   identity_id: string;

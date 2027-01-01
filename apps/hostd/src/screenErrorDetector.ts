@@ -11,7 +11,9 @@
  *   blocking a healthy working coordinator.
  */
 import { classifyAgentErrorKind, type AgentErrorKind, type ConvEvent } from "@herdr-pocket/protocol";
-import { detectScreenInlineQuotaError, isSwarmSubscreen, redactInlineQuotaText, type ScreenInlineQuotaError } from "./hc.ts";
+import type { ScreenInlineQuotaError } from "./hcContract.ts";
+import { isSwarmSubscreen } from "./screenContext.ts";
+import { detectScreenInlineQuotaError, redactInlineQuotaText } from "./screenQuotaDetector.ts";
 import { isInlineQuotaDiscussionOrSpecLine } from "./inlineQuotaGuard.ts";
 import { clipInteractionPrompt } from "./questionMenu.ts";
 

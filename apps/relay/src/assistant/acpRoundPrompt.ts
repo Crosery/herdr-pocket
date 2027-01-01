@@ -1,6 +1,6 @@
 import { ACP_RECOVERY_CONTEXT_MAX_CHARS } from "@herdr-pocket/protocol";
 import { HANDOFF_MAX_PACKET_CHARS, HANDOFF_MESSAGE_PREFIX, scrubHandoffText } from "./contextHandoff.ts";
-import type { Msg } from "./llm.ts";
+import type { Msg } from "./llmTypes.ts";
 import { clip } from "./speech.ts";
 
 // The existing cold-start budget also bounds a stateful peer's emergency replay.

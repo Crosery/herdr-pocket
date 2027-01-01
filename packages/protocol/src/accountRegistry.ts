@@ -8,7 +8,7 @@
  * may cross Relay/RPC boundaries.
  */
 
-import type { AgentQuotaBar } from "./index.ts";
+import type { AgentQuotaBar } from "./usageContracts.ts";
 import { sanitizeAccountLabel } from "./quotaSummary.ts";
 
 /** Providers supporting local host multi-account vaulting and atomic fast switch. */
@@ -53,12 +53,8 @@ const ACCOUNT_TOKEN_B64_MIN_LEN = 24;
 const ACCOUNT_TOKEN_MIXED_MIN_LEN = 32;
 const ACCOUNT_TOKEN_UNBROKEN_MIN_LEN = 48;
 
-/**
- * Focus tier distinguishing a provider's core primary quota buckets from
- * optional secondary/third-party buckets bundled in the same CLI response.
- * Omitted `focusTier` defaults to `"primary"` for backward compatibility.
- */
-export type QuotaFocusTier = "primary" | "secondary";
+import type { QuotaFocusTier } from "./usageContracts.ts";
+export type { QuotaFocusTier } from "./usageContracts.ts";
 
 /** Per-provider policy controlling which quota buckets are treated as primary vs secondary. */
 export interface ProviderQuotaFocusPolicy {

@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { WebSocket, type RawData } from "ws";
 import { LIVE_CLIENT_ACTIONS, formatAssistantSourceDeviceContext, type AssistantSourceDevice, type LiveRelayEvent, type Notice } from "@herdr-pocket/protocol";
 import type { EventInput } from "../eventlog.ts";
-import type { Assistant } from "./assistant.ts";
+import type { VoiceAssistant } from "./assistantPorts.ts";
 import { claimCall, releaseCall } from "./calls.ts";
 import { personaPrompt, voiceInstructions } from "./prompts.ts";
 import { CallTelemetry, RealtimeCall, type CallTelemetryOptions, type RealtimeConfig } from "./realtime.ts";
@@ -30,7 +30,7 @@ export function startCall(
   phone: WebSocket,
   deviceId: string,
   cfg: LiveConfig,
-  assistant: Assistant,
+  assistant: VoiceAssistant,
   log: (m: string) => void,
   event?: (ev: EventInput) => void,
   sourceDevice?: AssistantSourceDevice,
@@ -153,12 +153,12 @@ export class LiveCall {
   private phone: WebSocket;
   private deviceId: string;
   private cfg: MossLiveConfig;
-  private assistant: Assistant;
+  private assistant: VoiceAssistant;
   private log: (m: string) => void;
   private telemetry: CallTelemetry;
   private sourceDevice?: AssistantSourceDevice;
 
-  constructor(phone: WebSocket, deviceId: string, cfg: MossLiveConfig, assistant: Assistant, log: (m: string) => void, event?: (ev: EventInput) => void, sourceDevice?: AssistantSourceDevice) {
+  constructor(phone: WebSocket, deviceId: string, cfg: MossLiveConfig, assistant: VoiceAssistant, log: (m: string) => void, event?: (ev: EventInput) => void, sourceDevice?: AssistantSourceDevice) {
     this.phone = phone;
     this.deviceId = deviceId;
     this.cfg = cfg;

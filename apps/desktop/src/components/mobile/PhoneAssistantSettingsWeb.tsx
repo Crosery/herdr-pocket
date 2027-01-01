@@ -21,7 +21,8 @@ import { IdentityFields, PhonePortrait, ProfileInput, SaveNote } from "./PhoneId
 import { PhoneEngineWeb } from "./PhoneEngineWeb";
 import { usePhoneProfile, type PhoneProfile } from "./usePhoneProfile";
 
-export type AssistantTool = "models" | "memories" | "plugins" | "quotas" | "voice";
+import type { AssistantTool } from "../../mobile/mobileNavigationTypes";
+export type { AssistantTool };
 type OpenTool = (tool: AssistantTool) => void;
 
 export function PhoneColorPresets({ more }: { more: () => void }) {

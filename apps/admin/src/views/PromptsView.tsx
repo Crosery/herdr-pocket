@@ -187,7 +187,6 @@ export function PromptsView({
                 mono
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
-                style={{ minHeight: 340 }}
               />
             </PocketTabsContent>
 

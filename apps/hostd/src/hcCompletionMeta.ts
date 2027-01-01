@@ -1,6 +1,6 @@
 import { normalizeStatus } from "@herdr-pocket/protocol";
 import { returnedShell } from "./agentPty.ts";
-import type { HcTerminal } from "./hc.ts";
+import type { HcTerminal } from "./hcContract.ts";
 
 /** Compact single-line cap for fallback `Agent.preview` derived from `hc` completion `status.msg`. */
 export const HC_DONE_PREVIEW_MAX_CHARS = 160;

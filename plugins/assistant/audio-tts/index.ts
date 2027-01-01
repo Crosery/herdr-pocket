@@ -3,7 +3,7 @@ import {
   type AssistantPluginContext,
   type AssistantPluginDefinition,
   type AssistantPluginManifestV1,
-} from "../../../packages/protocol/src/pluginSdk.ts";
+} from "../../../packages/protocol/src/public/plugin-sdk.ts";
 import manifestJson from "./manifest.json" with { type: "json" };
 
 export const manifest: AssistantPluginManifestV1 = manifestJson as AssistantPluginManifestV1;

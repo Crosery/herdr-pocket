@@ -2,7 +2,7 @@
  * Persistent goal execution ledger, stop-hook completion gate, periodic oscillation
  * detector, and sliding-window multimodal context compactor for long-horizon assistant runs.
  */
-import type { ContentBlock, Msg } from "./llm.ts";
+import type { ContentBlock, Msg } from "./llmTypes.ts";
 
 // ---------------------------------------------------------------------------
 // Centralized Constants (no scattered magic numbers)

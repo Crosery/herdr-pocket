@@ -1,5 +1,5 @@
 import { OUTBOUND_LEDGER_MAX_ENTRIES } from "@herdr-pocket/protocol";
-import type { ChannelReplyRequest, OutboundDispatchResult } from "./outboundGateway.ts";
+import type { ChannelReplyRequest, OutboundDispatchResult } from "./outboundTypes.ts";
 import { awayDelay, isSocialChannel } from "./smartOutreachPolicy.ts";
 
 interface QueuedReply {

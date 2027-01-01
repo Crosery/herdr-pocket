@@ -7,7 +7,8 @@
  * word-boundary negation semantics (never trips on compounds like 特别/告别 or book titles
  * like 《不必着急》), and zero blind fallback to `blocked[0]`.
  */
-import type { Agent, TaskPriority } from "./index.ts";
+import type { Agent } from "./agentIdentity.ts";
+import type { TaskPriority } from "./assistantWorkspace.ts";
 
 const MIN_MS = 60_000;
 const MAX_RELATIVE_DURATION_MIN = 365 * 24 * 60;

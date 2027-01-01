@@ -15,36 +15,8 @@ import type { ChatRow } from "./chatFold";
 import { composeTextWithAttachments, stripAttachmentPlaceholders } from "./chatImages";
 import { getCachedStringSet, shouldExpireOutgoingSend } from "./chatSendStability";
 
-export interface OutgoingSendLike {
-  id: string;
-  text: string;
-  attachedCount: number;
-  uploadedPaths?: string[];
-  attachmentPlaceholders?: Array<string | undefined>;
-  deliveredText?: string;
-  attachedNames?: string[];
-  harness?: string;
-  /** Snapshot of persisted user row IDs already present before this send was created (prevents historical false-matches). */
-  seenUserRowIds?: readonly string[];
-  /**
-   * Snapshot of ALL persisted timeline row IDs already present when this send was created
-   * (including explicit `[]` when the timeline was empty). Serves as a clock-skew-proof positional
-   * fence (`-600s` to `+600s`) for both echo dedup and live-step interleaving.
-   */
-  baselineRowIds?: readonly string[];
-  /** Host's exact wall clock (`Date.now()`) returned by `terminal.send` immediately before PTY injection. */
-  hostTs?: number;
-  /** Latest known Uniflo event ID on the host immediately before PTY injection. */
-  baselineEventId?: string;
-  /** Latest known monotonic numeric Uniflo `pos` on the host immediately before PTY injection. */
-  baselinePos?: number;
-  /** Uniflo session key bound on the host immediately before PTY injection. */
-  sessionKey?: string;
-  /** Delivery mode chosen at send time (`"steer"` = mid-turn soft steer without interrupting the active turn). */
-  delivery?: "auto" | "steer" | "interrupt";
-  ts: number; sentAt?: number;
-  state: "sending" | "sent" | "queued_terminal" | "failed";
-}
+import type { OutgoingSendLike, ReconcileOutgoingResult, TextSpan } from "./outgoingSend";
+export type { OutgoingSendLike, ReconcileOutgoingResult, TextSpan };
 
 export interface AgentTurnBusyContext {
   errored?: boolean;
@@ -157,8 +129,6 @@ const MIN_EXACT_COALESCED_SEGMENT_NORM_LEN = 2;
 const BOUNDARY_CHAR_RE = /[。！？.!?；;：:\n\r]/;
 const COALESCED_SENTENCE_SPLIT_RE = /([。！？；;]+)/;
 const COALESCED_SENTENCE_DELIM_ONLY_RE = /^[。！？；;]+$/;
-
-export type TextSpan = readonly [number, number];
 
 function spansOverlap(a: TextSpan, b: TextSpan): boolean {
   return a[0] < b[1] && b[0] < a[1];
@@ -531,17 +501,6 @@ function outgoingMatchesUserText(said: string, send: OutgoingSendLike): boolean 
     }
   }
   return false;
-}
-
-export interface ReconcileOutgoingResult<T extends OutgoingSendLike> {
-  unmatched: T[];
-  matchedIds: string[];
-  expiredIds: string[]; matchedRowIdx?: ReadonlyMap<string, number>;
-  /** Persisted user row IDs already matched 1:1 to a send in this pass (prevents double-claiming on intentional repeats). */
-  claimedRowIds?: string[];
-  /** Per-row claimed normalized character spans for partially or coalesced-claimed persisted user rows. */
-  claimedSpansByRow?: Record<string, TextSpan[]>;
-  awaitingReply: boolean;
 }
 
 const EMPTY_RECONCILED: ReconcileOutgoingResult<never> = {

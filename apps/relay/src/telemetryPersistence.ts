@@ -14,6 +14,8 @@ import {
   TELEMETRY_ALLOWED_PLATFORMS,
   validateTelemetryEvent,
   type SanitizedTelemetryEvent,
+  type PrivacyTelemetryHydrationSnapshot,
+  type TelemetryPersistence,
   type TelemetryEventName,
   type TelemetryPlatform,
 } from "./privacyTelemetry.ts";
@@ -126,15 +128,9 @@ export function extractAppVersionHint(opts: {
   );
 }
 
-export interface PrivacyTelemetryHydrationSnapshot {
-  acceptedTotal: number;
-  byEvent: Map<string, { count: number; durationSum: number; errorCount: number }>;
-  byPlatform: Map<string, number>;
-  byVersion: Map<string, number>;
-  recent: SanitizedTelemetryEvent[];
-}
+export type { PrivacyTelemetryHydrationSnapshot };
 
-export class PrivacyTelemetryStore {
+export class PrivacyTelemetryStore implements TelemetryPersistence {
   private readonly db: DatabaseSync;
   private readonly now: () => number;
   private readonly maxRows: number;

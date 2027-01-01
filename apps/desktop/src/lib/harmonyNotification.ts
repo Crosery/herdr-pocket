@@ -3,7 +3,7 @@
  * Evaluates real permission & delivery JSON returned by `PocketHarmonyBridge.notify()`,
  * preventing false `"granted"` / `"sent"` reports when OS notifications are denied or unavailable.
  */
-import type { HarmonyBridgeApi, SystemNotificationOptions, SystemNotificationResult } from "./bridge";
+import type { HarmonyBridgeApi, SystemNotificationOptions, SystemNotificationResult } from "./notificationContracts";
 
 type HarmonyPerm = NonNullable<SystemNotificationResult["permission"]>;
 

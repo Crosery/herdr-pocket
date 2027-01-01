@@ -9,8 +9,11 @@
  * never leaves the relay again: phones see whether one is set and its last
  * four characters.
  */
-import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { Sealer, type Sealed } from "../sealer.ts";
+import {
+  ConfigError, isValidConnectorSecretRecord, type ConnectorSecretRecord, type DingtalkConnectorSecret,
+  type FeishuConnectorSecret, type QqConnectorSecret, type WechatConnectorSecret, type WecomConnectorSecret,
+} from "./configContract.ts";
 import { isIP } from "node:net";
 import {
   ASSISTANT_CONNECTOR_KINDS,
@@ -50,7 +53,6 @@ import type {
   PromptId,
   ProviderPatch,
   ProviderView,
-  RpcErrorCode,
   UserLifecycleState,
   VoicePatch,
   VoiceProviderId,
@@ -58,9 +60,9 @@ import type {
 } from "@herdr-pocket/protocol";
 import { RESERVED, urlOk } from "../config.ts";
 import type { Store } from "../store.ts";
-import { isBlockedIp } from "./plugins.ts";
-import type { LlmTarget } from "./llm.ts";
-import type { PluginRuntimeConfigSlice } from "./pluginRuntime.ts";
+import { isBlockedIp } from "./publicWeb.ts";
+import type { LlmTarget } from "./llmTypes.ts";
+import type { PluginRuntimeConfigSlice } from "./pluginContracts.ts";
 import { exposesPluginSecret, publicPluginView, trimBaseUrl } from "./pluginCredentialScope.ts";
 import {
   assistantDecision, CLOUD_MEDIA_PLUGINS, decisionBinding, pluginBinding,
@@ -81,6 +83,10 @@ import {
   type WebSearchSettingsView,
 } from "./websearch.ts";
 
+export {
+  ConfigError, Sealer, type ConnectorSecretRecord, type DingtalkConnectorSecret, type FeishuConnectorSecret,
+  type QqConnectorSecret, type WechatConnectorSecret, type WecomConnectorSecret,
+};
 /** What the server's own settings give (src/config.ts). */
 export interface ServerSetup {
   targets: LlmTarget[];
@@ -108,22 +114,6 @@ export interface EffectiveConfig {
   firstByteMs?: number;
   live?: LiveConfig;
   view: AssistantConfigView & { compactReplies: boolean };
-}
-
-export class ConfigError extends Error {
-  readonly status: number;
-  readonly code: RpcErrorCode;
-  constructor(status: number, code: RpcErrorCode, message: string) {
-    super(message);
-    this.status = status;
-    this.code = code;
-  }
-}
-
-interface Sealed {
-  iv: string;
-  tag: string;
-  data: string;
 }
 
 interface SavedProvider {
@@ -331,94 +321,6 @@ const VALID_ONBOARDING_STATUSES = new Set<string>(ASSISTANT_ONBOARDING_STATUSES)
 const VALID_ONBOARDING_STEPS = new Set<string>(ASSISTANT_ONBOARDING_STEPS);
 const VALID_ANNOUNCEMENT_OUTCOMES = new Set<string>(FEATURE_ANNOUNCEMENT_OUTCOMES);
 
-export interface FeishuConnectorSecret {
-  kind: "feishu";
-  region: "feishu" | "lark";
-  appId: string;
-  appSecret: string;
-  ownerOpenId?: string;
-  botOpenId?: string;
-  botName?: string;
-  allowedOpenIds?: string[];
-  updatedAt?: number;
-}
-
-export interface QqConnectorSecret {
-  kind: "qq";
-  appId: string;
-  appSecret: string;
-  ownerOpenId?: string;
-  botName?: string;
-  allowedOpenIds?: string[];
-  updatedAt?: number;
-}
-
-export interface WechatConnectorSecret {
-  kind: "wechat";
-  botToken: string;
-  baseUrl: string;
-  botId?: string;
-  ownerIlinkId?: string;
-  lastContextToken?: string;
-  updatesBuf?: string;
-  botName?: string;
-  allowedIlinkIds?: string[];
-  updatedAt?: number;
-  appSecret?: undefined;
-  ownerOpenId?: undefined;
-}
-
-export interface WecomConnectorSecret {
-  kind: "wecom";
-  botId: string;
-  secret: string;
-  wsUrl?: string;
-  ownerUserId?: string;
-  botName?: string;
-  allowedUserIds?: string[];
-  updatedAt?: number;
-  appSecret?: undefined;
-  ownerOpenId?: undefined;
-}
-
-export interface DingtalkConnectorSecret {
-  kind: "dingtalk";
-  clientId: string;
-  clientSecret: string;
-  ownerStaffId?: string;
-  botName?: string;
-  allowedStaffIds?: string[];
-  updatedAt?: number;
-  appSecret?: undefined;
-  ownerOpenId?: undefined;
-}
-
-export type ConnectorSecretRecord =
-  | FeishuConnectorSecret
-  | QqConnectorSecret
-  | WechatConnectorSecret
-  | WecomConnectorSecret
-  | DingtalkConnectorSecret;
-
-function isValidConnectorSecretRecord(raw: unknown): raw is ConnectorSecretRecord {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
-  const r = raw as Record<string, unknown>;
-  switch (r.kind) {
-    case "feishu":
-      return typeof r.appId === "string" && r.appId.trim().length > 0 && typeof r.appSecret === "string" && r.appSecret.trim().length > 0;
-    case "qq":
-      return typeof r.appId === "string" && r.appId.trim().length > 0 && typeof r.appSecret === "string" && r.appSecret.trim().length > 0;
-    case "wechat":
-      return typeof r.botToken === "string" && r.botToken.trim().length > 0 && typeof r.baseUrl === "string" && r.baseUrl.trim().length > 0;
-    case "wecom":
-      return typeof r.botId === "string" && r.botId.trim().length > 0 && typeof r.secret === "string" && r.secret.trim().length > 0;
-    case "dingtalk":
-      return typeof r.clientId === "string" && r.clientId.trim().length > 0 && typeof r.clientSecret === "string" && r.clientSecret.trim().length > 0;
-    default:
-      return false;
-  }
-}
-
 type SavedConnectorSecrets = Record<string, { sealed: Sealed; updatedAt: number; updatedBy: string }>;
 
 interface SavedPluginConfigEntry {
@@ -444,50 +346,6 @@ const AUTHS: ModelAuth[] = ["bearer", "x-api-key", "api-key", "x-goog-api-key", 
 const VOICES: VoiceProviderId[] = ["moss-live", "openai-realtime"];
 const MAX_MODELS = 12;
 const MAX_PROMPT = 20_000;
-
-/** AES-256-GCM with a key in a file of its own (created on first use, owner-only). */
-export class Sealer {
-  private readonly key: Buffer;
-
-  /** `path` null: the key lives in memory only (an in-memory database). */
-  constructor(path: string | null) {
-    if (!path) {
-      this.key = randomBytes(32);
-      return;
-    }
-    try {
-      this.key = Buffer.from(readFileSync(path, "utf8").trim(), "base64");
-      if (this.key.length !== 32) throw new Error(`${path} does not hold a 32-byte key`);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-      this.key = randomBytes(32);
-      writeFileSync(path, `${this.key.toString("base64")}\n`, { mode: 0o600, flag: "wx" });
-    }
-  }
-
-  seal(plain: string): Sealed {
-    const iv = randomBytes(12);
-    const c = createCipheriv("aes-256-gcm", this.key, iv);
-    const data = Buffer.concat([c.update(plain, "utf8"), c.final()]);
-    return { iv: iv.toString("base64"), tag: c.getAuthTag().toString("base64"), data: data.toString("base64") };
-  }
-
-  hmacSha256(data: string): string {
-    return createHmac("sha256", this.key).update(data, "utf8").digest("base64url");
-  }
-
-  /** Undefined when it cannot be opened (another key file, a damaged value). */
-  open(s: Sealed | undefined): string | undefined {
-    if (!s) return undefined;
-    try {
-      const d = createDecipheriv("aes-256-gcm", this.key, Buffer.from(s.iv, "base64"));
-      d.setAuthTag(Buffer.from(s.tag, "base64"));
-      return Buffer.concat([d.update(Buffer.from(s.data, "base64")), d.final()]).toString("utf8");
-    } catch {
-      return undefined;
-    }
-  }
-}
 
 function keyView(key: string | undefined, from: ConfigSource | null): KeyView {
   return key ? { set: true, hint: key.length > 8 ? key.slice(-4) : null, from } : { set: false, hint: null, from: null };

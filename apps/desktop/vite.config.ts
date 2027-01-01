@@ -1,6 +1,10 @@
-import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+
+// Mermaid and Monaco can resolve their own versions of marked. Only the
+// desktop parser belongs to the eagerly imported chat Markdown chunk.
+const desktopMarked = fileURLToPath(import.meta.resolve("marked")).replace(/\\/g, "/");
 
 function sanitizeWorkerJSDocUrls() {
   const legacyIsoUrl = ["http://www.currency-iso.org/en", "home", "tables/table-a1.html"].join("/");
@@ -53,7 +57,7 @@ export default defineConfig(({ mode }) => {
     },
     resolve: {
       alias: {
-        "@herdr-pocket/protocol": path.resolve(__dirname, "../../packages/protocol/src/index.ts"),
+        "@herdr-pocket/protocol": fileURLToPath(new URL("../../packages/protocol/src/index.ts", import.meta.url)),
       },
     },
     clearScreen: false,
@@ -94,15 +98,12 @@ export default defineConfig(({ mode }) => {
             if (norm.includes("/node_modules/@radix-ui/")) {
               return "vendor-radix";
             }
-            if (
-              norm.includes("/node_modules/marked/") ||
-              norm.includes("/node_modules/highlight.js/") ||
-              norm.includes("/node_modules/katex/") ||
-              norm.includes("/node_modules/dompurify/")
-            ) {
+            if (norm === desktopMarked) {
               return "vendor-markdown";
             }
-            if (norm.includes("/node_modules/qrcode/") || norm.includes("/node_modules/jsqr/")) {
+            // The encoder is shared with settings. Leave jsQR on the scanner's
+            // existing dynamic import, independent of code generation.
+            if (norm.includes("/node_modules/qrcode/")) {
               return "vendor-qr";
             }
             if (norm.includes("/node_modules/framer-motion/") || norm.includes("/node_modules/motion-dom/")) {

@@ -1,5 +1,7 @@
 # Atmamis 产品多维量化评分与 Trace 基准规范（`pnpm verify:scorecard`）
 
+此评分卡用于分项诊断，不是发布许可。发布前须执行 [成对质量门禁](quality-gate.md)。
+
 本文档定义 Atmamis（Herdr Pocket）固定 7 维产品质量量化打分体系、Chromium Trace 采集归因口径、历史版本环比 Delta 计算规则与命令行用法。所有分值均来自真实编译产物、真实无头 Chromium CDP 与真实进程/契约实测，**严禁编造假分或硬编码结果**。
 
 ---

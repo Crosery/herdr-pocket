@@ -4,7 +4,7 @@ import {
   buildLinkedSpacesContext, getRunLinkedSpacesContext, getRunSpaceHost,
   type LinkedSpacesContext, type SpaceContextHost,
 } from "./collabBotSpaceContext.ts";
-import type { Msg } from "./llm.ts";
+import type { Msg } from "./llmTypes.ts";
 import { MAX_SUBAGENT_TASK_CHARS } from "./subagentEngine.ts";
 
 // The engine owns the current task's UTF-16 limit. History has one additional

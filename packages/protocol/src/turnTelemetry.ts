@@ -1,4 +1,6 @@
-import type { Agent, AgentQuotaBar, AgentUsageReport, ConvEvent } from "./index.ts";
+import type { Agent } from "./agentIdentity.ts";
+import type { AgentQuotaBar, AgentUsageReport } from "./usageContracts.ts";
+import type { ConvEvent } from "./eventOrder.ts";
 import {
   evaluateQuotaAlerts,
   sortQuotasForAgent,

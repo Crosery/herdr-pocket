@@ -1,4 +1,4 @@
-import type { ToolDef } from "./llm.ts";
+import type { ToolDef } from "./llmTypes.ts";
 
 /** Builds tool definitions for the optional built-in AI Browser plugin (`browser_act`, `browser_run`, `browser_net`). */
 export function buildBrowserPluginToolDefs(maxBatchActions: number): ToolDef[] {

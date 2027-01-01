@@ -656,15 +656,15 @@ export function TerminalSurface({
     return () => mo.disconnect();
   }, []);
   // Installed themes (and imported ones being iterated on) repaint the xterm palette live.
-  const activeThemeId = themeStore.use((s) => s.activeId);
-  const activeThemeRev = themeStore.use((s) => s.installed);
-  const activeSpec = useMemo<TerminalThemeSpec>(
-    () => getTerminalThemeSpec(resolveEffectiveTerminalAppearance(themeChoice, systemDark, domTheme)),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [themeChoice, systemDark, domTheme, activeThemeId, activeThemeRev],
-  );
-  const activeSpecRef = useRef<TerminalThemeSpec>(activeSpec);
-  activeSpecRef.current = activeSpec;
+  const appearance = resolveEffectiveTerminalAppearance(themeChoice, systemDark, domTheme);
+  const selectTheme = useMemo(() => {
+    let cached: { snapshot: ReturnType<typeof themeStore.get>; spec: TerminalThemeSpec } | undefined;
+    return (snapshot: ReturnType<typeof themeStore.get>) => {
+      if (cached?.snapshot !== snapshot) cached = { snapshot, spec: getTerminalThemeSpec(appearance) };
+      return cached.spec;
+    };
+  }, [appearance]);
+  const activeSpec = themeStore.use(selectTheme);
   const colorSchemeReportRef = useRef(false);
   const sendAutoInputRef = useRef<((data: string) => void) | null>(null);
   const lastReportedColorModeRef = useRef<string>(activeSpec.mode);
@@ -891,16 +891,20 @@ export function TerminalSurface({
     Math.max(5, termCfg.fontSize * 0.6),
     Math.max(10, termCfg.fontSize * lineHeight),
   ]);
-  const fontSizeRef = useRef(termCfg.fontSize);
-  fontSizeRef.current = termCfg.fontSize;
-
-  const lineHeightRef = useRef(lineHeight);
-  lineHeightRef.current = lineHeight;
-
+  const visualSig = useCallback(
+    (familyCss: string) =>
+      `${familyCss}|${termCfg.fontSize}|${lineHeight}|${termCfg.fontWeight}|${activeSpec.minimumContrastRatio}|${terminalPaletteSig(activeSpec)}`,
+    [activeSpec, lineHeight, termCfg.fontSize, termCfg.fontWeight],
+  );
+  // Seed new PTYs from the committed appearance. Later changes repaint the
+  // existing xterm in the effect below; they must not restart its stream.
+  const appearanceState = { activeSpec, termCfg, fontFamily, lineHeight, visualSig };
+  const displayRef = useRef(appearanceState);
+  useLayoutEffect(() => { displayRef.current = appearanceState; });
   const refreshCachedCellSize = useCallback((term: XTerm): [number, number] => {
     const next = measureCellCss(hostRef.current, term);
     cellSizeRef.current = next;
-    recordMeasuredTerminalCellCss(fontSizeRef.current, lineHeightRef.current, next[0], next[1]);
+    recordMeasuredTerminalCellCss(displayRef.current.termCfg.fontSize, displayRef.current.lineHeight, next[0], next[1]);
     return next;
   }, []);
 
@@ -909,7 +913,7 @@ export function TerminalSurface({
     const min = spec?.min ?? 10;
     const max = spec?.max ?? 28;
     const def = Number(spec?.default ?? 14);
-    const cur = fontSizeRef.current;
+    const cur = displayRef.current.termCfg.fontSize;
     const next = action === "reset" ? def : Math.min(max, Math.max(min, cur + (action === "in" ? 1 : -1)));
     if (next !== cur) {
       void setConfig("terminal.fontSize", next).catch(() => {});
@@ -1193,7 +1197,7 @@ export function TerminalSurface({
       }
       await enqueueRelayInput([{ data, auto: true }]);
     },
-    [enqueueRelayInput],
+    [agent.key, enqueueRelayInput],
   );
 
   const sendFilesToPty = useCallback(
@@ -1324,7 +1328,7 @@ export function TerminalSurface({
     (_term: XTerm): TerminalDisplay & { cell: [number, number] } => {
       const [cw, ch] = cellSizeRef.current;
       const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
-      const spec = activeSpecRef.current;
+      const spec = displayRef.current.activeSpec;
       return {
         fg: spec.fg,
         bg: spec.bg,
@@ -1422,7 +1426,7 @@ export function TerminalSurface({
       centerScreenVerticalGap(hostRef.current, term);
       flushPtyResize(term);
     },
-    [flushPtyResize, paneOwnsFocus, refreshCachedCellSize, windowOwnsActivePane],
+    [flushPtyResize, refreshCachedCellSize, windowOwnsActivePane],
   );
 
   const paintOverlays = useCallback(() => {
@@ -1803,9 +1807,9 @@ export function TerminalSurface({
     }
 
     const fs = term.options.fontSize ?? 14;
-    const ff = term.options.fontFamily ?? fontFamily;
+    const ff = term.options.fontFamily ?? displayRef.current.fontFamily;
     const fw = String(term.options.fontWeight ?? 400);
-    const fg = activeSpecRef.current.fg;
+    const fg = displayRef.current.activeSpec.fg;
     for (const r of osc66Ref.current) {
       if (!r.alt && r.marker) {
         if (r.marker.isDisposed || r.marker.line < 0) continue;
@@ -1894,13 +1898,7 @@ export function TerminalSurface({
     } else if (activeRef.current) {
       attachWebglRef.current?.();
     }
-  }, [fontFamily]);
-
-  const visualSig = useCallback(
-    (familyCss: string) =>
-      `${familyCss}|${termCfg.fontSize}|${lineHeight}|${termCfg.fontWeight}|${activeSpec.minimumContrastRatio}|${terminalPaletteSig(activeSpec)}`,
-    [activeSpec, lineHeight, termCfg.fontSize, termCfg.fontWeight],
-  );
+  }, []);
 
   // Keep font faces, theme colors, texture atlas, and overlay coordinates synchronized with live changes.
   useEffect(() => {
@@ -1956,7 +1954,7 @@ export function TerminalSurface({
   useEffect(() => {
     const hostEl = hostRef.current;
     if (!hostEl) return;
-
+    const { termCfg, fontFamily, lineHeight, activeSpec, visualSig } = displayRef.current;
     let alive = true;
     let sawRaw = false;
     let fallbackLines: string[] = [];
@@ -2232,9 +2230,9 @@ export function TerminalSurface({
     // Only clear and rebuild the shared texture atlas when new FontFace bytes were actually registered or CSS font signature changed.
     const fontEpochBefore = getLoadedFontFaceEpoch();
     void ensureFontCatalog().then(() => ensureTerminalFontLoaded(termCfg.fontFamily, termCfg.fontWeight >= 600)).then((loaded) => {
-      if (loaded && alive && termRef.current === term) {
+      if (loaded && alive && termRef.current === term && displayRef.current.termCfg.fontFamily === termCfg.fontFamily) {
         const nextFamily = buildTerminalFontFamily(termCfg.fontFamily, fontCatalogStore.get());
-        const nextSig = visualSig(nextFamily);
+        const nextSig = displayRef.current.visualSig(nextFamily);
         const didRegisterNewFaces = getLoadedFontFaceEpoch() !== fontEpochBefore;
         if (didRegisterNewFaces || appliedVisualSigRef.current !== nextSig) {
           appliedVisualSigRef.current = nextSig;
@@ -2534,19 +2532,19 @@ export function TerminalSurface({
     };
     const dispOsc10 = term.parser.registerOscHandler(10, (data) => {
       if (data.trim() !== "?") return false;
-      const reply = formatOscColorQueryResponse(10, activeSpecRef.current.fg);
+      const reply = formatOscColorQueryResponse(10, displayRef.current.activeSpec.fg);
       if (reply) void sendAutoInput(reply);
       return true;
     });
     const dispOsc11 = term.parser.registerOscHandler(11, (data) => {
       if (data.trim() !== "?") return false;
-      const reply = formatOscColorQueryResponse(11, activeSpecRef.current.bg);
+      const reply = formatOscColorQueryResponse(11, displayRef.current.activeSpec.bg);
       if (reply) void sendAutoInput(reply);
       return true;
     });
     const dispDsrColorScheme = term.parser.registerCsiHandler({ prefix: "?", final: "n" }, (params) => {
       if (numParam(params[0], -1) !== 996) return false;
-      void sendAutoInput(formatMode2031ColorSchemeDsr(activeSpecRef.current.mode));
+      void sendAutoInput(formatMode2031ColorSchemeDsr(displayRef.current.activeSpec.mode));
       return true;
     });
     const dispOsc52 = term.parser.registerOscHandler(52, (data) => {
@@ -4805,7 +4803,8 @@ export function TerminalSurface({
       requestAnimationFrame(() => term.focus());
     }
 
-    const assetsRefForCleanup = kittyAssetsRef;
+    const assets = kittyAssetsRef.current;
+    const overlayCaches = [overlayNodesRef.current, kittyVirtualDimsRef.current, kittyDimsByIdRef.current];
 
     return () => {
       alive = false;
@@ -4954,13 +4953,11 @@ export function TerminalSurface({
       textarea?.removeEventListener("focus", onTermFocus);
       textarea?.removeEventListener("blur", onTermBlur);
       window.removeEventListener("focus", onWindowFocus);
-      for (const a of assetsRefForCleanup.current.values()) revokeAssetUrl(a.url);
-      assetsRefForCleanup.current.clear();
-      overlayNodesRef.current.clear();
+      for (const a of assets.values()) revokeAssetUrl(a.url);
+      assets.clear();
+      for (const cache of overlayCaches) cache.clear();
       for (const p of kittyPlacementsRef.current) p.endMarker?.dispose();
       kittyPlacementsRef.current = [];
-      kittyVirtualDimsRef.current.clear();
-      kittyDimsByIdRef.current.clear();
       placeholderRewriter.reset();
       for (const r of osc66Ref.current) r.marker?.dispose();
       osc66Ref.current = [];
@@ -4968,9 +4965,9 @@ export function TerminalSurface({
       if (termRef.current === term) termRef.current = null;
       if (fitRef.current === fitAddon) fitRef.current = null;
     };
-    // Intentionally mounts once per agent session key; live font/display props synchronize in separate effect.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agent.deviceId, agent.key]);
+  }, [agent.deviceId, agent.key, agent.source, agent.localId, activateTerminalLink, adjustFontSize, clearRelayPipelineTimer,
+    currentDisplay, flushPtyResize, paintOverlays, paneOwnsFocus, refreshCachedCellSize, resolvePointerCell,
+    sendAutoInput, sendInput, sendPtyResizeNow, syncResize, windowOwnsActivePane]);
 
   // Only blink the terminal cursor when configured AND this pane and OS window are active/focused,
   // avoiding background WebKit wakeups without clearing the shared texture atlas.

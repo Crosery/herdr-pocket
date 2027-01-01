@@ -1,7 +1,7 @@
 import { samePhoneTeamIdentity, type PhoneTeamIdentity, type PhoneTeamSummary, type TeaDecryptedMessage, type TeaRoomSummary } from "@herdr-pocket/protocol";
 import type { AssistantPhoneAccount, AssistantPhoneThread } from "./assistantPhoneTypes";
-import type { InboxFilter } from "./phoneNavigation";
-import type { UpstreamFeedItem } from "./taskBoardStore";
+export type InboxFilter = "all" | "team" | "partners" | "social" | "updates";
+import type { UpstreamFeedItem } from "./taskBoardModel";
 
 export type Brief = { source: { id: string; name: string }; item: UpstreamFeedItem };
 export function briefKey({ source, item }: Brief) {
@@ -24,32 +24,7 @@ export interface PartnerInbox {
   vaultLocked: boolean;
 }
 
-export function threadAccount(thread: AssistantPhoneThread, accounts: readonly AssistantPhoneAccount[]) {
-  const matches = accounts.filter(a => a.assistantId === thread.assistantId && a.channel === thread.channel);
-  const binding = thread.bindingId?.trim();
-  const connector = thread.connectorId?.trim();
-  if (!binding && !connector) return matches.length === 1 ? matches[0] : undefined;
-  const same = connector ? matches.filter(a => (a.connectorId ?? a.id) === connector) : [];
-
-  // A distinct binding is authoritative. A legacy mirror has only one identifier,
-  // carried in both fields; it can still address a bound account by that binding.
-  if (binding) {
-    const exact = matches.filter(a => a.bindingId === binding);
-    if (exact.length) {
-      if (exact.length !== 1) return;
-      const account = exact[0]!;
-      if (!connector || account.connectorId === connector) return account;
-      if (same.length) return same.includes(account) ? account : undefined;
-      return connector === binding || !account.connectorId ? account : undefined;
-    }
-  }
-  // Never fall through a revoked binding to another bound account on the same connector.
-  const legacy = binding ? matches.filter(a => !a.bindingId && (a.id === binding || a.connectorId === binding)) : [];
-  if (!connector) return legacy.length === 1 ? legacy[0] : undefined;
-  if (same.length !== 1 || (binding && same[0]!.bindingId)) return;
-  if (legacy.length && (legacy.length !== 1 || legacy[0] !== same[0])) return;
-  return same[0];
-}
+export { threadAccount } from "./assistantPhoneTypes";
 
 export function mergePhoneInbox(
   filter: InboxFilter, threads: readonly AssistantPhoneThread[], partners: PartnerInbox | null, briefs: readonly Brief[],

@@ -1,5 +1,5 @@
 import { parseAgentKey } from "@herdr-pocket/protocol";
-import type { HcTerminal } from "./hc.ts";
+import type { HcTerminal } from "./hcContract.ts";
 
 /**
  * Grace window (ms) from terminal creation or warm-standby claim during which an `hc` terminal

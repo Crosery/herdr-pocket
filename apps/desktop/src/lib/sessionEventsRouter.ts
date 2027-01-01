@@ -15,10 +15,10 @@
 import type { RpcParams, RpcResult } from "@herdr-pocket/protocol";
 import { localHostIdStore } from "./fonts";
 import {
-  fetchSessionEventsFastPath,
+  fetchSessionEventsWithFallback as fetchSessionEventsFastPath,
   isLocalSessionFastPathEligible,
   type LocalFastPathInvoker,
-} from "./localSessionFastPath";
+} from "./sessionEventsTransport";
 import {
   OLDER_HISTORY_LOCAL_DIRECT_TIMEOUT_MS,
   fetchOlderHistoryPageWithRetry,

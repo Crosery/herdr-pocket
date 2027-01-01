@@ -16,7 +16,20 @@ import {
   type WorkspaceTask,
   type WorkspaceTaskRecurrence,
 } from "@herdr-pocket/protocol";
-import type { WorkspaceTaskPatch } from "./mobileCalendar.ts";
+
+export interface WorkspaceTaskPatch {
+  title?: string;
+  goal?: string;
+  notes?: string;
+  dateKey?: string;
+  scheduledTime?: string;
+  status?: TaskStatus;
+  priority?: TaskPriority;
+  executor?: TaskExecutor;
+  triggerAssistant?: boolean;
+  triggerAt?: number | null;
+  recurrence?: WorkspaceTaskRecurrence | null;
+}
 
 /**
  * Exact persisted key whitelist matching Relay `apps/relay/src/assistant/workspace.ts` `validChange`.

@@ -1,28 +1,9 @@
-import type { Agent, AgentModelOption, AgentModelsResult } from "./index.ts";
+export type { AgentThinkingLevel } from "./modelCatalogContracts.ts";
+
+import type { Agent } from "./agentIdentity.ts";
+import type { AgentModelOption, AgentModelsResult } from "./modelCatalogContracts.ts";
 import { canonicalUnifloHarnessId } from "./harnessRegistry.ts";
 import { parseDshTuiStatusLine } from "./harnesses/dsh.ts";
-
-/** Canonical thinking/reasoning effort level identifiers across supported harnesses. */
-export type AgentThinkingLevel =
-  | "off"
-  | "none"
-  | "minimal"
-  | "min"
-  | "low"
-  | "medium"
-  | "med"
-  | "high"
-  | "xhigh"
-  | "max"
-  | "ultra"
-  | "persistent"
-  | "auto"
-  | "default"
-  | "normal"
-  | "fast"
-  | "smart"
-  | "rush"
-  | (string & {});
 
 const EFFORT_SUFFIX_RE = /:(off|none|minimal|min|low|medium|med|high|xhigh|max|ultra|persistent|auto|default)$/i;
 const TRAILING_HYPHEN_EFFORT_RE = /-(minimal|low|medium|high|xhigh)$/i;

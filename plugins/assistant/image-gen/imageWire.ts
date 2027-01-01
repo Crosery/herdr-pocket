@@ -2,7 +2,7 @@ import { crc32 } from "node:zlib";
 import {
   MAX_IMAGE_MEDIA_BYTES, MIN_REDACT_SECRET_LEN, imageRoute, sniffRasterImageDimensions, sniffVerifiedRasterMime,
   type AssistantPluginContext, type AssistantPluginFetchInit, type AssistantPluginFetchResponse,
-} from "../../../packages/protocol/src/pluginSdk.ts";
+} from "../../../packages/protocol/src/public/plugin-sdk.ts";
 
 export const IMAGE_REQUEST_TIMEOUT_MS = 45_000;
 type Row = Record<string, unknown>;

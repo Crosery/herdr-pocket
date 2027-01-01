@@ -1,4 +1,4 @@
-import { activeTabIdForSpace, shellStore, tabLeaves } from "../shell/shellStore";
+import { workspace } from "./workspaceAccess";
 import { recordLastClickLabel, startDesktopFreezeWatchdogClient } from "./freezeWatchdogClient";
 import { formatOptionalMs } from "./globalErrorDedup"; import { logger } from "./log";
 import { getAgentByKeyIndex, liveStore } from "./store";
@@ -292,12 +292,12 @@ function summarizeRpcWindow(): Record<string, unknown> {
 }
 
 export function collectShellContext() {
-  const shell = shellStore.get();
+  const shell = workspace().store.get();
   const live = liveStore.get(), byKey = getAgentByKeyIndex(live.agents);
   const mountedTabs = mountedTabsCountProvider?.() ?? 0;
-  const activeTabId = mountedTabs ? activeTabIdForSpace(shell, k => byKey.get(k), live.spaces) : null;
+  const activeTabId = mountedTabs ? workspace().activeTabIdForSpace(shell, k => byKey.get(k), live.spaces) : null;
   const activeTab = activeTabId ? shell.tabs.find(t => t.id === activeTabId) : null;
-  const leaves = activeTab ? tabLeaves(activeTab) : [];
+  const leaves = activeTab ? workspace().tabLeaves(activeTab) : [];
   let termPanes = 0;
   let chatPanes = 0;
   for (const leaf of leaves) {
@@ -534,12 +534,12 @@ export function startDesktopPerfTelemetry(): () => void {
 
   const stopFreezeWatchdog = startDesktopFreezeWatchdogClient({
     readShellInfo: () => {
-      const shell = shellStore.get(), live = liveStore.get();
+      const shell = workspace().store.get(), live = liveStore.get();
       const mountedTabs = mountedTabsCountProvider?.() ?? 0;
       const byKey = getAgentByKeyIndex(live.agents);
-      const activeId = mountedTabs ? activeTabIdForSpace(shell, k => byKey.get(k), live.spaces) : null;
+      const activeId = mountedTabs ? workspace().activeTabIdForSpace(shell, k => byKey.get(k), live.spaces) : null;
       const tab = shell.tabs.find((t) => t.id === activeId);
-      const leaves = tab ? tabLeaves(tab) : [];
+      const leaves = tab ? workspace().tabLeaves(tab) : [];
       const leaf = (tab?.split?.focusedPaneId ? leaves.find((l) => l.id === tab.split!.focusedPaneId) : undefined) ?? leaves[0];
       return {
         pagePath: typeof window !== "undefined" ? window.location?.pathname || "/" : "/",

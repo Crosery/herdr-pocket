@@ -1,45 +1,27 @@
-import type {
-  PhoneTeamSummary, PhoneTeamMessage, SocialPhoneAccount, SocialPhoneActivityEvent, SocialPhoneThread,
-} from "@herdr-pocket/protocol";
 import {
   activityOwner, workActivity, type PhoneWorkTarget, type WorkInput,
-} from "../../../../packages/protocol/src/phoneWorkActivity.ts";
+} from "../../../../packages/protocol/src/public/phone-activity.ts";
 export {
   activityOwner, buildTaskFromWorkEntry, isWorkEntryImported, phoneAgentAvailable, PhoneVisitHistory, workEntryTaskRef,
   type ActivityContext, type PhoneWorkTarget,
-} from "../../../../packages/protocol/src/phoneWorkActivity.ts";
-import { communicationActivity } from "./mobilePhoneCommunication.ts";
+} from "../../../../packages/protocol/src/public/phone-activity.ts";
+import { communicationActivity, type CommunicationInput, type CommunicationEntry } from "./mobilePhoneCommunication.ts";
 import type { PhoneFeedStory } from "./mobilePhoneFeed.ts";
-import type { MobilePhonePartnerThread } from "./mobilePhoneSkins.ts";
 
-export interface PhoneActivityEntry {
-  id: string;
-  at: number;
+export interface PhoneActivityEntry extends Omit<CommunicationEntry, "target"> {
   category: "work" | "messages" | "mine" | "subscriptions";
-  title: string;
-  status: string;
-  source: string;
-  detail: string;
   fullText?: string;
   noticeId?: string;
   taskId?: string;
   incidentKey?: string;
   acknowledged?: boolean;
   story?: PhoneFeedStory;
-  target?: PhoneWorkTarget | { kind: "thread"; id: string } | { kind: "team"; id: string };
+  target?: PhoneWorkTarget | CommunicationEntry["target"];
 }
 
-export interface ActivityInput extends WorkInput {
-  assistantId: string;
-  generationUid?: string;
+export interface ActivityInput extends WorkInput, CommunicationInput {
   authorized?: boolean;
   subscriptions?: readonly PhoneFeedStory[];
-  teamRooms?: readonly PhoneTeamSummary[];
-  teamMessagesByRoom?: ReadonlyMap<string, readonly PhoneTeamMessage[]>;
-  recentActivity?: readonly SocialPhoneActivityEvent[];
-  remoteSocialThreads?: readonly SocialPhoneThread[];
-  remoteAccounts?: readonly SocialPhoneAccount[];
-  partnerThreads?: readonly MobilePhonePartnerThread[];
 }
 
 const validTime = (n?: number): n is number => typeof n === "number" && n > 0 && n <= 8.64e15;

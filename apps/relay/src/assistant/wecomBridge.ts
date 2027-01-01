@@ -20,7 +20,7 @@ import {
   type AssistantConnectorTestResult,
   type AssistantOrigin,
 } from "@herdr-pocket/protocol";
-import type { ConnectorSecretRecord, WecomConnectorSecret } from "./configstore.ts";
+import type { ConnectorSecretRecord, WecomConnectorSecret } from "./configContract.ts";
 import {
   emitBridgeTurnError,
   serveBridgeTurn,

@@ -38,6 +38,8 @@ import { TabCloseGuardedRow } from "./TabCloseGuardedRow";
 import { StatusQuotaStrip } from "../components/StatusQuotaStrip";
 import { StatusRightTelemetry } from "../components/StatusRightTelemetry";
 import { ChatTerminalModeSwitch } from "../components/ChatTerminalModeSwitch";
+import { PaneHeadOverflowMenuItems } from "../components/paneHeadOverflowMenu";
+import { toggleTuck as toggleFloatingOverlayTuck } from "../lib/floatingDock";
 import type { HostQuotaTarget } from "../lib/hostQuotasStore";
 import {
   SubagentComposerBar,
@@ -2671,9 +2673,9 @@ const PaneHead = memo(function PaneHead({
             >
               {sub}
             </button>
-          ) : (
+          ) : sub ? (
             <span className="v3-pane-sub truncate" title={subTitle}>{sub}</span>
-          )}
+          ) : null}
         </>
       )}
       <div className="v3-pane-right" data-tour="pane-actions" data-tour-focused={isFocused ? "true" : undefined}>
@@ -3087,6 +3089,17 @@ const PaneHead = memo(function PaneHead({
                 }}
               />
             </>
+          ) : null}
+          {content.kind === "agent" && agent && !inSubView ? (
+            <PaneHeadOverflowMenuItems
+              agentKey={agent.key}
+              mode={mode}
+              canSwitchMode={canUseChatUi(agent)}
+              onModeChange={onModeChange}
+              onToggleOverlays={toggleFloatingOverlayTuck}
+              onCloseMenu={() => setPaneMenu(null)}
+              MenuItem={MenuItem}
+            />
           ) : null}
           {isSplit || isZoomed ? (
             <>

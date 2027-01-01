@@ -18,7 +18,6 @@ import {
   socialPhoneChannelLabel,
   type AssistantConnectorConfig,
   type AssistantItem,
-  type AssistantOrigin,
   type ServerFrame,
   type SocialPhoneAccount,
   type SocialPhoneActivityEvent,
@@ -26,13 +25,12 @@ import {
   type SocialPhoneAssistantIdentity,
   type SocialPhoneChannel,
   type SocialPhoneDeliveryState,
-  type SocialPhoneMessageAttachment,
   type SocialPhoneStateResponse,
   type SocialPhoneThread,
 } from "@herdr-pocket/protocol";
-import { awaitBridgeReceipt, type BridgeDelivery } from "./bridgeReplySemantics.ts";
+import { awaitBridgeReceipt } from "./bridgeReplySemantics.ts";
 import type { Store } from "../store.ts";
-import type { Assistant } from "./assistant.ts";
+import type { BridgeInput, ChannelAssistant, InboundChannelMessage } from "./channelAssistant.ts";
 import type { FeishuScenarioCoordinator } from "./feishuScenario.ts";
 import { ChannelContextBoundarySeam } from "./channelContextBoundary.ts";
 import {
@@ -59,7 +57,7 @@ const MAX_PROMOTE_EXCERPT_CHARS = 2_000;
 
 export interface SocialPhoneServiceDeps {
   db: DatabaseSync | Store;
-  getAssistant: () => Assistant;
+  getAssistant: () => ChannelAssistant;
   getMainAssistantName: () => string;
   getEnrichedConnectors: () => AssistantConnectorConfig[];
   pairedOwnerId?: (channel: SocialPhoneChannel, connectorId: string) => string | undefined;
@@ -135,33 +133,7 @@ export class SocialPhoneService {
   }
 
   /** Records an inbound bridge event and executes assistant auto-reply unless the thread is taken over. */
-  async handleBridgeInbound(input: {
-    channel: SocialPhoneChannel;
-    connectorId?: string;
-    bindingId?: string;
-    assistantId?: string;
-    roomId: string;
-    externalThreadId?: string;
-    chatType?: "group" | "dm" | "thread";
-    title?: string;
-    avatarUrl?: string;
-    senderId?: string;
-    senderName?: string;
-    senderAvatarUrl?: string;
-    senderRole: "owner" | "external";
-    text?: string;
-    /** Optional inbox display text when different from honest `text` sent to the model (e.g. unread media/card). */
-    displayText?: string;
-    attachments?: SocialPhoneMessageAttachment[];
-    externalMessageId?: string;
-    origin: AssistantOrigin;
-    isMentioned?: boolean;
-    bypassSideJudge?: boolean;
-    /** Optional isolated reply runner (e.g. project bot executor) preserving thread storage & takeover guards. */
-    askOverride?: () => Promise<string>;
-    /** Optional real transport delivery callback invoked AFTER takeover recheck & BEFORE recording `"sent"`. */
-    deliverReply?: BridgeDelivery;
-  }): Promise<string> {
+  async handleBridgeInbound(input: BridgeInput): Promise<string> {
     const assistant = this.deps.getAssistant();
     const bindingId = this.resolveFeishuBindingId(input.channel, input.connectorId, input.bindingId) ?? input.connectorId ?? "default";
     const assistantId = input.assistantId ?? this.resolveAssistantIdForBinding(input.channel, bindingId);
@@ -236,7 +208,7 @@ export class SocialPhoneService {
             excludeMessageId: recordedInboundId, excludeExternalMessageId: input.externalMessageId,
           })
         : undefined;
-      const ingestPayload: Parameters<Assistant["ingestChannelMessage"]>[0] = {
+      const ingestPayload: InboundChannelMessage = {
         text: input.text ?? "", origin: input.origin, senderRole: input.senderRole, isMentioned: input.isMentioned,
         ...(input.bypassSideJudge ? { bypassSideJudge: true } : {}),
       };

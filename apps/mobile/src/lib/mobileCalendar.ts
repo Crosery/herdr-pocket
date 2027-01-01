@@ -21,7 +21,8 @@ import {
   type WorkspaceTask,
   type WorkspaceTaskRecurrence,
 } from "@herdr-pocket/protocol";
-import { stripWorkspaceTaskForPersistence } from "./mobileCalendarMutation.ts";
+export type { WorkspaceTaskPatch } from "./mobileCalendarMutation.ts";
+import { stripWorkspaceTaskForPersistence, type WorkspaceTaskPatch } from "./mobileCalendarMutation.ts";
 
 export { stripWorkspaceTaskForPersistence };
 
@@ -396,20 +397,6 @@ export function buildNewWorkspaceTask(input: NewWorkspaceTaskInput): WorkspaceTa
     createdAt: now,
     updatedAt: now,
   };
-}
-
-export interface WorkspaceTaskPatch {
-  title?: string;
-  goal?: string;
-  notes?: string;
-  dateKey?: string;
-  scheduledTime?: string;
-  status?: TaskStatus;
-  priority?: TaskPriority;
-  executor?: TaskExecutor;
-  triggerAssistant?: boolean;
-  triggerAt?: number | null;
-  recurrence?: WorkspaceTaskRecurrence | null;
 }
 
 /**

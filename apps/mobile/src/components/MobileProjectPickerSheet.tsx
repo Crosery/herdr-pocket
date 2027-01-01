@@ -37,6 +37,8 @@ export interface MobileProjectPickerSheetProps {
   activeProject: ActiveSpaceScope | string | null;
   multiHost?: boolean;
   onSelectProject: (scope: ActiveSpaceScope | null) => void;
+  canCloseHost?: (hostId: string) => boolean;
+  onRequestClose?: (hostId: string, spaceName: string) => void;
   SheetComponent?: ComponentType<ProjectPickerSheetWrapperProps>;
   SearchComponent?: ComponentType<ProjectPickerSearchProps>;
 }
@@ -55,6 +57,8 @@ export const MobileProjectPickerSheet = memo(function MobileProjectPickerSheet({
   activeProject,
   multiHost = false,
   onSelectProject,
+  canCloseHost,
+  onRequestClose,
   SheetComponent,
   SearchComponent,
 }: MobileProjectPickerSheetProps) {
@@ -138,6 +142,7 @@ export const MobileProjectPickerSheet = memo(function MobileProjectPickerSheet({
                 proj.duplicateAcrossDevices && proj.deviceId
                   ? `mobile-project-picker-item-${proj.deviceId}-${proj.name}`
                   : `mobile-project-picker-item-${proj.name}`;
+              const owner = proj.deviceId ?? (proj.deviceIds.length === 1 ? proj.deviceIds[0] : undefined);
               const subParts = [
                 proj.repoNames.length > 0 ? proj.repoNames.slice(0, 2).join(" / ") : null,
                 !proj.duplicateAcrossDevices && multiHost && proj.hostNames.length > 0
@@ -145,8 +150,9 @@ export const MobileProjectPickerSheet = memo(function MobileProjectPickerSheet({
                   : null,
               ].filter(Boolean);
               return (
+                <View key={proj.key} style={{ flexDirection: "row", alignItems: "center",
+                  borderTopWidth: idx > 0 ? StyleSheet.hairlineWidth : 0, borderTopColor: p.divider }}>
                 <Pressable
-                  key={proj.key}
                   testID={rowTestId}
                   accessibilityRole="button"
                   accessibilityState={{ selected }}
@@ -162,8 +168,7 @@ export const MobileProjectPickerSheet = memo(function MobileProjectPickerSheet({
                   style={({ pressed }) => [
                     styles.projectRow,
                     {
-                      borderTopWidth: idx > 0 ? StyleSheet.hairlineWidth : 0,
-                      borderTopColor: p.divider,
+                      flex: 1, minWidth: 0,
                       backgroundColor: selected ? p.accentContainer : pressed ? p.surface3 : "transparent",
                     },
                   ]}
@@ -267,6 +272,18 @@ export const MobileProjectPickerSheet = memo(function MobileProjectPickerSheet({
                     <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
                   )}
                 </Pressable>
+                {owner && canCloseHost?.(owner) && onRequestClose ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`关闭空间 ${proj.name}，电脑 ${proj.deviceName ?? proj.hostNames[0] ?? owner}`}
+                    onPress={() => { onDismiss(); onRequestClose(owner, proj.name); }}
+                    style={({ pressed }) => ({ minHeight: 44, minWidth: 44, alignItems: "center",
+                      justifyContent: "center", backgroundColor: pressed ? p.surface3 : "transparent" })}
+                  >
+                    <MaterialCommunityIcons name="folder-remove-outline" size={18} color={p.muted} />
+                  </Pressable>
+                ) : null}
+                </View>
               );
             })}
           </View>

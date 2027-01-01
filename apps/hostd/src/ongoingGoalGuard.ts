@@ -1,5 +1,14 @@
-import type { ConvEvent } from "@herdr-pocket/protocol";
-import type { LiveTarget } from "./guardedIdleClose.ts";
+import type { Agent, ConvEvent } from "@herdr-pocket/protocol";
+import type { HcTerminal } from "./hcContract.ts";
+
+export interface LiveTarget {
+  agent: Agent;
+  terminal: HcTerminal;
+  activityRevision: number;
+  busy: boolean;
+  /** Optional active `/goal` / `/loop` / keep-alive state blocking premature idle reclamation. */
+  ongoingGoal?: OngoingGoalState | null;
+}
 
 /** Hard upper bound on tracked ongoing-goal sessions so long-running host daemons never leak memory. */
 export const MAX_TRACKED_ONGOING_GOAL_AGENTS = 512;

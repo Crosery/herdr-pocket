@@ -4,7 +4,6 @@
  * Shared by both Desktop and Mobile clients so routing decisions, overseas proxy-hairpin
  * detection, Portal P2P eligibility, and safe read RPC fast-failover never drift across clients.
  */
-import type { RpcMethod } from "./index.ts";
 
 /** Minimum RTT (ms) for identical public `srflx` endpoints to classify as an overseas proxy hairpin. */
 export const WEBRTC_PROXY_HAIRPIN_MIN_RTT_MS = 100;
@@ -51,7 +50,7 @@ export const WEBRTC_BURST_PROBE_MIN_FAILURES_TO_REJECT = 2;
 export const WEBRTC_FILE_TRANSFER_MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
 
 /** Safe idempotent read RPCs eligible for bounded fast failover (`<= 3s`) over WebRTC when Relay is ready. */
-export const WEBRTC_SAFE_READ_FAILOVER_RPCS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
+const SAFE_READ_METHODS = [
   "host.info", "host.metrics", "host.quotas", "host.usage",
   "accounts.list", "agents.list", "spaces.list", "terminal.read",
   "session.events", "session.children", "sessions.list", "sessions.search", "sessions.read", "sessions.usage",
@@ -63,7 +62,9 @@ export const WEBRTC_SAFE_READ_FAILOVER_RPCS: ReadonlySet<RpcMethod> = new Set<Rp
   "tools.check", "tools.updateStatus",
   "portal.list", "portal.frame", "portal.fileTicket", "portal.dirList", "portal.bundleHtml",
   "browser.status", "browser.net", "skill.status", "restore.list", "restore.settings.get",
-]);
+] as const;
+export const WEBRTC_SAFE_READ_FAILOVER_RPCS: ReadonlySet<typeof SAFE_READ_METHODS[number]> = new Set(SAFE_READ_METHODS);
+const safeReads: ReadonlySet<string> = WEBRTC_SAFE_READ_FAILOVER_RPCS;
 
 export type WebRtcProxyHairpinReason = "same_public_srflx_high_rtt" | "far_slower_than_relay";
 
@@ -316,14 +317,14 @@ export function evaluatePortalWebRtcEligibility(input: PortalWebRtcEligibilityIn
  * returns `0` (immediate Relay bypass) when WebRTC is degraded or proxy-hairpinned.
  */
 export function resolveReadRpcWebRtcTimeoutMs(
-  method: RpcMethod | string,
+  method: string,
   requestedMs: number,
   relayReady: boolean,
   degraded: boolean,
 ): number {
   const safeRequested = Number.isFinite(requestedMs) && requestedMs > 0 ? requestedMs : 0;
   if (!relayReady) return safeRequested;
-  if (!WEBRTC_SAFE_READ_FAILOVER_RPCS.has(method as RpcMethod)) return safeRequested;
+  if (!safeReads.has(method)) return safeRequested;
   if (degraded) return 0;
   return Math.min(safeRequested, WEBRTC_READ_FAILOVER_WITH_RELAY_MS);
 }

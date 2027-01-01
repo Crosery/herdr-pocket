@@ -1,4 +1,4 @@
-import type { AppNames, HcTerminal } from "./hc.ts";
+import type { AppNames, HcTerminal } from "./hcContract.ts";
 
 /**
  * Grace window (ms) matching `HcAdapter.where` so a freshly spawned terminal whose `herdr-app`

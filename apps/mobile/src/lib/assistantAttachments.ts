@@ -16,7 +16,7 @@ import {
   type AssistantItemAttachment,
 } from "@herdr-pocket/protocol";
 export { validateAssistantUserText };
-import type { Attachment } from "./attach.ts";
+import type { Attachment } from "./attachmentTypes.ts";
 
 export const MOBILE_ASSISTANT_MAX_IMAGES = ASSISTANT_ATTACHMENT_LIMITS.maxImages;
 export const MOBILE_ASSISTANT_MAX_IMAGE_BYTES = ASSISTANT_ATTACHMENT_LIMITS.maxImageBytes;

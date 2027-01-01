@@ -10,7 +10,9 @@ import {
 } from "./accountRegistry.ts";
 import type { CompactActionCard } from "./actionCardCompact.ts";
 import { canonicalUnifloHarnessId } from "./harnessRegistry.ts";
-import { isQuotaOrRateLimitErrorText, type Agent, type AgentQuotaBar } from "./index.ts";
+import { isQuotaOrRateLimitErrorText } from "./agentErrorCategory.ts";
+import type { Agent } from "./agentIdentity.ts";
+import type { AgentQuotaBar } from "./usageContracts.ts";
 
 // Named protocol & recovery constants (zero magic numbers).
 export const AUTO_SWITCH_MIN_REMAIN_PCT = 15;

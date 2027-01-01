@@ -1,4 +1,4 @@
-import type { ConvEvent } from "./index.ts";
+import type { ConvEvent } from "./eventOrder.ts";
 
 /** Maximum line count per side for exact LCS diff before falling back to linear multiset diff. */
 export const TURN_DIFF_EXACT_LCS_LINE_LIMIT = 400;

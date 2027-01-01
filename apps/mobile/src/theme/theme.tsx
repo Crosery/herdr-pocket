@@ -82,7 +82,6 @@ function paperTheme(p: Palette): MD3Theme {
 
 export function ThemeRoot({ children }: { children: ReactNode }) {
   const scheme = RN.useColorScheme ? RN.useColorScheme() : "light";
-  const experimental = useSettings(s => s.mobileUiV3);
   const mode = useSettings((s) => s.themeMode);
   const activeThemeId = useExtensions((s) => s.activeThemeId);
   const installedThemes = useExtensions((s) => s.installedThemes);
@@ -91,9 +90,10 @@ export function ThemeRoot({ children }: { children: ReactNode }) {
   const useDeferred = React.useDeferredValue ?? (<T,>(v: T) => v);
   const dark = useDeferred(mode === "system" ? scheme === "dark" : mode === "dark");
   const deferredThemeId = useDeferred(activeThemeId);
+  // The shared resolver still serves clients with multiple layouts. Native always uses phone tones.
   const activePack = useMemo(
-    () => phoneTheme(experimental, getActiveMobileThemePack({ ...useExtensions.getState(), activeThemeId: deferredThemeId, installedThemes })),
-    [deferredThemeId, installedThemes, experimental],
+    () => phoneTheme(true, getActiveMobileThemePack({ ...useExtensions.getState(), activeThemeId: deferredThemeId, installedThemes })),
+    [deferredThemeId, installedThemes],
   );
   const palette = useMemo(() => makePalette(dark, activePack), [dark, activePack]);
   const theme = useMemo(() => paperTheme(palette), [palette]);

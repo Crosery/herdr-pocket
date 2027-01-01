@@ -9,7 +9,7 @@ import {
   type AssistantConnectorKind,
   type AssistantConnectorTestResult,
 } from "@herdr-pocket/protocol";
-import { assertPublicHttpUrl, type LookupFn } from "./plugins.ts";
+import { assertPublicHttpUrl, type LookupFn } from "./publicWeb.ts";
 
 const KINDS = new Set<string>(ASSISTANT_CONNECTOR_KINDS);
 const IM_PLATFORM_KINDS = new Set<string>(["feishu", "wechat", "wecom", "dingtalk", "qq"]);

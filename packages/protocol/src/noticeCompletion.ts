@@ -1,4 +1,4 @@
-import type { Agent } from "./index.ts";
+import type { Agent } from "./agentIdentity.ts";
 
 /**
  * Validate the counter only at the edge from the same owner's active work

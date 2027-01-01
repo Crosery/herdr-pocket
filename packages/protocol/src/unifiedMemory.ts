@@ -8,15 +8,9 @@
  * - Tier 2 (Recall): structured memories retrieved on demand via hybrid full-text
  *   BM25 + exponential recency decay + category/tag weighting.
  */
-import type {
-  AssistantMemoRecord,
-  AssistantMemoryAuthority,
-  AssistantMemoryKind,
-  AssistantMemoryMeshStats,
-  AssistantMemoryNode,
-  AssistantMemorySource,
-  AssistantMemoryTemporalKind,
-} from "./index.ts";
+import type { AssistantMemoRecord } from "./assistantMemo.ts";
+import type { AssistantMemoryAuthority, AssistantMemoryKind, AssistantMemoryTemporalKind } from "./memoryLifecycle.ts";
+import type { AssistantMemoryMeshStats, AssistantMemoryNode, AssistantMemorySource } from "./memoryMesh.ts";
 import { deriveMemoTitleAndExcerpt } from "./assistantMemo.ts";
 
 /** Structured taxonomy shared by manual notes and assistant-captured memories. */

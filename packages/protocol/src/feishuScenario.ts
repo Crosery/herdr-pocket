@@ -4,7 +4,7 @@
  *
  * Shared SSOT between Relay backend (`apps/relay`) and Desktop/Mobile/H5 clients.
  */
-import type { SocialProvisionAttemptView } from "./index.ts";
+import type { SocialProvisionAttemptView } from "./connectorContracts.ts";
 
 // ---------------------------------------------------------------------------
 // Documented Semantic Protocol Constants

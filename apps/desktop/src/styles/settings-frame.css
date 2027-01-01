@@ -1334,8 +1334,8 @@ html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
 .sf-sound-studio {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 12px 0 14px;
+  gap: 10px;
+  padding: 10px 0 12px;
   border-bottom: 1px solid var(--divider);
   transition: opacity 160ms ease;
 }
@@ -1355,7 +1355,7 @@ html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 8px 8px 10px;
+  padding: 6px 8px 6px 10px;
   border-radius: 10px;
   border: 1px solid var(--divider);
   background: var(--surface-2);
@@ -1483,6 +1483,7 @@ html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
   background: var(--surface);
   transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease, transform 140ms ease;
   min-width: 0;
+  scroll-margin-block: 12px 24px;
   contain: layout style paint;
 }
 
@@ -1505,8 +1506,9 @@ html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
 .sf-sound-card-main {
   flex: 1 1 auto;
   width: 100%;
+  min-height: 44px;
   border: 0;
-  padding: 10px 10px 9px;
+  padding: 8px 10px 7px;
   border-radius: 10px;
   background: transparent;
   color: inherit;
@@ -1515,17 +1517,23 @@ html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 5px;
   min-width: 0;
+  scroll-margin-block: 12px 24px;
 }
 
-.sf-sound-card-main:focus-visible {
+.sf-sound-card-main:focus-visible,
+.sf-scene-tab-main:focus-visible,
+.sf-sound-play-btn:focus-visible,
+.sf-sound-pick-btn:focus-visible,
+.sf-scene-play:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: -2px;
+  box-shadow: var(--ring-focus);
 }
 
 .sf-sound-wave {
-  height: 26px;
+  height: 20px;
   padding-right: 30px;
   display: flex;
   align-items: flex-end;
@@ -1661,6 +1669,15 @@ html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
   border-radius: 7px !important;
   font-size: calc(11px * var(--ts, 1)) !important;
   gap: 4px !important;
+}
+
+@container sfpage (max-width: 560px) {
+  .sf-sound-scenes {
+    grid-template-columns: 1fr;
+  }
+  .sf-sound-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 640px) {

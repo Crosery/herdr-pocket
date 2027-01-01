@@ -11,7 +11,8 @@ import type { FeishuGroupContextStore } from "./feishuGroupContext.ts";
 import { FEISHU_EXTERNAL_BOT_MAX_STEPS, resolveEffectiveFeishuRoomPolicy } from "./feishuGroupPolicyHelpers.ts";
 import type { FeishuLoopGuard } from "./feishuLoopGuard.ts";
 import { FeishuProgressCardController } from "./feishuProgressCard.ts";
-import type { ArbiterCandidatePublicCard, FeishuReplyArbiter } from "./feishuReplyArbiter.ts";
+import type { FeishuReplyArbiter } from "./feishuReplyArbiter.ts";
+import type { ArbiterCandidatePublicCard, FeishuSocialDelivery } from "./feishuScenarioTypes.ts";
 
 import { buildPhoneTeamTools } from "./phoneTeamTools.ts";
 import { phonePartitionToken } from "./phoneReply.ts";
@@ -26,7 +27,7 @@ export interface FeishuHandoffTelemetry {
   chainDepthBlocked: number;
 }
 
-export interface FeishuScenarioDispatcherDeps {
+export interface FeishuScenarioDispatcherDeps extends FeishuSocialDelivery {
   store: FeishuBindingStore;
   contextStore: FeishuGroupContextStore;
   loopGuard: FeishuLoopGuard;
@@ -39,14 +40,6 @@ export interface FeishuScenarioDispatcherDeps {
   isClosed?: () => boolean;
   isSocialThreadTakenOver?: (scope: { assistantId: string; bindingId: string; roomId: string; externalThreadId?: string }) => boolean;
   isSocialMessageRecalled?: (scope: { bindingId: string; connectorId?: string; roomId: string; messageId: string }) => boolean;
-  recordSocialFailure?: (input: {
-    assistantId: string; bindingId: string; roomId: string; externalThreadId?: string;
-    replyToMessageId: string; phase: "failed" | "unverified"; error?: string;
-  }) => void;
-  recordSocialActivity?: (input: {
-    assistantId: string; bindingId: string; roomId: string; externalThreadId?: string;
-    replyToMessageId: string; phase: "drafting" | "sending" | "reading" | "pending_approval"; detail?: string; settled?: boolean;
-  }) => void;
   onRoomConcurrencyReleased?: (roomId: string) => void;
   progressDelayMs?: number;
   recordSocialOutbound?: (input: {

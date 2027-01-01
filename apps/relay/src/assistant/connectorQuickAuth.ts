@@ -27,7 +27,7 @@ import type { ConfigStore } from "./configstore.ts";
 import { RSS_DISCOVER_MAX_HTML_BYTES, RSS_DISCOVER_TIMEOUT_MS, runConnectorDiscovery } from "./connectorDiscover.ts";
 import type { ConnectorSetupFlow } from "./connectorSetupFlow.ts";
 import type { EventHooksStore } from "./eventHooks.ts";
-import type { LookupFn } from "./plugins.ts";
+import type { LookupFn } from "./publicWeb.ts";
 
 export { RSS_DISCOVER_MAX_HTML_BYTES, RSS_DISCOVER_TIMEOUT_MS };
 export const GITHUB_DEVICE_FLOW_DEFAULT_INTERVAL_MS = 5_000;

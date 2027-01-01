@@ -1,6 +1,6 @@
-import { agentKey, isKnownAgentHarness, type Agent, type AgentStatus, type GuardedIdleCloseRequest, type GuardedIdleCloseResult } from "@herdr-pocket/protocol";
-import type { HcTerminal } from "./hc.ts";
-import { inspectOngoingGoalFromTarget, type OngoingGoalState } from "./ongoingGoalGuard.ts";
+import { agentKey, isKnownAgentHarness, type AgentStatus, type GuardedIdleCloseRequest, type GuardedIdleCloseResult } from "@herdr-pocket/protocol";
+export type { LiveTarget } from "./ongoingGoalGuard.ts";
+import { inspectOngoingGoalFromTarget, type LiveTarget } from "./ongoingGoalGuard.ts";
 import { RpcFailure } from "./sessionRpc.ts";
 
 /** Only the terminal owner can atomically compare this evidence and end that exact incarnation.
@@ -33,14 +33,6 @@ export interface GuardedTerminalBackend {
   }): Promise<GuardedIdleCloseResult["outcome"]>;
 }
 
-export interface LiveTarget {
-  agent: Agent;
-  terminal: HcTerminal;
-  activityRevision: number;
-  busy: boolean;
-  /** Optional active `/goal` / `/loop` / keep-alive state blocking premature idle reclamation. */
-  ongoingGoal?: OngoingGoalState | null;
-}
 interface Control {
   backend(): GuardedTerminalBackend | undefined;
   authorize(from: string): void;

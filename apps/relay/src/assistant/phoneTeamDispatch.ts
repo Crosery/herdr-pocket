@@ -1,9 +1,9 @@
 import type { AssistantSubagentJob, PhoneTeamMessage, ProjectBotRecord } from "@herdr-pocket/protocol";
 import { phoneTeamIdentity } from "@herdr-pocket/protocol";
-import type { CollaborationServices } from "./botCollaborationBridge.ts";
+import type { CollaborationServices } from "./collaborationServices.ts";
 import { MAX_PROJECT_BOT_BODY_BYTES, conflict, forbidden, invalid } from "./botCollaborationProfile.ts";
 import { collabBotModel, MODEL_ERRORS, safeModelError } from "./collabBotModelResolver.ts";
-import { createLlmSubagentRunner } from "./fiveLayerTools.ts";
+import { createLlmSubagentRunner } from "./llmSubagentRunner.ts";
 import type { TeamQuestion, TeamReceipt } from "./phoneTeamStore.ts";
 import type { ProjectBotStore } from "./projectBotStore.ts";
 import { raceWithAbortSignal } from "./raceWithAbortSignal.ts";

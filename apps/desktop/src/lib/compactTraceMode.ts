@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { planningAfterActions } from "../../../../packages/protocol/src/traceStage.ts";
+import { planningAfterActions } from "../../../../packages/protocol/src/public/conversation.ts";
 import {
   extractInlineEditDiff,
   toolInputFilePath,

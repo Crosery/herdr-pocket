@@ -7,7 +7,7 @@
  * or `expo-*` imports so every invariant runs directly in Node tests with zero native leaks.
  */
 import type { SocialPhoneThread } from "@herdr-pocket/protocol";
-import { readPhoneHistoryPage, visiblePhoneMessageIds } from "../../../../packages/protocol/src/socialPhonePaging.ts";
+import { readPhoneHistoryPage, visiblePhoneMessageIds } from "../../../../packages/protocol/src/public/phone-activity.ts";
 import {
   MOBILE_PHONE_DEFAULT_DARK_PALETTE,
   MOBILE_PHONE_DEFAULT_LIGHT_PALETTE,

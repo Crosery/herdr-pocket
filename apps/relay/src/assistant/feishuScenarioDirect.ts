@@ -4,7 +4,7 @@
  */
 import { createHash } from "node:crypto";
 import type { FeishuChannelRegion, SocialPhoneMessageAttachment } from "@herdr-pocket/protocol";
-import type { FeishuConnectorSecret } from "./configstore.ts";
+import type { FeishuConnectorSecret } from "./configContract.ts";
 import {
   FeishuBindingStoreError,
   type FeishuBindingRecord,
@@ -18,9 +18,9 @@ import {
   type FeishuBridgeManager,
 } from "./feishuBridge.ts";
 import { FeishuProgressCardController } from "./feishuProgressCard.ts";
-import type { ArbiterCandidatePublicCard, ArbiterModelCapabilityDescriptor } from "./feishuReplyArbiter.ts";
+import type { ArbiterCandidatePublicCard, ArbiterModelCapabilityDescriptor, FeishuSocialDelivery } from "./feishuScenarioTypes.ts";
 import type { DecodedFeishuSender } from "./feishuGroupContext.ts";
-import type { Llm } from "./llm.ts";
+import type { Llm } from "./llmTypes.ts";
 import type { SocialProvisioner } from "./socialProvision.ts";
 export { parseFeishuInboundContent, type ParsedFeishuInboundContent } from "./feishuRecallAndContent.ts";
 export { decodeFeishuRecalledEvent } from "./feishuRecallLedger.ts";
@@ -36,7 +36,7 @@ export interface FeishuProjectBotSummary {
   dailyTurnLimit?: number;
 }
 
-export interface FeishuScenarioCoordinatorDeps {
+export interface FeishuScenarioCoordinatorDeps extends FeishuSocialDelivery {
   store: FeishuBindingStore;
   feishuBridge: FeishuBridgeManager;
   socialProvisioner: SocialProvisioner;
@@ -69,8 +69,6 @@ export interface FeishuScenarioCoordinatorDeps {
     chatType: "group" | "thread" | "dm"; senderId?: string; senderName: string; text: string;
     attachments?: SocialPhoneMessageAttachment[]; externalMessageId?: string;
   }) => void;
-  recordSocialFailure?: import("./feishuScenarioDispatch.ts").FeishuScenarioDispatcherDeps["recordSocialFailure"];
-  recordSocialActivity?: import("./feishuScenarioDispatch.ts").FeishuScenarioDispatcherDeps["recordSocialActivity"];
   recordSocialOutbound?: (input: {
     assistantId: string; bindingId: string; connectorId: string; roomId: string; externalThreadId?: string;
     chatType: "group" | "thread" | "dm"; senderName: string; text: string; externalMessageId: string; replyToMessageId: string;

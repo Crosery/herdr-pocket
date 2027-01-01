@@ -1,3 +1,4 @@
+import { parseAgyModelsText, parsePiModelsText, parseOmpModelsJson } from "./modelCatalogParsers.ts";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, closeSync, fstatSync, openSync, readFileSync } from "node:fs";
@@ -213,10 +214,9 @@ export async function probeModelCatalog(query: ModelProbe): Promise<AgentModelOp
     const verified = (options: AgentModelOption[]) => options.map(m => ({
       ...m, verified: true, ...(m.thinkingLevels ? { supportedEfforts: m.thinkingLevels } : {}),
     }));
-    const parsers = await import("./models.ts");
-    if (harness === "pi") return verified(parsers.parsePiModelsText(await run(["--list-models"])));
-    if (harness === "omp") return verified(parsers.parseOmpModelsJson(await listJson(["models", "--json", "--no-extensions"])));
-    if (harness === "antigravity") return verified(parsers.parseAgyModelsText(await run(["models"])));
+    if (harness === "pi") return verified(parsePiModelsText(await run(["--list-models"])));
+    if (harness === "omp") return verified(parseOmpModelsJson(await listJson(["models", "--json", "--no-extensions"])));
+    if (harness === "antigravity") return verified(parseAgyModelsText(await run(["models"])));
     const acp = await import("./acpAssistantRunner.ts");
     const models = harness === "gemini"
       ? acp.parseGeminiModelsJsonOutput(await listJson(["models", "list", "-o", "json"]))

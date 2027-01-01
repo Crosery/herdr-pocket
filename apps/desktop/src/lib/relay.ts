@@ -2,7 +2,7 @@ import { DirectDialPool, transportTraffic } from "./transportTraffic";
 import { runDeliverySignOutCleanups } from "./agentDeliveryGuard";
 import { clearAssistantAttachmentBlobCache } from "./assistantAttachmentCache";
 import { buildFullFileReadViewerScope, clearFullFileReadCache, setFullFileReadViewerScope } from "./fullFileReadCache";
-import { clearAssistantStateEtagCache } from "./assistantStateEtag";
+import { clearAssistantStateEtagCache } from "./assistantStateCache";
 import { reconcileHostSpacesWithOptimistic } from "./optimisticSpaceState";
 import { routeSessionEventsRpc } from "./sessionEventsRouter";
 import { adjustInFlightRpcCount } from "./freezeWatchdogClient";
@@ -110,11 +110,11 @@ import {
 } from "./soundEventGate";
 export type { NoticeCompletionMember };
 import { isMockServer, mockApi } from "./mock";
-import { loadAssistant, onAssistantFrame } from "./assistant";
+import { relayLifecycle, resetLocalHostCoUpgradeDedup } from "./relayLifecycle";
+import { attachTaskBoardTransport } from "./taskBoardTransport";
 import { notifyBotRoomChanged } from "./botRoomLiveSync";
 import { logger, registerWebLogUploader } from "./log";
 import { clientConfigStore } from "./config";
-import { clearLocalHostCoUpgradeEntry, maybeAutoUpgradeLocalHost, resetLocalHostCoUpgradeDedup } from "./hostUpgrade";
 import { createReadCoalescer } from "./rpcCoalesce";
 import { native, onNativeEvent } from "./native";
 import { isWindowEffectivelyHidden } from "./energyClock";
@@ -784,7 +784,7 @@ class SocketClient {
       if (this.closed) return;
       this.tryLocalDirect();
       if (this.welcomed) {
-        maybeAutoUpgradeLocalHost();
+        relayLifecycle?.maybeAutoUpgradeLocalHost();
       }
     });
     const initUpdate = clientConfigStore.get().config.update;
@@ -795,8 +795,8 @@ class SocketClient {
       const nowEffectiveAutoInstall = Boolean(cfg.config.update.autoCheck && cfg.config.update.autoInstall);
       if (nowEffectiveAutoInstall && !prevEffectiveAutoInstall) {
         const localId = localHostIdStore.get()?.trim();
-        if (localId) clearLocalHostCoUpgradeEntry(localId);
-        if (this.welcomed) maybeAutoUpgradeLocalHost();
+        if (localId) relayLifecycle?.clearLocalHostCoUpgradeEntry(localId);
+        if (this.welcomed) relayLifecycle?.maybeAutoUpgradeLocalHost();
       }
       prevEffectiveAutoInstall = nowEffectiveAutoInstall;
     });
@@ -1303,11 +1303,11 @@ class SocketClient {
           void hydrateServerUiStateFallback();
         }
         void import("./taskBoardStore").then(m => m.syncTaskBoard()).catch(() => {});
-        void loadAssistant({ force: true });
+        void relayLifecycle?.loadAssistant({ force: true });
         // Config + settings too (thread load above is single-flight coalesced), on every welcome
         // instead of when the Assistant view mounts, so the post-update guide and reminders
         // resolve on whatever tab the app opens.
-        void import("./assistant").then((m) => m.hydrateAssistantOnWelcome?.()).catch(() => {});
+        void Promise.resolve().then(() => relayLifecycle?.hydrateAssistantOnWelcome?.()).catch(() => {});
         for (const s of this.subs.values()) if (!s.via) { if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; } this.openStream(s); }
         this.tryDirectAll(false);
         if (this.initPingTimer) clearTimeout(this.initPingTimer);
@@ -1397,7 +1397,7 @@ class SocketClient {
           }
         }
         liveStore.set({ hasSnapshot: true, devices, agents, rev: prev.rev + 1 });
-        maybeAutoUpgradeLocalHost();
+        relayLifecycle?.maybeAutoUpgradeLocalHost();
         for (const hostId of offlineHostsToCheck) this.closeDirectForOfflineHost(hostId);
         for (const { id, link } of survivingDirectHosts) {
           const force = this.relayOnlineByHost.get(id) === true;
@@ -1438,7 +1438,7 @@ class SocketClient {
             if (wasOffline || prevDevice?.version !== f.device.version) {
               this.unsupportedMethodsByHost.delete(f.device.id);
             }
-            maybeAutoUpgradeLocalHost();
+            relayLifecycle?.maybeAutoUpgradeLocalHost();
             this.resubscribeHostStreams(f.device.id, wasOffline);
             this.tryDirect(f.device.id, wasOffline);
             this.scheduleSpacesRefresh(f.device.id, 0);
@@ -1574,10 +1574,10 @@ class SocketClient {
         if (f.error.code === "unauthorized") setLink("unauthorized", "server said unauthorized");
         break;
       case "assistant_memories":
-        onAssistantFrame(f);
+        relayLifecycle?.onAssistantFrame(f);
         break;
       case "bot_room_changed": notifyBotRoomChanged(f.roomId); break;
-      default: onAssistantFrame(f);
+      default: relayLifecycle?.onAssistantFrame(f);
     }
   }
 
@@ -2032,7 +2032,7 @@ class SocketClient {
           this.scheduleSpacesRefresh(to, 500);
         }
       }
-      maybeAutoUpgradeLocalHost();
+      relayLifecycle?.maybeAutoUpgradeLocalHost();
     })()
       .catch((e) => {
         logger.debug("link.direct", `local direct bootstrap failed for ${to}: ${(e as Error)?.message ?? String(e)}`);
@@ -2795,7 +2795,7 @@ export function startRelayLink(server: string, token: string): void {
   if (isMockServer(server)) {
     registerWebLogUploader(null);
     mockApi.connect();
-    void import("./assistant").then((m) => m.hydrateAssistantOnWelcome?.()).catch(() => {});
+    void Promise.resolve().then(() => relayLifecycle?.hydrateAssistantOnWelcome?.()).catch(() => {});
     return;
   }
   activeClient = new SocketClient(server, token);
@@ -2908,6 +2908,7 @@ export async function rpcCall<M extends RpcMethod>(
 }
 /** Background read RPCs share in-flight requests and back off from a stalled host (see rpcCoalesce.ts). */
 export const readCoalescer = createReadCoalescer();
+attachTaskBoardTransport({ getActiveToken, restRequest, rpcCall });
 
 /** WS and DataChannel traffic, split by the path actually used, including relay fallback. */
 export function getTransportTrafficSnapshot() {

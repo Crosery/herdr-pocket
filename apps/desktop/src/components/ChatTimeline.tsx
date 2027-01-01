@@ -15,14 +15,12 @@ import {
   FileEdit,
   FileText,
   Film,
-  GitBranch,
   Globe,
   Image as ImageIcon,
   Info,
   ListChecks,
   Maximize2,
   MessageSquareMore,
-  PanelRightOpen,
   Paperclip,
   Play,
   RotateCcw,
@@ -101,7 +99,7 @@ import { PocketVideoPlayer } from "./PocketMediaPlayer";
 import { PocketCheckbox, useToast } from "./PocketUI";
 import { computeDesktopTurnDiffByAnchorRow, TurnDiffBadgeWithDrawer } from "./TurnDiffBadgeDrawer";
 import type { TurnDiffSummary } from "@herdr-pocket/protocol";
-import { subLabel } from "./SubagentNav";
+import { SubtaskList } from "./SubtaskList";
 import { resolveTimelineTurn, type TimelineTurn } from "../lib/liveTurnPresentation";
 import {
   formatProjectedToolStepLabel,
@@ -1162,50 +1160,6 @@ function extractTargetFromLine(line: string): string | null {
   return null;
 }
 
-function SubLinkCard({
-  sub,
-  onOpenSub,
-  onOpenSubAside,
-  inset = false,
-}: {
-  sub: SubSession;
-  onOpenSub?: (sub: SubSession) => void;
-  onOpenSubAside?: (sub: SubSession) => void;
-  inset?: boolean;
-}) {
-  const label = subLabel(sub);
-  const working = sub.status === "working";
-  return (
-    <div className={`act-sub-card${inset ? " inset" : ""}`}>
-      <button
-        type="button"
-        className="act-sub-card-main"
-        title={`打开子 Agent 对话：${label}`}
-        onClick={() => onOpenSub?.(sub)}
-      >
-        <GitBranch size={13} className="act-sub-ic" />
-        <span className="act-sub-label truncate">子任务 · {label}</span>
-        <span className={`act-sub-pill${working ? " working" : ""}`}>
-          <span className={`sub-dot ${working ? "working" : "done"}`} />
-          <span>{working ? "运行中" : "已完成"}</span>
-        </span>
-        <ChevronRight size={13} className="act-sub-chev" />
-      </button>
-      {onOpenSubAside ? (
-        <button
-          type="button"
-          className="act-sub-aside-btn"
-          title="在右侧边栏打开"
-          aria-label={`在侧边栏打开 ${label}`}
-          onClick={() => onOpenSubAside(sub)}
-        >
-          <PanelRightOpen size={13} />
-        </button>
-      ) : null}
-    </div>
-  );
-}
-
 /** Quiet isolated elapsed-seconds indicator for active streaming thinking rows (0 parent re-renders). */
 const StreamingElapsed = memo(function StreamingElapsed({ since }: { since?: number | null }) {
   const [fallback] = useState(Date.now);
@@ -1647,7 +1601,7 @@ const ToolStepItem = memo(function ToolStepItem({
         ) : null}
       </div>
       {sub && onOpenSub ? (
-        <SubLinkCard sub={sub} onOpenSub={onOpenSub} onOpenSubAside={onOpenSubAside} inset />
+        <SubtaskList sessions={[sub]} onOpenSub={onOpenSub} onOpenSubAside={onOpenSubAside} />
       ) : null}
       {standalone && todoItems.length > 0 ? (
         <div style={{ padding: "2px 0 6px 24px" }}>
@@ -1893,9 +1847,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
             </div>
           ) : null}
           {subSessions.length > 0 && onOpenSub
-            ? subSessions.map((s) => (
-                <SubLinkCard key={s.key} sub={s} onOpenSub={onOpenSub} onOpenSubAside={onOpenSubAside} inset />
-              ))
+            ? <SubtaskList key={effectiveScope} sessions={subSessions} onOpenSub={onOpenSub} onOpenSubAside={onOpenSubAside} />
             : null}
         </>
       ) : null;
@@ -1981,9 +1933,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
       ) : null}
 
       {!open && subSessions.length > 0 && onOpenSub
-        ? subSessions.map((s) => (
-            <SubLinkCard key={s.key} sub={s} onOpenSub={onOpenSub} onOpenSubAside={onOpenSubAside} inset />
-          ))
+        ? <SubtaskList key={effectiveScope} sessions={subSessions} onOpenSub={onOpenSub} onOpenSubAside={onOpenSubAside} />
         : null}
 
       {open ? (
@@ -2770,7 +2720,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
   const subsByCall = useMemo(() => {
     const m = new Map<string, SubSession>();
     for (const s of subs) {
-      if (s.parentCall) m.set(s.parentCall, s);
+      if (s.parentCall && (m.get(s.parentCall)?.updatedAt ?? -Infinity) <= s.updatedAt) m.set(s.parentCall, s);
     }
     return m;
   }, [subs]);

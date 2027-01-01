@@ -12,7 +12,7 @@ import {
   type AssistantSubAssistantConfig,
 } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
-import type { Llm } from "./llm.ts";
+import type { Llm } from "./llmTypes.ts";
 import type { MemoryMeshStore } from "./memoryStore.ts";
 import { isActiveMemory, memoryScope } from "./memoryMetadata.ts";
 import { evaluateMemoryAdmission, extractSemanticTokens } from "./memoryPolicy.ts";

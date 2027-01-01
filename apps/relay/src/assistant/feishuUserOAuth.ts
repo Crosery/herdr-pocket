@@ -16,7 +16,7 @@ import {
   type FeishuUserOAuthAttemptView,
 } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
-import type { Sealer } from "./configstore.ts";
+import type { Sealer } from "../sealer.ts";
 
 export type FeishuOAuthRegion = "feishu" | "lark";
 

@@ -1,8 +1,8 @@
 import type { SocialPhoneChannel } from "@herdr-pocket/protocol";
-import type { ConnectorSecretRecord } from "./configstore.ts";
+import type { ConnectorSecretRecord } from "./configContract.ts";
 import type { FeishuBindingRecord } from "./feishuBindingStore.ts";
 import type { FeishuScenarioCoordinator } from "./feishuScenario.ts";
-import type { SocialPhoneService } from "./socialPhoneService.ts";
+import type { BridgeInput } from "./channelAssistant.ts";
 
 export function isReservedPhoneBinding(b: FeishuBindingRecord | undefined | null): boolean {
   return b?.targetKind === "project" && (!b.botId || b.botId.trim().toLowerCase() === "main");
@@ -18,8 +18,6 @@ export function pairedOwnerId(channel: SocialPhoneChannel, rec?: ConnectorSecret
     case "dingtalk": return rec.ownerStaffId;
   }
 }
-
-type BridgeInput = Parameters<SocialPhoneService["handleBridgeInbound"]>[0];
 
 /** Accept only routing metadata backed by the live bridge, never a second destination from the message. */
 export function validateBridgeIdentity(

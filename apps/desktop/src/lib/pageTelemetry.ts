@@ -1,12 +1,7 @@
 import type { Agent, SpaceInfo } from "@herdr-pocket/protocol";
 import { logger, redact } from "./log";
-import {
-  activeTabIdForSpace,
-  focusedLeafOfTab,
-  shellStore,
-  tabLeaves,
-  type ShellState,
-} from "../shell/shellStore";
+import { workspace } from "./workspaceAccess";
+import type { ShellState } from "./workspaceModel";
 import { allAgents, liveStore } from "./store";
 
 export interface PageTelemetryContext {
@@ -225,7 +220,7 @@ export function deriveShellPageContext(
   if (shell.selectedSpace) {
     const agentByKey = new Map<string, Agent>();
     for (const a of allAgents(agentsMap)) agentByKey.set(a.key, a);
-    activeId = activeTabIdForSpace(shell, (k) => agentByKey.get(k), spacesMap);
+    activeId = workspace().activeTabIdForSpace(shell, (k) => agentByKey.get(k), spacesMap);
   } else {
     activeId =
       shell.active && shell.tabs.some((t) => t.id === shell.active)
@@ -234,8 +229,8 @@ export function deriveShellPageContext(
   }
 
   const activeTab = activeId ? (shell.tabs.find((t) => t.id === activeId) ?? null) : null;
-  const splitCount = activeTab ? tabLeaves(activeTab).length : 0;
-  const focusedLeaf = activeTab ? focusedLeafOfTab(activeTab) : null;
+  const splitCount = activeTab ? workspace().tabLeaves(activeTab).length : 0;
+  const focusedLeaf = activeTab ? workspace().focusedLeafOfTab(activeTab) : null;
   const zoomed = Boolean(activeTab?.split?.zoomedPaneId);
 
   let l1 = "work";
@@ -298,6 +293,7 @@ export function deriveShellPageContext(
  * Desktop shell L1/L2/L3 view transition automatically.
  */
 export function subscribeDesktopShellPageTelemetry(): () => void {
+  const shellStore = workspace().store;
   let prevAgents = liveStore.get().agents;
   let prevSpaces = liveStore.get().spaces;
 

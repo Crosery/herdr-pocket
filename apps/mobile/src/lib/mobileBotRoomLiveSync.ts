@@ -18,7 +18,7 @@
  */
 import { create } from "zustand";
 import { mergeBotRoomLiveReplies, type BotRoomLiveReply } from "@herdr-pocket/protocol";
-import { isMockServer } from "./mock";
+import { isMockServer } from "./mockFlag.ts";
 import { useLive, useSettings } from "./store";
 
 export type { BotRoomLiveReply };

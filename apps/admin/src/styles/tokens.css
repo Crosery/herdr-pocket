@@ -45,11 +45,12 @@
   --font-cute: "ZCOOL KuaiLe", "Nunito", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
   --font-mono: "Maple Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
-  --r-xs: 10px;
-  --r-sm: 14px;
-  --r-md: 18px;
-  --r-card: 22px;
-  --r-xl: 28px;
+  --r-xs: 6px;
+  --r-sm: 9px;
+  --r-md: 12px;
+  --r-card: 15px;
+  --r-xl: 20px;
+  --scrim: rgba(20, 14, 28, 0.42);
   --r-pill: 999px;
 
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
@@ -73,7 +74,7 @@
 
   --ink: #4A3B5C;
   --muted: #6E6280;
-  --faint: #8A7E9B;
+  --faint: #766982;
 
   --primary: #FF8FB3;
   --primary-hover: #FF7EA8;

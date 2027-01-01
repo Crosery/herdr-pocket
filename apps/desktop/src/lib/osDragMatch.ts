@@ -1,4 +1,33 @@
-import type { DraggedOsItem, DroppedDataSnapshot } from "./finderDrop";
+export interface DraggedOsItem {
+  path: string;
+  name: string;
+  isDir: boolean;
+  size: number;
+}
+
+export interface SafeDroppedFiles {
+  files: File[];
+  folderNames: string[];
+  skippedDirs: string[];
+}
+
+export interface DropEntryLike {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+  file?: (success: (file: File) => void, error?: (err: unknown) => void) => void;
+  createReader?: () => {
+    readEntries: (
+      success: (entries: readonly DropEntryLike[]) => void,
+      error?: (err: unknown) => void,
+    ) => void;
+  };
+}
+
+export interface DroppedDataSnapshot {
+  entries: DropEntryLike[];
+  files: File[];
+}
 
 function normalizeDragBasename(raw: string): string {
   const trimmed = raw.trim().replace(/[\\/]+$/g, "");

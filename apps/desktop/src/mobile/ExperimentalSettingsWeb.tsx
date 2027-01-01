@@ -1,5 +1,5 @@
 /**
- * Clever Minimal Settings Screen for Experimental H5 / HarmonyOS Mobile UI (`mobileUiV3`).
+ * Clever Minimal Settings Screen for H5 / HarmonyOS Mobile UI.
  * Mirrors Native `ExperimentalSettingsScreen.tsx`:
  * - Promoted Top Hero Card: `默认会话视图` (`对话视图` | `终端视图`) persisted in `settingsStore.defaultAgentMode`.
  * - Exactly 4 clean inset-grouped sections (`电脑与连接`, `外观与提醒`, `对话与助理`, `关于与诊断`),
@@ -27,7 +27,6 @@ import { LogsPane } from "../views/settings/LogsPane";
 import { UpdatesPane } from "../views/settings/Panes";
 import { PluginsPane } from "../views/settings/PluginsPane";
 import { QuotasPane } from "../views/settings/QuotasPane";
-import { resolveMobileUiLayoutCopy } from "./mobileUiDefaultPolicy";
 import { SETTINGS_CORE_SECTIONS, resolveSettingsDisclosure } from "./settingsDisclosure";
 
 export const EXPERIMENTAL_WEB_SETTINGS_SECTIONS = SETTINGS_CORE_SECTIONS;
@@ -59,7 +58,6 @@ export function ExperimentalSettingsWeb({
   const notifications = settingsStore.use((s) => s.notifications);
   const alertSound = settingsStore.use((s) => s.alertSound);
   const denoise = settingsStore.use((s) => s.denoise);
-  const mobileUiV3 = settingsStore.use((s) => s.mobileUiV3);
   const defaultAgentMode = settingsStore.use((s) => s.defaultAgentMode ?? "chat");
   const link = liveStore.use((s) => s.link);
   const rttMs = liveStore.use((s) => s.rttMs);
@@ -104,7 +102,6 @@ export function ExperimentalSettingsWeb({
     totalHostCount: hosts.length,
     directLinkCount: directCount,
   });
-  const layoutCopy = resolveMobileUiLayoutCopy(mobileUiV3);
   const serverMode = classifyServerMode(server);
   const officialRelayUrl = readOfficialRelayUrl();
   const canSwitchToOfficialHk = Boolean(officialRelayUrl && !isSameOfficialRelayServer(server, officialRelayUrl));
@@ -164,7 +161,7 @@ export function ExperimentalSettingsWeb({
               {teamModalTab === "quotas" ? <QuotasPane /> : null}
             </div>
           ) : null}
-          {sub === "labs" ? <ExperimentalPane /> : null}
+          {sub === "labs" ? <ExperimentalPane mobileLayout /> : null}
           {sub === "diagnostics" ? <LogsPane /> : null}
           {sub === "about" ? <UpdatesPane /> : null}
         </div>
@@ -175,7 +172,6 @@ export function ExperimentalSettingsWeb({
   return (
     <div className="mp-scroll" data-testid="experimental-settings-web">
       <h1 className="mp-page-title" style={{ fontWeight: 800 }}>设置</h1>
-      <div className="mp-page-sub">简洁视图 · 随时可切回经典界面</div>
 
       {/* Promoted Top Hero Card: 默认会话视图 (对话视图 | 终端视图) */}
       <div className="mp-exp-settings-hero" data-testid="experimental-default-mode-hero">
@@ -280,16 +276,11 @@ export function ExperimentalSettingsWeb({
             <ChevronRight size={15} className="faint" />
           </span>
         </button>
-        <div className="mp-exp-row" data-testid="setting-mobile-ui-v3">
-          <button type="button" className="row grow" style={{ gap: 10, minWidth: 0, border: 0, background: "transparent", padding: 0, textAlign: "left", cursor: "pointer", color: "inherit" }} onClick={() => openSub("labs")}>
-            <Sparkles size={17} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
-            <span className="grow" style={{ minWidth: 0 }}>
-              <span style={{ display: "block", fontWeight: 700, fontSize: fs(14) }}>{layoutCopy.title}</span>
-              <span className="faint" style={{ display: "block", fontSize: 12 }}>{layoutCopy.switchSubtitle}</span>
-            </span>
-          </button>
-          <PocketSwitch checked={mobileUiV3} onCheckedChange={(v) => updateSettings({ mobileUiV3: v })} label="实验性界面" />
-        </div>
+        <button type="button" className="mp-exp-row" onClick={() => openSub("labs")}>
+          <Sparkles size={17} style={{ color: "var(--accent-text)" }} />
+          <span className="grow truncate" style={{ fontWeight: 700, fontSize: fs(14) }}>实验选项</span>
+          <ChevronRight size={15} className="faint" />
+        </button>
       </div>
 
       {/* Section 4: 关于与诊断 */}

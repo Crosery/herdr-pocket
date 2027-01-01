@@ -1,5 +1,5 @@
 import { HIGH_REASONING_EFFORT_TIERS } from "./adaptiveEffort.ts";
-import type { LlmConfig, LlmRequest, Msg } from "./llm.ts";
+import type { LlmConfig, LlmRequest, Msg } from "./llmTypes.ts";
 
 /** Default first-byte timeout for text-only streaming LLM responses. */
 export const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 15_000;

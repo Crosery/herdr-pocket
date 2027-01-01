@@ -1,3 +1,6 @@
+import type { FirstWriteResult, FirstConversationPorts } from "./firstConversationPorts.ts";
+export type { FirstWriteResult, FirstConversationPorts } from "./firstConversationPorts.ts";
+
 /**
  * One state machine for a first conversation, before or after pairing.
  * Local actions cannot run a tool. Only explicit submit with a bound send port
@@ -42,15 +45,6 @@ export type FirstAction =
   | { type: "edit"; field: FirstNoteField; value: string }
   | { type: "check"; id: number; row: number }
   | { type: "undo"; revision: number };
-
-export type FirstWriteResult = "saved" | "conflict" | "unavailable";
-export interface FirstConversationPorts {
-  /** A synchronous identity fence, checked before and after each await. */
-  current(): boolean;
-  save(profile: FirstProfile, expected: number): Promise<FirstWriteResult>;
-  /** Acknowledgement of an explicit request, not a fabricated answer. */
-  send?(text: string): Promise<void>;
-}
 
 export function firstGreeting(scene: FirstScene): [string, string] {
   const { callMe, companion } = { ...scene.profile.facts, ...scene.once };

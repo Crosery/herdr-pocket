@@ -12,10 +12,7 @@ import { memo, useEffect, useMemo, useRef, useState, type ComponentRef } from "r
 import { Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import type {
-  AssistantConnectorConfig, PhoneTeamMessage, PhoneTeamSummary, SocialPhoneAccount,
-  SocialPhoneActivityEvent, SocialPhoneThread, SocialQrPlatform,
-} from "@herdr-pocket/protocol";
+import type { SocialQrPlatform } from "@herdr-pocket/protocol";
 import { useAssistant } from "../lib/assistant";
 import { loadConfig, loadMemories, useAssistantConfig } from "../lib/assistantConfig";
 import {
@@ -23,57 +20,20 @@ import {
   resolveMobilePhoneUiAccents,
 } from "../lib/mobilePhoneDefaultTheme";
 import {
-  type MobilePhoneExternalThread,
-  type MobilePhonePartnerThread,
-  type MobilePhoneSkinPalette,
-} from "../lib/mobilePhoneSkins";
-import {
   deriveMobileDynamicUpdates,
   deriveMobilePhoneSocialAccounts,
   deriveMobilePhoneSubscriptionSources,
   type MobilePhoneDynamicUpdate,
-  type MobilePhoneSocialFilter as MobilePhoneSocialChannel,
 } from "../lib/mobilePhoneSources";
 import { resolveTactilePressScale, triggerCommitHaptic } from "../theme/pocketMotion";
 import { fonts } from "../theme/tokens";
 import { MobilePhoneSourceConnectView, type MobilePhoneConnectMode } from "./MobilePhoneSourceConnectView";
+import type { MobilePhoneJournalTabProps } from "./mobilePhoneJournalContract";
+export type { MobilePhoneJournalTabProps } from "./mobilePhoneJournalContract";
 import { MobilePhoneActivityPane } from "./MobilePhoneActivityPane";
 import { MobilePhoneSourcesOnboarding } from "./MobilePhoneSourcesOnboarding";
 
 type SourcesSectionFilter = "all" | "accounts" | "feeds";
-
-export interface MobilePhoneJournalTabProps {
-  skin: MobilePhoneSkinPalette;
-  isDefaultTheme?: boolean;
-  isDark?: boolean;
-  assistantId: string;
-  assistantName: string;
-  botSoulSummary?: string;
-  botMemorySummary?: string;
-  reducedMotion: boolean;
-  externalThreads?: readonly MobilePhoneExternalThread[];
-  scopedConnectors?: readonly AssistantConnectorConfig[];
-  online?: boolean;
-  server?: string | null;
-  tokenOverride?: string | null;
-  fetchImpl?: typeof fetch;
-  deviceId?: string | null;
-  generationUid?: string;
-  authorized?: boolean;
-  activityOnly?: boolean;
-  teamRooms?: readonly PhoneTeamSummary[];
-  teamMessagesByRoom?: ReadonlyMap<string, readonly PhoneTeamMessage[]>;
-  recentActivity?: readonly SocialPhoneActivityEvent[];
-  remoteSocialThreads?: readonly SocialPhoneThread[];
-  remoteAccounts?: readonly SocialPhoneAccount[];
-  partnerThreads?: readonly MobilePhonePartnerThread[];
-  onOpenTeamRoom?: (roomId: string) => void;
-  onOpenThread?: (id: string) => void;
-  onOpenAgent?: (key: string, available: () => boolean) => Promise<boolean>;
-  onRefreshSocialPhone?: () => void;
-  onFilterByChannel?: (channel: MobilePhoneSocialChannel) => void;
-  onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
-}
 
 export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab(props: MobilePhoneJournalTabProps) {
   return props.activityOnly ? <MobilePhoneActivityPane {...props} /> : <SourceJournal {...props} />;

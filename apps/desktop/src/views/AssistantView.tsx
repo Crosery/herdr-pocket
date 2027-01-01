@@ -70,7 +70,7 @@ import { prefersReducedMotion } from "../lib/pipMotion";
 import { projectBotStore } from "../lib/projectBotClient";
 import { assistantAvatarStore, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
 import { beginInstantProgrammaticScroll, clearProgrammaticScrollLatch, computeAssistantThreadSignature, consumeProgrammaticScrollEcho, createInitialScrollIntentSnapshot, evaluateAssistantScrollTransition, hasActiveUpwardUserIntent, isNearScrollBottom, isPointerInScrollbarTrack, selectLatestConversationContext, type ScrollIntentSnapshot } from "../lib/assistantScrollFocus";
-import { firstReplyFrame } from "../../../../packages/protocol/src/traceStage.ts";
+import { firstReplyFrame } from "../../../../packages/protocol/src/public/conversation.ts";
 import { resolveAssistantTurn } from "../lib/liveTurnPresentation";
 import { buildAssistantActivityGroupRow, describeAssistantBusyStatus, formatLiveElapsedDuration, hasInterleavedThinkingTraceSteps, normalizeLiveFooterLabel, resolveIsAssistantTurnActive } from "../lib/assistantExecProgress";
 import { resolveAssistantTraceRenderMode } from "../lib/assistantTraceSummary";
@@ -2674,7 +2674,7 @@ const AssistantProseBody = memo(function AssistantProseBody({
     </div>
   );
 });
-
+const REPLY_COPY_FEEDBACK_MS = 1_600; // Match the success feedback in ChatTimeline and BotChatSurface.
 export const AssistantBubble = memo(function AssistantBubble({
   item: rawItem, isTurnActive = false, turnStartedAt, busyLabel = null, traceScopeKey, traceSurface, onOpenAgent, onOpenConfig, onSaveTask, onError, onPrefillPrompt,
 }: {
@@ -2687,21 +2687,22 @@ export const AssistantBubble = memo(function AssistantBubble({
   }, [rawItem]);
   const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
   const [actionDetailsOpen, setActionDetailsOpen] = useState(false);
-  const [copiedReply, setCopiedReply] = useState(false);
-  const copyTimerRef = useRef<number | null>(null);
-  useEffect(() => () => { if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current); }, []);
-  const handleCopyReply = useCallback(() => {
+  const [copyReceipt, setCopyReceipt] = useState<{ id: string } | null>(null);
+  const copiedReply = copyReceipt?.id === item.id;
+  const copySeq = useRef(0);
+  useEffect(() => {
+    if (!copyReceipt) return;
+    const timer = window.setTimeout(() => setCopyReceipt(null), REPLY_COPY_FEEDBACK_MS);
+    return () => window.clearTimeout(timer);
+  }, [copyReceipt]);
+  const handleCopyReply = useCallback(async () => {
     const clean = sanitizeAssistantBubbleText(item.text ?? "").trim();
     if (!clean) return;
-    void copyToClipboard(clean);
-    setCopiedReply(true);
-    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = window.setTimeout(() => { setCopiedReply(false); copyTimerRef.current = null; }, 1600);
-  }, [item.text]);
-  const handleOpenFile = useCallback(
-    (rawTarget: string) => openAssistantNoticeFile(rawTarget, item.notice?.agent ?? item.action?.agent),
-    [item.action?.agent, item.notice?.agent],
-  );
+    const request = ++copySeq.current, ok = await copyToClipboard(clean);
+    if (request === copySeq.current) setCopyReceipt(ok ? { id: item.id } : null);
+  }, [item.id, item.text]);
+  const sourceAgent = item.notice?.agent ?? item.action?.agent;
+  const handleOpenFile = useCallback((rawTarget: string) => openAssistantNoticeFile(rawTarget, sourceAgent), [sourceAgent]);
   const server = settingsStore.use((s) => s.server);
   const attachmentCacheEpoch = assistantAttachmentCacheStore.use((s) => s.epoch);
   const directImageItems = useMemo<InlineDirectImageItem[]>(() => {
@@ -2724,7 +2725,6 @@ export const AssistantBubble = memo(function AssistantBubble({
     () => formatOriginMicroIndicator(item.origin, isUser ? "user" : "assistant"),
     [isUser, item.origin],
   );
-
   if (item.action) {
     const a = item.action;
     const pending = a.state === "pending";

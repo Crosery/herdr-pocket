@@ -21,7 +21,7 @@ import {
   type SocialQrPlatform,
 } from "@herdr-pocket/protocol";
 import { getActiveToken } from "./relay";
-import { isMockServer } from "./mock";
+import { isMockServer } from "./demoIdentity";
 import { createStore, settingsStore } from "./store";
 
 const SETUP_CARD_SUBMIT_TIMEOUT_MS = 25_000;

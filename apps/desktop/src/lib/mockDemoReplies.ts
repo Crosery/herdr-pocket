@@ -22,7 +22,7 @@ import {
   classifyDemoNonActionableIntent,
   hasDemoCalendarAddIntent,
   parseDemoScheduleRequest,
-} from "../../../../packages/protocol/src/demoAssistantIntent.ts";
+} from "../../../../packages/protocol/src/public/demo.ts";
 
 export interface DemoTaskRecord {
   readonly id: string;

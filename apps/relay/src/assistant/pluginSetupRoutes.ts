@@ -5,7 +5,7 @@ import {
   type AssistantPluginConfigPatch, type AssistantPluginHealth, type Device, type RpcErrorCode,
 } from "@herdr-pocket/protocol";
 import { DEFAULT_MAX_HTTP_JSON_BODY, extractBearerToken, sameViewer } from "../httpAuth.ts";
-import { ConfigError } from "./configstore.ts";
+import { ConfigError } from "./configContract.ts";
 import { normalizePlugins } from "./plugins.ts";
 import { applyPluginSetup, preparePluginSetup } from "./pluginSetupPlan.ts";
 import { CATALOG_PROOF_SUMMARY, catalogEvidence, observeSetup, type PluginSetupContext } from "./pluginSetupState.ts";

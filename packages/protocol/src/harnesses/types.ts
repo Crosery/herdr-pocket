@@ -4,7 +4,8 @@
  * owns its own isolated adapter module under `packages/protocol/src/harnesses/`.
  */
 
-import type { Agent, SubSession, SubSessionKind } from "../index.ts";
+import type { Agent } from "../agentIdentity.ts";
+import type { SubSession, SubSessionKind } from "../sessionContracts.ts";
 
 /** Visual paradigm for a harness's nested worker / child sessions. */
 export type HarnessSubagentParadigm = "hive" | "team" | "subagent";

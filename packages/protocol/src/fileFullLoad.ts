@@ -1,8 +1,8 @@
-import type { RpcResult } from "./index.ts";
+import type { FileReadRpc } from "./fileReadContract.ts";
 
 export const FILE_FULL_LOAD_CHUNK_BYTES = 1024 * 1024;
 
-export type FileReadSlice = RpcResult<"files.read">;
+export type FileReadSlice = FileReadRpc["result"];
 
 export interface FileFullLoadProgress {
   loadedBytes: number;

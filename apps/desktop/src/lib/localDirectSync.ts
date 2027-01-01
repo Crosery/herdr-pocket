@@ -1,5 +1,4 @@
-import type { RpcMethod } from "@herdr-pocket/protocol";
-import type { DirectLinkKind } from "./direct";
+import type { RpcMethod, DirectTransportRouteKind as DirectLinkKind } from "@herdr-pocket/protocol";
 
 /**
  * Handshake timeout (ms) for 127.0.0.1 loopback bootstrap WS dials.

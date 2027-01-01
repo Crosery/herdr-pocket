@@ -27,7 +27,8 @@ const { isOutboundUiStateSyncSuppressed, recordLocalAgentViewMode, recordLocalFo
 const clearLocalEphemeralAgentViewMode = uiStateSyncMod.clearLocalEphemeralAgentViewMode ?? (() => {});
 const getLocalEphemeralAgentViewMode = uiStateSyncMod.getLocalEphemeralAgentViewMode ?? (() => undefined);
 import { flushWorkspaceStateNow, registerWorkspaceSection, scheduleWorkspacePersist } from "../lib/workspacePersist";
-import type { SettingsSection } from "../views/SettingsView";
+import type { SettingsSection, TabSplitFields } from "../lib/workspaceModel";
+import { attachWorkspace } from "../lib/workspaceAccess";
 import { canUseChatUi } from "./agentInfo";
 import { herdrRootToSplitNode, splitNodeToHerdrRoot, syncedHerdrTabId } from "./herdrDoc";
 import {
@@ -108,22 +109,8 @@ export {
  * The narrow (phone/HarmonyOS) layout does not use it.
  */
 
-/** Settings frame sections, Herdr's order first, then ours. */
-export type FrameSection =
-  | "look"
-  | "keyboard"
-  | "machines"
-  | "quotas"
-  | "alerts"
-  | "updates"
-  | "privacy"
-  | "voice"
-  | "plugins"
-  | "browser"
-  | "performance"
-  | "logs"
-  | "experimental"
-  | "about";
+import type { FrameSection } from "../lib/workspaceModel";
+export type { FrameSection };
 
 /** The narrow layout's settings sections, mapped onto the frame's. */
 export const FRAME_SECTION_OF: Record<SettingsSection, FrameSection> = {
@@ -141,101 +128,8 @@ export const FRAME_SECTION_OF: Record<SettingsSection, FrameSection> = {
   about: "about",
 };
 
-export type AgentPaneMode = "chat" | "term";
-
-interface TabSplitFields {
-  mountKey?: string;
-  primaryPaneId?: string;
-  split?: TabSplitState;
-  docHostId?: string;
-  docSpaceId?: string;
-  docSpaceName?: string;
-  docTabId?: string;
-  docTabName?: string;
-}
-
-export type AgentTab = TabSplitFields & { id: string; kind: "agent"; agentKey: string; mode?: AgentPaneMode };
-export type FileTab = TabSplitFields & {
-  id: string;
-  kind: "file";
-  resolvedFrom?: string[];
-  agentKey: string;
-  path: string;
-  title: string;
-  absPath?: string;
-  line?: number;
-  endLine?: number;
-  spaceKey?: string | null;
-};
-export type WebTab = TabSplitFields & {
-  id: string;
-  kind: "web";
-  webId?: string;
-  url: string;
-  title: string;
-  browserSpaceId?: string;
-  spaceKey?: string | null;
-  globalPinned?: boolean;
-};
-export type PortalTab = TabSplitFields & {
-  id: string;
-  kind: "portal";
-  hostId: string;
-  agentKey: string;
-  title: string;
-  activePortalId?: string;
-  spaceKey?: string | null;
-};
-export type AiBrowserTab = TabSplitFields & {
-  id: string;
-  kind: "ai-browser";
-  hostId: string;
-  spaceId: string;
-  title: string;
-  portalId?: string;
-  spaceKey?: string | null;
-  globalPinned?: boolean;
-};
-export type DiffTab = TabSplitFields & {
-  id: string;
-  kind: "diff";
-  deviceId: string;
-  agentKey?: string;
-  cwd: string;
-  path: string;
-  staged: boolean;
-  commit?: string;
-  title: string;
-  spaceKey?: string | null;
-};
-export type TasksTab = TabSplitFields & {
-  id: string;
-  kind: "tasks";
-  title: string;
-  spaceKey?: string | null;
-  globalPinned?: boolean;
-};
-export type ShellTab = AgentTab | FileTab | WebTab | DiffTab | PortalTab | AiBrowserTab | TasksTab;
-
-/** Top-level workspace layout mode: Work, Pure Assistant, or Standalone Tasks page. */
-export type WorkbenchMode = "work" | "assistant" | "tasks";
-
-/** Side panel sections (Herdr: files / changes; ours adds git, 小羊, and subagent aside). */
-export type PanelId = "files" | "git" | "assistant" | "subagent";
-
-export interface SubagentAside {
-  agentKey: string;
-  sub: SubSession;
-  trail: SubSession[];
-}
-
-export interface AgentSpaceRef {
-  cwd?: string;
-  deviceId: string;
-  where?: string;
-  spaceId?: string;
-  spaceName?: string;
-}
+import type { AgentPaneMode, AgentTab, FileTab, WebTab, PortalTab, AiBrowserTab, DiffTab, TasksTab, ShellTab, WorkbenchMode, PanelId, SubagentAside, AgentSpaceRef } from "../lib/workspaceModel";
+export type { AgentPaneMode, AgentTab, FileTab, WebTab, PortalTab, AiBrowserTab, DiffTab, TasksTab, ShellTab, WorkbenchMode, PanelId, SubagentAside, AgentSpaceRef };
 
 export const ALL_SPACES_KEY = "__all__";
 /** Hard upper bound on open desktop tabs so burst opens (e.g. rapid Cmd+T) stay bounded in React & localStorage. */
@@ -534,7 +428,7 @@ export function visibleTabsForSpace(
       if (l.content.kind === "ai-browser" && !l.content.spaceKey && !l.content.globalPinned) {
         return !selHost || l.content.hostId === selHost;
       }
-      return paneContentSpaceKey(l.content, lookupAgent) === selectedSpace;
+      return paneContentSpaceKey(l.content, lookupAgent, hostSpacesMap) === selectedSpace;
     });
   });
 }
@@ -582,88 +476,8 @@ export function activeTabIdForSpace(
   return visible[0]!.id;
 }
 
-export interface ShellState {
-  tabs: ShellTab[];
-  active: string | null;
-  /** Sidebar Space filter (`${deviceId}\u0000${spaceName}`), or null when showing all spaces. */
-  selectedSpace: string | null;
-  /** Remembered active tab per space (`ALL_SPACES_KEY` for unfiltered view). */
-  activeBySpace: Record<string, string | null>;
-  /** Per-space tab navigation history stack so closing a jumped-to file/image returns strictly one level back. */
-  navHistoryBySpace?: Record<string, string[]>;
-  /** Transient map from opened preview tab ID -> agent key shown in PeekOverlay before opening. */
-  peekReturnByTab?: Record<string, string>;
-  /** The side panel's section, or null when the panel is hidden. */
-  panel: PanelId | null;
-  /** Remembered side panel section per space (`ALL_SPACES_KEY` for unfiltered view). */
-  panelBySpace?: Record<string, PanelId | null>;
-  panelWidth: number;
-  /** Subagent currently opened in the right-hand side panel. */
-  subagentAside: SubagentAside | null;
-  /** The settings frame's section, or null when it is closed. */
-  settings: FrameSection | null;
-  /** Optional sub-tab hint when opening a settings section (e.g. "themes" in plugins). */
-  settingsSubTab: string | null;
-  /** The palette: all commands, or "jump" (agents and tabs only, from the brand row's search). */
-  palette: false | "command" | "jump";
-  /** Agent shown in the peek overlay (a sub-agent or a row opened without a tab). */
-  peek: string | null;
-  /** Browser spaces overlay open state (transient, not persisted). */
-  browserHubOpen: boolean;
-  /** Live interactive browser/portal docked inside Pure Assistant Stage (transient, not persisted). */
-  assistantInlineBrowser: AssistantInlineBrowserTarget | null;
-  /** Session Recovery / `/resume` modal open state (transient, not persisted). */
-  recoveryOpen: boolean;
-  /** Optional pre-scope seed passed by `/resume [query]` in ChatUI (transient, not persisted). */
-  recoverySeed: RecoveryModalSeed | null;
-  /** Top-left Mode Switcher: `"work"` (default workbench) vs `"assistant"` (pure Xiaoyang stage). */
-  workbenchMode: WorkbenchMode;
-  /** Non-null when user jumped from Pure Assistant Mode straight into an Agent in Work Mode. */
-  returnToAssistantFromAgent: string | null;
-}
-
-export type AssistantInlineBrowserTarget =
-  | {
-      kind: "ai-browser";
-      hostId: string;
-      spaceId: string;
-      portalId?: string;
-      title: string;
-      fromPip?: boolean;
-    }
-  | {
-      kind: "native-browser";
-      browserSpaceId: string;
-      webId: string;
-      url: string;
-      title: string;
-      fromPip?: boolean;
-    }
-  | {
-      kind: "portal";
-      hostId: string;
-      portalId: string;
-      agentKey: string;
-      title: string;
-      fromPip?: boolean;
-    };
-
-export interface RecoveryModalSeed {
-  hostId?: string;
-  hostName?: string;
-  cwd?: string;
-  harness?: string;
-  initialQuery?: string;
-  agentKey?: string;
-  /** Terminal address (`agent.localId`) of the active instance for in-place `/resume`. */
-  localId?: string;
-  /** Space name of the active instance so resumed sessions land in the exact same space. */
-  space?: string;
-  agentTitle?: string;
-  agentStatus?: string;
-  currentSessionKey?: string;
-  source?: "slash_resume" | "topbar";
-}
+import type { ShellState, AssistantInlineBrowserTarget, RecoveryModalSeed } from "../lib/workspaceModel";
+export type { ShellState, AssistantInlineBrowserTarget, RecoveryModalSeed };
 
 const KEY = "herdr-pocket-shell";
 export const PANEL_DEFAULT = 368;
@@ -850,6 +664,7 @@ const commit: typeof shellBacking.set = (patch) => {
   });
 };
 export const shellStore = { ...shellBacking, set: commit };
+
 // Track a user mutation by its resulting snapshot, including an intentionally empty tab list.
 // Replacing the entire store for a new session does not carry over the old session's edits.
 let userMutatedTabsBeforeHydrate: ShellTab[] | undefined;
@@ -1370,10 +1185,10 @@ export function openAgentTab(
       opts?.docMeta?.docHostId && opts.docMeta.docSpaceName !== undefined
         ? `${opts.docMeta.docHostId}\u0000${opts.docMeta.docSpaceName}`
         : null;
-    const resolvedAgentSpace = agent ? resolveAgentSpaceKey(agent, spacesMap) : null;
-    if (hasNonEmptySpaceName(hitSpace)) nextSpace = hitSpace;
-    else if (hasNonEmptySpaceName(docMetaSpace)) nextSpace = docMetaSpace;
-    else if (hasNonEmptySpaceName(resolvedAgentSpace)) nextSpace = resolvedAgentSpace;
+    const revealUnscoped = agent && !agent.spaceId?.trim() && !hit?.tab.docHostId && !opts?.docMeta &&
+      opts?.activate !== false && opts?.trigger !== "auto";
+    nextSpace = [hitSpace, docMetaSpace, agent && resolveAgentSpaceKey(agent, spacesMap)].find(hasNonEmptySpaceName)
+      ?? (revealUnscoped ? null : s.selectedSpace);
   }
 
   let activeBySpace = s.activeBySpace;
@@ -3768,3 +3583,18 @@ export function reconcileHostHerdrDoc(
 function makeFallbackAgentKey(hostId: string, docTabId: string): string { return `${hostId}/hc:${docTabId}`; }
 queueMicrotask(() => { const run = () => { const localHostId = localHostIdStore.get(); if (!localHostId) return; const s = shellStore.get(); const { tabs, remap } = dedupeFileTabs(s.tabs, { root: tabRootNode, apply: applyRootToTab }, { localHostId }); if (tabs !== s.tabs) set(remapShellIds(s, tabs, remap)); }; run(); localHostIdStore.subscribe(run); });
 export { stableSplitLeafKeys } from "./fileTabDedupe";
+
+attachWorkspace({
+  store: shellStore, activeTabIdForSpace, tabLeaves, focusedLeafOfTab,
+  openFileTab, openWebTab, openAssistantInlineBrowser,
+  revealAttentionAgent(agentKey) {
+    openAgentTab(agentKey, undefined, { trigger: "attention" });
+    for (const tab of shellStore.get().tabs) {
+      const leaf = tabLeaves(tab).find(l => l.content.kind === "agent" && l.content.agentKey === agentKey);
+      if (leaf && tab.split?.zoomedPaneId && tab.split.zoomedPaneId !== leaf.id) {
+        toggleZoomTabPane(tab.id, leaf.id);
+        break;
+      }
+    }
+  },
+});

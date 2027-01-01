@@ -23,7 +23,7 @@ import {
   type AssistantMailboxQueueAction,
   type AssistantSourceDevice,
 } from "@herdr-pocket/protocol";
-import type { Sealer } from "./configstore.ts";
+import type { Sealer } from "../sealer.ts";
 
 export type { AssistantBusyMessageMode };
 export type MailboxChannel = AssistantMailboxChannel;

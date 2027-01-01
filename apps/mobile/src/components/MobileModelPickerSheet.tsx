@@ -1,22 +1,16 @@
-/**
- * Single-trip Mobile Model & Reasoning Effort Picker built on `PocketSheet`.
- *
- * Pinned `当前模型` card with honest verification badge, visual dot `EffortMeter`
- * (`>= 44pt` touch targets), searchable model list (`>= 44pt` rows), OMP role tabs,
- * inline error banner with one-tap `重试`, and in-flight switching lock.
- */
-import { memo, useMemo } from "react";
+/** Session and role assignments intentionally use separate write paths. */
+import { memo, useMemo, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
-  OMP_MODEL_ROLES, OMP_QUICK_ROLE_CHIPS, formatEffortLabel, stripModelEffortSuffix,
+  OMP_MODEL_ROLES, OMP_QUICK_ROLE_CHIPS, formatEffortLabel, isPlausibleModelId, stripModelEffortSuffix,
   type AgentModelsResult, type OmpModelRole,
 } from "@herdr-pocket/protocol";
-import { isEquivalentMobileModel } from "../lib/mobileModelSelection";
+import { pickerCatalog, pickerMatches } from "./mobilePickerCatalog";
 import {
   getModelVerificationBadgeMeta,
-  type ModelSwitchOutcome, type ModelSwitchVerificationStatus,
+  type ModelSwitchOutcome,
 } from "../lib/modelSwitchStatus";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
@@ -39,13 +33,6 @@ function effortDotCount(level: string, index: number, total: number): number {
   const key = level.trim().toLowerCase();
   if (Object.hasOwn(EFFORT_DOT_RANK, key)) return EFFORT_DOT_RANK[key]!;
   return total <= 1 ? 2 : Math.min(4, Math.max(1, Math.round(((index + 1) / total) * 4)));
-}
-
-function badgePalette(tone: "confirmed" | "pending" | "warning" | "error", p: Palette) {
-  if (tone === "confirmed") return { bg: p.mintContainer, fg: p.mint, border: p.divider };
-  if (tone === "warning") return { bg: p.warnContainer, fg: p.warn, border: p.divider };
-  if (tone === "error") return { bg: p.errorContainer, fg: p.error, border: p.errorBorder };
-  return { bg: p.accentContainer, fg: p.accentText, border: p.accentBorder };
 }
 
 function formatContextHint(contextWindow?: number): string | null {
@@ -108,381 +95,343 @@ export interface MobileModelPickerSheetProps {
   onDismiss: () => void;
 }
 
+// About two portrait screens. Keep initial icon work bounded even for very large catalogs.
+const MODEL_PAGE = 24;
+
 export const MobileModelPickerSheet = memo(function MobileModelPickerSheet({
-  visible, harness, isOmp, isCodex, activeModelData, effectiveCurrentModel, resolvedLookupModel,
-  effectiveModelOptionId, effectiveCurrentThinking, thinkingLevels, modelLoading, modelSwitching,
+  visible, initialFocus = "model", harness, isOmp, isCodex, activeModelData, effectiveCurrentModel,
+  resolvedLookupModel, effectiveModelOptionId, effectiveCurrentThinking, thinkingLevels, modelLoading, modelSwitching,
   modelError, switchOutcome, modelFilter, ompTab, editingRole, onFilterChange, onOmpTabChange,
   onEditingRoleChange, onSelectModel, onSelectThinking, onSelectRoleModel, onRetry, onRefresh, onDismiss,
 }: MobileModelPickerSheetProps) {
   const p = usePalette();
-  const canSwitch = activeModelData.canSwitch !== false;
-  const controlsDisabled = !canSwitch || modelSwitching;
-
-  const q = modelFilter.trim().toLowerCase();
-  const filteredModels = useMemo(
-    () => activeModelData.models.filter((m) =>
-      !q || m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q) || (m.provider?.toLowerCase().includes(q) ?? false)),
-    [activeModelData.models, q],
+  const [expandModels, setExpandModels] = useState(false);
+  const [limit, setLimit] = useState(MODEL_PAGE);
+  const [roleAttempt, setRoleAttempt] = useState<{ slot: OmpModelRole; id: string } | null>(null);
+  const roles = isOmp && ompTab === "roles";
+  const slot = roles ? editingRole : null;
+  const overview = roles && !slot;
+  const effortOnly = !roles && initialFocus === "thinking" && !expandModels;
+  const showModels = !overview && !effortOnly;
+  const current = effectiveCurrentModel || activeModelData.currentModel || "";
+  const alias = isOmp && current.startsWith("@") ? current : "";
+  const assigned = alias ? activeModelData.modelRoles?.[alias.slice(1).toLowerCase()] : undefined;
+  const sessionId = resolvedLookupModel || stripModelEffortSuffix(assigned) || current;
+  const target = slot ? activeModelData.modelRoles?.[slot] ?? "" : sessionId;
+  const hint = roles ? undefined : effectiveModelOptionId;
+  const catalog = useMemo(
+    () => pickerCatalog(activeModelData.models, target, isCodex, hint),
+    [activeModelData.models, target, isCodex, hint],
   );
+  const query = modelFilter.trim();
+  const filtered = useMemo(() => query ? pickerMatches(catalog.rows, query) : catalog.rows, [catalog, query]);
+  const exact = query && filtered.find(m => m.id.toLowerCase() === query.toLowerCase());
+  const busy = modelLoading || modelSwitching;
+  const canEdit = activeModelData.canSwitch === true;
+  const canThink = canEdit && activeModelData.canSwitchThinking !== false;
+  const lock = !canEdit || busy;
+  const levels = [...new Set(thinkingLevels.map(level => level.trim()).filter(Boolean))];
+  const effort = effectiveCurrentThinking.trim().toLowerCase();
+  const custom = query && !exact && canEdit && isPlausibleModelId(query);
+  // A receipt can outlive the model on screen (external terminal changes).
+  const differentReceipt = switchOutcome?.status === "confirmed" && (
+    (switchOutcome.appliedModel && stripModelEffortSuffix(switchOutcome.appliedModel) !== sessionId) ||
+    (switchOutcome.appliedEffort && switchOutcome.appliedEffort.toLowerCase() !== effort)
+  );
+  const status = !roles && !busy && !differentReceipt && switchOutcome?.status;
+  const badge = status ? getModelVerificationBadgeMeta(status) : null;
+  const error = busy ? null : modelError || (status && switchOutcome?.errorTitle);
+  const roleFailed = roles && modelError && roleAttempt;
+  const loadError = Boolean(modelError && !roleFailed && (!status || modelError !== switchOutcome?.errorTitle));
+  const pending = activeModelData.catalogPending || activeModelData.pending;
+  const stale = activeModelData.catalogStale || activeModelData.stale;
+  const busyLabel = modelSwitching ? (roles ? "正在更新角色" : "正在切换") : "正在读取模型";
+  const heading = { fontFamily: fonts.bodyBold, fontSize: 13, color: p.muted };
+  const line = { flexDirection: "row" as const, alignItems: "center" as const, gap: space.sm };
+  const grow = { flex: 1, minWidth: 0 };
+  const modelLabel = catalog.selected?.label || sessionId || "尚未识别";
+  const selector = slot ? OMP_ROLE_LABELS[slot] : "当前会话";
 
-  const trimmedFilter = modelFilter.trim();
-  const exactMatch = trimmedFilter ? filteredModels.some((m) => m.id.toLowerCase() === trimmedFilter.toLowerCase()) : false;
-  const canCustom = Boolean(trimmedFilter && !exactMatch && canSwitch);
-  const showRoleOverview = isOmp && ompTab === "roles" && editingRole === null;
-  const roleTargetModel = editingRole ? activeModelData.modelRoles?.[editingRole] : undefined;
-  const showEffortSection = !showRoleOverview && ompTab === "session" && thinkingLevels.length > 0;
-  const showOmpRoleChips = isOmp && ompTab === "session" && canSwitch;
-
-  const currentModelDisplay = effectiveCurrentModel ? effectiveCurrentModel.split("/").pop() || effectiveCurrentModel : "未识别模型";
-  const verificationStatus: ModelSwitchVerificationStatus | null = switchOutcome?.status ?? (effectiveCurrentModel ? "confirmed" : null);
-  const badge = verificationStatus ? getModelVerificationBadgeMeta(verificationStatus) : null;
-  const badgeColors = badge ? badgePalette(badge.tone, p) : null;
-  const hasDefaultOption = useMemo(() => thinkingLevels.some((lvl) => lvl.trim().toLowerCase() === "default"), [thinkingLevels]);
-  const errorTitle = modelError || switchOutcome?.errorTitle || null;
-  const errorDetail = !modelError ? switchOutcome?.errorDetail : undefined;
+  function filter(text: string) {
+    setLimit(MODEL_PAGE);
+    onFilterChange(text);
+  }
+  function select(id: string) {
+    if (lock || !showModels || catalog.ambiguous.has(id.toLowerCase())) return;
+    if (slot) {
+      setRoleAttempt({ slot, id });
+      onSelectRoleModel(slot, id);
+    } else onSelectModel(id);
+  }
+  function retry() {
+    if (busy) return;
+    if (loadError) return onRefresh();
+    if (!canEdit) return;
+    if (roleFailed) onSelectRoleModel(roleFailed.slot, roleFailed.id);
+    else if (!roles) onRetry();
+  }
 
   return (
     <PocketSheet
       visible={visible}
       onDismiss={onDismiss}
-      title="模型与思考强度"
-      sub={harness ? `${harness} · 单次选择模型或推理强度` : "单次选择模型或推理强度"}
+      title={roles ? "角色模型" : effortOnly ? "思考强度" : "切换模型"}
+      sub={roles ? "修改角色绑定，不切换当前会话" : "用于当前会话，不修改全局默认模型"}
       headerRight={
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="刷新模型列表"
-          disabled={modelLoading || modelSwitching}
-          onPress={onRefresh}
-          hitSlop={6}
+          disabled={busy}
+          onPress={busy ? undefined : () => { setRoleAttempt(null); onRefresh(); }}
           style={({ pressed }) => ({
-            width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center",
-            backgroundColor: pressed ? p.surface3 : p.surface, borderWidth: 1, borderColor: p.divider,
-            opacity: modelLoading || modelSwitching ? 0.55 : 1,
+            width: MIN_TOUCH_TARGET_PT, height: MIN_TOUCH_TARGET_PT, borderRadius: radius.md,
+            alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : "transparent",
           })}
         >
-          {modelLoading ? <PocketSpinner size={16} /> : <MaterialCommunityIcons name="refresh" size={18} color={p.muted} />}
+          {modelLoading ? <PocketSpinner size={16} /> :
+            <MaterialCommunityIcons name="refresh" size={20} color={busy ? p.faint : p.muted} />}
         </Pressable>
       }
-      maxHeight="88%"
     >
-      {/* 1. Pinned Current Model Card with Honest Verification Badge */}
-      <View
-        testID="mobile-model-picker-current"
-        style={{
-          borderRadius: radius.card, backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider,
-          paddingHorizontal: space.md, paddingVertical: space.sm + 2, gap: 6,
-        }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.muted }}>当前模型</Text>
-          {modelSwitching ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-              <PocketSpinner size={12} />
-              <Text style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: p.accentText }}>切换中…</Text>
-            </View>
-          ) : badge && badgeColors ? (
-            <View
-              testID="mobile-model-verification-badge"
-              style={{
-                paddingHorizontal: 8, paddingVertical: 2.5, borderRadius: radius.pill,
-                backgroundColor: badgeColors.bg, borderWidth: 1, borderColor: badgeColors.border,
-              }}
-            >
-              <Text style={{ fontSize: 11, fontFamily: fonts.bodyBold, color: badgeColors.fg }}>{badge.label}</Text>
-            </View>
-          ) : null}
-        </View>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
-          <ModelBrandIcon model={effectiveCurrentModel} provider={harness} size={18} color={p.ink} />
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <Text numberOfLines={1} ellipsizeMode="middle" style={{ fontFamily: fonts.monoBold, fontSize: 14, color: p.ink }}>
-              {currentModelDisplay}
-            </Text>
-            {effectiveCurrentModel && effectiveCurrentModel !== currentModelDisplay ? (
-              <Text numberOfLines={1} ellipsizeMode="middle" style={{ fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>
-                {effectiveCurrentModel}
-              </Text>
-            ) : null}
-          </View>
-          {effectiveCurrentThinking ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 9, paddingVertical: 4, borderRadius: radius.pill, backgroundColor: p.accentContainer }}>
-              <EffortMeter
-                dots={effortDotCount(
-                  effectiveCurrentThinking,
-                  Math.max(0, thinkingLevels.findIndex((l) => l.toLowerCase() === effectiveCurrentThinking)),
-                  thinkingLevels.length,
-                )}
-                active
-                palette={p}
-              />
-              <Text style={{ fontSize: 11.5, fontFamily: fonts.bodyBold, color: p.accentText }}>
-                {formatEffortLabel(effectiveCurrentThinking, true)}
-              </Text>
-            </View>
-          ) : null}
-        </View>
-        {switchOutcome?.status === "fallback" && switchOutcome.fallbackFrom ? (
-          <Text style={{ fontSize: 11.5, color: p.warn }}>请求模型 {switchOutcome.fallbackFrom} 不可用，已回退</Text>
-        ) : null}
-      </View>
-
-      {/* 2. Error / Rejection Banner with One-Tap Retry */}
-      {errorTitle ? (
-        <View
-          testID="mobile-model-picker-error"
-          style={{
-            borderRadius: radius.md, backgroundColor: p.errorContainer, borderWidth: 1, borderColor: p.errorBorder,
-            padding: space.md, gap: space.sm,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-            <MaterialCommunityIcons name="alert-circle-outline" size={18} color={p.error} style={{ marginTop: 1 }} />
-            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.error }}>{errorTitle}</Text>
-              {errorDetail ? <Text numberOfLines={3} style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>{errorDetail}</Text> : null}
-            </View>
-          </View>
-          <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
-            <PocketButton variant="soft" size="md" icon="refresh" disabled={modelSwitching} onPress={onRetry} a11y="重试">重试</PocketButton>
-          </View>
-        </View>
-      ) : null}
-
-      {!canSwitch ? (
-        <View style={{ borderRadius: radius.md, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider, paddingHorizontal: space.md, paddingVertical: space.sm }}>
-          <Text style={{ fontSize: 12.5, color: p.error }}>{activeModelData.reason || "当前会话不支持切换模型"}</Text>
-        </View>
-      ) : null}
-
-      {/* 3. Dot EffortMeter Selector (>= 44pt Touch Targets) */}
-      {showEffortSection ? (
-        <View style={{ gap: space.xs }}>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.ink }}>思考强度</Text>
-            <Text style={{ fontSize: 11.5, color: p.muted }}>按模型自动记住偏好</Text>
-          </View>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
-            {!hasDefaultOption && !effectiveCurrentThinking ? (
-              <Pressable
-                accessibilityRole="radio"
-                accessibilityLabel="默认思考强度"
-                accessibilityState={{ checked: false, disabled: controlsDisabled }}
-                disabled
-                style={{
-                  minHeight: MIN_TOUCH_TARGET_PT, paddingHorizontal: 14, borderRadius: radius.pill,
-                  flexDirection: "row", alignItems: "center", gap: 7,
-                  backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider,
-                }}
-              >
-                <EffortMeter dots={0} active={false} palette={p} />
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>默认</Text>
-              </Pressable>
-            ) : null}
-            {thinkingLevels.map((lvl, idx) => {
-              const active = effectiveCurrentThinking === lvl.toLowerCase();
-              const dots = effortDotCount(lvl, idx, thinkingLevels.length);
-              return (
-                <Pressable
-                  key={lvl}
-                  accessibilityRole="radio"
-                  accessibilityLabel={`思考强度 ${formatEffortLabel(lvl)}`}
-                  accessibilityState={{ checked: active, disabled: controlsDisabled }}
-                  disabled={controlsDisabled}
-                  onPress={() => onSelectThinking(lvl)}
-                  style={({ pressed }) => ({
-                    minHeight: MIN_TOUCH_TARGET_PT, paddingHorizontal: 14, borderRadius: radius.pill,
-                    flexDirection: "row", alignItems: "center", gap: 7,
-                    backgroundColor: active ? p.accentContainer : pressed ? p.surface3 : p.surface,
-                    borderWidth: 1, borderColor: active ? p.primary : p.divider, opacity: controlsDisabled ? 0.5 : 1,
-                  })}
-                >
-                  <EffortMeter dots={dots} active={active} palette={p} />
-                  <Text style={{ fontFamily: active ? fonts.bodyBold : fonts.bodySemi, fontSize: 13, color: active ? p.accentText : p.ink }}>
-                    {formatEffortLabel(lvl)}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-      ) : null}
-
-      {/* 4. OMP Role Tabs & Quick Chips */}
-      {isOmp ? (
-        <View style={{ gap: space.xs }}>
-          <View style={{ flexDirection: "row", backgroundColor: p.surface2, borderRadius: radius.pill, padding: 3, borderWidth: 1, borderColor: p.divider }}>
-            {(["session", "roles"] as const).map((tab) => {
-              const selected = ompTab === tab;
-              return (
-                <Pressable
-                  key={tab}
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected }}
-                  onPress={() => { onOmpTabChange(tab); onEditingRoleChange(null); onFilterChange(""); }}
-                  style={{ flex: 1, minHeight: MIN_TOUCH_TARGET_PT - 4, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: selected ? p.surface : "transparent" }}
-                >
-                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: selected ? p.accentText : p.muted }}>
-                    {tab === "session" ? "会话模型 (/switch)" : "角色模型 (/model)"}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-          {showOmpRoleChips ? (
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6, paddingVertical: 2 }}>
-              {OMP_QUICK_ROLE_CHIPS.map((slot) => {
-                const assigned = activeModelData.modelRoles?.[slot];
-                const assignedClean = assigned ? stripModelEffortSuffix(assigned) : "";
-                const active = Boolean(assignedClean && resolvedLookupModel && isEquivalentMobileModel(assignedClean, resolvedLookupModel));
-                return (
-                  <Pressable
-                    key={slot}
-                    disabled={controlsDisabled}
-                    onPress={() => onSelectModel(`@${slot}`)}
-                    style={({ pressed }) => ({
-                      minHeight: MIN_TOUCH_TARGET_PT, paddingHorizontal: 12, borderRadius: radius.pill, justifyContent: "center",
-                      borderWidth: 1, borderColor: active ? p.primary : p.divider,
-                      backgroundColor: active ? p.accentContainer : pressed ? p.surface3 : p.surface, opacity: controlsDisabled ? 0.5 : 1,
-                    })}
-                  >
-                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 12, color: active ? p.accentText : p.muted }}>{`@${slot}`}</Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          ) : null}
-          {ompTab === "roles" && editingRole !== null ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="返回角色列表"
-                onPress={() => { onEditingRoleChange(null); onFilterChange(""); }}
-                style={({ pressed }) => ({
-                  minHeight: MIN_TOUCH_TARGET_PT, paddingHorizontal: 12, borderRadius: radius.pill,
-                  flexDirection: "row", alignItems: "center", gap: 4,
-                  backgroundColor: pressed ? p.surface3 : p.surface, borderWidth: 1, borderColor: p.divider,
-                })}
-              >
-                <MaterialCommunityIcons name="chevron-left" size={16} color={p.ink} />
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.ink }}>返回</Text>
-              </Pressable>
-              <Text numberOfLines={1} style={{ flex: 1, fontFamily: fonts.bodyBold, fontSize: 13, color: p.accentText }}>
-                {`设置 ${editingRole} (${OMP_ROLE_LABELS[editingRole]})`}
-              </Text>
-            </View>
-          ) : null}
-        </View>
-      ) : null}
-
-      {/* 5. Searchable Model List (>= 44pt rows) */}
-      {!showRoleOverview ? (
-        <PocketSearch
-          value={modelFilter}
-          onChangeText={onFilterChange}
-          placeholder={editingRole ? `筛选或输入 ${editingRole} 角色模型 ID…` : "筛选或输入模型 ID…"}
-          editable={!controlsDisabled}
-          returnKeyType="go"
-          onSubmitEditing={() => {
-            if (controlsDisabled) return;
-            const targetId = filteredModels.length > 0 ? filteredModels[0]!.id : trimmedFilter;
-            if (!targetId) return;
-            if (editingRole) onSelectRoleModel(editingRole, targetId);
-            else onSelectModel(targetId);
-          }}
-        />
-      ) : null}
-
-      <View style={{ borderRadius: radius.card, backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider, overflow: "hidden" }}>
-        {showRoleOverview ? (
-          OMP_MODEL_ROLES.map((slot, idx) => {
-            const assigned = activeModelData.modelRoles?.[slot];
+      {isOmp && !effortOnly ? (
+        <View style={{ flexDirection: "row", borderBottomWidth: 1, borderBottomColor: p.divider }}>
+          {(["session", "roles"] as const).map(tab => {
+            const selected = ompTab === tab;
             return (
               <Pressable
-                key={slot}
-                disabled={controlsDisabled}
-                onPress={() => { onEditingRoleChange(slot); onFilterChange(""); }}
-                style={({ pressed }) => ({
-                  minHeight: MIN_TOUCH_TARGET_PT + 10, flexDirection: "row", alignItems: "center", gap: 10,
-                  paddingHorizontal: space.md, paddingVertical: space.sm,
-                  borderTopWidth: idx === 0 ? 0 : 1, borderTopColor: p.divider,
-                  backgroundColor: pressed ? p.surface3 : "transparent", opacity: controlsDisabled ? 0.5 : 1,
-                })}
+                key={tab}
+                accessibilityRole="tab"
+                accessibilityState={{ selected, disabled: busy }}
+                disabled={busy}
+                onPress={busy ? undefined : () => { onOmpTabChange(tab); onEditingRoleChange(null); filter(""); }}
+                style={{
+                  flex: 1, minHeight: MIN_TOUCH_TARGET_PT, alignItems: "center", justifyContent: "center",
+                  borderBottomWidth: 2, borderBottomColor: selected ? p.primary : "transparent",
+                }}
               >
-                <MaterialCommunityIcons name="tune-variant" size={16} color={p.accentText} />
-                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                  <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{`${slot} (${OMP_ROLE_LABELS[slot]})`}</Text>
-                  <Text numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 11.5, color: assigned ? p.accentText : p.faint }}>
-                    {assigned || "还没选，点此分配"}
-                  </Text>
-                </View>
-                <MaterialCommunityIcons name="chevron-right" size={16} color={p.muted} />
+                <Text style={{ ...heading, color: selected ? p.accentText : p.muted }}>
+                  {tab === "session" ? "当前会话" : "角色模型"}
+                </Text>
               </Pressable>
             );
-          })
-        ) : modelLoading && filteredModels.length === 0 ? (
-          <View style={{ paddingVertical: space.xl, alignItems: "center" }}><PocketSpinner size={20} /></View>
-        ) : filteredModels.length === 0 && !canCustom ? (
-          <Text style={{ textAlign: "center", paddingVertical: space.xl, fontSize: 13, color: p.faint }}>没有找到匹配的模型</Text>
-        ) : (
-          <>
-            {filteredModels.map((m, idx) => {
-              const active = editingRole
-                ? Boolean(roleTargetModel && isEquivalentMobileModel(m.id, roleTargetModel))
-                : Boolean((effectiveModelOptionId && m.id.toLowerCase() === effectiveModelOptionId.toLowerCase()) ||
-                    (resolvedLookupModel && isEquivalentMobileModel(m.id, resolvedLookupModel, isCodex)));
-              const ctxHint = formatContextHint(m.contextWindow);
+          })}
+        </View>
+      ) : null}
+
+      {!roles ? (
+        <View testID="mobile-model-picker-current" style={{ ...line, gap: space.md }}>
+          <ModelBrandIcon model={sessionId} provider={catalog.selected?.provider ?? harness} size={24} color={p.ink} />
+          <View style={{ ...grow, gap: 2 }}>
+            <Text numberOfLines={1} style={heading}>
+              当前模型{alias && alias !== sessionId ? ` · ${alias}` : ""}
+            </Text>
+            <Text numberOfLines={1} ellipsizeMode="middle" style={{ fontFamily: fonts.bodyBold, fontSize: 16, color: p.ink }}>
+              {modelLabel}
+            </Text>
+            {sessionId && modelLabel !== sessionId ? (
+              <Text numberOfLines={1} ellipsizeMode="middle" style={{ fontFamily: fonts.mono, color: p.muted, fontSize: 12 }}>
+                {sessionId}
+              </Text>
+            ) : null}
+          </View>
+          {badge && !loadError ? (
+            <Text testID="mobile-model-verification-badge" style={{ ...heading,
+              color: badge.tone === "error" ? p.error : badge.tone === "warning" ? p.warn : p.accentText }}>
+              {badge.label}
+            </Text>
+          ) : null}
+        </View>
+      ) : slot ? (
+        <Pressable
+          accessibilityRole="button" accessibilityLabel="返回角色列表"
+          onPress={() => { onEditingRoleChange(null); filter(""); }}
+          style={{ ...line, minHeight: MIN_TOUCH_TARGET_PT }}
+        >
+          <MaterialCommunityIcons name="chevron-left" size={20} color={p.accentText} />
+          <Text style={{ ...heading, color: p.accentText }}>返回</Text>
+          <Text numberOfLines={1} style={{ ...heading, ...grow, color: p.ink }}>为{selector}选择模型</Text>
+        </Pressable>
+      ) : null}
+
+      {busy ? (
+        <View style={line}>
+          {modelSwitching ? <PocketSpinner size={16} /> : null}
+          <Text accessibilityLiveRegion="polite" style={heading}>{busyLabel}…</Text>
+        </View>
+      ) : error ? (
+        <View testID="mobile-model-picker-error" style={{ ...line, paddingHorizontal: space.sm,
+          backgroundColor: status === "fallback" ? p.warnContainer : p.errorContainer, borderRadius: radius.md }}>
+          <View style={{ ...grow, paddingVertical: space.sm }}>
+            <Text accessibilityLiveRegion="polite" style={{ ...heading, color: status === "fallback" ? p.warn : p.error }}>
+              {roleFailed ? `${OMP_ROLE_LABELS[roleFailed.slot]} · ${roleFailed.id}：` : ""}{error}
+            </Text>
+            {!roles && !loadError && switchOutcome?.errorDetail ? (
+              <Text numberOfLines={3} style={{ color: p.muted, fontSize: 12 }}>{switchOutcome.errorDetail}</Text>
+            ) : null}
+          </View>
+          {loadError || (canEdit && status !== "fallback") ? (
+            <PocketButton variant="text" onPress={retry} a11y="重试">重试</PocketButton>
+          ) : null}
+        </View>
+      ) : pending || stale ? (
+        <Text style={heading}>{pending ? "模型目录正在更新" : "当前为缓存列表，可刷新获取最新模型"}</Text>
+      ) : null}
+      {!canEdit ? (
+        <Text style={{ ...heading, color: p.warn }}>{activeModelData.reason || "当前会话只读，不能切换模型"}</Text>
+      ) : null}
+
+      {!roles && (levels.length > 0 || effortOnly) ? (
+        <View style={{ gap: space.xs }}>
+          {!effortOnly && initialFocus === "thinking" ? (
+            <PocketButton variant="text" onPress={() => setExpandModels(false)}>返回思考强度</PocketButton>
+          ) : !effortOnly ? <Text style={heading}>思考强度</Text> : null}
+          {!levels.length && !busy ? <Text style={heading}>当前模型没有可选的思考强度</Text> : null}
+          {!canThink && canEdit && levels.length ? <Text style={heading}>当前模型的思考强度只读</Text> : null}
+          <View style={{ flexDirection: effortOnly ? "column" : "row", flexWrap: effortOnly ? "nowrap" : "wrap", gap: space.xs }}>
+            {!effort && levels.length && !levels.some(level => level.toLowerCase() === "default") ? (
+              <Pressable
+                accessibilityRole="radio" accessibilityLabel="默认思考强度"
+                accessibilityState={{ checked: false, disabled: true }} disabled
+                style={{ ...line, minHeight: MIN_TOUCH_TARGET_PT, paddingHorizontal: space.sm }}
+              >
+                <EffortMeter dots={0} active={false} palette={p} />
+                <Text style={heading}>默认</Text>
+              </Pressable>
+            ) : null}
+            {levels.map((level, idx) => {
+              const active = effort === level.toLowerCase();
+              const disabled = !canThink || busy;
               return (
                 <Pressable
-                  key={m.id}
-                  accessibilityRole="radio"
-                  accessibilityLabel={m.id}
-                  accessibilityState={{ checked: active, disabled: controlsDisabled }}
-                  disabled={controlsDisabled}
-                  onPress={() => (editingRole ? onSelectRoleModel(editingRole, m.id) : onSelectModel(m.id))}
+                  key={level} accessibilityRole="radio" accessibilityLabel={`思考强度 ${formatEffortLabel(level)}`}
+                  accessibilityState={{ checked: active, disabled }} disabled={disabled}
+                  onPress={disabled ? undefined : () => onSelectThinking(level)}
                   style={({ pressed }) => ({
-                    minHeight: MIN_TOUCH_TARGET_PT + 4, flexDirection: "row", alignItems: "center", gap: 10,
-                    paddingHorizontal: space.md, paddingVertical: 10,
-                    borderTopWidth: idx === 0 ? 0 : 1, borderTopColor: p.divider,
-                    backgroundColor: pressed ? p.surface3 : active ? p.accentContainer : "transparent",
-                    opacity: controlsDisabled ? 0.5 : 1,
+                    ...line, minHeight: MIN_TOUCH_TARGET_PT, paddingHorizontal: space.sm, maxWidth: "100%",
+                    borderRadius: radius.sm, backgroundColor: active ? p.accentContainer : pressed ? p.surface3 : "transparent",
                   })}
                 >
-                  <ModelBrandIcon model={m.id} provider={m.provider} label={m.label} size={16} color={active ? p.accentText : p.muted} />
-                  <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-                    <Text numberOfLines={1} ellipsizeMode="middle" style={{ fontFamily: active ? fonts.monoBold : fonts.mono, fontSize: 13, color: active ? p.accentText : p.ink }}>
-                      {m.id}
-                    </Text>
-                    {m.label && m.label !== m.id ? <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>{m.label}</Text> : null}
-                  </View>
-                  {ctxHint ? <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>{ctxHint}</Text> : null}
-                  <Text style={{ fontSize: 11, color: p.faint }}>{m.source === "current" ? "当前" : m.source === "recent" ? "常用" : "目录"}</Text>
+                  <EffortMeter dots={effortDotCount(level, idx, levels.length)} active={active} palette={p} />
+                  <Text numberOfLines={1} style={{ ...heading, flexShrink: 1, color: active ? p.accentText : disabled ? p.muted : p.ink }}>
+                    {formatEffortLabel(level)}
+                  </Text>
                   {active ? <MaterialCommunityIcons name="check" size={16} color={p.accentText} /> : null}
                 </Pressable>
               );
             })}
-            {canCustom ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={editingRole ? `设为 ${editingRole}: ${trimmedFilter}` : `切换到 ${trimmedFilter}`}
-                disabled={controlsDisabled}
-                onPress={() => (editingRole ? onSelectRoleModel(editingRole, trimmedFilter) : onSelectModel(trimmedFilter))}
-                style={({ pressed }) => ({
-                  minHeight: MIN_TOUCH_TARGET_PT + 4, flexDirection: "row", alignItems: "center", gap: 10,
-                  paddingHorizontal: space.md, paddingVertical: 10,
-                  borderTopWidth: filteredModels.length > 0 ? 1 : 0, borderTopColor: p.divider,
-                  backgroundColor: pressed ? p.surface3 : "transparent",
-                })}
-              >
-                <ModelBrandIcon model={trimmedFilter} size={16} color={p.accentText} />
-                <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.monoBold, fontSize: 13, color: p.accentText }}>
-                  {editingRole ? `设为 ${editingRole}: ${trimmedFilter}` : `切换到 ${trimmedFilter}`}
+          </View>
+          {effortOnly ? (
+            <PocketButton variant="text" onPress={() => setExpandModels(true)}>切换模型</PocketButton>
+          ) : null}
+        </View>
+      ) : null}
+
+      {overview ? (
+        <View>
+          {OMP_MODEL_ROLES.map(role => (
+            <Pressable
+              key={role} accessibilityRole="button" accessibilityLabel={`设置${OMP_ROLE_LABELS[role]}`}
+              disabled={lock} onPress={lock ? undefined : () => { onEditingRoleChange(role); filter(""); }}
+              style={({ pressed }) => ({
+                ...line, minHeight: MIN_TOUCH_TARGET_PT, paddingVertical: space.md,
+                borderBottomWidth: 1, borderBottomColor: p.divider, backgroundColor: pressed ? p.surface3 : "transparent",
+              })}
+            >
+              <View style={grow}>
+                <Text style={{ ...heading, color: p.ink }}>{OMP_ROLE_LABELS[role]} · {role}</Text>
+                <Text numberOfLines={1} ellipsizeMode="middle" style={{ fontFamily: fonts.mono, fontSize: 12, color: p.muted }}>
+                  {activeModelData.modelRoles?.[role] || "未分配"}
                 </Text>
-                <Text style={{ fontSize: 11, color: p.muted }}>自定义</Text>
+              </View>
+              {!lock ? <MaterialCommunityIcons name="chevron-right" size={18} color={p.muted} /> : null}
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
+
+      {showModels ? (
+        <View style={{ gap: space.sm }}>
+          <PocketSearch
+            value={modelFilter} onChangeText={filter} placeholder={canEdit ? "搜索模型、提供商或输入模型 ID" : "搜索模型或提供商"}
+            editable={!modelSwitching} style={{ borderRadius: radius.md }}
+            onSubmitEditing={() => {
+              // Never submit a partial search to an arbitrary provider.
+              if (exact) select(exact.id);
+              else if (query && filtered.length === 1) select(filtered[0]!.id);
+            }}
+          />
+          {isOmp && !roles && canEdit && !query ? (
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+              {OMP_QUICK_ROLE_CHIPS.map(role => (
+                <Pressable
+                  key={role} accessibilityRole="button" accessibilityLabel={`当前会话使用 ${OMP_ROLE_LABELS[role]}`}
+                  disabled={lock} onPress={lock ? undefined : () => select(`@${role}`)}
+                  style={({ pressed }) => ({
+                    minHeight: MIN_TOUCH_TARGET_PT, paddingHorizontal: space.sm, justifyContent: "center",
+                    backgroundColor: pressed ? p.surface3 : "transparent",
+                  })}
+                >
+                  <Text style={{ ...heading, color: alias === `@${role}` ? p.accentText : p.muted }}>@{role}</Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+          ) : null}
+          <View>
+            {filtered.slice(0, limit).map(model => {
+              const active = catalog.selected === model;
+              const conflict = catalog.ambiguous.has(model.id.toLowerCase());
+              const disabled = lock || conflict;
+              const context = formatContextHint(model.contextWindow);
+              const meta = [
+                model.provider && !model.id.startsWith(model.provider + "/") ? model.provider : "",
+                model.label !== model.id ? model.id : "",
+                context && !conflict ? `${context} 上下文` : "",
+                conflict ? "多个提供商共用此 ID，无法区分" : "",
+              ].filter(Boolean).join(" · ");
+              return (
+                <Pressable
+                  key={model.id} accessibilityRole="radio" accessibilityLabel={model.id}
+                  accessibilityState={{ checked: active, disabled }} disabled={disabled}
+                  onPress={disabled ? undefined : () => select(model.id)}
+                  style={({ pressed }) => ({
+                    ...line, paddingVertical: space.md, paddingHorizontal: space.sm, minHeight: MIN_TOUCH_TARGET_PT,
+                    backgroundColor: pressed ? p.surface3 : active ? p.accentContainer : "transparent",
+                    borderRadius: radius.sm,
+                  })}
+                >
+                  <ModelBrandIcon model={model.id} provider={model.provider} label={model.label} size={19} color={p.muted} />
+                  <View style={grow}>
+                    <Text numberOfLines={1} ellipsizeMode="middle" style={{ fontFamily: fonts.bodyBold, fontSize: 15,
+                      color: active ? p.accentText : disabled ? p.muted : p.ink }}>
+                      {model.label || model.id}
+                    </Text>
+                    {meta ? <Text numberOfLines={1} ellipsizeMode="middle" style={{ fontFamily: fonts.mono, fontSize: 12, color: p.muted }}>{meta}</Text> : null}
+                  </View>
+                  {active ? <MaterialCommunityIcons name="check" size={20} color={p.accentText} /> : null}
+                </Pressable>
+              );
+            })}
+            {filtered.length > limit ? (
+              <PocketButton variant="text" onPress={() => setLimit(limit + MODEL_PAGE)}>显示更多（剩余 {filtered.length - limit}）</PocketButton>
+            ) : null}
+            {!filtered.length && !busy && !pending ? (
+              <Text style={{ ...heading, textAlign: "center", paddingVertical: space.md }}>
+                {query ? "没有匹配的模型" : "尚无可用模型"}
+              </Text>
+            ) : null}
+            {custom ? (
+              <Pressable
+                accessibilityRole="button" accessibilityLabel={`${selector}使用自定义模型 ${query}`}
+                disabled={lock} onPress={lock ? undefined : () => select(query)}
+                style={{ ...line, minHeight: MIN_TOUCH_TARGET_PT, paddingHorizontal: space.sm }}
+              >
+                <Text style={{ ...heading, color: p.accentText }}>按 ID 指定</Text>
+                <Text numberOfLines={1} ellipsizeMode="middle" style={{ ...grow, fontFamily: fonts.mono, color: p.ink }}>{query}</Text>
               </Pressable>
             ) : null}
-          </>
-        )}
-      </View>
+          </View>
+        </View>
+      ) : null}
     </PocketSheet>
   );
 });

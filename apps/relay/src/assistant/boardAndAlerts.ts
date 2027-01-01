@@ -23,7 +23,7 @@ import {
   type WorkspaceTask,
 } from "@herdr-pocket/protocol";
 import { ASSISTANT_ACTION_TTL_MS } from "./actionGuard.ts";
-import { dedupeConsecutiveAnchorSegments } from "./outboundGateway.ts";
+import { dedupeConsecutiveAnchorSegments } from "./outboundFormatters.ts";
 import { resolveScheduledTaskDueAt } from "./quietRuns.ts";
 import { clip, clockTime, cnNumber, normName, oneLine, spokenFor, spokenTime } from "./speech.ts";
 import { timeZone, zoneLabel, zonedDateKey } from "./timezone.ts";

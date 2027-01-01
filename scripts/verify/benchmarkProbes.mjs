@@ -7,93 +7,25 @@
  */
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import {
   REPO_ROOT,
   WORKSPACE_RESOLVE_HOOK_IMPORT,
   buildWorkspaceTestEnv,
-  parseNodeTestSummary,
 } from "./lib.mjs";
+import { collectSuiteEvidence } from "./quality/suite-evidence.mjs";
 import { runDesktopChromeProbe } from "./scorecard/chromeProbe.mjs";
 import { measureDesktopBundleAssets, measureHostdRuntime } from "./scorecard/runtimeProbes.mjs";
+
+export { parseBenchmarkOutputSummary } from "./quality/suite-evidence.mjs";
 
 /** Per-suite timeout protecting benchmark runs from stalled subprocesses (120s for real Chromium E2E). */
 export const BENCHMARK_SUITE_TIMEOUT_MS = 120_000;
 const BENCHMARK_MAX_BUFFER_BYTES = 24 * 1024 * 1024;
 const DEFAULT_TRACE_REL = "dist/benchmarks/traces";
 
-/**
- * Extracts real passed/failed/total case counts from either `node --test` TAP/spec
- * summaries or structured standalone benchmark scripts (e.g. `[adaptive-bench] PASS`).
- */
-export function parseBenchmarkOutputSummary(output, exitCode, mode = "test") {
-  const text = String(output ?? "");
-  if (mode !== "script") {
-    const summary = parseNodeTestSummary(text);
-    if (summary && summary.tests > 0) {
-      let cancelled = 0;
-      for (const m of text.matchAll(/^\s*(?:ℹ|#)\s+cancelled\s+(\d+)\s*$/gm)) {
-        cancelled += Number(m[1]) || 0;
-      }
-      const failCount = (Number(summary.fail) || 0) + cancelled;
-      return {
-        totalCases: Number(summary.tests) || 0,
-        passedCases: Number(summary.pass) || 0,
-        failedCases: failCount,
-        parsed: true,
-      };
-    }
-  }
-
-  // Standalone benchmark scripts emit `[tag] PASS ...` / `[tag] FAIL ...` and/or `ALL PASS: X/Y`.
-  const passLines = text.match(/^\[\w[\w-]*\]\s+PASS\b/gm)?.length ?? 0;
-  const failLines = text.match(/^\[\w[\w-]*\]\s+FAIL\b/gm)?.length ?? 0;
-  if (passLines + failLines > 0) {
-    return {
-      totalCases: passLines + failLines,
-      passedCases: passLines,
-      failedCases: failLines,
-      parsed: true,
-    };
-  }
-
-  const ratioMatch = /\bALL PASS:\s*(\d+)\s*\/\s*(\d+)\b/i.exec(text);
-  if (ratioMatch) {
-    const passed = Number(ratioMatch[1]);
-    const total = Number(ratioMatch[2]);
-    return {
-      totalCases: total,
-      passedCases: passed,
-      failedCases: Math.max(0, total - passed),
-      parsed: true,
-    };
-  }
-
-  return {
-    totalCases: 1,
-    passedCases: exitCode === 0 ? 1 : 0,
-    failedCases: exitCode === 0 ? 0 : 1,
-    parsed: false,
-  };
-}
-
-/**
- * Extracts a concise single-line failure diagnostic from subprocess output.
- */
-function extractFailureHint(stdout, stderr, errMsg) {
-  if (errMsg) return String(errMsg).trim().slice(0, 180);
-  const combined = `${stderr ?? ""}\n${stdout ?? ""}`;
-  const lines = combined
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l && !/^[✔ℹ▶]/.test(l));
-  const hit =
-    lines.find((l) => /(?:AssertionError|TypeError|ReferenceError|^Error:|^✖\s|^not ok\b|^\[\w[\w-]*\]\s+FAIL\b)/i.test(l)) ??
-    lines[lines.length - 1] ??
-    "";
-  return hit.slice(0, 180);
-}
+const SUITE_REPORTER = new URL("./quality/suite-reporter.mjs", import.meta.url).href;
 
 /**
  * Executes a single real benchmark test suite or standalone script check.
@@ -101,12 +33,13 @@ function extractFailureHint(stdout, stderr, errMsg) {
 export function runScenarioSuiteCheck(rootDir, checkSpec) {
   const absFile = resolve(rootDir, checkSpec.file);
   if (!existsSync(absFile)) {
-    if (checkSpec.optionalUntilMerged) {
+    if (checkSpec.optionalUntilMerged && !checkSpec.minimumCases) {
       return {
         id: checkSpec.id,
         title: checkSpec.title,
         file: checkSpec.file,
         pendingOptional: true,
+        cases: [],
         ok: true,
         passedCases: 0,
         failedCases: 0,
@@ -123,8 +56,10 @@ export function runScenarioSuiteCheck(rootDir, checkSpec) {
       pendingOptional: false,
       ok: false,
       passedCases: 0,
-      failedCases: 1,
-      totalCases: 1,
+      cases: [],
+      failedCases: 0,
+      totalCases: 0,
+      incomplete: true,
       durationMs: 0,
       exitCode: -1,
       errorSummary: `基准测试文件缺失: ${checkSpec.file}`,
@@ -140,7 +75,7 @@ export function runScenarioSuiteCheck(rootDir, checkSpec) {
   if (checkSpec.mode === "script") {
     nodeArgs.push(absFile);
   } else {
-    nodeArgs.push("--test", "--test-concurrency=2");
+    nodeArgs.push("--test", "--test-concurrency=2", "--test-reporter", SUITE_REPORTER);
     if (checkSpec.testNamePattern) {
       nodeArgs.push("--test-name-pattern", checkSpec.testNamePattern);
     }
@@ -156,29 +91,14 @@ export function runScenarioSuiteCheck(rootDir, checkSpec) {
     maxBuffer: BENCHMARK_MAX_BUFFER_BYTES,
   });
   const durationMs = Math.round(performance.now() - t0);
-  const combined = `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`;
-  const parsed = parseBenchmarkOutputSummary(combined, proc.status, checkSpec.mode);
-  const ok =
-    proc.status === 0 &&
-    !proc.error &&
-    !proc.signal &&
-    parsed.failedCases === 0 &&
-    parsed.totalCases > 0 &&
-    parsed.passedCases === parsed.totalCases;
-
+  const evidence = collectSuiteEvidence(checkSpec, proc, relative(rootDir, absFile).split(sep).join("/"));
   return {
-    id: checkSpec.id,
+    ...evidence,
     title: checkSpec.title,
-    file: checkSpec.file,
     pendingOptional: false,
-    ok,
-    passedCases: parsed.passedCases,
-    failedCases: parsed.failedCases,
-    totalCases: parsed.totalCases,
     durationMs,
     exitCode: proc.status ?? (proc.signal ? -2 : -1),
-    errorSummary: ok ? "" : extractFailureHint(proc.stdout, proc.stderr, proc.error?.message),
-    rawOutput: ok ? "" : combined.slice(-4000),
+    rawOutput: evidence.ok ? "" : evidence.errorSummary,
   };
 }
 

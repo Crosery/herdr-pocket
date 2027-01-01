@@ -61,8 +61,8 @@ import {
   type FastReplyBoundaryInput,
   type FastReplyBoundaryResult,
 } from "./fastReplyEvidenceGuard.ts";
-import type { Msg } from "./llm.ts";
-import { redactOutboundSecrets } from "./outboundGateway.ts";
+import type { Msg } from "./llmTypes.ts";
+import { redactOutboundSecrets } from "./outboundFormatters.ts";
 import { redactTeaConsultSecrets } from "./teaTools.ts";
 
 export {

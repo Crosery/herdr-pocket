@@ -1,5 +1,6 @@
-import { compareConvEvents } from "./index.ts";
-import type { AgentTodoItem, AgentTodoList, ConvEvent } from "./index.ts";
+import { compareConvEvents } from "./eventOrder.ts";
+import type { AgentTodoItem, AgentTodoList } from "./agentIdentity.ts";
+import type { ConvEvent } from "./eventOrder.ts";
 
 /** Maximum todo items retained in hostd wire snapshots (`TodoProjection` default). */
 export const TODO_PROJECTION_MAX_ITEMS = 96;

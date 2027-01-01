@@ -16,7 +16,12 @@ import { triggerCommitHaptic, useReducedMotionFlag } from "../../theme/pocketMot
 import { PocketButton, PocketInput, PocketSegmented } from "../pocket";
 import { Toggle } from "../rows";
 import { PhoneIdentityFields, ProfileInput, SaveNote, usePhoneProfile, type PhoneProfile } from "./PhoneIdentityFields";
-import type { ProfileBodyProps } from "./PhoneProfileSections";
+import type { ProfileSection } from "../../lib/phoneAssistantProfile";
+
+export type ProfileBodyProps = {
+  subject: ProfileSection | "original";
+  open: (page: "models" | "voice" | "memories" | "prompts" | "portrait", promptId?: string) => void;
+};
 
 type More = ProfileBodyProps["open"];
 type Selection = { mode: "create" } | { mode: "edit" | "delete"; node: AssistantMemoryNode };

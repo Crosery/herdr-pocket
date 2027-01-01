@@ -5,7 +5,7 @@ import {
   isSpaceKeyDeleted,
   type ShellCausalOp,
 } from "../lib/deletionTombstones";
-import type { ShellState, ShellTab } from "./shellStore";
+import type { ShellState, ShellTab } from "../lib/workspaceModel";
 import { listLeaves, removeSplitLeaf, updateLeafContent, type PaneContent, type SplitLeafNode, type SplitNode } from "./splitTree";
 
 type FilePane = Extract<PaneContent, { kind: "file" }> & { resolvedFrom?: string[] };

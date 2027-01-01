@@ -1,1 +1,1 @@
-export * from "../../../../packages/protocol/src/modelErrors.ts";
+export { type ModelErrorText, modelErrorText } from "../../../../packages/protocol/src/public/viewer.ts";

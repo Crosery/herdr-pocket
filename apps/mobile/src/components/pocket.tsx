@@ -27,7 +27,7 @@ import {
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { sharedIosModalCoordinator } from "../lib/iosModalCoordinator";
+import { useSerializedModalVisible } from "../lib/useSerializedModalVisible";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
 import { horizontalPad } from "../lib/layoutMetrics";
@@ -35,59 +35,15 @@ import {
   SHEET_SWIPE_DEFAULT_HEIGHT_PX,
   canStartSheetSwipeDown,
   clampSheetDragOffset,
+  resolvePocketSheetMaxHeight,
   shouldDismissSheetSwipe,
 } from "../lib/sheetSwipe";
 import { useKeyboardState } from "../lib/useKeyboardState";
 
 const SHEET_DISMISS_FALLBACK_EXTRA_MS = 120;
-
-let nextIosModalSlotId = 1;
-
-/**
- * Serializes native `<Modal>` presentation on iOS so two modals (`PocketSheet` + `PocketDialog`
- * or sheet-to-sheet handoff) never overlap in UIKit's `RCTModalHostViewController` stack.
- */
-function useSerializedModalVisible(visible: boolean): { modalVisible: boolean; onNativeDismiss: () => void } {
-  const isIos = Platform.OS === "ios";
-  const slotIdRef = useRef<number | null>(null);
-  if (slotIdRef.current === null) {
-    slotIdRef.current = nextIosModalSlotId++;
-  }
-  const [granted, setGranted] = useState<boolean>(() => !isIos && visible);
-
-  useEffect(() => {
-    if (!isIos) {
-      setGranted(visible);
-      return;
-    }
-    const id = slotIdRef.current!;
-    if (!visible) {
-      setGranted(false);
-      sharedIosModalCoordinator.release(id, false);
-      return;
-    }
-    let alive = true;
-    sharedIosModalCoordinator.request(id, () => {
-      if (alive) setGranted(true);
-      else sharedIosModalCoordinator.release(id, true);
-    });
-    return () => {
-      alive = false;
-      sharedIosModalCoordinator.release(id, false);
-    };
-  }, [isIos, visible]);
-
-  const onNativeDismiss = useCallback(() => {
-    if (isIos && slotIdRef.current !== null) {
-      sharedIosModalCoordinator.release(slotIdRef.current, true);
-    }
-  }, [isIos]);
-
-  return { modalVisible: visible && granted, onNativeDismiss };
-}
 import { CuteIcon } from "./icons";
 import { PocketKeyboardAvoidingView } from "./PocketKeyboardAvoidingView";
-import { IconTile } from "./ui";
+import { IconTile } from "./IconTile";
 
 export type PocketIcon = ComponentProps<typeof MaterialCommunityIcons>["name"];
 
@@ -208,9 +164,7 @@ export function PocketButton({
 
 /** A pill to pick one of a few choices (radio), or to toggle one of many (`multi`). */
 export function PocketChip({
-  on,
-  label,
-  onPress,
+  on, label, onPress, testID,
   lead,
   icon,
   a11y,
@@ -221,6 +175,7 @@ export function PocketChip({
   mono,
 }: {
   on: boolean;
+  testID?: string;
   label: string;
   onPress: () => void;
   lead?: ReactNode;
@@ -236,6 +191,7 @@ export function PocketChip({
   const hasLead = !!lead || !!icon;
   return (
     <Pressable
+      testID={testID}
       accessibilityRole={multi ? "checkbox" : "radio"}
       accessibilityState={{ checked: on, disabled: !!disabled }}
       accessibilityLabel={a11y ?? label}
@@ -258,7 +214,7 @@ export function PocketChip({
     >
       {icon ? <MaterialCommunityIcons name={icon} size={17} color={on ? p.accentText : p.muted} /> : lead}
       {multi && on && !hasLead ? <CuteIcon name="check" size={14} color={p.accentText} strokeWidth={2.6} /> : null}
-      <Text numberOfLines={1} style={{ maxWidth, color: p.ink, fontFamily: mono ? fonts.mono : on ? fonts.bodyBold : fonts.bodySemi, fontSize: mono ? 13 : 13.5 }}>
+      <Text numberOfLines={1} style={{ maxWidth, minWidth: 0, flexShrink: 1, color: p.ink, fontFamily: mono ? fonts.mono : on ? fonts.bodyBold : fonts.bodySemi, fontSize: mono ? 13 : 13.5 }}>
         {label}
       </Text>
       {trailing}
@@ -368,12 +324,13 @@ export function PocketSheet({
   footer?: ReactNode;
   children: ReactNode;
   scroll?: boolean;
-  maxHeight?: `${number}%`;
+  maxHeight?: `${number}%` | number;
 }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
   const { keyboardOpen } = useKeyboardState();
+  const [usableHeight, setUsableHeight] = useState(0);
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
   const closedBottom = keyboardOpen ? 0 : insets.bottom;
@@ -540,12 +497,14 @@ export function PocketSheet({
     scrollOffsetYRef.current = Math.max(0, e.nativeEvent.contentOffset.y);
   }, []);
 
+  const resolvedMaxHeight = resolvePocketSheetMaxHeight(maxHeight, usableHeight);
   if (!modalVisible) return null;
 
   return (
     <Modal visible transparent animationType="none" onDismiss={onNativeDismiss} onRequestClose={dismissSmoothly} statusBarTranslucent navigationBarTranslucent>
       <PocketKeyboardAvoidingView insideModal style={{ flex: 1, justifyContent: "flex-end" }}>
         <Animated.View
+          pointerEvents="none"
           style={{
             position: "absolute",
             top: 0,
@@ -555,25 +514,36 @@ export function PocketSheet({
             backgroundColor: p.scrim,
             opacity: scrimOpacity,
           }}
-        >
-          <Pressable accessibilityLabel="关闭" onPress={dismissSmoothly} style={{ flex: 1 }} />
-        </Animated.View>
-        <Animated.View
-          collapsable={false}
-          accessibilityViewIsModal
+        />
+        <View
+          style={{ flex: 1, justifyContent: "flex-end", marginTop: insets.top }}
           onLayout={(e) => {
             const h = e.nativeEvent.layout.height;
-            if (h > 0) sheetHeightRef.current = h;
-          }}
-          style={{
-            maxHeight,
-            backgroundColor: p.page,
-            borderTopLeftRadius: radius.xl,
-            borderTopRightRadius: radius.xl,
-            overflow: "hidden",
-            transform: [{ translateY }],
+            if (h > 0 && Math.abs(h - usableHeight) > 0.5) setUsableHeight(h);
           }}
         >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="关闭"
+            onPress={dismissSmoothly}
+            style={{ flex: 1 }}
+          />
+          <Animated.View
+            collapsable={false}
+            accessibilityViewIsModal
+            onLayout={(e) => {
+              const h = e.nativeEvent.layout.height;
+              if (h > 0) sheetHeightRef.current = h;
+            }}
+            style={{
+              maxHeight: resolvedMaxHeight,
+              backgroundColor: p.page,
+              borderTopLeftRadius: radius.xl,
+              borderTopRightRadius: radius.xl,
+              overflow: "hidden",
+              transform: [{ translateY }],
+            }}
+          >
           <View collapsable={false} style={{ backgroundColor: "transparent" }} {...handlePan.panHandlers}>
             <View
               collapsable={false}
@@ -600,8 +570,9 @@ export function PocketSheet({
             </View>
           </View>
           {scroll ? (
-            <View collapsable={false} style={{ flexShrink: 1 }} {...bodyPan.panHandlers}>
+            <View collapsable={false} style={{ flexShrink: 1, minHeight: 0 }} {...bodyPan.panHandlers}>
               <ScrollView
+                style={{ flexShrink: 1, minHeight: 0 }}
                 onScroll={handleScroll}
                 scrollEventThrottle={16}
                 keyboardShouldPersistTaps="handled"
@@ -611,14 +582,15 @@ export function PocketSheet({
               </ScrollView>
             </View>
           ) : (
-            <View collapsable={false} style={{ flexShrink: 1, paddingBottom: footer ? 0 : closedBottom }} {...bodyPan.panHandlers}>
+            <View collapsable={false} style={{ flexShrink: 1, minHeight: 0, paddingBottom: footer ? 0 : closedBottom }} {...bodyPan.panHandlers}>
               {children}
             </View>
           )}
           {footer ? (
             <View style={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.sm, paddingBottom: closedBottom + space.md, gap: space.xs, borderTopWidth: 1, borderTopColor: p.divider }}>{footer}</View>
           ) : null}
-        </Animated.View>
+          </Animated.View>
+        </View>
       </PocketKeyboardAvoidingView>
     </Modal>
   );

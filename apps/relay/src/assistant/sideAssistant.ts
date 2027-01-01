@@ -30,7 +30,7 @@ import {
 import { formatPromptCacheKey, type Llm, type LlmResult } from "./llm.ts";
 import type { MemoryMeshStore } from "./memoryStore.ts";
 import { turnMemoryScopes } from "./memoryPromptPolicy.ts";
-import { redactOutboundSecrets } from "./outboundGateway.ts";
+import { redactOutboundSecrets } from "./outboundFormatters.ts";
 import {
   DEFAULT_SCHEDULE_OFFSET_MINUTES, SCHEDULE_MINUTE_MS, parseScheduleTime, scheduleWallTime, type ParsedScheduleTime,
 } from "./scheduleNlp.ts";

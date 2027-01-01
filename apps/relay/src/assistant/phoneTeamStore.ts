@@ -6,9 +6,13 @@ import {
   type PhoneTeamOverview, type PhoneTeamPage, type PhoneTeamSummary,
 } from "@herdr-pocket/protocol";
 import { MAX_PROJECT_BOT_BODY_BYTES, botId, conflict, forbidden, invalid, required } from "./botCollaborationProfile.ts";
-import type { BotCollaborationStore } from "./botCollaborationStore.ts";
 import { directRequestId } from "./roomContext.ts";
 import { MAX_SUBAGENT_TASK_CHARS } from "./subagentEngine.ts";
+
+interface TeamTransactionHost {
+  atomic<T>(fn: () => T): T;
+  generation(id: string): string | undefined;
+}
 
 const main: PhoneTeamContact = { id: "main", name: "主助理", enabled: true };
 type Member = PhoneTeamIdentity;
@@ -46,9 +50,9 @@ export function teamText(value: unknown, limit = PHONE_TEAM_TEXT_LIMIT) {
  * No joins, triggers, events or writes touch owner chats, social accounts, or partner rooms. */
 export class PhoneTeamStore {
   private readonly db: DatabaseSync;
-  private readonly parent: BotCollaborationStore;
+  private readonly parent: TeamTransactionHost;
   private readonly now: () => number;
-  constructor(db: DatabaseSync, parent: BotCollaborationStore, now: () => number) {
+  constructor(db: DatabaseSync, parent: TeamTransactionHost, now: () => number) {
     this.db = db;
     this.parent = parent;
     this.now = now;

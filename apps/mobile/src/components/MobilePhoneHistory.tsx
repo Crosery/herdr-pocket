@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import type { SocialPhoneThread } from "@herdr-pocket/protocol";
-import { PhoneHistoryPager } from "../../../../packages/protocol/src/socialPhonePaging.ts";
+import { PhoneHistoryPager } from "../../../../packages/protocol/src/public/phone-activity.ts";
 import { mapSocialPhoneThreadsToMobileExternal, type MobileThreadComposerState } from "../lib/mobilePhoneSources";
 import type { MobilePhoneSkinPalette } from "../lib/mobilePhoneSkins";
 import { loadToken } from "../lib/auth";

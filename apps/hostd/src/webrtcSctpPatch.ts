@@ -15,7 +15,9 @@
  *  6. Numeric RFC 1982 TSN ordering in SACK gap blocks + SACK+DATA piggybacking + batched-SACK
  *     fast retransmit with cooldown + exact per-message `maybeAbandon`.
  */
-import { patchInboundStreamPop } from "./webrtcTransportPatch.ts";
+import {
+  patchInboundStreamPop, SCTP_DATA_LAST_FRAG, SCTP_DATA_FIRST_FRAG, SCTP_DATA_UNORDERED,
+} from "./webrtcSctpData.ts";
 import type { WeriftSctpChunk, WeriftSctpInternals } from "./webrtcSctpTypes.ts";
 export type {
   WeriftDataChannelInternal,
@@ -45,9 +47,6 @@ const HP_SCTP_FAST_RECOVERY_BURST_CHUNKS = 4;
 const HP_SCTP_SACK_PIGGYBACK_COUNT = 4; // RFC 9260 §6.10 SACK+DATA bundling redundancy on lossy links
 const HP_SCTP_FAST_RTX_MIN_COOLDOWN_MS = 80;
 const HP_SCTP_FAST_RTX_RTO_RATIO = 0.75;
-const HP_SCTP_DATA_LAST_FRAG = 0x01;
-const HP_SCTP_DATA_FIRST_FRAG = 0x02;
-const HP_SCTP_DATA_UNORDERED = 0x04;
 /** High-water chunk depth at which `safeFlush` pauses dequeuing bulk frames so interactive frames keep headroom. */
 export const HP_SCTP_OUTBOUND_BULK_PAUSE_CHUNKS = 96;
 /** Low-water resume chunk depth (half of pause threshold) that immediately wakes `safeFlush` to keep the SCTP pipe full. */
@@ -206,7 +205,7 @@ export function patchWeriftSctpInternals(
         if (!sameMessage(oChunk)) break;
         oChunk.abandoned = true;
         oChunk.retransmit = false;
-        if (typeof oChunk.flags === "number" && (oChunk.flags & HP_SCTP_DATA_FIRST_FRAG) !== 0) {
+        if (typeof oChunk.flags === "number" && (oChunk.flags & SCTP_DATA_FIRST_FRAG) !== 0) {
           break;
         }
       }
@@ -215,7 +214,7 @@ export function patchWeriftSctpInternals(
         if (!sameMessage(oChunk)) break;
         oChunk.abandoned = true;
         oChunk.retransmit = false;
-        if (typeof oChunk.flags === "number" && (oChunk.flags & HP_SCTP_DATA_LAST_FRAG) !== 0) {
+        if (typeof oChunk.flags === "number" && (oChunk.flags & SCTP_DATA_LAST_FRAG) !== 0) {
           break;
         }
       }
@@ -540,14 +539,14 @@ export function patchWeriftSctpInternals(
         const cand = q[i]!;
         if (!isPriorityChunk(cand)) continue;
         const isOrdered =
-          typeof cand.flags !== "number" || (cand.flags & HP_SCTP_DATA_UNORDERED) === 0;
+          typeof cand.flags !== "number" || (cand.flags & SCTP_DATA_UNORDERED) === 0;
         let pickIdx = i;
         if (isOrdered && typeof cand.streamId === "number") {
           for (let j = 0; j < i; j++) {
             const earlier = q[j]!;
             if (
               earlier.streamId === cand.streamId &&
-              (typeof earlier.flags !== "number" || (earlier.flags & HP_SCTP_DATA_UNORDERED) === 0)
+              (typeof earlier.flags !== "number" || (earlier.flags & SCTP_DATA_UNORDERED) === 0)
             ) {
               pickIdx = j;
               break;
@@ -555,7 +554,7 @@ export function patchWeriftSctpInternals(
           }
         }
         const picked = q[pickIdx]!;
-        if (typeof picked.flags !== "number" || (picked.flags & HP_SCTP_DATA_FIRST_FRAG) !== 0) {
+        if (typeof picked.flags !== "number" || (picked.flags & SCTP_DATA_FIRST_FRAG) !== 0) {
           return q.splice(pickIdx, 1)[0];
         }
       }
@@ -637,7 +636,7 @@ export function patchWeriftSctpInternals(
           chunk.__hpUnassignedTsn = false;
         }
         if (typeof chunk.flags === "number") {
-          if ((chunk.flags & HP_SCTP_DATA_LAST_FRAG) === 0) {
+          if ((chunk.flags & SCTP_DATA_LAST_FRAG) === 0) {
             activeFragmentStreamId = typeof chunk.streamId === "number" ? chunk.streamId : null;
             activeFragmentSsn = chunk.streamSeqNum;
           } else if (matchesActiveFragment(chunk)) {

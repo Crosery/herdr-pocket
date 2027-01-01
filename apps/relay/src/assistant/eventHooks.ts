@@ -24,7 +24,7 @@ import {
   type AssistantConditionOperator,
   type AssistantWebhookRecord,
 } from "@herdr-pocket/protocol";
-import type { Sealer } from "./configstore.ts";
+import type { Sealer } from "../sealer.ts";
 import { normalizeMailboxChannel, type MailboxEntry, type TurnMailbox } from "./turnMailbox.ts";
 
 export { WEBHOOK_REPLAY_WINDOW_MS };

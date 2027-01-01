@@ -77,6 +77,12 @@ import {
   PIP_EXPAND_EASING,
   type PipRectLike,
 } from "../lib/pipMotion";
+import {
+  PIP_COLLAPSED_CLEAR_CSS_VAR, PIP_COLLAPSED_DOCK_ATTR, PIP_DEFAULT_H, PIP_DEFAULT_W, PIP_MARGIN,
+  PIP_MAX_H, PIP_MAX_W, PIP_MIN_H, PIP_MIN_W, clampPipPos, clampPipSize,
+  computeCollapsedPipClearancePx, shouldReserveCollapsedPipClearance,
+} from "../lib/pipCollapsedClearance";
+import "../styles/r3-desktop-h5-layout.css";
 import { PocketButton, PocketIconButton, PocketHintButton, PocketTooltip } from "./PocketUI";
 
 type ResizeDir = "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
@@ -88,13 +94,6 @@ function normalizeLocalScreenPerm(raw: string | undefined): LocalScreenPerm {
 }
 
 const useIsomorphicLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : useEffect;
-const PIP_MIN_W = 188;
-const PIP_MAX_W = 880;
-const PIP_MIN_H = 144;
-const PIP_MAX_H = 680;
-const PIP_MARGIN = 10;
-const PIP_DEFAULT_W = 328;
-const PIP_DEFAULT_H = 224;
 /** Right-edge tolerance (px) to decide whether a split pane shares `.v3-main`'s right edge with AiBrowserFloatingPiP. */
 const AIB_RIGHT_EDGE_OVERLAP_TOLERANCE_PX = 48;
 const PIP_FAN_STEP_Y = 34;
@@ -106,30 +105,6 @@ interface PipBox {
   y: number | null;
   w: number;
   h: number;
-}
-
-function clampPipSize(w: number, h: number, parentW?: number, parentH?: number): { w: number; h: number } {
-  const boundW = parentW && parentW > 0 ? parentW : typeof window !== "undefined" ? window.innerWidth : PIP_MAX_W;
-  const boundH = parentH && parentH > 0 ? parentH : typeof window !== "undefined" ? window.innerHeight : PIP_MAX_H;
-  const minW = Math.min(PIP_MIN_W, Math.max(116, boundW - PIP_MARGIN * 2));
-  const minH = Math.min(PIP_MIN_H, Math.max(100, boundH - PIP_MARGIN * 2));
-  const maxW = Math.min(PIP_MAX_W, Math.max(minW, boundW - PIP_MARGIN * 2));
-  const maxH = Math.min(PIP_MAX_H, Math.max(minH, boundH - PIP_MARGIN * 2));
-  return {
-    w: Math.round(Math.max(minW, Math.min(maxW, w))),
-    h: Math.round(Math.max(minH, Math.min(maxH, h))),
-  };
-}
-
-function clampPipPos(x: number, y: number, w: number, h: number, parentW?: number, parentH?: number): { x: number; y: number } {
-  const vw = parentW && parentW > 0 ? parentW : typeof window !== "undefined" ? window.innerWidth : 1200;
-  const vh = parentH && parentH > 0 ? parentH : typeof window !== "undefined" ? window.innerHeight : 800;
-  const maxX = Math.max(PIP_MARGIN, vw - w - PIP_MARGIN);
-  const maxY = Math.max(PIP_MARGIN, vh - h - PIP_MARGIN);
-  return {
-    x: Math.round(Math.max(PIP_MARGIN, Math.min(maxX, x))),
-    y: Math.round(Math.max(PIP_MARGIN, Math.min(maxY, y))),
-  };
 }
 
 function portalIcon(item: Pick<PortalItem, "kind" | "egoSpace">) {
@@ -1386,6 +1361,28 @@ export function SessionPortalPiP({
     userExpandedRef.current = false;
     setCollapsed(true);
   }, [agent?.name, agent?.title, clearHoverTimer, current, dockAgentKey, dockHostId, items.length, onExpandPortal]);
+
+  const reserveCollapsedClearance = shouldReserveCollapsedPipClearance({
+    visible, hasItems: items.length > 0, collapsed: collapsed || Boolean(dockedPortalTab),
+    isTuckedToHeader, mode, isDragged: box.x !== null || box.y !== null,
+    hasSecondaryTopOffset: (sharesMainRightEdge ? secondaryOffsetPx : 0) > 0,
+    insideMobileShell: false,
+  });
+  const compactDockPane = Boolean(parentDims && parentDims.w < 260);
+  useIsomorphicLayoutEffect(() => {
+    const el = rootRef.current;
+    const parent = el?.offsetParent as HTMLElement | null;
+    if (!reserveCollapsedClearance || !el || !parent || parent.closest(".mp-shell")) return;
+    const sync = () => {
+      const px = computeCollapsedPipClearancePx(el.getBoundingClientRect().height, compactDockPane);
+      parent.setAttribute(PIP_COLLAPSED_DOCK_ATTR, "1");
+      parent.style.setProperty(PIP_COLLAPSED_CLEAR_CSS_VAR, `${px}px`);
+    };
+    sync();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(sync) : null;
+    ro?.observe(el);
+    return () => { ro?.disconnect(); parent.removeAttribute(PIP_COLLAPSED_DOCK_ATTR); parent.style.removeProperty(PIP_COLLAPSED_CLEAR_CSS_VAR); };
+  }, [compactDockPane, dockedPortalTab, items.length, reserveCollapsedClearance]);
 
   if (!visible || !items.length || !current || isTuckedToHeader) return null;
 

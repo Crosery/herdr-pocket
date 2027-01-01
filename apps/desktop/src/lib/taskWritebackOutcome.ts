@@ -10,7 +10,8 @@ import {
   type WorkspacePage,
   type WorkspaceRow,
 } from "@herdr-pocket/protocol";
-import type { TaskCard, TaskPriority } from "./taskBoardStore";
+import type { TaskCard } from "./taskBoardModel";
+import type { TaskPriority } from "@herdr-pocket/protocol";
 
 export type TaskWritebackOutcomeKind =
   | "synced"

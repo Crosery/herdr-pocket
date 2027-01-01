@@ -10,7 +10,7 @@ import {
   type BotRoomRecord as ProtocolBotRoomRecord, type BotRoomReplyMode, type BotTemplateId, type Device,
   type NeedsYouItem as ProtocolNeedsYouItem, type NeedsYouOverview, type NeedsYouSource, type NeedsYouUrgency, type SpaceInfo,
 } from "@herdr-pocket/protocol";
-import type { ExtendedProjectBotRecord } from "./projectBotClient";
+
 import { agentSpace } from "./store";
 
 export const NEEDS_YOU_API_PATH = ASSISTANT_NEEDS_YOU_PATH;
@@ -380,7 +380,7 @@ export function buildSpaceBindingChoices(
 }
 
 export function matchBotSpaceBindingChoice(
-  bot: Pick<ExtendedProjectBotRecord, "deviceId" | "spaceId" | "repoPath" | "boundAgentKey">,
+  bot: Pick<BotBindingPatchResult, "deviceId" | "spaceId" | "repoPath" | "boundAgentKey">,
   choices: readonly SpaceBindingChoice[],
 ): SpaceBindingChoice | undefined {
   if (bot.boundAgentKey) {
@@ -430,7 +430,7 @@ export function buildBotBindingPatch(args: {
   };
 }
 
-export function matchLiveAgentsForBot(bot: ExtendedProjectBotRecord, agentsByDevice: Readonly<Record<string, readonly Agent[]>>): Agent[] {
+export function matchLiveAgentsForBot(bot: BotBindingPatchResult, agentsByDevice: Readonly<Record<string, readonly Agent[]>>): Agent[] {
   const all = Object.values(agentsByDevice).flat();
   const normRepo = (bot.repoPath || "").trim().toLowerCase().replace(/\\/g, "/").replace(/\/+$/, "");
   const matched: Agent[] = [];

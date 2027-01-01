@@ -25,6 +25,16 @@ export function resolveMobileSocialAvatarUrl(
   return undefined;
 }
 
+const COMMON_ASSISTANT_PREFIXES = new Set(["小", "老", "阿", "大"]);
+
+/** Picks a distinctive fallback glyph so sibling names like 小鹿 / 小狐 never collapse to "小". */
+export function resolveDistinctAssistantGlyph(name: string | undefined): string {
+  const chars = Array.from((name ?? "").trim());
+  if (chars.length === 0) return "助";
+  if (chars.length >= 2 && COMMON_ASSISTANT_PREFIXES.has(chars[0]!)) return chars[1]!;
+  return chars[0]!;
+}
+
 /** Extracts a single clean CJK/alphanumeric monogram initial (never emoji or punctuation). */
 export function pickMobilePhoneAvatarInitial(
   name: string | undefined,

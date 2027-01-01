@@ -18,7 +18,7 @@ import {
   type SocialPhoneMessage,
 } from "@herdr-pocket/protocol";
 import { HANDOFF_MESSAGE_PREFIX } from "./contextHandoff.ts";
-import type { ContentBlock, Msg } from "./llm.ts";
+import type { ContentBlock, Msg } from "./llmTypes.ts";
 
 /** Canonical versioned prefix for serialized channel context partition IDs. */
 export const CHANNEL_PARTITION_ID_PREFIX = "ccb:v1";

@@ -1,5 +1,9 @@
 declare module "node:test" {
   export interface TestContext {
+    readonly mock: { readonly timers: {
+      enable(options: { apis: ("setTimeout" | "setInterval" | "Date")[]; now?: number }): void;
+      tick(milliseconds: number): void;
+    } };
     skip(message?: string): void;
     after(fn: () => void | Promise<void>): void;
   }

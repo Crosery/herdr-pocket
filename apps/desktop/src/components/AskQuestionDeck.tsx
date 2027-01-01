@@ -3,6 +3,7 @@ import { ArrowRight, Check, ChevronLeft, ChevronRight, CornerDownLeft, HelpCircl
 import type { AskQuestionDeckState, DeckChoiceEntry } from "../lib/askQuestion";
 import { useImeKeyGuard } from "../lib/composerKeys";
 import { PocketBadge } from "./PocketUI";
+import "../styles/narrow-chat-body.css";
 
 export function AskQuestionDeck({
   deck,

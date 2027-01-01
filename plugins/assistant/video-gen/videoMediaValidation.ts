@@ -1,4 +1,4 @@
-import type { AssistantMediaAssetRecord } from "../../../packages/protocol/src/pluginSdk.ts";
+import type { AssistantMediaAssetRecord } from "../../../packages/protocol/src/public/plugin-sdk.ts";
 
 export interface VideoValidationOptions {
   /**

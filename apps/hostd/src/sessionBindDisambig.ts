@@ -6,7 +6,7 @@
  */
 import { canonicalUnifloHarnessId, type Agent, type LogLevel } from "@herdr-pocket/protocol";
 import { diagnoseSessionUnboundReason, type SessionUnboundReason } from "./sessionReadPolicy.ts";
-import { harnessId, type UnifloSession } from "./uniflo.ts";
+import type { UnifloSession } from "./unifloSession.ts";
 
 /** Maximum time gap (ms) between agent process birth and session start for unique proximity disambiguation. */
 export const SAME_CWD_DISAMBIG_BIRTH_WINDOW_MS = 180_000;
@@ -220,15 +220,15 @@ export function evaluateSessionUnboundDiag(
   p: EvaluateSessionUnboundDiagParams,
 ): { level: LogLevel; fields: Record<string, unknown> } | null {
   const { agent: a, agents, sessions, rawPid, fdSupported, hasFdHit, unifloAvailable, clearedRecently, isExited, deduper } = p;
-  const h = harnessId(a.harness);
+  const h = canonicalUnifloHarnessId(a.harness);
   const claimed = new Set(agents.map((x) => x.sessionKey).filter(Boolean));
   const sameHarnessCwdLivePeers =
     h && a.cwd
-      ? agents.filter((x) => !x.sessionKey && !x.isShell && !isExited(x) && harnessId(x.harness) === h && x.cwd === a.cwd).length
+      ? agents.filter((x) => !x.sessionKey && !x.isShell && !isExited(x) && canonicalUnifloHarnessId(x.harness) === h && x.cwd === a.cwd).length
       : 0;
   const unifloCandidatesForHarnessCwd =
     h && a.cwd
-      ? sessions.filter((s) => !s.parent && !claimed.has(s.key) && harnessId(s.harness) === h && s.cwd === a.cwd).length
+      ? sessions.filter((s) => !s.parent && !claimed.has(s.key) && canonicalUnifloHarnessId(s.harness) === h && s.cwd === a.cwd).length
       : 0;
   const reason = diagnoseSessionUnboundReason({
     unifloAvailable,

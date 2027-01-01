@@ -4,6 +4,7 @@ import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { horizontalPad } from "../../lib/layoutMetrics";
+import { resolveStandaloneScrollBottomPad } from "../../lib/mobileNavClearance";
 import { phoneGroups, SETTING_LABELS, type PhoneSetting, type SettingSummary } from "../../lib/phoneSettings";
 import type { DefaultAgentMode } from "../../lib/store";
 import { triggerCommitHaptic, useReducedMotionFlag } from "../../theme/pocketMotion";
@@ -19,7 +20,7 @@ const ICONS: Record<PhoneSetting, ComponentProps<typeof MaterialCommunityIcons>[
   labs: "flask-outline", support: "lifebuoy", about: "information-outline",
 };
 
-export function ExperimentalSettingsView({ mode, onMode, values, onOpen, onBack, embeddedTitles, onReplayAssistantOnboarding }: {
+export function ExperimentalSettingsView({ mode, onMode, values, onOpen, onBack, embeddedTitles, onReplayAssistantOnboarding, bottomPad, viewportBottomInset }: {
   mode: DefaultAgentMode;
   onMode: (mode: DefaultAgentMode) => void;
   values: SettingSummary;
@@ -27,14 +28,24 @@ export function ExperimentalSettingsView({ mode, onMode, values, onOpen, onBack,
   onBack?: () => void;
   embeddedTitles?: readonly string[];
   onReplayAssistantOnboarding?: () => void;
+  bottomPad?: number;
+  viewportBottomInset?: number;
 }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const reduced = useReducedMotionFlag();
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
+  const effectiveBottomPad =
+    typeof bottomPad === "number" && Number.isFinite(bottomPad) && bottomPad >= 0
+      ? bottomPad
+      : resolveStandaloneScrollBottomPad(insets.bottom);
+  const effectiveViewportInset =
+    typeof viewportBottomInset === "number" && Number.isFinite(viewportBottomInset) && viewportBottomInset >= 0
+      ? viewportBottomInset
+      : 0;
   return (
-    <View style={{ flex: 1, paddingTop: insets.top }}>
+    <View style={{ flex: 1, minHeight: 0, overflow: "hidden", paddingTop: insets.top }}>
       <View style={[styles.header, { paddingHorizontal: Math.max(padLeft, padRight) }]}>
         {onBack ? (
           <Pressable
@@ -50,7 +61,9 @@ export function ExperimentalSettingsView({ mode, onMode, values, onOpen, onBack,
       <ScrollView
         testID="experimental-settings-screen"
         keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, paddingBottom: insets.bottom + space.sm }}
+        style={{ flex: 1, minHeight: 0, marginBottom: effectiveViewportInset }}
+        scrollIndicatorInsets={{ bottom: effectiveBottomPad }}
+        contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, paddingBottom: effectiveBottomPad }}
       >
         <View testID="phone-settings-default" style={[styles.hero, { backgroundColor: p.surface, borderColor: p.accentBorder }]}>
           <View style={styles.heroRow}>

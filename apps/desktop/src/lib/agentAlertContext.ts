@@ -1,6 +1,7 @@
 import { hasPromptEvidence } from "./agentPromptEvidence";
 import { noticeIdentity, type Agent, type SpaceInfo } from "@herdr-pocket/protocol";
-import { activeTabIdForSpace, shellStore, tabLeaves, type ShellState } from "../shell/shellStore";
+import { currentWorkspace } from "./workspaceAccess";
+import type { ShellState } from "./workspaceModel";
 import { getAgentByKeyIndex, liveStore } from "./store";
 
 type ViewState = Pick<ShellState, "tabs" | "active" | "selectedSpace" | "activeBySpace"> &
@@ -10,18 +11,21 @@ type ViewState = Pick<ShellState, "tabs" | "active" | "selectedSpace" | "activeB
 export type VisibleAgentKeys = ReadonlySet<string> | null;
 
 export function visibleAgentKeys(
-  state: ViewState = shellStore.get(),
+  state: ViewState | undefined = currentWorkspace()?.store.get(),
   byKey: ReadonlyMap<string, Agent> = getAgentByKeyIndex(liveStore.get().agents),
   spaces: Record<string, readonly SpaceInfo[]> = liveStore.get().spaces,
 ): Set<string> | null {
+  if (!state) return null;
   const visible = new Set<string>();
   if (state.settings) return visible;
   if (state.peek) return visible.add(state.peek);
   if (state.workbenchMode === "assistant" || state.workbenchMode === "tasks") return visible;
-  const id = activeTabIdForSpace(state, key => byKey.get(key), spaces);
+  const view = currentWorkspace();
+  if (!view) return null;
+  const id = view.activeTabIdForSpace(state, key => byKey.get(key), spaces);
   const tab = state.tabs.find(t => t.id === id);
   if (!tab) return state.selectedSpace ? visible : null;
-  for (const leaf of tabLeaves(tab)) {
+  for (const leaf of view.tabLeaves(tab)) {
     if (tab.split?.zoomedPaneId && leaf.id !== tab.split.zoomedPaneId) continue;
     if (leaf.content.kind === "agent") visible.add(leaf.content.agentKey);
   }

@@ -5,7 +5,7 @@ import {
   type AssistantPluginContext,
   type AssistantPluginDefinition,
   type AssistantPluginManifestV1,
-} from "../../../packages/protocol/src/pluginSdk.ts";
+} from "../../../packages/protocol/src/public/plugin-sdk.ts";
 import { callImageEndpoint, IMAGE_REQUEST_TIMEOUT_MS } from "./imageWire.ts";
 import manifestJson from "./manifest.json" with { type: "json" };
 

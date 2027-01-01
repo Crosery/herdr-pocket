@@ -1,4 +1,8 @@
-import type { Agent, AssistantItem, ConvEvent, Device, WorkspaceState, WorkspaceTask } from "./index.ts";
+import type { Agent } from "./agentIdentity.ts";
+import type { AssistantItem } from "./assistantMessages.ts";
+import type { ConvEvent } from "./eventOrder.ts";
+import type { Device } from "./deviceContracts.ts";
+import type { WorkspaceState, WorkspaceTask } from "./assistantWorkspace.ts";
 import { noticeIdentity } from "./noticeCompletion.ts";
 import { humanizeAgentRuntimeDetail, sanitizeAssistantNoticePayload, stripRawToolCallJson } from "./phoneFeedSanitizer.ts";
 

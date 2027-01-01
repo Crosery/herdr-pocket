@@ -7,7 +7,7 @@
  * - Backward-compatible reader seamlessly opens both `sealed:v1:{...}` envelopes and
  *   legacy pre-upgrade plaintext rows without migration downtime.
  */
-import type { Sealer } from "./assistant/configstore.ts";
+import type { Sealer } from "./sealer.ts";
 
 export const SEALED_CONSULT_PREFIX = "sealed:v1:";
 export const CORRUPT_SEALED_CONSULT_PLACEHOLDER = "[密文已失效]";

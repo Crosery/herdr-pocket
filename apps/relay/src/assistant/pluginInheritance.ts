@@ -4,8 +4,8 @@ import {
   ACTION_CHAIN_QUICK_PRESETS, MIN_REDACT_SECRET_LEN, classifyPluginModelCapabilities, getOfficialAssistantPluginMeta,
   sanitizeSafePluginModelId, type DecisionBackendConfig, type ModelAuth, type ModelProtocol,
 } from "@herdr-pocket/protocol";
-import type { LlmTarget } from "./llm.ts";
-import type { PluginRuntimeConfigSlice } from "./pluginRuntime.ts";
+import type { LlmTarget } from "./llmTypes.ts";
+import type { PluginRuntimeConfigSlice } from "./pluginContracts.ts";
 
 export { MIN_REDACT_SECRET_LEN };
 export const CLOUD_MEDIA_PLUGINS = ["image-gen", "video-gen", "audio-tts"] as const;

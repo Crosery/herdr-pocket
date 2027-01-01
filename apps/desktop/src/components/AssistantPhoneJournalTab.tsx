@@ -36,7 +36,7 @@ import {
   type PhoneWorkTarget,
   type Visit,
   type WorkEntry,
-} from "../../../../packages/protocol/src/phoneWorkActivity.ts";
+} from "../../../../packages/protocol/src/public/phone-activity.ts";
 import { ackAssistantIncident, assistantStore, useTeaHouseEnabled } from "../lib/assistant";
 import { assistantPhoneStore } from "../lib/assistantPhoneState";
 import { assistantSourcesStore, refreshAssistantSource } from "../lib/assistantSourcesStore";

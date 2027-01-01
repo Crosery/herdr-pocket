@@ -14,7 +14,7 @@ import {
   getCachedAcpModelsMap,
   useAcpModelsCacheVersion,
 } from "../lib/assistant";
-import { mergeAcpHarnessCatalog, type MergedAcpHarnessOption } from "./AcpHarnessGridPicker";
+import { mergeAcpHarnessCatalog, type MergedAcpHarnessOption } from "../lib/acpHarnessCatalog";
 
 /** Bounded auto-retry ceiling after transient empty responses while the popover stays open. */
 const MAX_EMPTY_AUTO_RETRIES_PER_HARNESS = 3;

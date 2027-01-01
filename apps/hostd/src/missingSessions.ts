@@ -1,5 +1,5 @@
 import type { Agent } from "@herdr-pocket/protocol";
-import type { UnifloSession } from "./uniflo.ts";
+import type { UnifloSession } from "./unifloSession.ts";
 import { SessionRevisionMissing, UNIFLO_EVENTS_CACHE_TTL_POLL_MS } from "./unifloEventsResilience.ts";
 
 type Revision = Pick<UnifloSession, "key" | "source" | "started_at" | "updated_at" | "pid" | "parent">;

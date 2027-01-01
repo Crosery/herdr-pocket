@@ -1,20 +1,7 @@
+import type { AssistantConnectorKind } from "@herdr-pocket/protocol";
 import type { CSSProperties } from "react";
 
-export type SocialBrandId =
-  | "wechat"
-  | "feishu"
-  | "wecom"
-  | "dingtalk"
-  | "qq"
-  | "telegram"
-  | "slack"
-  | "discord"
-  | "email"
-  | "github"
-  | "calendar"
-  | "rss"
-  | "custom_api"
-  | "webhook";
+export type SocialBrandId = AssistantConnectorKind;
 
 interface SocialBrandIconProps {
   brand: SocialBrandId;

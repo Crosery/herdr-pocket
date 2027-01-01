@@ -6,7 +6,7 @@ import {
 import type { BotCollaborationRuntime } from "./botCollaborationRuntime.ts";
 import { CHANNEL_REPLY_TOOL_MAP, searchLazyChannelTools } from "./channelTools.ts";
 import { SOCIAL_PHONE_RECALLED_STATUS_TAG } from "./feishuRecallLedger.ts";
-import type { ToolDef } from "./llm.ts";
+import type { ToolDef } from "./llmTypes.ts";
 import { redactOutboundSecrets } from "./outboundFormatters.ts";
 import { buildPhoneTeamTools } from "./phoneTeamTools.ts";
 import { CHATUI_REPLY, PrivateConsultation, PrivateEvidence, phonePartitionToken } from "./phoneReply.ts";

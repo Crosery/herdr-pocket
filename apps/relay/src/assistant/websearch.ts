@@ -6,7 +6,7 @@
  * outbound HTTP request through `safeFetchPublic` (SSRF & private-IP guard).
  */
 import { resolveRelaySubpathUrl } from "@herdr-pocket/protocol";
-import { htmlToPlainText, safeFetchPublic, type LookupFn } from "./plugins.ts";
+import { htmlToPlainText, safeFetchPublic, type LookupFn } from "./publicWeb.ts";
 
 export type WebSearchProviderId =
   | "brave"

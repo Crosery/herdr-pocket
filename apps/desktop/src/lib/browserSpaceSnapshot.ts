@@ -1,4 +1,4 @@
-import type { BrowserSpace, BrowserSpacesState, BrowserSpaceTab } from "./browserSpaces";
+import type { BrowserSpace, BrowserSpacesState, BrowserSpaceTab } from "./browserSpaceModel";
 import { hydrateRecent, retainExpandedSpaces, mergeSharedTimeline } from "./browserSpaceArchive";
 import { isLegacyUaDowngradeUrl, recoverLegacyUaDowngradeUrl } from "./browserUx";
 import { isBrowserSpaceIdDeleted } from "./deletionTombstones";

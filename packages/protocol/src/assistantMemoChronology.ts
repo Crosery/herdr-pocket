@@ -8,7 +8,7 @@
  * - Surrogate-safe slicing and boundary-aware ASCII code lookup guarantee well-formed UTF-16 previews
  *   and prevent partial code distractors (e.g. L-190 / B36A / LK8 / 9007) from hijacking excerpts.
  */
-import type { AssistantMemoRecord } from "./assistantMemo.ts";
+import type { AssistantMemoRecord } from "./assistantMemoContracts.ts";
 
 const CHECKLIST_LINE_RE = /^[-*]\s*\[[ xX]\]/;
 const CHECKLIST_PREFIX_RE = /^\s*[-*]\s*\[[ xX]\]\s*/;

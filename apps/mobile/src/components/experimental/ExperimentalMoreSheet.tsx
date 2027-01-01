@@ -8,6 +8,7 @@ import {
 import { triggerCommitHaptic, useReducedMotionFlag } from "../../theme/pocketMotion";
 import { usePalette } from "../../theme/theme";
 import { fonts, radius } from "../../theme/tokens";
+import { assistantDestinations, type AssistantDestination } from "../../lib/mobileAssistantDestinations";
 import { PocketSheet } from "../pocket";
 import { PhoneBadge, PhoneIcon, PhoneTabStrip } from "./PhoneTabStrip";
 
@@ -19,7 +20,7 @@ interface Drag {
   from: number;
   to: number;
 }
-type MoreAction = PhoneTab | "settings" | "handoff";
+type MoreAction = PhoneTab | AssistantDestination | "settings" | "handoff";
 
 // Keep the transform bound after release: detaching the animated style can leave a
 // stale native offset on the moved row on Android, even after its layout reorders.
@@ -42,12 +43,13 @@ function SortableRow({ moving, shift, translation, children }: {
   );
 }
 
-export function ExperimentalMoreSheet({ order, active, counts, height, canHandoff, onCommit, onSelect, onDismiss }: {
+export function ExperimentalMoreSheet({ order, active, counts, height, canHandoff, partnersEnabled, onCommit, onSelect, onDismiss }: {
   order: PhoneTab[];
   active: string;
   counts: PhoneBadges;
   height: number;
   canHandoff: boolean;
+  partnersEnabled?: boolean;
   onCommit: (order: PhoneTab[]) => void;
   onSelect: (id: MoreAction) => void;
   onDismiss: () => void;
@@ -155,6 +157,18 @@ export function ExperimentalMoreSheet({ order, active, counts, height, canHandof
         })}
       </View>
       <View style={{ backgroundColor: p.surface, borderRadius: radius.card }}>
+        {(["today", "teahouse"] as const).map((id) => {
+          if (id === "teahouse" && !partnersEnabled) return null;
+          const { title, icon } = assistantDestinations[id];
+          return (
+            <Pressable key={id} testID={`phone-more-${id}`} accessibilityRole="button"
+              accessibilityLabel={title} style={styles.action} onPress={() => onSelect(id)}>
+              <MaterialCommunityIcons name={icon} size={22} color={p.muted} />
+              <Text style={[styles.label, { color: p.ink }]}>{title}</Text>
+              <MaterialCommunityIcons name="chevron-right" size={19} color={p.faint} />
+            </Pressable>
+          );
+        })}
         {canHandoff ? (
           <Pressable testID="phone-handoff" accessibilityRole="button" accessibilityLabel="接续电脑会话" style={styles.action} onPress={() => onSelect("handoff")}>
             <MaterialCommunityIcons name="monitor-arrow-down-variant" size={22} color={p.muted} />

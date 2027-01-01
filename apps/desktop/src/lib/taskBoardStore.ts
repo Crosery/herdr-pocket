@@ -11,9 +11,9 @@ import {
   type UpstreamFeedKind, type TaskTraceMessage, type TaskExecutionTrace as WireTrace,
 } from "@herdr-pocket/protocol";
 import { buildTaskBoardDemoSeed } from "./taskBoardDemoSeed";
-import { isMockServer } from "./mock";
+import { isMockServer } from "./demoIdentity";
 import { parseQuickTaskInput, type QuickTaskParseResult } from "./quickTaskCommand";
-import { rpcCall, restRequest, getActiveToken } from "./relay";
+import { getActiveToken, taskBoardTransport } from "./taskBoardTransport";
 import { liveStore, settingsStore } from "./store";
 import {
   executeDurableTaskCreate,
@@ -26,37 +26,8 @@ import {
 export type { TaskWritebackOutcomeKind, TaskWritebackResult } from "./taskWritebackOutcome";
 
 export type { TaskExecutor, TaskPriority, TaskStatus, TaskSource, WorkspaceTaskRecurrence, UpstreamFeedKind, TaskSessionSnapshot, TaskTraceMessage } from "@herdr-pocket/protocol";
-export interface TaskExecutionTrace extends WireTrace { cloudSyncedAt?: number }
-export interface TaskCard extends WorkspaceTask { trace?: TaskExecutionTrace }
-
-export interface UpstreamFeedItem {
-  id: string;
-  feedId: string;
-  title: string;
-  summary?: string;
-  url?: string;
-  publishedAt?: number;
-  importedTaskId?: string;
-}
-
-export interface UpstreamFeed {
-  id: string;
-  name: string;
-  kind: UpstreamFeedKind;
-  /** Repo slug (`owner/repo`) for GitHub or full HTTP(S) RSS/Atom URL. */
-  target: string;
-  enabled: boolean;
-  lastSyncedAt?: number;
-  lastError?: string;
-  items: UpstreamFeedItem[];
-}
-
-export interface TaskBoardState {
-  tasks: TaskCard[];
-  feeds: UpstreamFeed[];
-  sources?: AssistantSourceItem[];
-  sync?: BoardSync;
-}
+import type { TaskExecutionTrace, TaskCard, UpstreamFeedItem, UpstreamFeed, TaskBoardState, BoardSync } from "./taskBoardModel";
+export type { TaskExecutionTrace, TaskCard, UpstreamFeedItem, UpstreamFeed, TaskBoardState, BoardSync };
 
 const STORAGE_KEY = "herdr-pocket-task-board-v1";
 const LEGACY_SOURCES_KEY = "herdr-pocket-assistant-sources-v1";
@@ -152,12 +123,6 @@ function buildDemoSeed(): TaskBoardState {
   return buildTaskBoardDemoSeed(formatDateKey, addDaysToDateKey);
 }
 
-export type BoardSync = {
-  pending: number;
-  conflicts: string[];
-  storageFailed: boolean;
-  error?: string;
-};
 const listeners = new Set<() => void>();
 const scope = () => JSON.stringify([settingsStore.get().server, settingsStore.get().deviceId]);
 let owner = scope();
@@ -290,7 +255,7 @@ export function syncTaskBoard(version?: number): Promise<void> {
   const session = replica;
   const request = <T,>(path: string, change?: WorkspaceWrite): Promise<T> => {
     if (session !== replica || token !== getActiveToken(server)) throw Error("连接已切换");
-    return restRequest<T>(server, path, { token, ...(change ? { method: "POST", body: JSON.stringify(change) } : {}) });
+    return taskBoardTransport().restRequest<T>(server, path, { token, ...(change ? { method: "POST", body: JSON.stringify(change) } : {}) });
   };
   syncing = (async () => {
     while (requested && session === replica) {
@@ -642,7 +607,7 @@ const writebackAdapter: TaskBoardWritebackAdapter = {
   getLastLocalPersist: () => lastLocalPersist,
   getLastSyncFailure: () => lastSyncFailure,
   syncNow: () => syncTaskBoard(),
-  readWorkspacePage: (server, token, after) => restRequest<WorkspacePage>(server, `${WORKSPACE_PATH}?after=${after}`, { token }),
+  readWorkspacePage: (server, token, after) => taskBoardTransport().restRequest<WorkspacePage>(server, `${WORKSPACE_PATH}?after=${after}`, { token }),
   reconcileVerifiedRow: (row, session) => {
     if (session !== replica || row.kind !== "task" || !row.value) return null;
     // Never advance `replica.cursor` here: only this single verified row is applied,
@@ -817,7 +782,7 @@ export async function assignAndDispatchTaskViaHrp(
 
   if (!isMockServer(settingsStore.get().server)) {
     try {
-      await rpcCall(
+      await taskBoardTransport().rpcCall(
         agent.deviceId,
         "agent.operatorMessage",
         {

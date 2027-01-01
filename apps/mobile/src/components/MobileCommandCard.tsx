@@ -13,6 +13,7 @@ import { resolvePlatformTextSelectable } from "../lib/mobileRenderStability";
 function Text({ selectable, ...rest }: ComponentProps<typeof PaperText>) {
   return <PaperText {...rest} selectable={resolvePlatformTextSelectable(selectable, Platform.OS)} />;
 }
+import { COPY_FEEDBACK_RESET_MS } from "../lib/copyFeedback";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -26,7 +27,6 @@ import { PocketButton } from "./pocket";
 
 const COLLAPSE_RAW_LINE_LIMIT = 14;
 const COLLAPSE_LIST_ITEM_LIMIT = 6;
-const COPY_FEEDBACK_RESET_MS = 1_500;
 
 function formatClock(ts: number): string {
   const d = new Date(ts);

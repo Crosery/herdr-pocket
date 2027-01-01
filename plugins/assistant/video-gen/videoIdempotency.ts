@@ -3,7 +3,7 @@ import type {
   AssistantMediaAssetRecord,
   AssistantPluginContext,
   AssistantPluginToolExecutionResult,
-} from "../../../packages/protocol/src/pluginSdk.ts";
+} from "../../../packages/protocol/src/public/plugin-sdk.ts";
 
 const PLUGIN_EXEC_META_SYMBOL = Symbol.for("atmamis.pluginExecMeta.v1");
 const MAX_LEDGER_ENTRIES = 256;

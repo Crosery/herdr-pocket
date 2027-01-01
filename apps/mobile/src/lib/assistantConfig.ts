@@ -49,10 +49,10 @@ import {
 } from "./acpCatalogClient";
 import { MEMORY_DEFAULT_FETCH_LIMIT, MEMORY_SEARCH_DEFAULT_LIMIT } from "./memoryMeshHelpers";
 import { useLive, useSettings } from "./store";
-import { loadToken } from "./auth";
+import { assistantConfigRequest as request, ConfigRequestError, CONFLICT_TEXT } from "./assistantTransport";
+export { ConfigRequestError, CONFLICT_TEXT } from "./assistantTransport";
 import { markLocalAssistantOnboardingDismissed } from "./mobileAssistantOnboarding";
-import { applyMobileOnboardingPresets } from "./assistant";
-import { syncAssistantWorkspace } from "./assistantWorkspace";
+import { activeMobileWorkspace, applyMobileOnboardingPresets } from "./mobileWorkspaceActions";
 import { isMockServer } from "./mockFlag";
 const loadMockConfig = () => import("./mockConfig").then((m) => m.mockConfig);
 
@@ -90,10 +90,6 @@ const EMPTY: ConfigStore = {
 
 export const useAssistantConfig = create<ConfigStore>()(() => ({ ...EMPTY }));
 
-/** What the person sees when their change crossed another phone's. */
-export const CONFLICT_TEXT = "另一台手机刚改过，已刷新，再改一次";
-const OLD_RELAY = "服务器还不支持在手机上改这些，更新服务器后就能用";
-
 export const PROTOCOL_LABEL: Record<ModelProtocol, string> = {
   openai: "OpenAI 兼容",
   "openai-responses": "Responses / Codex",
@@ -121,56 +117,6 @@ export function speedLine(r: Pick<ModelTestResult, "firstMs" | "totalMs">): stri
 
 /** "1,234 字": how long a prompt is. */
 export const chars = (n: number) => `${String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",")} 字`;
-
-/** A refused request, with the relay's message and its HTTP status (0: never reached it). */
-export class ConfigRequestError extends Error {
-  readonly status: number;
-  readonly code?: string;
-  constructor(message: string, status: number, code?: string) {
-    super(message);
-    this.status = status;
-    this.code = code;
-  }
-}
-
-const hasChinese = (s: string) => /[㐀-鿿]/.test(s);
-
-/** The relay's own words when it gave some; a plain sentence for the ones it leaves in English. */
-function plainMessage(status: number, message: string | undefined): string {
-  if (message && hasChinese(message)) return message;
-  if (status === 404) return OLD_RELAY;
-  if (status === 409) return CONFLICT_TEXT;
-  if (status === 401) return "这台手机的授权失效了，重新配对后再试";
-  if (status === 403) return "这台手机不能改这个";
-  if (status === 413) return "内容太长了，删掉一些再存";
-  if (status >= 500) return `服务器出错了（${status}），过一会儿再试`;
-  return `服务器没接受这个改动（${status}）`;
-}
-
-async function request<T>(path: string, init: { method?: string; body?: unknown; timeoutMs?: number } = {}): Promise<T> {
-  const server = useSettings.getState().server;
-  if (!server) throw new ConfigRequestError("还没连上服务器", 0);
-  const token = await loadToken();
-  const timeoutMs = init.timeoutMs ?? 15_000;
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), timeoutMs);
-  let res: Response;
-  try {
-    res = await fetch(`${server}${path}`, {
-      method: init.method ?? (init.body ? "POST" : "GET"),
-      signal: abort.signal,
-      headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
-      body: init.body ? JSON.stringify(init.body) : undefined,
-    });
-  } catch {
-    throw new ConfigRequestError(abort.signal.aborted ? `等了 ${Math.round(timeoutMs / 1000)} 秒，服务器没有回话` : "连不上服务器，检查一下网络", 0);
-  } finally {
-    clearTimeout(timer);
-  }
-  const body = (await res.json().catch(() => ({}))) as { error?: { code?: string; message?: string } } & T;
-  if (!res.ok) throw new ConfigRequestError(plainMessage(res.status, body.error?.message), res.status, body.error?.code);
-  return body;
-}
 
 /** Turns what the demo throws (an Error with a status) into the same error the relay gives. */
 function asRequestError(e: unknown): ConfigRequestError {
@@ -435,7 +381,7 @@ export async function applyAssistantOnboarding(
       applyAppearanceLocally();
       markLocalAssistantOnboardingDismissed(server, "completed");
       if (Array.isArray(payload.presets) && payload.presets.length > 0) {
-        void syncAssistantWorkspace();
+        void activeMobileWorkspace().syncAssistantWorkspace();
       }
     }
     return res;
@@ -756,6 +702,14 @@ export function onAssistantConfigFrame(f: Extract<ServerFrame, { type: "assistan
   else useAssistantConfig.setState({ promptsStale: true });
 }
 
+const memoryInvalidationListeners = new Set<() => void>();
+
+/** Only initialized projections need refreshes; an inbound frame must not boot the memory UI. */
+export function onMobileMemoryInvalidated(listener: () => void): () => void {
+  memoryInvalidationListeners.add(listener);
+  return () => { memoryInvalidationListeners.delete(listener); };
+}
+
 /** `assistant_memories` frame: cloud memory mesh changed on relay or another client. */
 export function onAssistantMemoriesFrame(f: Extract<ServerFrame, { type: "assistant_memories" }>): void {
   const have = useAssistantConfig.getState().memoryStats;
@@ -766,7 +720,7 @@ export function onAssistantMemoriesFrame(f: Extract<ServerFrame, { type: "assist
   } else {
     useAssistantConfig.setState({ memoriesStale: true });
   }
-  void import("./mobileUnifiedMemories").then((m) => { const c = m.getMobileUnifiedMemoryClient(); if (c.useStore.getState().serverBacked) void c.load(c.useStore.getState().assistantId); }).catch(() => undefined);
+  for (const listener of memoryInvalidationListeners) listener();
 }
 
 /** The socket came back: anything may have changed while it was down. */

@@ -5,7 +5,9 @@
  * stored; tokens and keys never reach the table or the journal.
  */
 import { clipCodePoints as clipText, type Device, type LogEntry, type LogLevel } from "@herdr-pocket/protocol";
-import type { EventQuery, EventRow, Store } from "./store.ts";
+import type { Store } from "./store.ts";
+import type { EventInput, EventQuery, EventRow } from "./eventTypes.ts";
+export type { EventInput };
 import {
   DEFAULT_EVENT_MAX_ROWS,
   DEFAULT_EVENT_RETENTION_MS,
@@ -21,17 +23,6 @@ import {
   resolvePersistedDevicePlatform,
 } from "./telemetryPersistence.ts";
 import type { SanitizedTelemetryEvent } from "./privacyTelemetry.ts";
-
-export interface EventInput {
-  kind: string;
-  msg: string;
-  level?: LogLevel;
-  data?: Record<string, unknown>;
-  /** Device the event is from or about. */
-  device?: string;
-  platform?: string;
-  appVersion?: string;
-}
 
 export interface RelayLogEntry extends LogEntry {
   platform?: string;

@@ -19,7 +19,7 @@ import type {
   UnifiedMemoryPatchInput,
   UnifiedMemorySearchRequest,
 } from "@herdr-pocket/protocol";
-import { ConfigError } from "./configstore.ts";
+import { ConfigError } from "./configContract.ts";
 import { MemoStoreError } from "./memoStore.ts";
 import type { UnifiedMemoryService } from "./unifiedMemoryService.ts";
 

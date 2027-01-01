@@ -1,4 +1,4 @@
-import type { ModelPricingEntry } from "./modelPricing.ts";
+import type { ModelPricingEntry } from "./modelPricingContracts.ts";
 
 const BUILTIN_SNAPSHOT_AT = Date.UTC(2026, 11, 31, 0, 0, 0);
 

@@ -1,5 +1,5 @@
 import type { AgentErrorKind } from "./agentErrorKind.ts";
-import type { ConvEvent } from "./index.ts";
+import type { ConvEvent } from "./eventOrder.ts";
 
 /** Base backoff delay (ms) before automatically sending a continuation turn after a transient error. */
 export const AUTO_RESUME_BASE_DELAY_MS = 4_000;

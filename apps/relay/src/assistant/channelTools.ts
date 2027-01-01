@@ -16,7 +16,7 @@ import {
   type AssistantOriginChannel,
   type AssistantReachoutChannel,
 } from "@herdr-pocket/protocol";
-import type { ToolDef } from "./llm.ts";
+import type { ToolDef } from "./llmTypes.ts";
 import { isStructuralGroupThreadId } from "./outboundFormatters.ts";
 
 const phoneDestination = {

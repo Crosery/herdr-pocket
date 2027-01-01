@@ -1,0 +1,85 @@
+/* Conversation typography, not terminal output. The rail is shared by every
+   expanded child. The outer trace remains responsible for vertical scrolling. */
+.subtasks {
+  container-type: inline-size;
+  min-width: 0;
+  margin-block: 4px;
+  font-family: var(--font-body);
+  color: var(--muted);
+}
+.subtasks .pk-btn:is(.subtask-open, .subtask-toggle) {
+  display: flex;
+  justify-content: flex-start;
+  gap: 8px;
+  min-height: 34px;
+  min-width: 0;
+  height: auto;
+  width: 100%;
+  padding: 4px 6px;
+  color: inherit;
+  border: 0;
+  box-shadow: none;
+  border-radius: 8px;
+  font: inherit;
+  font-size: calc(13px * var(--ts, 1));
+  text-align: start;
+  letter-spacing: normal;
+  line-height: 1.45;
+  background: transparent;
+}
+.subtasks :is(.pk-btn, .pk-icon-btn):focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: -2px;
+}
+.subtasks .pk-btn:is(.subtask-open, .subtask-toggle):hover,
+.subtasks .pk-icon-btn.subtask-aside:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+.subtasks svg, .subtask-title, .subtask-state, .subtask-mark, .subtask-dot {
+  flex: none;
+}
+.subtask-title, .subtask-name { color: var(--ink); font-weight: 550; }
+.subtask-name, .subtask-preview { flex: 1 1 0; min-width: 0; }
+.subtask-preview { color: var(--faint); font-weight: 400; }
+.subtask-arrow { margin-inline-start: auto; }
+.subtask-toggle[aria-expanded=true] .subtask-arrow { transform: rotate(90deg); }
+.subtasks [data-state] { --signal: var(--muted); }
+.subtasks [data-state=working] { --signal: var(--accent-text); }
+.subtasks [data-state=done] { --signal: var(--mint-text); }
+.subtasks [data-state=failed] { --signal: var(--blush-text); }
+.subtasks :is([data-state=approval],[data-state=review],[data-state=waiting]) { --signal: var(--warn-text); }
+.subtask-counts { display: flex; min-width: 0; flex-wrap: wrap; column-gap: 10px; }
+.subtask-counts > span, .subtask-state, .subtask-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--signal);
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 500;
+  white-space: nowrap;
+}
+.subtask-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.subtask-mark { width: 15px; justify-content: center; }
+.subtask-rows { margin-inline-start: 13px; padding-inline-start: 5px; border-inline-start: 1px solid var(--divider); }
+.subtask-row { display: flex; min-width: 0; align-items: center; gap: 2px; }
+.subtask-row .subtask-open { flex: 1 1 0; }
+.subtask-row .pk-icon-btn.subtask-aside {
+  flex: none;
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  border-radius: 6px;
+}
+@container (max-width: 24rem) {
+  .subtask-preview { display: none; }
+  .subtasks .pk-btn.subtask-toggle { flex-wrap: wrap; }
+  .subtask-counts { flex: 1 1 min-content; }
+  .subtask-rows { margin-inline-start: 7px; }
+  .subtask-open > svg { display: none; }
+}
+@container (max-width: 16rem) {
+  .subtasks .pk-btn.subtask-open { display: grid; grid-template-columns: auto minmax(0, 1fr); row-gap: 0; }
+  .subtask-state { grid-column: 2; }
+}

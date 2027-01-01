@@ -22,7 +22,7 @@ import {
   unwrapEnvelopeTitle,
 } from "@herdr-pocket/protocol";
 import { applyActiveTheme, getThemePack, registerThemeReapply, resolveThemeMode, themeStore } from "./themes";
-import { MOBILE_UI_DEFAULT_POLICY_VERSION, resolveMobileUiDefaultPolicy } from "../mobile/mobileUiDefaultPolicy.ts";
+import { withoutLegacyMobileLayout } from "./mobileUiDefaultPolicy.ts";
 import { emitLocalAppearanceChange } from "./appearanceSyncBus";
 
 export function normalizeTutorialStatus(v: unknown): TutorialStatus {
@@ -111,8 +111,6 @@ export interface AppSettings {
   onboarding: "new" | "later" | "done";
   /** Interactive first-run sandbox tutorial status: 0=unseen, 1=in-progress/dismissed, 2=completed (synced to relay). */
   tutorialStatus: TutorialStatus;
-  /** Default focused minimal Mobile/H5 UI (reversible to Classic from Settings). */
-  mobileUiV3: boolean;
   /** Default view when opening a coding session on mobile (`"chat"` or `"term"`). */
   defaultAgentMode?: "chat" | "term";
   /** Opt-in: close explicitly idle/done live agents via hostd `terminal.closeIfIdle` without modal confirmation (default false). */
@@ -164,8 +162,6 @@ type PersistedPrefs = Partial<AppSettings> & {
   sidebarSchemeDefaultV2?: boolean;
   modifierHintsExplicit?: boolean;
   alertChimeOnlyLongTasksExplicit?: boolean;
-  mobileUiClassicLocked?: boolean;
-  mobileUiDefaultPolicyVersion?: number;
 };
 
 /**
@@ -186,7 +182,7 @@ export function parsePersistedPrefs(raw: string | null | undefined): PersistedPr
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    return parsed as PersistedPrefs;
+    return withoutLegacyMobileLayout(parsed) as PersistedPrefs;
   } catch {
     return {};
   }
@@ -203,14 +199,6 @@ function loadPrefs(): PersistedPrefs {
 
 let modifierHintsExplicit = Boolean(loadPrefs().modifierHintsExplicit);
 let alertChimeOnlyLongTasksExplicit = Boolean(loadPrefs().alertChimeOnlyLongTasksExplicit);
-const initialMobileUiPolicy = resolveMobileUiDefaultPolicy({
-  savedMobileUiV3: loadPrefs().mobileUiV3,
-  explicitClassicLocked: loadPrefs().mobileUiClassicLocked,
-  policyVersion: loadPrefs().mobileUiDefaultPolicyVersion,
-});
-let mobileUiClassicLocked = initialMobileUiPolicy.mobileUiClassicLocked;
-let mobileUiDefaultPolicyVersion = initialMobileUiPolicy.mobileUiDefaultPolicyVersion;
-
 let prefsPersistTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingPrefsState: AppSettings | null = null;
 let prefsWindowStartAt = 0;
@@ -252,9 +240,6 @@ function writePrefsNow(s: AppSettings): void {
     showSidebarTopology: s.showSidebarTopology,
     onboarding: s.onboarding,
     tutorialStatus: s.tutorialStatus,
-    mobileUiV3: s.mobileUiV3,
-    mobileUiClassicLocked,
-    mobileUiDefaultPolicyVersion,
     defaultAgentMode: s.defaultAgentMode ?? "chat",
     closeIdleAgentWithoutConfirm: Boolean(s.closeIdleAgentWithoutConfirm),
   });
@@ -402,21 +387,7 @@ function readLegacySidebarGrouping(): SidebarAgentGrouping {
   return "status";
 }
 
-function readUrlMobileUiV3Override(): boolean | null {
-  try {
-    const search = typeof window !== "undefined" ? window.location?.search : "";
-    if (!search || !search.includes("mobileUiV3=")) return null;
-    const raw = new URLSearchParams(search).get("mobileUiV3");
-    if (raw === "1" || raw === "true") return true;
-    if (raw === "0" || raw === "false") return false;
-  } catch {
-    // ignore invalid URL search environments
-  }
-  return null;
-}
-
 const saved = loadPrefs();
-const urlMobileUiV3 = readUrlMobileUiV3Override();
 const savedLastServer = typeof saved.lastServer === "string" && saved.lastServer.trim() ? saved.lastServer : null;
 const savedFoldedGroups: string[] = Array.isArray(saved.foldedGroups)
   ? saved.foldedGroups.filter((g): g is string => typeof g === "string")
@@ -493,12 +464,6 @@ export const settingsStore = createStore<AppSettings>({
         ? "done"
         : "new",
   tutorialStatus: normalizeTutorialStatus(saved.tutorialStatus),
-  mobileUiV3: resolveMobileUiDefaultPolicy({
-    savedMobileUiV3: saved.mobileUiV3,
-    explicitClassicLocked: saved.mobileUiClassicLocked,
-    policyVersion: saved.mobileUiDefaultPolicyVersion,
-    urlOverride: urlMobileUiV3,
-  }).mobileUiV3,
   defaultAgentMode: saved.defaultAgentMode === "term" ? "term" : "chat",
 });
 
@@ -531,12 +496,8 @@ export function updateSettings(patch: Partial<AppSettings>, opts?: UpdateSetting
   if (patch.alertChimeOnlyLongTasks !== undefined) {
     alertChimeOnlyLongTasksExplicit = true;
   }
-  if (patch.mobileUiV3 !== undefined) {
-    mobileUiClassicLocked = !patch.mobileUiV3;
-    mobileUiDefaultPolicyVersion = MOBILE_UI_DEFAULT_POLICY_VERSION;
-  }
   const normalizedPatch: Partial<AppSettings> = {
-    ...patch,
+    ...withoutLegacyMobileLayout(patch),
     ...(patch.statusIndicatorSkin !== undefined
       ? { statusIndicatorSkin: normalizeStatusIndicatorSkin(patch.statusIndicatorSkin) }
       : {}),

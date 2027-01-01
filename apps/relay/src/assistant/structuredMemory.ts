@@ -21,9 +21,9 @@ import {
   ASSISTANT_FIVE_LAYER_LIMITS, DAILY_NOTE_RETENTION_DAYS, diffCalendarDaysUtc, isValidCalendarDateKey,
   type MemoryConsolidationResult, type StructuredMemoryEntry, type StructuredMemoryTier,
 } from "@herdr-pocket/protocol";
-import type { Sealer } from "./configstore.ts";
+import type { Sealer } from "../sealer.ts";
 import { MemoryDismissals } from "./memoryDismissals.ts";
-import { escapeTagPayload } from "./promptCompiler.ts";
+import { escapeTagPayload } from "./promptBoundary.ts";
 import { formatLocalDateTime } from "./scheduledDispatch.ts";
 import { zonedDateKey } from "./timezone.ts";
 

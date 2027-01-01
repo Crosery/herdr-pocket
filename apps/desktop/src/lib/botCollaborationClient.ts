@@ -1,7 +1,7 @@
 /** Multi-bot collaboration client: needs-you feed, multi-bot rooms, 1v1 direct chat guards & store state. */
 import { BOT_ROOM_FULL_TEXT_UNSUPPORTED, BOT_ROOM_MEMBER_UNSUPPORTED, botRoomComposerPath, botRoomMemberIds, confirmBotRoomDeletion, type SendDirectBotRoomMessageRequest } from "@herdr-pocket/protocol";
 import { botRoomTurnStopPath, botRoomTurnTarget, checkBotRoomTurnResult } from "@herdr-pocket/protocol";
-import { advanceCollabNavigation, botSideSurfaceStore, isBotRoomRemoving, runBotRoomRemoval } from "./botLifecycle";
+import { advanceCollabNavigation, botSideSurfaceStore, isBotRoomRemoving, runBotRoomRemoval } from "./botSurfaceState";
 import { clearAllBotRoomTombstones, clearBotRoomDeleted, isBotRoomDeleted, isProjectBotDeleted, markBotRoomDeleted, pruneDeletedRoomFromBotSideSurface } from "./deletionTombstones";
 import { isMockServer } from "./mock";
 import { captureProjectIdentity, observeRemovedBots, projectBotStore, type ExtendedProjectBotRecord } from "./projectBotClient";

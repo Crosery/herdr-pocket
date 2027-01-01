@@ -82,8 +82,8 @@ import {
   removeSharedBrowserHistory,
   sharedBrowserHistoryStore,
   undoRemoveSharedBrowserHistory,
-} from "../components/BrowserHistoryPopover";
-import type { BrowserMarkupExport } from "../components/BrowserMarkupOverlay";
+} from "./browserHistoryStore";
+import type { BrowserMarkupExport } from "./browserMarkupExport";
 import { trackBrowserToolAction } from "./browserDiagTelemetry";
 
 const SITE_SCHEMES_STORAGE_KEY = "herdr-pocket:browser-site-schemes:v1";

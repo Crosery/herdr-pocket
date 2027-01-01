@@ -1,5 +1,6 @@
 import { canonicalUnifloHarnessId } from "../harnessRegistry.ts";
-import type { Agent, SubSession, SubSessionKind } from "../index.ts";
+import type { Agent } from "../agentIdentity.ts";
+import type { SubSession, SubSessionKind } from "../sessionContracts.ts";
 import type { HarnessModeBadge, HarnessModuleAdapter } from "./types.ts";
 
 /** Strict Antigravity Swarm worker roster slug (`^[a-z0-9][a-z0-9_-]{0,23}$`), blocking reserved targets. */

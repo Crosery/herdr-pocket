@@ -1,4 +1,5 @@
-import type { Agent, SubSession } from "../index.ts";
+import type { Agent } from "../agentIdentity.ts";
+import type { SubSession } from "../sessionContracts.ts";
 import type { DshTuiTelemetrySnapshot, HarnessModeBadge, HarnessModuleAdapter } from "./types.ts";
 
 const DSH_TUI_MARKER_RE =

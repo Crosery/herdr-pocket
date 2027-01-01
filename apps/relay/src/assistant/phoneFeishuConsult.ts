@@ -4,7 +4,7 @@
  * phone capability itself. The normal dispatcher alone can publish a final draft.
  */
 import { buildUntrustedGroupDataEnvelope } from "./feishuGroupContext.ts";
-import type { Llm, LlmRequest, LlmResult, Msg } from "./llm.ts";
+import type { Llm, LlmRequest, LlmResult, Msg } from "./llmTypes.ts";
 import { PHONE_TEAM_GUIDANCE, PrivateConsultation, type PhoneTeamTools } from "./phoneReply.ts";
 import { resolveTurnRoundBudget } from "./quietRuns.ts";
 

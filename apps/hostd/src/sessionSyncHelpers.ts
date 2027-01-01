@@ -1,6 +1,6 @@
 import { canonicalUnifloHarnessId, isInteractiveQuestionToolName, isUserVisibleMessageToolName, parseConvPos, type Agent, type ConvEvent, type HostUsageResult, type HostUsageWindow, type SubSession, type UsageRow } from "@herdr-pocket/protocol";
 import type { DarwinFdProbeTarget } from "./sessionhint.ts";
-import type { UnifloSession } from "./uniflo.ts";
+import type { UnifloSession } from "./unifloSession.ts";
 
 /** Fast exponential backoff steps (ms) for retrying newly hinted/unindexed Uniflo named sessions (capped at 10s; replaces 60s blind spot). */
 export const NAMED_SESSION_BACKOFF_STEPS_MS = [1_000, 2_000, 4_000, 8_000, 10_000] as const;

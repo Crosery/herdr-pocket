@@ -33,7 +33,7 @@ import {
 import { clientConfigStore } from "./config";
 import { checkAndApplyH5Update } from "./pwa";
 import { createStore, settingsStore } from "./store";
-import { isMockServer } from "./mock";
+import { isMockServer } from "./demoIdentity";
 import { logger } from "./log";
 import { flushWorkspaceStateNow } from "./workspacePersist";
 

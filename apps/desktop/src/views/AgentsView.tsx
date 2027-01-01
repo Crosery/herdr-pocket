@@ -1,4 +1,4 @@
-import { canShowPendingResponse } from "../../../../packages/protocol/src/traceStage.ts";
+import { canShowPendingResponse } from "../../../../packages/protocol/src/public/conversation.ts";
 import { canInterruptFocused } from "../lib/interactionScope";
 import { isSplitMotionActive } from "../shell/splitMotion";
 import { openSettingsFrame } from "../shell/shellStore";

@@ -6,7 +6,7 @@
  * silent Tier-0 progress notices, cap evictions, cross-device acknowledgments, and
  * thread resets can never drift the unread badge above actual visible actionable notices.
  */
-import type { AssistantItem } from "./index.ts";
+import type { AssistantItem } from "./assistantMessages.ts";
 
 /**
  * Number of most-recent assistant thread items served in `GET /v1/assistant` initial

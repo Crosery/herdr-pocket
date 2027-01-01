@@ -9,7 +9,7 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { normalizeConnectorKind, type RpcErrorCode } from "@herdr-pocket/protocol";
-import { ConfigError } from "./configstore.ts";
+import { ConfigError } from "./configContract.ts";
 import type { ConnectorQuickAuthManager } from "./connectorQuickAuth.ts";
 import type { ConnectorSetupFlow } from "./connectorSetupFlow.ts";
 
