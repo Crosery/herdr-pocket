@@ -102,6 +102,7 @@ import {
   shouldPrewarmTermToChat,
   sliceTailAtPosBoundary,
 } from "../lib/sessionEventsCache";
+import { createSessionStreamHealthState, runSessionStreamHealthStep } from "../lib/sessionStreamHealth";
 import { createSessionEventsRetryGuard, extractResponseCooldownFailure, isUnifloEventsCooldownError, parseSessionEventsError, resolveChatEmptyNoticeState, type SessionEventsFailureInfo } from "../lib/chatEmptyNotice";
 import { ChatEmptyStateNotice, ChatHistoryTopStatus, PlainShellChatTimeline } from "../components/ChatEmptyStateNotice";
 import {
@@ -1169,6 +1170,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const prevScrollTopRef = useRef(0);
   const autoFillCountRef = useRef(0);
   const streamLiveRef = useRef(false);
+  const streamHealthRef = useRef(createSessionStreamHealthState());
   const lastStreamEventAtRef = useRef(0);
   const chatPointerDownRef = useRef(false);
   const hostClockOffsetMsRef = useRef<number | undefined>(undefined);
@@ -1817,47 +1819,81 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             : Math.round(hostClockOffsetMsRef.current * 0.7 + sample * 0.3);
       }
     };
+    const syncStreamHealth = () => {
+      const h = streamHealthRef.current;
+      streamLiveRef.current = h.live;
+      hadOpenRef.current = h.hadOpen;
+      lastStreamEventAtRef.current = h.lastStreamEventAt;
+    };
+    const triggerHealthCatchup = () => {
+      const targetSk = eventsOwnerRef.current.sessionKey ?? agent.sessionKey ?? null;
+      if (!targetSk) return;
+      const catchupEpoch = sessionEpochRef.current;
+      const catchupDelta = extractSessionDeltaAnchor(eventsStateRef.current.events, targetSk, 80);
+      void rpcCall(agent.deviceId, "session.events", { agent: agent.key, ...catchupDelta, limit: 80 })
+        .then((res) => { if (alive) applySessionEventsResponse("poll", agent.key, agent.sessionKey ?? targetSk, res, { reqEpoch: catchupEpoch }); })
+        .catch(() => {});
+    };
+    streamHealthRef.current = createSessionStreamHealthState();
     const unsubSession = subscribeStream(
       agent.deviceId,
       "session",
       { agent: agent.key },
       (ev) => {
         if (!alive || !ev) return;
-        lastStreamEventAtRef.current = Date.now();
         trackHostClockSample(ev);
-        if (ev.kind === "session_cleared") {
-          const evBoundaryTs =
-            typeof ev.boundaryTs === "number" && ev.boundaryTs > 0
-              ? ev.boundaryTs
-              : typeof ev.at === "number" && ev.at > 0
-                ? ev.at
-                : ev.ts || Date.now();
-          performCleanSessionReset({
-            agentKey: agent.key,
-            command: ev.command,
-            boundaryTs: evBoundaryTs,
-            nextSessionKey: ev.nextSessionKey ?? null,
-            program,
-          });
-          return;
-        }
-        if (ev.kind === "session_replace") {
-          handleSessionReplace(agent.key, ev.sessionKey ?? null, (ev.events ?? []) as ConvEvent[], ev.reason, program, {
-            more: ev.more,
-            nextBefore: ev.nextBefore,
-          });
-          return;
-        }
-        if ((ev.kind === "session" || ev.kind === "session_event") && ev.event) {
-          const ce = ev.event as ConvEvent;
-          if (clearBoundaryTsRef.current > 0 && ce.ts > 0 && ce.ts <= clearBoundaryTsRef.current) return;
-          clearColdRetryTimer(false); setSessionEventsError(null);
-          merger.onStreamEvent(ce);
-        }
+        streamHealthRef.current = runSessionStreamHealthStep({
+          state: streamHealthRef.current,
+          frame: ev,
+          renderedEventsCount: eventsLenRef.current,
+          onEnterStale: (_msg, opts) => {
+            if (opts.showBindingHint) setChatBindingSession(true);
+            if (opts.triggerCatchup) triggerHealthCatchup();
+          },
+          onRecoverAlive: (opts) => {
+            notFoundStreamDropRef.current = false;
+            setChatBindingSession(false);
+            setSessionEnded(false);
+            if (opts.triggerCatchup) triggerHealthCatchup();
+          },
+          onCleared: () => {
+            const evBoundaryTs =
+              typeof ev.boundaryTs === "number" && ev.boundaryTs > 0
+                ? ev.boundaryTs
+                : typeof ev.at === "number" && ev.at > 0
+                  ? ev.at
+                  : ev.ts || Date.now();
+            performCleanSessionReset({
+              agentKey: agent.key,
+              command: ev.command,
+              boundaryTs: evBoundaryTs,
+              nextSessionKey: ev.nextSessionKey ?? null,
+              program,
+            });
+          },
+          onReplace: () => {
+            notFoundStreamDropRef.current = false;
+            setChatBindingSession(false);
+            setSessionEnded(false);
+            handleSessionReplace(agent.key, ev.sessionKey ?? null, (ev.events ?? []) as ConvEvent[], ev.reason, program, {
+              more: ev.more,
+              nextBefore: ev.nextBefore,
+            });
+          },
+          onEvent: () => {
+            const ce = ev.event as ConvEvent | undefined;
+            if (!ce) return;
+            if (clearBoundaryTsRef.current > 0 && ce.ts > 0 && ce.ts <= clearBoundaryTsRef.current) return;
+            clearColdRetryTimer(false); setSessionEventsError(null);
+            merger.onStreamEvent(ce);
+          },
+        });
+        syncStreamHealth();
       },
       (st) => {
         if (!alive) return;
         if (st?.code === "not_found") {
+          streamHealthRef.current = { ...streamHealthRef.current, live: false, stale: false, staleMessage: null };
           streamLiveRef.current = false;
           const recentClear = !exitedToShell && clearBoundaryTsRef.current > 0 && Date.now() - clearBoundaryTsRef.current < 15_000;
           const nfVerdict = resolveSessionNotFoundVerdict({ exitedToShell, isShell: Boolean(agent.isShell), renderedEventsCount: eventsLenRef.current, recentClear });
@@ -1872,6 +1908,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         }
         if (st?.kind === "live") {
           const reopened = hadOpenRef.current && !streamLiveRef.current;
+          streamHealthRef.current = { ...streamHealthRef.current, live: true, stale: false, staleMessage: null, hadOpen: true };
           hadOpenRef.current = true;
           streamLiveRef.current = true;
           notFoundStreamDropRef.current = false;
@@ -1894,6 +1931,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               .catch((err) => { if (alive) handleSessionEventsFailure(err, agent.key, agent.sessionKey, reopenEpoch); });
           }
         } else {
+          streamHealthRef.current = { ...streamHealthRef.current, live: false };
           streamLiveRef.current = false;
         }
       },

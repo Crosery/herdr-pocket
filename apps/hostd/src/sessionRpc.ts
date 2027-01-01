@@ -296,7 +296,13 @@ export class SessionRpcReader {
     }
     const handed = await handoffIfSuperseded();
     if (handed) return handed;
-    if (!headEntry?.sameRevEvicted) checkFlight();
+    if (headEntry?.sameRevEvicted) {
+      if (this.source.revision(key) !== revision || (this.source.projectionRevision?.() ?? 0) !== projectionRev) {
+        throw new RpcFailure("conflict", "对话已更新，请重新读取");
+      }
+    } else {
+      checkFlight();
+    }
     return this.finish(target, page, params.sub, Boolean(cursor) || Boolean(headEntry?.sameRevEvicted) || revision !== this.source.revision(key), limit, revision, projectionRev);
   }
 
