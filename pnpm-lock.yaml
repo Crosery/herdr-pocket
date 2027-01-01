@@ -168,6 +168,9 @@ importers:
 
   apps/hostd:
     dependencies:
+      '@cedar-policy/cedar-wasm':
+        specifier: 4.16.0
+        version: 4.16.0
       '@herdr-pocket/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
@@ -202,6 +205,9 @@ importers:
 
   apps/relay:
     dependencies:
+      '@cedar-policy/cedar-wasm':
+        specifier: 4.16.0
+        version: 4.16.0
       '@herdr-pocket/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
@@ -251,6 +257,9 @@ importers:
         version: 5.9.3
 
 packages:
+
+  '@cedar-policy/cedar-wasm@4.16.0':
+    resolution: {integrity: sha512-YB4WP/ei3EMRKhUjVOj6mzbxm2vp0kf/qr5gp8CebhCvsl5o+HWTNNkJ/KsvrnAmmN2e8oNpQvhK46W5z/vHEg==}
 
   '@fidm/asn1@1.0.4':
     resolution: {integrity: sha512-esd1jyNvRb2HVaQGq2Gg8Z0kbQPXzV9Tq5Z14KNIov6KfFD6PTaRIO8UpcsYiTNzOqJpmyzWgVTrUwFV3UF4TQ==}
@@ -622,6 +631,8 @@ packages:
     engines: {node: '>=8'}
 
 snapshots:
+
+  '@cedar-policy/cedar-wasm@4.16.0': {}
 
   '@fidm/asn1@1.0.4': {}
 

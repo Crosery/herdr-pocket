@@ -8,6 +8,7 @@ import { PortalViewerModal } from "../../components/PortalViewerModal";
 import { PocketBadge, PocketButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "../../components/PocketUI";
 import { OfficialServerLoginCard } from "../../components/OfficialServerLoginCard";
 import { ServerMigrationPanel } from "../../components/ServerMigrationPanel";
+import { AssetSharePanel } from "../../components/assetShare";
 import { LocalHostDeps } from "../../components/LocalHostDeps";
 import { HrpCliSection } from "../../components/HrpCliSection";
 import { ActiveAgentIconThemeRow, ActiveFileIconThemeRow, ActiveThemeRow } from "../../components/ThemeStorePanel";
@@ -1703,7 +1704,7 @@ export function MachinesPane({
           {real ? <PocketButton size="sm" variant="ghost" onClick={async () => { const ok = await copyToClipboard(server!); toast(ok ? "服务器地址已复制" : "复制失败", !ok); }}><Copy size={13} /><span>复制地址</span></PocketButton> : null}
         </div>
       </div>
-      <ServerMigrationPanel />
+      <ServerMigrationPanel accountShareSlot={<AssetSharePanel />} />
       <OfficialServerLoginCard server={server} />
       <H5IdentityLockSection />
 

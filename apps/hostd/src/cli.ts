@@ -124,7 +124,7 @@ import {
   syncHrpSkill,
   uninstallHrpSkill,
 } from "./hrpSkill.ts";
-import { selfHintFromEnv } from "./sessionBinding.ts";
+import { selfHintFromEnv } from "./sessionBinding.ts"; import { shareCli } from "./cli/shareCli.ts";
 import { PEERS_INTENT, renderPeerSummary, renderWhere } from "./peerDiscovery.ts";
 import {
   filterAndMergeDualLogs,
@@ -541,6 +541,7 @@ async function main(): Promise<void> {
       });
     case "capabilities":
       return capabilitiesCommand(rest, leadingFlags);
+    case "share": return shareCli(rest, { prefix: `${activeBrand().bin} share`, leadingFlags });
     case "skill":
       return skillCli(rest, leadingFlags);
     case "config":
