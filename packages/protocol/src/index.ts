@@ -9201,6 +9201,9 @@ export {
 export { clipCodePoints } from "./textPreview.ts";
 export * from "./fileFullLoad.ts";
 export * from "./modelErrors.ts";
+export {
+  KITTY_VIRTUAL_PLACEHOLDER, KITTY_PLACEHOLDER_DIACRITICS, isKittyDiacritic, kittyPlaceholderEnd, stripKittyPlaceholders,
+} from "./kittyPlaceholder.ts";
 export * from "./terminalChat.ts";
 export * from "./slashPresentation.ts";
 export * from "./fileIconThemes.ts";
