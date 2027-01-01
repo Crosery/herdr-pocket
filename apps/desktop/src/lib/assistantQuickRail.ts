@@ -224,7 +224,7 @@ export function resolveQuickRailDensity(totalCount: number): QuickRailDensity {
   return "scrollable";
 }
 
-/** Cycles to the previous (`-1`) or next (`+1`) assistant for `Alt+[` / `Alt+]`. */
+/** Cycles to the previous (`-1`) or next (`+1`) assistant for `⌥[` / `⌥]` (`Alt+[` / `Alt+]` on Win/Linux). */
 export function resolveQuickRailNextId(
   items: readonly Pick<AssistantQuickRailItem, "id">[],
   activeId: string,
@@ -237,7 +237,7 @@ export function resolveQuickRailNextId(
   return items[next]?.id ?? null;
 }
 
-/** Maps `Alt+1..9` shortcut digit (`1`-indexed) to the corresponding assistant ID. */
+/** Maps `⌥1..9` (`Alt+1..9` on Win/Linux) shortcut digit (`1`-indexed) to the corresponding assistant ID. */
 export function resolveQuickRailShortcutTarget(
   items: readonly Pick<AssistantQuickRailItem, "id">[],
   digit: number,

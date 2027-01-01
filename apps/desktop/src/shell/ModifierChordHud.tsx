@@ -1,4 +1,12 @@
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
+import {
+  detectActiveShortcutSurface,
+  getSurfaceExtraHints,
+  isShortcutRelevantForSurface,
+  SURFACE_LABELS,
+  type ShortcutSurface,
+} from "../lib/contextualShortcutHints";
+import { ALL_SPACES_KEY, shellStore } from "./shellStore";
 import {
   IS_MAC,
   SHORTCUT_CATEGORIES,
@@ -97,17 +105,30 @@ const PRIORITY_IDS: ShortcutId[] = [
 const PRIORITY_RANK = new Map<ShortcutId, number>(PRIORITY_IDS.map((id, i) => [id, i]));
 
 const STEP_SUMMARY: Record<ShortcutModifierChord, string> = {
-  Mod: "基础导航",
+  Mod: "常用操作",
   "Mod+Shift": "分屏/标签/主题",
   "Mod+Alt": "空间/焦点/模型",
   "Mod+Alt+Shift": "交换/拆分分屏",
 };
 
+function layerStepSummary(chord: ShortcutModifierChord, surface: ShortcutSurface): string {
+  if (chord === "Mod+Shift") {
+    if (surface === "assistant" || surface === "settings" || surface === "usage") return "导航/主题";
+    if (surface === "tasks") return "导航/创建";
+    if (surface === "files" || surface === "browser") return "分屏/标签";
+    return STEP_SUMMARY[chord];
+  }
+  if (chord === "Mod+Alt") {
+    if (surface === "assistant" || surface === "usage") return "模型/用量";
+    return STEP_SUMMARY[chord];
+  }
+  return STEP_SUMMARY[chord];
+}
 const HUD_RAIL_LIMIT_MOD = 7;
 const HUD_RAIL_LIMIT_SUBCHORD = 6;
 
 export interface ChordHudItem {
-  id: ShortcutId;
+  id: string;
   key: string;
   label: string;
   exact: boolean;
@@ -115,13 +136,15 @@ export interface ChordHudItem {
 }
 
 export interface ChordSheetGroup {
-  category: ShortcutCategory;
+  category: ShortcutCategory | "context";
   label: string;
   items: ChordHudItem[];
 }
 
 export interface ChordHudModel {
   chord: ShortcutModifierChord;
+  surface?: ShortcutSurface;
+  surfaceLabel?: string;
   modChips: string[];
   railItems: ChordHudItem[];
   sheetGroups: ChordSheetGroup[];
@@ -137,9 +160,9 @@ export interface ChordHudModel {
 }
 
 /**
- * Pure model builder for the hold-Command HUD + full-coverage floating cheat sheet.
- * Every shortcut whose primary or alt chord equals `chord` (including range/context entries)
- * is guaranteed to appear in `sheetGroups` with zero truncation.
+ * Full-coverage model builder for the hold-Command HUD + complete grouped cheat sheet.
+ * Every shortcut whose primary or alt chord equals `chord` is guaranteed to appear in
+ * `sheetGroups` with zero truncation.
  */
 export function buildChordHudModel(
   chord: ShortcutModifierChord,
@@ -147,7 +170,6 @@ export function buildChordHudModel(
 ): ChordHudModel {
   const modChips = keyChips(chord.split("+"));
 
-  // Full exact list for the currently held modifier chord (0 shortcuts dropped!)
   const exactEntries = shortcutsForChord(chord);
   const exactByCategory = new Map<ShortcutCategory, ChordHudItem[]>();
   for (const entry of exactEntries) {
@@ -167,7 +189,6 @@ export function buildChordHudModel(
     items: exactByCategory.get(cat.id) ?? [],
   })).filter((g) => g.items.length > 0);
 
-  // Compact bottom 28px rail highlights
   const matching = shortcutsMatchingChordPrefix(chord, isMac).filter((entry) => !entry.shortcut.helpOnly);
   matching.sort((a, b) => {
     if (a.exact !== b.exact) return a.exact ? -1 : 1;
@@ -202,13 +223,159 @@ export function buildChordHudModel(
 }
 
 /**
- * Floating bottom chord guide bar + complete grouped cheat sheet shown while holding ⌘ / Ctrl
- * and narrowing live as second/third modifiers (⇧ / ⌥) are added or released. Always pointer-events: none.
+ * Context-aware hold-Command HUD model builder: filters shortcuts down to only those
+ * genuinely relevant for the active `surface`, and appends native platform extra hints
+ * (e.g. `⌥1–9` / `⌥[` / `⌥]` on Assistant macOS; `Alt+1–9` on Windows/Linux).
  */
-export function ModifierChordHud() {
-  const chord = useActiveModifierChord();
+export function buildContextualChordHudModel(
+  chord: ShortcutModifierChord,
+  surface: ShortcutSurface,
+  isMac = IS_MAC,
+): ChordHudModel {
+  const modChips = keyChips(chord.split("+"));
+  const extraHints = getSurfaceExtraHints(surface, chord, isMac);
 
-  const model = useMemo(() => (chord ? buildChordHudModel(chord) : null), [chord]);
+  const exactEntries = shortcutsForChord(chord).filter((entry) =>
+    isShortcutRelevantForSurface(entry.shortcut.id, surface),
+  );
+  const exactByCategory = new Map<ShortcutCategory, ChordHudItem[]>();
+  for (const entry of exactEntries) {
+    const list = exactByCategory.get(entry.shortcut.category) ?? [];
+    list.push({
+      id: entry.shortcut.id,
+      key: entry.actionChip,
+      label: SHORT_LABELS[entry.shortcut.id] ?? entry.shortcut.label,
+      exact: true,
+      when: entry.shortcut.when,
+    });
+    exactByCategory.set(entry.shortcut.category, list);
+  }
+
+  const sheetGroups: ChordSheetGroup[] = [];
+  if (extraHints.length > 0) {
+    sheetGroups.push({
+      category: "context",
+      label: "当前页专属",
+      items: extraHints.map((item) => ({
+        id: item.id,
+        key: item.key,
+        label: item.label,
+        exact: true,
+      })),
+    });
+  }
+  for (const cat of SHORTCUT_CATEGORIES) {
+    const items = exactByCategory.get(cat.id);
+    if (items && items.length > 0) {
+      sheetGroups.push({ category: cat.id, label: cat.label, items });
+    }
+  }
+
+  const matching = shortcutsMatchingChordPrefix(chord, isMac).filter(
+    (entry) => !entry.shortcut.helpOnly && isShortcutRelevantForSurface(entry.shortcut.id, surface),
+  );
+  matching.sort((a, b) => {
+    if (a.exact !== b.exact) return a.exact ? -1 : 1;
+    const ra = PRIORITY_RANK.get(a.shortcut.id) ?? 999;
+    const rb = PRIORITY_RANK.get(b.shortcut.id) ?? 999;
+    if (ra !== rb) return ra - rb;
+    return 0;
+  });
+
+  const maxRailItems = chord === "Mod" ? HUD_RAIL_LIMIT_MOD : HUD_RAIL_LIMIT_SUBCHORD;
+  const railExtra: ChordHudItem[] = extraHints.map((h) => ({
+    id: h.id,
+    key: h.key,
+    label: h.label,
+    exact: true,
+  }));
+  const railItems: ChordHudItem[] = [
+    ...railExtra,
+    ...matching.slice(0, Math.max(0, maxRailItems - railExtra.length)).map((item) => ({
+      id: item.shortcut.id,
+      key: item.actionChip,
+      label: SHORT_LABELS[item.shortcut.id] ?? item.shortcut.label,
+      exact: item.exact,
+      when: item.shortcut.when,
+    })),
+  ];
+
+  // Only show modifier layer steps that actually have relevant shortcuts on this surface.
+  const steps = nextModifierSteps(chord, isMac)
+    .map((s) => {
+      const relevantCount = shortcutsForChord(s.targetChord).filter((entry) =>
+        isShortcutRelevantForSurface(entry.shortcut.id, surface),
+      ).length;
+      return {
+        ...s,
+        count: relevantCount,
+        hint: layerStepSummary(s.targetChord, surface),
+      };
+    })
+    .filter((s) => s.count > 0);
+
+  return {
+    chord,
+    surface,
+    surfaceLabel: SURFACE_LABELS[surface],
+    modChips,
+    railItems,
+    sheetGroups,
+    exactTotalCount: exactEntries.length + extraHints.length,
+    steps,
+    helpKey: shortcutText("shortcutHelp"),
+  };
+}
+
+function useActiveShortcutSurface(override?: ShortcutSurface): ShortcutSurface {
+  const derived = shellStore.use((s) => {
+    const scopeKey = s.selectedSpace ?? ALL_SPACES_KEY;
+    const activeTabId = s.active ?? s.activeBySpace[scopeKey] ?? null;
+    const activeTab = activeTabId ? s.tabs.find((t) => t.id === activeTabId) : undefined;
+    const domSurface =
+      typeof document !== "undefined" ? document.documentElement.dataset.activeSurfaceOverride : undefined;
+    return detectActiveShortcutSurface({
+      workbenchMode: s.workbenchMode,
+      settingsSection: s.settings,
+      browserHubOpen: s.browserHubOpen,
+      hasAssistantInlineBrowser: Boolean(s.assistantInlineBrowser),
+      activeTabKind: activeTab?.kind ?? null,
+      activePaneMode: activeTab && activeTab.kind === "agent" ? activeTab.mode ?? "chat" : null,
+      domSurface,
+    });
+  });
+
+  const surface = override ?? derived;
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    document.documentElement.dataset.activeSurface = surface;
+  }, [surface]);
+
+  return surface;
+}
+
+/**
+ * Context-aware floating hold-Command (`⌘` / `Ctrl`) guide bar & grouped cheat sheet.
+ * Automatically detects the active surface from `shellStore` (no parent prop threading needed),
+ * filters out irrelevant shortcuts, renders native platform keycap glyphs, and sits cleanly on
+ * the centralized `--z-tour` layer above popovers/dropdowns/modals. Always `pointer-events: none`.
+ */
+export function ModifierChordHud({
+  surfaceOverride,
+  chordOverride,
+}: {
+  surfaceOverride?: ShortcutSurface;
+  chordOverride?: ShortcutModifierChord | null;
+} = {}) {
+  const activeChord = useActiveModifierChord();
+  const chord = chordOverride !== undefined ? chordOverride : activeChord;
+  const surface = useActiveShortcutSurface(surfaceOverride);
+
+  const model = useMemo(
+    () => (chord ? buildContextualChordHudModel(chord, surface, IS_MAC) : null),
+    [chord, surface],
+  );
 
   if (!chord || !model) return null;
 
@@ -217,6 +384,7 @@ export function ModifierChordHud() {
       <div
         className="v3-chord-sheet"
         data-chord={chord}
+        data-surface={surface}
         data-testid="modifier-chord-sheet"
         aria-hidden="true"
       >
@@ -228,51 +396,66 @@ export function ModifierChordHud() {
                   {chip}
                 </kbd>
               ))}
+              {model.surfaceLabel ? (
+                <span className="v3-chord-surface-pill" data-testid="modifier-chord-surface-pill">
+                  {model.surfaceLabel}
+                </span>
+              ) : null}
               <span className="v3-chord-sheet-title">{STEP_SUMMARY[chord]}</span>
               <span className="v3-chord-sheet-count mono num">{model.exactTotalCount} 项</span>
             </div>
-            {model.steps.length > 0 ? (
-              <div className="v3-chord-sheet-layers">
-                {model.steps.map((step) => (
-                  <span key={step.targetChord} className="v3-chord-step">
-                    <span>+</span>
-                    <kbd className="v3-chord-cap is-next">{step.addChip}</kbd>
-                    <span className="v3-chord-step-label">
-                      {step.hint}
-                    </span>
-                    <span className="v3-chord-layer-count mono num">{step.count}</span>
-                  </span>
-                ))}
-              </div>
-            ) : (
-              <span className="v3-chord-step-label">{model.helpKey} 完整列表</span>
-            )}
+            <div className="v3-chord-sheet-layers">
+              {model.steps.map((step) => (
+                <span key={step.targetChord} className="v3-chord-step">
+                  <span>+</span>
+                  <kbd className="v3-chord-cap is-next">{step.addChip}</kbd>
+                  <span className="v3-chord-step-label">{step.hint}</span>
+                  <span className="v3-chord-layer-count mono num">{step.count}</span>
+                </span>
+              ))}
+              <span className="v3-chord-step-label">{model.helpKey} 全部快捷键</span>
+            </div>
           </div>
-          <div className="v3-chord-sheet-grid">
-            {model.sheetGroups.map((group) => (
-              <div key={group.category} className="v3-chord-sheet-col">
-                <div className="v3-chord-sheet-cat">{group.label}</div>
-                <div className="v3-chord-sheet-list">
-                  {group.items.map((item) => (
-                    <span key={item.id} className="v3-chord-sheet-item">
-                      <kbd className="v3-chord-key">{item.key}</kbd>
-                      <span className="v3-chord-sheet-label">{item.label}</span>
-                    </span>
-                  ))}
+          {model.sheetGroups.length > 0 ? (
+            <div className="v3-chord-sheet-grid">
+              {model.sheetGroups.map((group) => (
+                <div key={group.category} className="v3-chord-sheet-col">
+                  <div className="v3-chord-sheet-cat">{group.label}</div>
+                  <div className="v3-chord-sheet-list">
+                    {group.items.map((item) => (
+                      <span key={item.id} className="v3-chord-sheet-item">
+                        <kbd className="v3-chord-key">{item.key}</kbd>
+                        <span className="v3-chord-sheet-label">{item.label}</span>
+                      </span>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          ) : (
+            <div className="v3-chord-sheet-empty">
+              当前层没有专属快捷键 · 按 {model.helpKey} 查看全部
+            </div>
+          )}
         </div>
       </div>
 
-      <div className="v3-chord-hud" data-chord={chord} role="status" aria-live="off">
+      <div
+        className="v3-chord-hud"
+        data-chord={chord}
+        data-surface={surface}
+        role="status"
+        aria-live="off"
+      >
         <div className="v3-chord-mods" aria-label="当前按住的修饰键">
           {model.modChips.map((chip) => (
             <kbd key={chip} className="v3-chord-cap is-held">
               {chip}
             </kbd>
           ))}
+          {model.surfaceLabel ? (
+            <span className="v3-chord-surface-pill is-compact">{model.surfaceLabel}</span>
+          ) : null}
         </div>
         <div className="v3-chord-items">
           {model.railItems.map((item) => (
@@ -282,23 +465,18 @@ export function ModifierChordHud() {
             </span>
           ))}
         </div>
-        {model.steps.length > 0 ? (
-          <div className="v3-chord-next">
-            {model.steps.map((step) => (
-              <span key={step.targetChord} className="v3-chord-step">
-                <span>+</span>
-                <kbd className="v3-chord-cap is-next">{step.addChip}</kbd>
-                <span className="v3-chord-step-label">{step.hint}</span>
-              </span>
-            ))}
-          </div>
-        ) : (
-          <div className="v3-chord-next">
-            <span className="v3-chord-step">
-              <span className="v3-chord-step-label">{model.helpKey} 完整列表</span>
+        <div className="v3-chord-next">
+          {model.steps.slice(0, 2).map((step) => (
+            <span key={step.targetChord} className="v3-chord-step">
+              <span>+</span>
+              <kbd className="v3-chord-cap is-next">{step.addChip}</kbd>
+              <span className="v3-chord-step-label">{step.hint}</span>
             </span>
-          </div>
-        )}
+          ))}
+          <span className="v3-chord-step">
+            <span className="v3-chord-step-label">{model.helpKey} 全部</span>
+          </span>
+        </div>
       </div>
     </>
   );
