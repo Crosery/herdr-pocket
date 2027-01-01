@@ -207,7 +207,7 @@ export function createHostRelayCutoverHandlers(
       bridge.applyConfig(restoredConfig);
       if (old && old.readyState === WebSocket.OPEN) {
         bridge.setMigrating(false);
-        bridge.setWs(old, oldWelcomed === old ? old : old);
+        bridge.setWs(old, oldWelcomed === old ? old : null);
         bridge.publishNow();
         bridge.publishBootstrap();
         return;

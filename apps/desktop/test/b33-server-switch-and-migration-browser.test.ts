@@ -45,8 +45,8 @@ window.WebSocket = StubWebSocket;
 const { WORKSPACE_MIGRATION_BUNDLE_PATH, WORKSPACE_MIGRATION_IMPORT_PATH } = await import("@herdr-pocket/protocol");
 const { ToastProvider } = await import("/src/components/PocketUI.tsx");
 const { MachinesPane } = await import("/src/views/settings/FramePanes.tsx");
-const { serverProfilesStore, setRemoteHostMigrateInvokerForTest, upsertServerProfile } = await import("/src/lib/serverProfiles.ts");
-const { applyAuthenticatedPairResponse } = await import("/src/lib/relay.ts");
+const { serverProfilesStore, setRemoteHostMigrateInvokerForTest, upsertServerProfile, invokeRemoteHostMigrate } = await import("/src/lib/serverProfiles.ts");
+const { applyAuthenticatedPairResponse, signOut } = await import("/src/lib/relay.ts");
 const { applyThemeAttribute, liveStore, settingsStore, updateSettings } = await import("/src/lib/store.ts");
 
 const rootEl = document.getElementById("test");
@@ -249,9 +249,106 @@ function auditLayout(rootSelector = ".settings-frame") {
   return { nativeControls, hasEmoji, clipped, squashed, occluded };
 }
 
+async function testWsAndSecurityHardening() {
+  // 1. Auto-snapshot on mount for upgraded existing self-hosted user (empty profiles initially).
+  localStorage.clear();
+  serverProfilesStore.set({ profiles: [], pendingOffline: [] });
+  await applyAuthenticatedPairResponse(SELF_HOSTED_URL, {
+    token: SELF_TOKEN,
+    device: { id: "viewer-self-upgrade", name: "Upgraded Mac", kind: "viewer", online: true, createdAt: 1, lastSeenAt: Date.now() },
+  });
+  // Clear profiles to simulate a freshly upgraded client whose store was empty while connected.
+  serverProfilesStore.set({ profiles: [], pendingOffline: [] });
+  liveStore.set({
+    link: "online", hasSnapshot: true, rttMs: 12, relayConnectMs: 20, lastPongAt: Date.now(),
+    devices: {
+      "host-live-self": { id: "host-live-self", name: "Existing Self Host", kind: "host", platform: "darwin", online: true, version: "0.3.46", createdAt: 1, lastSeenAt: Date.now() },
+    },
+    agents: {}, spaces: {},
+  });
+  flushSync(() => {
+    root.render(
+      h(ToastProvider, null,
+        h("div", { className: "settings-frame" },
+          h(MachinesPane, { onConnectRelay: () => {}, onPairPhone: () => {}, onAddComputer: () => {} }),
+        ),
+      ),
+    );
+  });
+  const snapshotted = serverProfilesStore.get().profiles.find((p) => p.server === SELF_HOSTED_URL);
+  const autoSnapshottedHosts = snapshotted?.lastKnownHosts?.map((x) => x.id) ?? [];
+
+  // 2. Sign-out purges revoked server profile & token immediately.
+  await signOut();
+  const afterSignOutHasSelf = serverProfilesStore.get().profiles.some((p) => p.server === SELF_HOSTED_URL);
+
+  // 3. Tauri mode NEVER writes tokens to localStorage and scrubs any legacy copy.
+  localStorage.setItem("atmamis-server-profiles-v1", '{"profiles":[{"server":"https://stale.example.com","token":"stale"}]}');
+  window.__TAURI_INTERNALS__ = { invoke: async () => null };
+  upsertServerProfile({
+    server: OFFICIAL_URL, token: OFFICIAL_TOKEN, deviceId: "dev-tauri-1", deviceName: "Tauri Mac", isOfficial: true,
+  });
+  const tauriLocalStorageAfterWrite = localStorage.getItem("atmamis-server-profiles-v1");
+  delete window.__TAURI_INTERNALS__;
+
+  // 4. invokeRemoteHostMigrate WS hardening: unauthorized -> immediate fail; RPC sent ONLY after welcome; error frame -> immediate fail.
+  setRemoteHostMigrateInvokerForTest(null);
+  const prevFetch = window.fetch;
+  const prevWs = window.WebSocket;
+  let unauthErr = "";
+  window.fetch = async () => new Response(JSON.stringify({ error: { code: "unauthorized" } }), { status: 401, headers: { "Content-Type": "application/json" } });
+  try {
+    await invokeRemoteHostMigrate("https://unauth.pocket.example.com", "hp_dead_token_012345678901234567890123456789", "h1", { targetServer: OFFICIAL_URL, pairCode: "ABCD-1234" }, 2_000);
+  } catch (e) { unauthErr = e instanceof Error ? e.message : String(e); }
+
+  // Verify RPC waits for welcome and rejects immediately on error frame.
+  let sentBeforeWelcome = false;
+  let sentAfterWelcome = false;
+  let errorFrameErr = "";
+  window.fetch = async () => Response.json({ ticket: "tk_test_1" });
+  window.WebSocket = class FakeWs {
+    constructor() {
+      setTimeout(() => {
+        if (this.onopen) this.onopen();
+        setTimeout(() => {
+          if (this.onmessage) this.onmessage({ data: JSON.stringify({ type: "welcome", device: { id: "v1", kind: "viewer" } }) });
+          setTimeout(() => {
+            if (this.onmessage) this.onmessage({ data: JSON.stringify({ type: "error", error: { code: "forbidden", message: "拒绝迁移权限" } }) });
+          }, 15);
+        }, 15);
+      }, 10);
+    }
+    send(raw) {
+      const f = JSON.parse(raw);
+      if (f.type === "rpc") {
+        if (!this._welcomed) sentBeforeWelcome = true;
+        else sentAfterWelcome = true;
+      }
+    }
+    set onmessage(fn) {
+      this._onmsg = (ev) => {
+        try { if (JSON.parse(ev.data).type === "welcome") this._welcomed = true; } catch {}
+        fn(ev);
+      };
+    }
+    get onmessage() { return this._onmsg; }
+    close() {}
+  };
+  const t0 = Date.now();
+  try {
+    await invokeRemoteHostMigrate("https://ws-check.pocket.example.com", SELF_TOKEN, "h1", { targetServer: OFFICIAL_URL, pairCode: "ABCD-1234" }, 5_000);
+  } catch (e) { errorFrameErr = e instanceof Error ? e.message : String(e); }
+  const errorFrameElapsedMs = Date.now() - t0;
+
+  window.fetch = prevFetch;
+  window.WebSocket = prevWs;
+  return { autoSnapshottedHosts, afterSignOutHasSelf, tauriLocalStorageAfterWrite, unauthErr, sentBeforeWelcome, sentAfterWelcome, errorFrameErr, errorFrameElapsedMs };
+}
+
 window.run = {
   seedAndMount,
   auditLayout,
+  testWsAndSecurityHardening,
   getCurrentServer: () => settingsStore.get().server,
   setOfflineCameOnline: (v) => { window.migrationLog.offlineCameOnline = v; },
   getMigrationLog: () => window.migrationLog,
@@ -355,6 +452,17 @@ test("B-33 real Chromium E2E: official node label, collapsible deploy guide, 1-c
           assert.equal(await page.evalJson('window.run.attr("[data-testid=\\"current-server-card\\"]", "data-server-mode")'), "relay", `${ctx}: switched back to self-hosted relay`);
         }
       }
+
+      // 7. Security & reliability hardening: auto-snapshot, sign-out purge, Tauri zero-localStorage, WS welcome/error/unauthorized
+      const sec = await page.evalJson("window.run.testWsAndSecurityHardening()");
+      assert.deepEqual(sec.autoSnapshottedHosts, ["host-live-self"], "existing connected user must auto-snapshot current server + live hosts");
+      assert.equal(sec.afterSignOutHasSelf, false, "signOut must purge signed-out server profile and token");
+      assert.equal(sec.tauriLocalStorageAfterWrite, null, "Tauri mode must NEVER leave bearer tokens in localStorage");
+      assert.match(sec.unauthErr, /凭证已失效/, "unauthorized stream-ticket must fail immediately");
+      assert.equal(sec.sentBeforeWelcome, false, "WS RPC must NOT fire before welcome");
+      assert.equal(sec.sentAfterWelcome, true, "WS RPC must fire right after welcome");
+      assert.match(sec.errorFrameErr, /拒绝迁移权限/, "WS error frame must reject immediately");
+      assert.ok(sec.errorFrameElapsedMs < 2_000, `error frame should fail fast, took ${sec.errorFrameElapsedMs}ms`);
     },
   );
 });

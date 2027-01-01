@@ -29,7 +29,7 @@ const MAX_ITEMS_PER_BUCKET = 5_000;
 
 export interface WorkspaceMigrationDeps {
   req: IncomingMessage; res: ServerResponse; path: string; url: URL;
-  auth: "admin" | Device | null; authenticate: () => "admin" | Device | null; sourceServer?: string;
+  auth: "admin" | Device | null; authenticate: () => "admin" | Device | null; isMultiTenant?: boolean; sourceServer?: string;
   memoryMesh: MemoryMeshStore; memoStore: AssistantMemoStore; workspace: WorkspaceStore;
   config: ConfigStore; assistant: Assistant;
   reconfigure: (by: string, reason: string) => void;
@@ -46,9 +46,10 @@ const emptyCount = (): WorkspaceMigrationBucketCount => ({ added: 0, updated: 0,
 const asTs = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
 
 export function exportWorkspaceMigrationBundle(
-  deps: Pick<WorkspaceMigrationDeps, "sourceServer" | "memoryMesh" | "memoStore" | "workspace" | "config" | "assistant">,
+  deps: Pick<WorkspaceMigrationDeps, "isMultiTenant" | "sourceServer" | "memoryMesh" | "memoStore" | "workspace" | "config" | "assistant">,
   opts: { includeSecrets: boolean },
 ): WorkspaceMigrationBundle {
+  const allowSecrets = Boolean(opts.includeSecrets && !deps.isMultiTenant);
   const now = Date.now();
   const memories: WorkspaceMigrationMemoryEntry[] = deps.memoryMesh.list({ activeOnly: true, nowMs: now }).nodes.map((n) => ({
     id: n.id, fact: n.fact, ...(n.summary ? { summary: n.summary } : {}), ...(n.category ? { category: n.category } : {}),
@@ -78,27 +79,23 @@ export function exportWorkspaceMigrationBundle(
     ...(b.providerId ? { providerId: b.providerId } : {}), ...(b.model ? { model: b.model } : {}),
     ...(b.allowedTools ? { allowedTools: [...b.allowedTools] } : {}), createdAt: b.createdAt, updatedAt: b.updatedAt,
   }));
-  const cfgView = deps.config.effective().view;
-  const cur = deps.assistant.settings();
+  const cfgView = deps.config.effective().view; const cur = deps.assistant.settings();
   const safePlugins: Record<string, boolean> = {};
   for (const [k, v] of Object.entries(cur.plugins ?? {})) if (typeof v === "boolean") safePlugins[k] = v;
   return {
     schemaVersion: WORKSPACE_MIGRATION_SCHEMA_VERSION, exportedAt: now, ...(deps.sourceServer ? { sourceServer: deps.sourceServer } : {}),
-    includesSecrets: opts.includeSecrets, memories, memos, tasks, collabBots,
+    includesSecrets: allowSecrets, memories, memos, tasks, collabBots,
     assistantPreferences: {
-      name: cfgView.name, executionMode: cfgView.executionMode, autoFailover: cfgView.autoFailover,
-      compactReplies: cfgView.compactReplies, models: cfgView.models, subAssistant: cfgView.subAssistant,
-      onboardingCompleted: cfgView.onboardingCompleted, updatedAt: cfgView.updatedAt,
+      name: cfgView.name, executionMode: cfgView.executionMode, autoFailover: cfgView.autoFailover, compactReplies: cfgView.compactReplies,
+      models: cfgView.models, subAssistant: cfgView.subAssistant, onboardingCompleted: cfgView.onboardingCompleted, updatedAt: cfgView.updatedAt,
       settings: {
-        confirm: cur.confirm, busyMessageMode: cur.busyMessageMode, ...(cur.avatarId ? { avatarId: cur.avatarId } : {}),
-        ...(cur.customName ? { customName: cur.customName } : {}), ...(cur.statusIndicatorSkin ? { statusIndicatorSkin: cur.statusIndicatorSkin } : {}),
-        ...(cur.agentIconTheme ? { agentIconTheme: cur.agentIconTheme } : {}),
-        ...(cur.liveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled: cur.liveAvatarDiyEnabled } : {}),
-        ...(cur.teaHouseEnabled !== undefined ? { teaHouseEnabled: cur.teaHouseEnabled } : {}),
+        confirm: cur.confirm, busyMessageMode: cur.busyMessageMode, ...(cur.avatarId ? { avatarId: cur.avatarId } : {}), ...(cur.customName ? { customName: cur.customName } : {}),
+        ...(cur.statusIndicatorSkin ? { statusIndicatorSkin: cur.statusIndicatorSkin } : {}), ...(cur.agentIconTheme ? { agentIconTheme: cur.agentIconTheme } : {}),
+        ...(cur.liveAvatarDiyEnabled !== undefined ? { liveAvatarDiyEnabled: cur.liveAvatarDiyEnabled } : {}), ...(cur.teaHouseEnabled !== undefined ? { teaHouseEnabled: cur.teaHouseEnabled } : {}),
         ...(cur.actionChainEnabled !== undefined ? { actionChainEnabled: cur.actionChainEnabled } : {}), plugins: safePlugins,
       },
     },
-    providers: deps.config.exportProvidersForMigration(opts.includeSecrets),
+    providers: deps.config.exportProvidersForMigration(allowSecrets),
   };
 }
 
@@ -130,11 +127,13 @@ function parseImportPayload(raw: Record<string, unknown> | null): {
 }
 
 export function importWorkspaceMigrationBundle(
-  deps: Pick<WorkspaceMigrationDeps, "memoryMesh" | "memoStore" | "workspace" | "config" | "assistant" | "reconfigure" | "broadcastMemoryRevision" | "broadcastWorkspaceVersion">,
+  deps: Pick<WorkspaceMigrationDeps, "isMultiTenant" | "memoryMesh" | "memoStore" | "workspace" | "config" | "assistant" | "reconfigure" | "broadcastMemoryRevision" | "broadcastWorkspaceVersion">,
   raw: Record<string, unknown> | null,
   by: string,
 ): WorkspaceMigrationImportResult {
-  const { bundle, options } = parseImportPayload(raw);
+  const parsed = parseImportPayload(raw);
+  const bundle = parsed.bundle;
+  const options = deps.isMultiTenant ? { ...parsed.options, includeSecrets: false, providers: false } : parsed.options;
   const warnings: string[] = [];
   const counts = { memories: emptyCount(), memos: emptyCount(), tasks: emptyCount(), collabBots: emptyCount(), providers: emptyCount(), preferencesUpdated: false };
   let memChanged = false;
@@ -303,15 +302,15 @@ export async function handleWorkspaceMigrationHttp(deps: WorkspaceMigrationDeps)
     if (deps.path === WORKSPACE_MIGRATION_BUNDLE_PATH) {
       if (deps.req.method !== "GET") { deps.sendError(deps.res, 405, "bad_request", "method not allowed"); return true; }
       const flag = deps.url.searchParams.get("includeSecrets");
-      deps.sendJson(deps.res, 200, exportWorkspaceMigrationBundle(deps, { includeSecrets: flag === "1" || flag === "true" }));
-      return true;
+      const wantSecrets = flag === "1" || flag === "true";
+      if (deps.isMultiTenant && wantSecrets) { deps.sendError(deps.res, 403, "forbidden", "多租户官方中继禁止导出明文服务商密钥"); return true; }
+      deps.sendJson(deps.res, 200, exportWorkspaceMigrationBundle(deps, { includeSecrets: wantSecrets })); return true;
     }
     if (deps.req.method !== "POST") { deps.sendError(deps.res, 405, "bad_request", "method not allowed"); return true; }
     const body = await deps.readJson(deps.req, MAX_MIGRATION_BODY_BYTES);
     const rechecked = deps.authenticate();
     if (!isOwnerViewer(rechecked) || rechecked.id !== deps.auth.id) { deps.sendError(deps.res, 403, "forbidden", "设备权限已失效"); return true; }
-    deps.sendJson(deps.res, 200, importWorkspaceMigrationBundle(deps, body, deps.auth.name));
-    return true;
+    deps.sendJson(deps.res, 200, importWorkspaceMigrationBundle(deps, body, deps.auth.name)); return true;
   } catch (err) {
     if (err instanceof ConfigError) deps.sendError(deps.res, err.status, err.code, err.message);
     else deps.sendError(deps.res, 500, "internal", err instanceof Error ? err.message : "工作区迁移失败");

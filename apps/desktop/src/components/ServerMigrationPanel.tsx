@@ -7,6 +7,7 @@ import {
   removeServerProfile,
   runOneClickServerMigration,
   serverProfilesStore,
+  snapshotCurrentServerProfile,
   switchToServerProfile,
   type HostMigrationStatus,
   type PendingOfflineHostMigration,
@@ -39,8 +40,16 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
   const currentServerRaw = settingsStore.use((s) => s.server);
   const currentServer = currentServerRaw && !isMockServer(currentServerRaw) ? normalizeServer(currentServerRaw) : "";
   const link = liveStore.use((s) => s.link);
+  const devices = liveStore.use((s) => s.devices);
   const profiles = serverProfilesStore.use((s) => s.profiles);
   const pendingOfflineAll = serverProfilesStore.use((s) => s.pendingOffline);
+  const liveHostSig = useMemo(
+    () => Object.values(devices).filter((d) => d.kind === "host").map((d) => `${d.id}:${d.online ? 1 : 0}:${d.name}`).sort().join("|"),
+    [devices],
+  );
+  useEffect(() => {
+    if (currentServer && link === "online") snapshotCurrentServerProfile();
+  }, [currentServer, link, liveHostSig]);
 
   const otherProfiles = useMemo(() => profiles.filter((p) => p.server !== currentServer), [profiles, currentServer]);
   const pendingForCurrent = useMemo(

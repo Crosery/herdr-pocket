@@ -25,6 +25,7 @@ import {
   type WorkspaceMigrationImportResult,
 } from "@herdr-pocket/protocol";
 import { Relay } from "../src/server.ts";
+import { createDeviceTenantContext } from "../src/tenantIsolation.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -251,5 +252,41 @@ describe("B-33 Dual-Relay Workspace Migration & Security E2E", () => {
       (await relay.req(WORKSPACE_MIGRATION_IMPORT_PATH, { method: "POST", token: relay.viewer.token, body: { schemaVersion: 99 } })).status,
       400,
     );
+  });
+
+  it("blocks ?includeSecrets=1 with 403 on multi-tenant official relay so tenants cannot read global provider keys", async () => {
+    const relay = await startRelay("multitenant");
+    const secretKey = "test-placeholder-global-key-must-never-leak-to-tenants";
+    const cfgBefore = await relay.req("/v1/assistant/config", { token: relay.viewer.token });
+    const cfgSave = await relay.req("/v1/assistant/config", {
+      method: "POST",
+      token: relay.viewer.token,
+      body: {
+        rev: cfgBefore.body.rev,
+        providers: [{ id: "shared-llm", label: "Shared LLM", protocol: "openai", baseUrl: "https://api.example.com/v1", apiKey: secretKey }],
+        models: [{ provider: "shared-llm", model: "demo-1" }],
+      },
+    });
+    assert.equal(cfgSave.status, 200);
+
+    // Enable multi-tenant enforcement (same condition as official OAuth relays).
+    relay.relay.official.tenants.bindDevice(
+      createDeviceTenantContext(relay.viewer.device, "tenant-alpha"),
+      relay.viewer.device.id,
+      { proof: { kind: "device_token", token: relay.viewer.token } },
+    );
+    assert.equal(relay.relay.official.tenants.hasAnyBinding(), true);
+
+    // ?includeSecrets=1 MUST be rejected with 403 forbidden!
+    const denied = await relay.req(`${WORKSPACE_MIGRATION_BUNDLE_PATH}?includeSecrets=1`, { token: relay.viewer.token });
+    assert.equal(denied.status, 403);
+    assert.equal(JSON.stringify(denied.body).includes(secretKey), false);
+
+    // Non-secret export remains allowed and leaks zero plaintext keys.
+    const safeExport = await relay.req<WorkspaceMigrationBundle>(WORKSPACE_MIGRATION_BUNDLE_PATH, { token: relay.viewer.token });
+    assert.equal(safeExport.status, 200);
+    assert.equal(safeExport.body.includesSecrets, false);
+    assert.equal(JSON.stringify(safeExport.body).includes(secretKey), false);
+    assert.equal(safeExport.body.providers?.find((p) => p.id === "shared-llm")?.apiKey, undefined);
   });
 });

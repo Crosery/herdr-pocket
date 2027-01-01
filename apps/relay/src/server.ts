@@ -2475,7 +2475,7 @@ export class Relay {
       return;
     }
 
-    if (await handleWorkspaceMigrationHttp({ req, res, path, url, auth, authenticate: () => this.authenticate(req, url), sourceServer: this.publicUrl(req), memoryMesh: this.memoryMesh, memoStore: this.memoStore, workspace: this.workspace, config: this.config, assistant: this.assistant, reconfigure: (by, reason) => this.reconfigure("config", by, reason), broadcastMemoryRevision: (revision, by) => this.toViewers({ type: "assistant_memories", revision, by }), broadcastWorkspaceVersion: (version) => this.toViewers({ type: "assistant_workspace", version }), readJson, sendJson, sendError })) return;
+    if (await handleWorkspaceMigrationHttp({ req, res, path, url, auth, authenticate: () => this.authenticate(req, url), isMultiTenant: this.tenantGuard.isEnforced(), sourceServer: this.publicUrl(req), memoryMesh: this.memoryMesh, memoStore: this.memoStore, workspace: this.workspace, config: this.config, assistant: this.assistant, reconfigure: (by, reason) => this.reconfigure("config", by, reason), broadcastMemoryRevision: (revision, by) => this.toViewers({ type: "assistant_memories", revision, by }), broadcastWorkspaceVersion: (version) => this.toViewers({ type: "assistant_workspace", version }), readJson, sendJson, sendError })) return;
     if (path === "/v1/assistant" || path.startsWith("/v1/assistant/")) {
       // Short-lived HMAC-signed ticket access for native Mobile `<video>`/`<audio>` playback without
       // putting viewer Bearer tokens in URLs. Every other `/v1/assistant/*` path requires Bearer auth.

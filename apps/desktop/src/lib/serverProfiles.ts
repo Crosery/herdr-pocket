@@ -1,30 +1,22 @@
 /**
  * Multi-server profile store (unified Server + Account model), pending offline migration queue,
  * and cross-server one-click migration orchestrator.
+ *
+ * Security: on Tauri desktop, bearer tokens NEVER touch WebKit/WebView2 `localStorage` — they are
+ * persisted strictly via Rust `0600` atomic `server-profiles.json`, and sign-out scrubs revoked tokens.
  */
 import {
-  isManagedOfficialServerUrl,
-  normalizeMigrationTargetServerUrl,
-  WORKSPACE_MIGRATION_BUNDLE_PATH,
-  WORKSPACE_MIGRATION_IMPORT_PATH,
-  type Device,
-  type HostMigrateServerParams,
-  type HostMigrateServerResult,
-  type WorkspaceMigrationBundle,
-  type WorkspaceMigrationImportOptions,
-  type WorkspaceMigrationImportResult,
+  isManagedOfficialServerUrl, normalizeMigrationTargetServerUrl,
+  WORKSPACE_MIGRATION_BUNDLE_PATH, WORKSPACE_MIGRATION_IMPORT_PATH,
+  type Device, type HostMigrateServerParams, type HostMigrateServerResult,
+  type WorkspaceMigrationBundle, type WorkspaceMigrationImportOptions, type WorkspaceMigrationImportResult,
 } from "@herdr-pocket/protocol";
+import { clearDesktopServerProfiles, isTauri, loadDesktopServerProfiles, saveDesktopServerProfiles } from "./bridge";
 import { isMockServer } from "./mock";
 import {
-  applyAuthenticatedPairResponse,
-  createPairCode,
-  getActiveToken,
-  normalizeServer,
-  registerServerProfileTransitionHook,
-  resolveAsyncWsConnectPlan,
-  restRequest,
-  rpcCall,
-  type ServerPairTransitionMeta,
+  applyAuthenticatedPairResponse, createPairCode, getActiveToken, normalizeServer,
+  registerServerProfileSignOutHook, registerServerProfileTransitionHook,
+  resolveAsyncWsConnectPlan, restRequest, rpcCall, type ServerPairTransitionMeta,
 } from "./relay";
 import { createStore, liveStore, settingsStore } from "./store";
 
@@ -58,11 +50,9 @@ function defaultLabel(server: string, mode: SavedServerMode): string {
   return mode === "lan" ? `局域网 · ${host}` : host || server;
 }
 
-function loadState(): ServerProfilesState {
+function parseState(raw: string | null | undefined): ServerProfilesState {
+  if (!raw) return { profiles: [], pendingOffline: [] };
   try {
-    const raw = (typeof window !== "undefined" ? window.PocketHarmony?.getPref?.(STORAGE_KEY) : null) ||
-      (typeof localStorage !== "undefined" ? localStorage.getItem(STORAGE_KEY) : null);
-    if (!raw) return { profiles: [], pendingOffline: [] };
     const p = JSON.parse(raw) as Partial<ServerProfilesState>;
     return {
       profiles: Array.isArray(p.profiles) ? p.profiles.filter((x): x is ServerProfile => Boolean(x?.server && x.token && x.deviceId)).slice(0, MAX_PROFILES) : [],
@@ -71,17 +61,42 @@ function loadState(): ServerProfilesState {
   } catch { return { profiles: [], pendingOffline: [] }; }
 }
 
+function scrubLocalStorage(): void {
+  try { if (typeof localStorage !== "undefined") localStorage.removeItem(STORAGE_KEY); } catch { /* ignore */ }
+}
+
+function loadInitialState(): ServerProfilesState {
+  if (isTauri()) { scrubLocalStorage(); return { profiles: [], pendingOffline: [] }; }
+  try {
+    const raw = (typeof window !== "undefined" ? window.PocketHarmony?.getPref?.(STORAGE_KEY) : null) ||
+      (typeof localStorage !== "undefined" ? localStorage.getItem(STORAGE_KEY) : null);
+    return parseState(raw);
+  } catch { return { profiles: [], pendingOffline: [] }; }
+}
+
 function persistState(s: ServerProfilesState): void {
+  const empty = s.profiles.length === 0 && s.pendingOffline.length === 0;
+  if (isTauri()) { scrubLocalStorage(); void (empty ? clearDesktopServerProfiles() : saveDesktopServerProfiles(JSON.stringify(s))); return; }
   const encoded = JSON.stringify(s);
-  try { if (typeof window !== "undefined") window.PocketHarmony?.setPref?.(STORAGE_KEY, encoded); } catch { /* ignore */ }
-  try { if (typeof localStorage !== "undefined") localStorage.setItem(STORAGE_KEY, encoded); } catch { /* ignore */ }
+  try { if (typeof window !== "undefined") empty ? window.PocketHarmony?.deletePref?.(STORAGE_KEY) : window.PocketHarmony?.setPref?.(STORAGE_KEY, encoded); } catch { /* ignore */ }
+  try { if (typeof localStorage !== "undefined") empty ? localStorage.removeItem(STORAGE_KEY) : localStorage.setItem(STORAGE_KEY, encoded); } catch { /* ignore */ }
 }
-
-export const serverProfilesStore = createStore<ServerProfilesState>(loadState());
-
-function setPersisted(updater: (prev: ServerProfilesState) => ServerProfilesState): void {
-  serverProfilesStore.set((prev) => { const next = updater(prev); persistState(next); return next; });
+export const serverProfilesStore = createStore<ServerProfilesState>(loadInitialState());
+const setPersisted = (updater: (prev: ServerProfilesState) => ServerProfilesState): void => serverProfilesStore.set((prev) => { const next = updater(prev); persistState(next); return next; });
+/** Hydrates desktop `0600` server profiles from Rust storage (and scrubs any legacy localStorage copy). */
+export async function hydrateServerProfiles(): Promise<void> {
+  if (!isTauri()) return;
+  scrubLocalStorage();
+  const loaded = parseState(await loadDesktopServerProfiles());
+  if (loaded.profiles.length === 0 && loaded.pendingOffline.length === 0) return;
+  serverProfilesStore.set((prev) => {
+    const merged = [...prev.profiles], pending = [...prev.pendingOffline];
+    for (const p of loaded.profiles) if (!merged.some((m) => m.server === p.server)) merged.push(p);
+    for (const q of loaded.pendingOffline) if (!pending.some((m) => m.id === q.id)) pending.push(q);
+    return { profiles: merged.slice(0, MAX_PROFILES), pendingOffline: pending };
+  });
 }
+if (isTauri()) void hydrateServerProfiles();
 
 export function isSavedOfficialServerProfile(serverInput?: string | null): boolean {
   const norm = serverInput ? normalizeServer(serverInput) : "";
@@ -127,35 +142,27 @@ export function snapshotCurrentServerProfile(): ServerProfile | null {
 
 export function removeServerProfile(serverInput: string): void {
   const server = normalizeServer(serverInput);
-  setPersisted((prev) => ({
-    profiles: prev.profiles.filter((p) => p.server !== server),
-    pendingOffline: prev.pendingOffline.filter((q) => q.sourceServer !== server && q.targetServer !== server),
-  }));
+  setPersisted((prev) => ({ profiles: prev.profiles.filter((p) => p.server !== server), pendingOffline: prev.pendingOffline.filter((q) => q.sourceServer !== server && q.targetServer !== server) }));
 }
-
 export function queuePendingOfflineHost(item: Omit<PendingOfflineHostMigration, "id" | "queuedAt">): void {
   const sourceServer = normalizeServer(item.sourceServer), targetServer = normalizeServer(item.targetServer);
   const id = `${sourceServer}\0${targetServer}\0${item.hostId}`;
-  setPersisted((prev) => ({
-    ...prev,
-    pendingOffline: [{ ...item, id, sourceServer, targetServer, queuedAt: Date.now() }, ...prev.pendingOffline.filter((q) => q.id !== id)],
-  }));
+  setPersisted((prev) => ({ ...prev, pendingOffline: [{ ...item, id, sourceServer, targetServer, queuedAt: Date.now() }, ...prev.pendingOffline.filter((q) => q.id !== id)] }));
 }
-
-export function removePendingOfflineHost(id: string): void {
-  setPersisted((prev) => ({ ...prev, pendingOffline: prev.pendingOffline.filter((q) => q.id !== id) }));
-}
+export const removePendingOfflineHost = (id: string): void => setPersisted((prev) => ({ ...prev, pendingOffline: prev.pendingOffline.filter((q) => q.id !== id) }));
 
 registerServerProfileTransitionHook(({ prevServer, prevToken, prevDeviceId, prevDeviceName, nextServer, nextPair, meta }) => {
   if (prevServer && !isMockServer(prevServer) && prevToken && prevDeviceId) {
     upsertServerProfile({ server: prevServer, token: prevToken, deviceId: prevDeviceId, deviceName: prevDeviceName || "本机", lastKnownHosts: hostsFromDeviceMap(liveStore.get().devices) });
   }
   if (!isMockServer(nextServer)) {
-    upsertServerProfile({
-      server: nextServer, token: nextPair.token, deviceId: nextPair.device.id, deviceName: nextPair.device.name,
-      label: meta?.label, account: meta?.account, isOfficial: meta?.isOfficial,
-    });
+    upsertServerProfile({ server: nextServer, token: nextPair.token, deviceId: nextPair.device.id, deviceName: nextPair.device.name, label: meta?.label, account: meta?.account, isOfficial: meta?.isOfficial });
   }
+});
+
+registerServerProfileSignOutHook((signedOutServer) => {
+  if (signedOutServer) removeServerProfile(signedOutServer);
+  else if (isTauri()) scrubLocalStorage();
 });
 
 export async function switchToServerProfile(serverInput: string): Promise<ServerProfile> {
@@ -194,16 +201,18 @@ export async function invokeRemoteHostMigrate(
     return rpcCall(hostId, "host.migrateServer", params, timeoutMs);
   }
   const plan = await resolveAsyncWsConnectPlan(sourceServer, "/v1/ws", sourceToken, "ws");
+  if (plan.unauthorized) throw new Error("源服务器凭证已失效，请重新登录或配对源服务器");
   const reqId = `mig-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   return new Promise<HostMigrateServerResult>((resolve, reject) => {
-    let settled = false;
+    let settled = false, sent = false;
     const ws = plan.protocols?.length ? new WebSocket(plan.url, plan.protocols) : new WebSocket(plan.url);
     const done = (err?: Error, res?: HostMigrateServerResult) => { if (settled) return; settled = true; clearTimeout(timer); try { ws.close(); } catch { /* ignore */ } if (err) reject(err); else resolve(res!); };
     const timer = setTimeout(() => done(new Error("源服务器迁移指令超时")), timeoutMs);
-    ws.onopen = () => ws.send(JSON.stringify({ type: "rpc", id: reqId, to: hostId, method: "host.migrateServer", params }));
     ws.onmessage = (ev) => {
       try {
         const f = JSON.parse(String(ev.data)) as { type?: string; id?: string; result?: HostMigrateServerResult; error?: { message?: string } };
+        if (f.type === "welcome" && !sent) { sent = true; ws.send(JSON.stringify({ type: "rpc", id: reqId, to: hostId, method: "host.migrateServer", params })); return; }
+        if (f.type === "error") { done(new Error(f.error?.message || "源服务器拒绝执行迁移指令")); return; }
         if (f.type === "rpc_result" && f.id === reqId) f.error ? done(new Error(f.error.message || "远端主机迁移失败")) : f.result && done(undefined, f.result);
       } catch { /* wait */ }
     };
@@ -241,8 +250,7 @@ export async function runOneClickServerMigration(opts: {
       failed += 1;
     }
   }));
-  let workspace: WorkspaceMigrationImportResult | undefined;
-  let workspaceError: string | undefined;
+  let workspace: WorkspaceMigrationImportResult | undefined, workspaceError: string | undefined;
   if (opts.includeWorkspace) {
     try {
       const qs = opts.workspaceOptions?.includeSecrets ? "?includeSecrets=1" : "";
