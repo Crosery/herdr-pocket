@@ -4612,17 +4612,13 @@ export class Host {
         if (next.sessionKey && (sessionRotated || (!meta.sessionKey && meta.lastClearedAt !== undefined))) {
           const prevKey = boundSession ?? this.sessionClearedByAgent.get(next.key)?.prevSessionKey;
           const boundaryTs = clearedAt ?? Date.now();
+          const emitCleared = clearedAt !== undefined || meta.lastClearedAt !== undefined;
           meta.agentSessionKey = next.sessionKey;
           meta.sessionKey = next.sessionKey;
-          const clearInfo = this.sessionClearedByAgent.get(next.key);
-          this.sendStream(id, {
-            kind: "session_cleared",
-            ...(prevKey ? { prevSessionKey: prevKey } : {}),
-            nextSessionKey: next.sessionKey,
-            ...(clearInfo?.command ? { command: clearInfo.command } : {}),
-            boundaryTs,
-            at: Date.now(),
-          });
+          if (emitCleared) {
+            const clearInfo = this.sessionClearedByAgent.get(next.key);
+            this.sendStream(id, { kind: "session_cleared", ...(prevKey ? { prevSessionKey: prevKey } : {}), nextSessionKey: next.sessionKey, ...(clearInfo?.command ? { command: clearInfo.command } : {}), boundaryTs, at: Date.now() });
+          }
           meta.rebindSession?.(next.sessionKey);
         }
       }
@@ -5364,7 +5360,7 @@ export class Host {
     if (!key) return null;
     const bound = this.resolve(agent);
     const owner = sessionOwner(bound);
-    if ((stamp && stamp !== owner) || prior.programPid !== bound.programPid ||
+    if ((stamp && stamp !== owner) || ((prior.programPid !== undefined || prior.sessionKey !== undefined) && prior.programPid !== bound.programPid) ||
         prior.sessionClearedAt !== bound.sessionClearedAt || (!sub && key !== bound.sessionKey))
       throw new RpcFailure("conflict", "会话已切换，请重新读取");
     const target = { agent: bound, key, owner, lineage };

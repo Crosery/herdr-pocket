@@ -1510,24 +1510,28 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       const responseCooldown = filteredEvents.length === 0 ? extractResponseCooldownFailure(res) : null;
       if (!responseCooldown) goneSessionRef.current = null;
       setSessionEventsError(responseCooldown && eventsLenRef.current === 0 ? responseCooldown : null);
+      const wasHydratedFromSwr = hydratedFromSwrRef.current;
       if (kind === "initial") {
         hydratedFromSwrRef.current = false;
-        if (!isDelta && filteredEvents.length === 0 && verdict.nextOwner.sessionKey) {
+        if (!isDelta && !responseCooldown && filteredEvents.length === 0 && verdict.nextOwner.sessionKey) {
           invalidateCachedSession(reqAgentKey, verdict.nextOwner.sessionKey);
         }
       }
       if (verdict.olderCursor !== undefined && !isDelta) {
         setOlderCursor(verdict.olderCursor);
       }
+      const shouldReplaceAuthoritative =
+        !isDelta &&
+        (verdict.action === "replace" ||
+          (kind === "initial" && wasHydratedFromSwr && !responseCooldown && (res.more !== true || filteredEvents.length === 0)));
       if (opts?.merger) {
         opts.merger.onInitialPage(filteredEvents, {
-          replace: !isDelta && verdict.action === "replace",
+          replace: shouldReplaceAuthoritative,
           sessionKey: verdict.nextOwner.sessionKey,
           clearBoundaryTs: clearBoundaryTsRef.current,
         });
       } else {
-        const mode = !isDelta && verdict.action === "replace" ? "page" : "merge";
-        setEventsState(prev => advanceChatThread(prev, verdict.nextOwner.sessionKey, filteredEvents, mode));
+        setEventsState(prev => advanceChatThread(prev, verdict.nextOwner.sessionKey, filteredEvents, shouldReplaceAuthoritative ? "page" : "merge"));
       }
     },
     [agent.deviceId, filterByClearBoundary, resetSessionViewState],
@@ -1822,10 +1826,16 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         lastStreamEventAtRef.current = Date.now();
         trackHostClockSample(ev);
         if (ev.kind === "session_cleared") {
+          const evBoundaryTs =
+            typeof ev.boundaryTs === "number" && ev.boundaryTs > 0
+              ? ev.boundaryTs
+              : typeof ev.at === "number" && ev.at > 0
+                ? ev.at
+                : ev.ts || Date.now();
           performCleanSessionReset({
             agentKey: agent.key,
             command: ev.command,
-            boundaryTs: ev.ts || Date.now(),
+            boundaryTs: evBoundaryTs,
             nextSessionKey: ev.nextSessionKey ?? null,
             program,
           });
@@ -2273,7 +2283,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       nextVisible: visible,
       streamHibernated: streamHibernated || prev.streamHibernated,
       isShell: Boolean(agent.isShell),
-      chatVisited: chatVisited || !agent.sessionKey,
+      chatVisited: chatVisited && Boolean(agent.sessionKey),
       agentChanged,
       lastCatchupAt,
       nowMs,

@@ -1510,7 +1510,7 @@ class SocketClient {
               s.onState?.({ kind: "error", code: f.error.code, error: f.error.message }); break;
             }
           }
-          if (f.error.code === "not_found" || f.error.code === "bad_request" || f.error.code === "forbidden" || f.error.code === "unsupported") { if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; } this.subs.delete(f.id); }
+          if (f.error.code === "not_found" || f.error.code === "bad_request" || f.error.code === "forbidden" || f.error.code === "unsupported") { if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; } this.subs.delete(f.id); this.streamCursors.delete(f.id); }
           else { s.needsFullResync = true; s.lastTermSeq = undefined; }
           s.onState?.({ kind: "error", code: f.error.code, error: f.error.message });
         } else {

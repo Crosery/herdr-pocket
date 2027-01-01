@@ -3108,7 +3108,7 @@ export class UnifloAdapter {
         const freshPidHit = Boolean(
           pidFallback && h && h !== "antigravity" && (pidFallback.started_at ?? 0) >= (effectiveBorn(a) ?? 0) - BORN_SLACK_MS,
         );
-        if (pidFallback && (s ? pidFallback.updated_at > s.updated_at : h === "omp" || this.missing.has(key) || freshPidHit)) {
+        if (pidFallback && (s ? pidFallback.updated_at > s.updated_at : h === "omp" || h === "pi" || this.missing.has(key) || freshPidHit)) {
           matched.set(a.key, pidFallback);
           used.add(pidFallback.key);
         } else {

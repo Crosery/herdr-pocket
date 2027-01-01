@@ -122,9 +122,11 @@ function normalizeArgvHarness(harness: string | undefined, argv0: string | undef
   const raw = (harness?.trim() || fromArgv0?.trim())?.toLowerCase();
   if (!raw) return undefined;
   if (raw === "codex") return "codex";
+  if (raw === "claude" || raw === "claude-code") return "claude";
   if (raw === "opencode" || raw === "open-code" || raw === "opencode-cli") return "opencode";
   if (raw === "antigravity" || raw === "agy") return "antigravity";
   if (raw === "omp" || raw === "oh-my-pi") return "omp";
+  if (raw === "pi" || raw === "pi-mono" || raw === "pi-coding-agent" || raw === "pi-cli") return "pi";
   return raw;
 }
 
