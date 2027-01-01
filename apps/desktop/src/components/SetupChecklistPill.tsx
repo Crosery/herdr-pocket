@@ -7,7 +7,6 @@ import {
   setOnboardingChecklistDismissed,
   type OnboardingStepId,
 } from "../lib/onboardingState";
-import { PocketButton } from "./PocketUI";
 import "../styles/onboarding-unified.css";
 
 export interface SetupChecklistPillProps {
@@ -110,15 +109,15 @@ export function SetupChecklistPill({
               不再显示
             </button>
             {onReplayGuide ? (
-              <PocketButton
-                variant="soft"
-                size="sm"
+              <button
+                type="button"
+                className="pk-btn soft sm"
                 data-testid="setup-checklist-replay-btn"
                 onClick={onReplayGuide}
               >
                 <Compass size={13} />
                 <span>重新看引导</span>
-              </PocketButton>
+              </button>
             ) : null}
           </div>
         </div>
@@ -150,9 +149,9 @@ export function SetupChecklistRestoreButton({
 }) {
   const dismissed = onboardingStateStore.use((s) => s.dismissedChecklist);
   return (
-    <PocketButton
-      variant={dismissed ? "soft" : "ghost"}
-      size="sm"
+    <button
+      type="button"
+      className={`pk-btn ${dismissed ? "soft" : "ghost"} sm`}
       data-testid="setup-checklist-restore-btn"
       onClick={() => {
         setOnboardingChecklistDismissed(false);
@@ -161,6 +160,6 @@ export function SetupChecklistRestoreButton({
     >
       <Compass size={13} />
       <span>{dismissed ? "恢复上手清单" : "显示上手清单"}</span>
-    </PocketButton>
+    </button>
   );
 }

@@ -37,6 +37,7 @@ const PortalViewerModal = lazy(() => import("../components/PortalViewerModal").t
 import { TabCloseGuardedRow } from "./TabCloseGuardedRow";
 import { StatusQuotaStrip } from "../components/StatusQuotaStrip";
 import { StatusRightTelemetry } from "../components/StatusRightTelemetry";
+import { ChatTerminalModeSwitch } from "../components/ChatTerminalModeSwitch";
 import type { HostQuotaTarget } from "../lib/hostQuotasStore";
 import {
   SubagentComposerBar,
@@ -2860,27 +2861,19 @@ const PaneHead = memo(function PaneHead({
         ) : null}
         <div className="v3-pane-actions">
           {content.kind === "agent" && agent && canUseChatUi(agent) && mode && onModeChange ? (
-            <PocketHintButton
-              type="button"
-              className="v3-icon-btn small has-hint v3-act-mode"
-              aria-label={oppositeMode === "chat" ? "切换到对话视图" : "切换到终端视图"}
-              tooltip={`${
-                oppositeMode === "chat"
-                  ? "切换到对话视图"
-                  : agent.subscreen
-                    ? "切换到终端视图（终端正打开子面板，发消息将自动返回）"
-                    : hasPromptEvidence(agent)
-                      ? "切换到终端视图（终端正等待输入）"
-                      : "切换到终端视图"
+            <ChatTerminalModeSwitch
+              mode={mode}
+              onChange={onModeChange}
+              shortcutLabel={shortcutText("togglePaneMode")}
+              termAttention={Boolean(agent.subscreen) || hasPromptEvidence(agent)}
+              termTitle={`${
+                agent.subscreen
+                  ? "切换到终端视图（终端正打开子面板，发消息将自动返回）"
+                  : hasPromptEvidence(agent)
+                    ? "切换到终端视图（终端正等待输入）"
+                    : "切换到终端视图"
               }（${shortcutText("togglePaneMode")}）`}
-              onClick={() => onModeChange(oppositeMode)}
-            >
-              {oppositeMode === "chat" ? <MessageSquare size={13} /> : <Terminal size={13} />}
-              {oppositeMode === "term" && (Boolean(agent.subscreen) || hasPromptEvidence(agent)) ? (
-                <span className="term-attn-dot" aria-hidden />
-              ) : null}
-              {isFocused ? <SpatialHint text={shortcutText("togglePaneMode")} corner="center" /> : null}
-            </PocketHintButton>
+            />
           ) : null}
           {content.kind === "agent" && agent ? (
             <PocketHintButton

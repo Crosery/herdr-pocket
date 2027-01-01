@@ -1,4 +1,8 @@
-import { IS_MAC, type ShortcutId, type ShortcutModifierChord } from "../shell/shortcuts";
+import { detectPlatform } from "./bridge";
+
+const IS_MAC = detectPlatform() === "macos";
+type ShortcutModifierChord = "Mod" | "Mod+Shift" | "Mod+Alt" | "Mod+Alt+Shift";
+type ShortcutId = string;
 
 export type ShortcutSurface =
   | "assistant"

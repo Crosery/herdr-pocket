@@ -8,6 +8,8 @@ export interface ChatTerminalModeSwitchProps {
   onChange: (next: ChatTerminalMode) => void;
   disabled?: boolean;
   shortcutLabel?: string;
+  termAttention?: boolean;
+  termTitle?: string;
   testId?: string;
 }
 
@@ -20,13 +22,15 @@ export function ChatTerminalModeSwitch({
   onChange,
   disabled = false,
   shortcutLabel = "⌘E",
+  termAttention = false,
+  termTitle,
   testId = "chat-term-mode-switch",
 }: ChatTerminalModeSwitchProps) {
   const tip = `切换对话 / 终端（${shortcutLabel}）`;
 
   return (
     <div
-      className="ctms-pill"
+      className="ctms-pill v3-act-mode"
       role="tablist"
       aria-label="对话与终端模式切换"
       title={tip}
@@ -38,6 +42,7 @@ export function ChatTerminalModeSwitch({
         role="tab"
         aria-selected={mode === "chat"}
         aria-pressed={mode === "chat"}
+        aria-label={mode === "chat" ? "对话模式" : "切换到对话视图"}
         disabled={disabled}
         className={`ctms-btn${mode === "chat" ? " is-active" : ""}`}
         title={mode === "chat" ? `当前：对话模式（${shortcutLabel} 切换终端）` : `切换到对话模式（${shortcutLabel}）`}
@@ -54,9 +59,13 @@ export function ChatTerminalModeSwitch({
         role="tab"
         aria-selected={mode === "term"}
         aria-pressed={mode === "term"}
+        aria-label={mode === "term" ? "终端模式" : "切换到终端视图"}
         disabled={disabled}
         className={`ctms-btn${mode === "term" ? " is-active" : ""}`}
-        title={mode === "term" ? `当前：终端模式（${shortcutLabel} 切换对话）` : `切换到终端模式（${shortcutLabel}）`}
+        title={
+          termTitle ??
+          (mode === "term" ? `当前：终端模式（${shortcutLabel} 切换对话）` : `切换到终端模式（${shortcutLabel}）`)
+        }
         data-testid={`${testId}-term`}
         onClick={() => {
           if (mode !== "term") onChange("term");
@@ -64,6 +73,7 @@ export function ChatTerminalModeSwitch({
       >
         <Terminal size={12} aria-hidden="true" />
         <span>终端</span>
+        {termAttention && mode !== "term" ? <span className="term-attn-dot" aria-hidden /> : null}
       </button>
     </div>
   );

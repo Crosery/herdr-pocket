@@ -2676,10 +2676,15 @@ const AssistantProseBody = memo(function AssistantProseBody({
 });
 
 export const AssistantBubble = memo(function AssistantBubble({
-  item, isTurnActive = false, turnStartedAt, busyLabel = null, traceScopeKey, traceSurface, onOpenAgent, onOpenConfig, onSaveTask, onError, onPrefillPrompt,
+  item: rawItem, isTurnActive = false, turnStartedAt, busyLabel = null, traceScopeKey, traceSurface, onOpenAgent, onOpenConfig, onSaveTask, onError, onPrefillPrompt,
 }: {
   item: AssistantItem; isTurnActive?: boolean; turnStartedAt?: number; busyLabel?: string | null; traceScopeKey?: string; traceSurface?: "assistant" | "collab_bot"; onOpenAgent: (key: string) => void; onOpenConfig?: () => void; onSaveTask?: (title: string, notes?: string) => void; onError: (error: unknown) => void; onPrefillPrompt?: (prompt: string) => void;
 }) {
+  const item = useMemo(() => {
+    if (rawItem.role === "user") return rawItem;
+    const clean = sanitizeAssistantBubbleText(rawItem.text || "", { streaming: Boolean(rawItem.streaming) });
+    return clean === (rawItem.text ?? "") ? rawItem : { ...rawItem, text: clean };
+  }, [rawItem]);
   const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
   const [actionDetailsOpen, setActionDetailsOpen] = useState(false);
   const [copiedReply, setCopiedReply] = useState(false);
@@ -2920,7 +2925,7 @@ export const AssistantBubble = memo(function AssistantBubble({
           ) : streamingText ? (
             <AssistantProseBody text={displayUserText} streaming={true} streamKey={`asst:${item.id}`} onOpenFile={handleOpenFile} />
           ) : (
-            <div className="asst-prose-body"><RichMarkdown text={displayUserText || "本次回复未完成"} onOpenFile={handleOpenFile} /></div>
+            <div className="asst-prose-body"><RichMarkdown text={item.text || "本次回复未完成"} onOpenFile={handleOpenFile} /></div>
           )}
         </div>
       ) : null}

@@ -24,12 +24,35 @@ import {
   Server,
   Shield,
 } from "lucide-react";
-import { detectPlatform } from "../../lib/bridge";
 import { lookSettings } from "../../lib/interactionScope";
-import type { FrameSection } from "../../shell/shellStore";
+
+export type SettingsFrameSection =
+  | "look"
+  | "keyboard"
+  | "machines"
+  | "quotas"
+  | "alerts"
+  | "updates"
+  | "privacy"
+  | "voice"
+  | "plugins"
+  | "browser"
+  | "performance"
+  | "logs"
+  | "experimental"
+  | "about";
+
+function inferPlatform(): string {
+  if (typeof navigator === "undefined") return "macos";
+  const ua = `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`.toLowerCase();
+  if (ua.includes("win")) return "windows";
+  if (ua.includes("linux") && !ua.includes("android")) return "linux";
+  if (ua.includes("mac")) return "macos";
+  return "web";
+}
 
 export interface SettingsNavItem {
-  id: FrameSection;
+  id: SettingsFrameSection;
   title: string;
   subtitle: string;
   keys: string;
@@ -49,7 +72,7 @@ export const SETTINGS_NAV_GROUP_LABELS = [
 ] as const;
 
 export function buildSettingsNavGroups(
-  platform: string = detectPlatform(),
+  platform: string = inferPlatform(),
 ): SettingsNavGroup[] {
   const isDesktop = platform === "macos" || platform === "windows" || platform === "linux";
   return [

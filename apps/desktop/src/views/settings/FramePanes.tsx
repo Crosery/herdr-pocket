@@ -8,7 +8,7 @@ import { PortalViewerModal } from "../../components/PortalViewerModal";
 import { PocketBadge, PocketButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "../../components/PocketUI";
 import { OfficialServerLoginCard } from "../../components/OfficialServerLoginCard";
 import { ServerMigrationPanel } from "../../components/ServerMigrationPanel";
-import { AssetSharePanel } from "../../components/assetShare";
+import { AssetSharePanel } from "../../components/assetShare/AssetSharePanel";
 import { LocalHostDeps } from "../../components/LocalHostDeps";
 import { HrpCliSection } from "../../components/HrpCliSection";
 import { ActiveAgentIconThemeRow, ActiveFileIconThemeRow, ActiveThemeRow } from "../../components/ThemeStorePanel";

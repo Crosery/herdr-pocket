@@ -17,7 +17,7 @@ import { COMPOSITION_FINALIZE_DELAY_MS, attachTerminalImeBridge, chunkTerminalIn
 import { computeVerticalCenterMarginPx, createTerminalWheelController, focusTerminalWithoutScroll, hasXtermRendererDims, isTerminalBareModifierKey, isTerminalMouseReport, isTerminalNonInputReport, isTerminalRendererReady, measureTerminalCellCss, needsTerminalBottomSnap, paintTerminalViewportImmediate, reconcileTerminalBottomSticky, resolveLiveResizeContentWidth, safeFitTerminal, safeProposeDimensions, safeResizeTerminal, snapTerminalViewportImmediate, wakeTerminalRendererImmediate } from "../lib/terminalScroll";
 import { shouldReportTerminalLayoutJump, trackTerminalImeEvent, trackTerminalLayoutJump, trackTerminalReveal } from "../lib/uiTelemetry";
 import { canPromoteTerminal, createTerminalBacking, createTerminalReplay, hasTerminalPixels, paintTerminalHandoff } from "../lib/terminalFrameHandoff"; import { dispatchVoiceTranscriptToTerminal } from "../lib/terminalVoiceGuard"; import { isSubpixelBoxJitter, resolveStableTerminalGrid, shouldDeferReplayReset, shouldRecoverWebglToDom, shouldSendPtyResize } from "../lib/terminalStability";
-import { formatFallbackScreenWrite, isRawTerminalSeqOutOfOrder } from "../lib/terminalSeq";
+import { formatFallbackScreenWrite, isRawTerminalSeqOutOfOrder } from "../lib/terminalSeq"; import { clampFloatingRect } from "../lib/viewportClamp";
 import {
   classifyTerminalLink,
   findLinkAtCell,
@@ -5700,11 +5700,7 @@ export function TerminalSurface({
           className="ctx-menu"
           data-term-ctx-menu
           role="menu"
-          style={{
-            left: Math.min(ctxMenu.x, (typeof window !== "undefined" ? window.innerWidth : 800) - 210),
-            top: Math.min(ctxMenu.y, (typeof window !== "undefined" ? window.innerHeight : 600) - 360),
-            zIndex: 2300,
-          }}
+          style={(() => { const r = clampFloatingRect({ x: ctxMenu.x, y: ctxMenu.y, width: 210, height: 360, viewportWidth: typeof window !== "undefined" ? window.innerWidth : 800, viewportHeight: typeof window !== "undefined" ? window.innerHeight : 600 }); return { left: r.left, top: r.top, zIndex: 2300 }; })()}
         >
           {ctxMenu.link ? (
             <>
