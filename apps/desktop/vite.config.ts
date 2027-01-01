@@ -24,8 +24,9 @@ function sanitizeWorkerJSDocUrls() {
 }
 
 export default defineConfig(({ mode }) => {
+  const showcase = mode === "showcase";
   const isHarmony = mode === "harmony";
-  const isWeb = mode === "web" || process.env.POCKET_WEB_TARGET === "relay";
+  const isWeb = showcase || mode === "web" || process.env.POCKET_WEB_TARGET === "relay";
   return {
     // An isolated Vite cache can live outside node_modules. Its pre-bundled
     // dependencies are already transformed and must not run through React Refresh.
@@ -45,11 +46,11 @@ export default defineConfig(({ mode }) => {
     base: isHarmony || isWeb ? "./" : "/",
     define: {
       __FIRST_CHAT__: JSON.stringify(process.env.VITE_POCKET_FIRST_CHAT === "1"),
-      __POCKET_TRIAL_ISOLATED__: JSON.stringify(process.env.VITE_POCKET_TRIAL_ISOLATED === "1"),
+      __POCKET_TRIAL_ISOLATED__: JSON.stringify(showcase || process.env.VITE_POCKET_TRIAL_ISOLATED === "1"),
       __POCKET_TARGET__: JSON.stringify(isHarmony ? "harmony" : isWeb ? "web" : "desktop"),
       __APP_VERSION__: JSON.stringify(process.env.npm_package_version || "0.2.0"),
       __POCKET_OFFICIAL_RELAY_URL__: JSON.stringify(
-        process.env.VITE_POCKET_OFFICIAL_RELAY_URL ||
+        showcase ? "" : process.env.VITE_POCKET_OFFICIAL_RELAY_URL ||
           process.env.VITE_OFFICIAL_RELAY_URL ||
           process.env.OFFICIAL_RELAY_URL ||
           "",
@@ -70,13 +71,14 @@ export default defineConfig(({ mode }) => {
       strictPort: true,
     },
     build: {
-      outDir: isHarmony
+      outDir: showcase ? "../site/public/product" : isHarmony
         ? "../harmony/entry/src/main/resources/rawfile"
         : isWeb
           ? "../relay/src/web/dist"
           : "dist",
       emptyOutDir: true,
       rollupOptions: {
+        input: showcase ? "showcase.html" : undefined,
         output: {
           manualChunks(id) {
             const norm = id.replace(/\\/g, "/");

@@ -13,6 +13,10 @@
   border-bottom: 1px solid transparent;
 }
 
+.nav.on-cover:not([data-open="true"], :has(:focus-visible)) {
+  position: absolute;
+}
+
 .nav.is-scrolled {
   background: var(--nav-glass);
   border-bottom-color: var(--line);

@@ -1,9 +1,9 @@
 // Living atmospheric pointer/scroll controller, hero3d.ts WebGL bridge,
 // and Scroll-Choreographed Real Product Showcase (#workbench-live).
 import { onLang, t } from "./i18n";
-import { $, $$, afterLoad, finePointer, isNarrow, reducedMotion, slowNetwork } from "./util";
+import { $, $$, finePointer, isNarrow, reducedMotion, slowNetwork } from "./util";
 
-type LiveMode = "workbench" | "xiaoyang" | "browser" | "hardware";
+type LiveMode = "workbench" | "xiaoyang" | "terminal" | "tasks";
 
 export function initHero(): void {
   const stage = $("#stage");
@@ -134,6 +134,7 @@ function initAtmosphere(): void {
 async function prepareChapterImages(root: HTMLElement) {
   if (slowNetwork() || isNarrow() || reducedMotion()) return;
   for (const image of root.querySelectorAll<HTMLImageElement>('.wb-scene-img[loading="lazy"]')) {
+    if (image.dataset?.capture && !image.hasAttribute("src")) image.src = image.dataset.capture;
     image.decoding = "async";
     image.loading = "eager";
     try {
@@ -149,39 +150,17 @@ function initLiveWorkbench(): void {
   if (!root) return;
 
   const tabs = $$<HTMLButtonElement>("[data-live-tab]", root);
-  const panels = $$<HTMLElement>("[data-live-panel]", root);
+  const panel = root.querySelector<HTMLElement>("[role=tabpanel]");
   const notes = $$<HTMLElement>("[data-bench-note]", root);
   const scrollyEl = $("#wb-scrolly", root);
   const shellEl = $("#wb-shell", root);
-  const primaryCapture = root.querySelector<HTMLImageElement>("[data-capture]");
+  const gallery = document.getElementById("capture-reader");
+  gallery?.addEventListener("show-captures", () => { void prepareChapterImages(gallery); });
 
-  const ensurePrimaryCapture = () => {
-    if (primaryCapture && primaryCapture.dataset.capture && !primaryCapture.getAttribute("src")) {
-      primaryCapture.src = primaryCapture.dataset.capture;
-    }
-  };
-
-  if (scrollyEl) {
-    afterLoad(() => {
-      const io = new IntersectionObserver(
-        ([entry]) => {
-          if (entry.isIntersecting) {
-            io.disconnect();
-            ensurePrimaryCapture();
-            void prepareChapterImages(root);
-          }
-        },
-        { rootMargin: `0px 0px ${Math.round(window.innerHeight / 2)}px 0px` },
-      );
-      io.observe(root);
-    });
-  }
-
-  const modeOrder: LiveMode[] = ["workbench", "xiaoyang", "browser", "hardware"];
+  const modeOrder: LiveMode[] = ["workbench", "xiaoyang", "terminal", "tasks"];
   let activeMode: LiveMode = "workbench";
 
   const setMode = (next: LiveMode) => {
-    if (next === "workbench" && root.getBoundingClientRect().top <= window.innerHeight) ensurePrimaryCapture();
     for (const note of notes) note.hidden = note.dataset.benchNote !== next;
     activeMode = next;
     const idx = Math.max(0, modeOrder.indexOf(next));
@@ -195,9 +174,11 @@ function initLiveWorkbench(): void {
       if (manualMode) btn.style.setProperty("--chap-p", on ? "1" : "0");
       else if (window.innerHeight <= 545) btn.style.setProperty("--chap-p", on ? "1" : "0");
     });
-    panels.forEach((p) => {
-      p.classList.toggle("is-hidden", p.dataset.livePanel !== next);
-    });
+    if (panel && panel.dataset.livePanel !== next) {
+      panel.dataset.livePanel = next;
+      panel.setAttribute("aria-labelledby", "tab-" + next);
+      panel.dispatchEvent(new CustomEvent("product-view", { detail: next }));
+    }
   };
 
   const desktopMq = matchMedia("(min-width: 901px)");
@@ -209,13 +190,11 @@ function initLiveWorkbench(): void {
 
   tabs.forEach((btn, idx) => {
     const mode = btn.dataset.liveTab as LiveMode;
-    const panel = panels.find((p) => p.dataset.livePanel === mode);
     if (panel) {
       btn.id = `tab-${mode}`;
-      panel.id = `panel-${mode}`;
+      panel.id = "product-panel";
       btn.setAttribute("aria-controls", panel.id);
       panel.setAttribute("role", "tabpanel");
-      panel.setAttribute("aria-labelledby", btn.id);
     }
 
     btn.addEventListener("keydown", (e) => {
@@ -238,7 +217,6 @@ function initLiveWorkbench(): void {
     btn.addEventListener("click", () => {
       const next = btn.dataset.liveTab as LiveMode;
       if (!next) return;
-      ensurePrimaryCapture();
       setMode(next);
       if (scrollyEl && window.innerWidth > 900 && window.innerHeight > 545 && !reducedMotion()) {
         const trackSpan = scrollyEl.offsetHeight - window.innerHeight;
@@ -258,57 +236,34 @@ function initLiveWorkbench(): void {
   const xyReply = $("#live-xy-reply", root);
   let activePromptKey = "waiting";
   let isThinking = false;
-  let thinkTimer = 0;
-
-  const promptAnswers = (): Record<string, { q: string; a: string }> => ({
-    waiting: {
-      q: t("谁在等我？", "Who needs me?"),
-      a: t(
-        "工作室那台电脑在等你定深色模式的字色。",
-        "The studio session needs a text color for dark mode.",
-      ),
-    },
-    cost: {
-      q: t("首页改好了吗？", "Homepage status?"),
-      a: t(
-        "标题换好了，两种窄屏尺寸都已检查。改动还在本地。",
-        "The headline is in. Both narrow layouts passed. Changes are local.",
-      ),
-    },
-    watch: {
-      q: t("先别发布", "Hold the release"),
-      a: t(
-        "好，先保留在工作电脑上，等你确认再发布。",
-        "The preview stays on your work computer until you approve it.",
-      ),
-    },
-  });
-
+  let failed = false;
+  const prompts: Record<string, string> = { waiting: "resume", todos: "todos", files: "files" };
   const renderActivePrompt = () => {
-    const entry = promptAnswers()[activePromptKey] ?? promptAnswers().waiting;
-    if (xyUser) xyUser.textContent = entry.q;
+    const active = xyPromptBtns.find(btn => btn.dataset.livePrompt === activePromptKey);
+    if (xyUser) xyUser.textContent = active?.textContent?.trim() ?? "";
     if (xyThinking) xyThinking.classList.toggle("is-hidden", !isThinking);
     if (xyReply) {
-      xyReply.textContent = entry.a;
+      xyReply.textContent = failed
+        ? t("未能发送，请在体验区重新打开助理。", "Could not send. Reopen the assistant in the demo.")
+        : t("点一下，让助理查看这个工作区。", "Try a prompt in this sample workspace.");
       xyReply.classList.toggle("is-hidden", isThinking);
     }
     for (const btn of xyPromptBtns) {
-      const active = btn.dataset.livePrompt === activePromptKey;
-      btn.classList.toggle("is-on", active);
-      btn.setAttribute("aria-pressed", String(active));
+      btn.classList.toggle("is-on", btn === active);
     }
   };
 
   const askPrompt = (key: string) => {
+    if (isThinking || !panel || !prompts[key]) return;
     activePromptKey = key;
-    clearTimeout(thinkTimer);
     isThinking = true;
     renderActivePrompt();
-    const delay = reducedMotion() ? 0 : 260;
-    thinkTimer = window.setTimeout(() => {
+    panel.addEventListener("product-answered", event => {
+      failed = !(event as CustomEvent).detail.ok;
       isThinking = false;
       renderActivePrompt();
-    }, delay);
+    }, { once: true });
+    panel.dispatchEvent(new CustomEvent("product-ask", { detail: prompts[key] }));
   };
 
   xyPromptBtns.forEach((b) => {
@@ -326,6 +281,8 @@ function initLiveWorkbench(): void {
       tabs.forEach((tab) => tab.style.setProperty("--chap-p", tab.classList.contains("is-on") ? "1" : "0"));
       return;
     }
+    // Scrolling a focused session must not navigate away from a draft.
+    if (shellEl?.contains(document.activeElement)) return;
     const rect = scrollyEl.getBoundingClientRect();
     const span = rect.height - window.innerHeight;
     if (span <= 160) return;

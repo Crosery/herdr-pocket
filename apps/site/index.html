@@ -6,7 +6,7 @@
     <title>Atmamis · 多端统一的 Agent 控制台</title>
     <meta
       name="description"
-      content="Atmamis 把多台电脑上的 Agent（Claude Code、Codex、Gemini、OpenCode……）统一装进 macOS、Windows、Linux、Android、iOS 与 HarmonyOS NEXT 客户端：自托管加密直连、分屏工作台、小羊助理、空间 AI 浏览器与实时硬件遥测。"
+      content="Atmamis 把多台电脑上的 Agent（Claude Code、Codex、Gemini、OpenCode……）统一装进 macOS、Windows、Linux、Android、iOS 与 HarmonyOS NEXT 客户端：自托管加密直连、会话、小羊助理、空间 AI 浏览器与实时硬件遥测。"
     />
     <meta name="theme-color" content="#F8F7F4" />
     <meta property="og:type" content="website" />
@@ -79,7 +79,7 @@
           <span>Atmamis</span>
         </a>
         <nav class="nav-links" id="chapter-index" aria-label="章节导航" data-name="name.chapters">
-          <a href="#pocket-preview" data-i18n="nav.phone">手机端</a>
+          <a href="#pocket-preview" data-i18n="nav.phone">直接体验</a>
           <a href="#workbench-live" data-i18n="nav.workbench">工作台</a>
           <a href="#craft" data-i18n="nav.craft">自托管</a>
           <a href="#downloads" data-i18n="nav.downloads">下载</a>
@@ -130,10 +130,10 @@
         <div class="hero-inner wrap">
           <div class="hero-copy">
             <h1 id="cover-title" class="hero-title">
-              <span data-line>带上进度，</span><br /><span data-line>不用带电脑</span><span data-line>。</span>
+              <span data-line>带上进度，</span><wbr /><span data-line>不用带电脑</span><span data-line>。</span>
             </h1>
             <p class="hero-sub" data-i18n="hero.sub">
-              几台电脑上的 Agent，一部手机就能找到。<br />让助理跟进进度，想接手时，直接回到现场。
+              多台电脑上的 Agent，一部手机就能接手。
             </p>
             <div class="hero-ctas">
               <a class="btn btn-primary" id="hero-dl-btn" href="#downloads">
@@ -150,6 +150,74 @@
                 <span data-i18n="hero.ctaFilm">看短片</span><span class="film-length">0:40</span>
               </button>
             </div>
+          </div>
+
+          <div class="stage hero-visual" id="stage">
+            <div class="hero-3d-stage" id="hero-3d-stage" aria-hidden="true">
+              <div class="hero-3d-plate">
+                <img
+                  class="ink-art hero-ink-art"
+                  src="assets/hero-xiaoyang-640.webp"
+                  srcset="assets/hero-xiaoyang-640.webp 640w, assets/hero-xiaoyang-1254.webp 1254w"
+                  sizes="(max-width:780px) 76px, 126px"
+                  width="1254"
+                  height="1254"
+                  fetchpriority="high"
+                  alt=""
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+      </section>
+
+        <section id="pocket-preview" class="pocket-preview" aria-label="双端体验" data-name="name.preview">
+          <div class="wrap" id="lab-anchor">
+            <noscript>启用 JavaScript 后可以直接操作手机与工作台。<a href="#downloads">下载应用</a></noscript>
+            <div id="live-pair" class="lab" data-device="phone">
+              <div class="lab-toolbar">
+                <div class="lab-legend">
+                  <span class="ind-signal" aria-hidden="true"><i></i><i></i><i></i></span>
+                  <span data-i18n="lab.label">直接体验</span>
+                </div>
+                <div class="lab-switch" role="group" data-name="name.preview" aria-label="双端体验">
+                  <button type="button" data-surface="phone" aria-pressed="true" data-i18n="lab.phone">手机</button>
+                  <button type="button" data-surface="desk" aria-pressed="false" data-i18n="lab.desk">电脑</button>
+                </div>
+                <p class="lab-caption" id="lab-caption" aria-live="polite"></p>
+                <div class="lab-actions">
+                  <button type="button" id="lab-mode" aria-pressed="false">
+                    <svg class="spec-glyph" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.7"/><path d="M12 3.3a8.7 8.7 0 0 1 0 17.4z" fill="currentColor"/></svg>
+                    <span></span>
+                  </button>
+                  <button type="button" id="lab-reset" data-name="lab.reset" aria-label="重新体验">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10a8 8 0 1 1 1 7M4 4v6h6"/></svg>
+                    <span data-i18n="lab.reset">重新体验</span>
+                  </button>
+                  <button type="button" id="lab-expand" aria-controls="live-pair">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>
+                    <span></span>
+                  </button>
+                </div>
+              </div>
+              <div class="lab-pair">
+                <div class="desk-surround">
+                  <div class="lab-desk" data-product="desktop" data-lenis-prevent></div>
+                </div>
+                <div class="phone-surround">
+                  <div class="lab-phone" data-product="mobile" data-lenis-prevent></div>
+                </div>
+              </div>
+              <div class="lab-key">
+                <span data-i18n="lab.local">网页版实操 · 示例数据，不连接你的电脑</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+
+        <div class="hero-last wrap">
             <div class="hero-tools" role="list" aria-label="CLI">
               <span role="listitem">
                 <img src="assets/vendors/claude-code.webp" width="22" height="22" alt="" />Claude Code
@@ -161,27 +229,9 @@
                 <img src="assets/vendors/gemini.webp" width="22" height="22" alt="" />Gemini CLI
               </span>
             </div>
-          </div>
 
-          <div class="stage hero-visual" id="stage">
-            <div class="hero-3d-stage" id="hero-3d-stage" aria-hidden="true">
-              <div class="hero-3d-plate">
-                <img
-                  class="ink-art hero-ink-art"
-                  src="assets/hero-xiaoyang-640.webp"
-                  srcset="assets/hero-xiaoyang-640.webp 640w, assets/hero-xiaoyang-1254.webp 1254w"
-                  sizes="(max-width:780px) min(62vw, 30svh), min(44vw, 61svh, 560px)"
-                  width="1254"
-                  height="1254"
-                  fetchpriority="high"
-                  alt=""
-                />
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="hero-last wrap">
+          <details class="story-examples">
+            <summary data-i18n="hero.examples">展开 4 个使用场景（剧情示例）</summary>
           <section class="handoff" id="handoff" data-mode="assistant" data-scene="initial" aria-labelledby="demo-label">
             <div class="demo-modes">
               <div class="demo-mode-list" role="tablist" data-name="hero.demoLabel" aria-label="互动演示">
@@ -243,56 +293,8 @@
             <span id="demo-label" class="sr-only" data-i18n="hero.demoLabel">互动演示</span>
             <noscript><a href="#workbench-live">查看工作台</a></noscript>
           </section>
+          </details>
         </div>
-      </section>
-
-      <!-- ============================== 01 / MOBILE PREVIEW ============================== -->
-      <section class="pocket-preview" id="pocket-preview" aria-labelledby="phone-heading" data-picture="list-light">
-        <div class="wrap preview-grid">
-          <div class="preview-info">
-            <p class="eyebrow" data-i18n="phone.label">01 / 手机端</p>
-            <h2 class="h2" id="phone-heading" data-i18n="phone.heading">要紧的事，<br />抬手就能回。</h2>
-            <div class="preview-choices" aria-label="手机实拍内容" data-name="name.preview" role="group">
-              <button type="button" data-screen="list" aria-pressed="true">
-                <b data-i18n="phone.list">先看谁在等你</b>
-                <span data-i18n="phone.list.desc">各台电脑的运行状态与待确认事项，一屏汇总。</span>
-              </button>
-              <button type="button" data-screen="assistant" aria-pressed="false">
-                <b data-i18n="phone.assistant">随时问小羊助理</b>
-                <span data-i18n="phone.assistant.desc">汇总多台电脑进展、查记忆设提醒，随时语音通话。</span>
-              </button>
-              <button type="button" data-screen="detail" aria-pressed="false">
-                <b data-i18n="phone.chat">回到现场拍板</b>
-                <span data-i18n="phone.chat.desc">直接看上下文与确认卡片，一键回复或切入终端。</span>
-              </button>
-            </div>
-            <div class="preview-tools">
-              <div class="preview-theme" role="group" aria-label="手机实拍外观" data-name="name.previewTheme">
-                <button type="button" data-appearance="light" aria-pressed="true">
-                  <span class="line-icon ico-Sun" aria-hidden="true"></span>
-                  <span data-i18n="phone.light">浅色</span>
-                </button>
-                <button type="button" data-appearance="dark" aria-pressed="false">
-                  <span class="line-icon ico-Moon" aria-hidden="true"></span>
-                  <span data-i18n="phone.dark">深色</span>
-                </button>
-              </div>
-              <button type="button" class="enlarge" data-zoom="phone" aria-haspopup="dialog">
-                <span class="line-icon ico-ZoomIn" aria-hidden="true"></span>
-                <span data-i18n="photo.open">放大实拍</span>
-              </button>
-            </div>
-          </div>
-
-          <figure class="preview-image">
-            <div class="preview-screen" aria-live="polite" aria-atomic="true">
-              <img id="phone-image" src="assets/showcase/mobile-list-light.webp" width="780" height="1688" alt="全部电脑与会话列表 · 浅色" />
-              <button type="button" hidden id="phone-reload" data-i18n="phone.retry">重新加载</button>
-            </div>
-            <figcaption data-i18n="phone.caption">Atmamis 移动实拍 · 演示数据</figcaption>
-          </figure>
-        </div>
-      </section>
 
       <!-- ============================== 02 / STICKY WORKBENCH ============================== -->
       <section class="workbench" id="workbench-live">
@@ -303,7 +305,7 @@
                 <div class="wb-head">
                   <p class="eyebrow" data-i18n="live.eyebrow">02 / 工作台</p>
                   <h2 class="h2" data-i18n="live.title">几台电脑，<wbr />一个工作台。</h2>
-                  <p class="lead" data-i18n="live.sub">桌面端实拍 · 演示数据</p>
+                  <p class="lead" data-i18n="live.sub">点开四个视图，直接操作示例工作区。</p>
                 </div>
 
                 <div class="wb-chapters" role="tablist" aria-label="工作台功能" data-name="name.bench">
@@ -311,9 +313,9 @@
                     <i class="wb-chap-bar" aria-hidden="true"></i>
                     <div class="wb-chap-head">
                       <span class="wb-chap-num">01</span>
-                      <strong data-i18n="live.t.wb">分屏工作台</strong>
+                      <strong data-i18n="live.t.wb">会话</strong>
                     </div>
-                    <span class="wb-chap-desc" data-i18n="live.d.wb">对照代码和终端输出</span>
+                    <span class="wb-chap-desc" data-i18n="live.d.wb">在对话里确认方案</span>
                   </button>
                   <button class="wb-chap" type="button" role="tab" aria-selected="false" data-live-tab="xiaoyang">
                     <i class="wb-chap-bar" aria-hidden="true"></i>
@@ -323,21 +325,21 @@
                     </div>
                     <span class="wb-chap-desc" data-i18n="live.d.xy">找出等你决定的事</span>
                   </button>
-                  <button class="wb-chap" type="button" role="tab" aria-selected="false" data-live-tab="browser">
+                  <button class="wb-chap" type="button" role="tab" aria-selected="false" data-live-tab="terminal">
                     <i class="wb-chap-bar" aria-hidden="true"></i>
                     <div class="wb-chap-head">
                       <span class="wb-chap-num">03</span>
-                      <strong data-i18n="live.t.br">浏览器</strong>
+                      <strong data-i18n="live.t.br">终端</strong>
                     </div>
-                    <span class="wb-chap-desc" data-i18n="live.d.br">看操作，随时接手</span>
+                    <span class="wb-chap-desc" data-i18n="live.d.br">直接查看命令输出</span>
                   </button>
-                  <button class="wb-chap" type="button" role="tab" aria-selected="false" data-live-tab="hardware">
+                  <button class="wb-chap" type="button" role="tab" aria-selected="false" data-live-tab="tasks">
                     <i class="wb-chap-bar" aria-hidden="true"></i>
                     <div class="wb-chap-head">
                       <span class="wb-chap-num">04</span>
-                      <strong data-i18n="live.t.hw">远程桌面</strong>
+                      <strong data-i18n="live.t.hw">任务</strong>
                     </div>
-                    <span class="wb-chap-desc" data-i18n="live.d.hw">看负载，连接电脑</span>
+                    <span class="wb-chap-desc" data-i18n="live.d.hw">按进度整理待办</span>
                   </button>
                 </div>
               </div>
@@ -345,96 +347,50 @@
               <div class="wb-view">
                 <div class="wb-stage-slot">
                   <div class="wb-shell wb-real-stage" id="wb-shell" data-reveal>
-                    <div class="wb-panel wb-scene" data-live-panel="workbench">
-                      <img
-                        class="wb-scene-img"
-                        decoding="async"
-                        data-capture="assets/showcase/desktop-light.webp"
-                        width="2304"
-                        height="1366"
-                        alt="分屏查看会话中的改动与终端里的检查结果"
-                        data-name="name.workspace"
-                      />
-                    </div>
-
-                    <div class="wb-panel wb-scene is-hidden" data-live-panel="xiaoyang">
-                      <img
-                        class="wb-scene-img"
-                        src="assets/showcase/assistant-light.webp"
-                        width="2160"
-                        height="1350"
-                        alt="助理在两台电脑的会话中找到需要确认的配色"
-                        data-name="name.assistant"
-                        loading="lazy"
-                      />
-                    </div>
-
-                    <div class="wb-panel wb-scene is-hidden" data-live-panel="browser">
-                      <img
-                        class="wb-scene-img"
-                        src="assets/showcase/browser-ai-light.webp"
-                        width="1920"
-                        height="1200"
-                        alt="项目的浏览器页签里打开了发布检查页面"
-                        data-name="name.browser"
-                        loading="lazy"
-                      />
-                    </div>
-
-                    <div class="wb-panel wb-scene is-hidden" data-live-panel="hardware">
-                      <img
-                        class="wb-scene-img"
-                        src="assets/showcase/telemetry-light.webp"
-                        width="2160"
-                        height="1350"
-                        alt="两台电脑的硬件状态、当前负载与远程桌面入口"
-                        data-name="name.desktop"
-                        loading="lazy"
-                      />
-                    </div>
+                    <div class="wb-panel wb-scene" data-product="workbench" data-lenis-prevent role="tabpanel"></div>
                   </div>
                 </div>
 
                 <div class="wb-caption">
                   <div class="wb-note" data-bench-note="workbench">
                     <b><span data-i18n="cap.workbench">代码改了什么？</span></b>
-                    <span data-i18n="cap.workbench.body">一边看对话，一边核对文件和终端输出。</span>
+                    <span data-i18n="cap.workbench.body">点开左侧会话，看看它在等你决定什么。</span>
                   </div>
-                  <div class="wb-note" data-bench-note="browser" hidden>
-                    <b><span data-i18n="cap.browser">它刚刚点了哪里？</span></b>
-                    <span data-i18n="cap.browser.body">在同一个窗口看浏览器操作，需要时接过鼠标。</span>
+                  <div class="wb-note" data-bench-note="terminal" hidden>
+                    <b><span data-i18n="cap.browser">想看原始输出？</span></b>
+                    <span data-i18n="cap.browser.body">在同一个会话里切回对话，继续提问。</span>
                   </div>
-                  <div class="wb-note" data-bench-note="hardware" hidden>
-                    <b><span data-i18n="cap.hardware">哪台电脑还有空？</span></b>
-                    <span data-i18n="cap.hardware.body">先看负载，再连接你要用的那一台。</span>
+                  <div class="wb-note" data-bench-note="tasks" hidden>
+                    <b><span data-i18n="cap.hardware">接下来做什么？</span></b>
+                    <span data-i18n="cap.hardware.body">打开任务详情，检查进度和下一步。</span>
                   </div>
                   <div class="wb-xy-dock" data-bench-note="xiaoyang" hidden aria-label="向小羊提问" data-name="name.ask">
                     <div class="wb-xy-dock-row" aria-live="polite" aria-atomic="true">
-                      <div class="wb-xy-dock-q sr-only" id="live-xy-user">谁在等我？</div>
+                      <div class="wb-xy-dock-q sr-only" id="live-xy-user">接着上次</div>
                       <div class="wb-xy-dock-think is-hidden" id="live-xy-thinking">
                         <span class="ind-spin" aria-hidden="true"></span>
-                        <span data-i18n="live.xy.thinking">正在思考</span>
+                        <span data-i18n="live.xy.thinking">正在发送</span>
                       </div>
                       <div class="wb-xy-dock-a" role="status" id="live-xy-reply">
-                        工作室那台电脑在等你定深色模式的字色。
+                        点一下，让助理查看这个工作区。
                       </div>
                     </div>
                     <div class="wb-xy-dock-prompts" role="group" aria-label="示例问题" data-name="name.examples">
                       <span class="sample" data-i18n="live.example">示例对话</span>
                       <button type="button" class="wb-xy-chip" data-live-prompt="waiting" data-i18n="live.xy.p1">
-                        谁在等我？
+                        接着上次
                       </button>
-                      <button type="button" class="wb-xy-chip" data-live-prompt="cost" data-i18n="live.xy.p2">
-                        首页改好了吗？
+                      <button type="button" class="wb-xy-chip" data-live-prompt="todos" data-i18n="live.xy.p2">
+                        看看待办
                       </button>
-                      <button type="button" class="wb-xy-chip" data-live-prompt="watch" data-i18n="live.xy.p3">
-                        先别发布
+                      <button type="button" class="wb-xy-chip" data-live-prompt="files" data-i18n="live.xy.p3">
+                        整理文件
                       </button>
                     </div>
                   </div>
                   <button type="button" class="enlarge" data-zoom="desktop" aria-haspopup="dialog">
                     <span class="line-icon ico-ZoomIn" aria-hidden="true"></span>
-                    <span data-i18n="photo.open">放大实拍</span>
+                    <span data-i18n="photo.open">实机相册</span>
                   </button>
                 </div>
               </div>
@@ -685,12 +641,12 @@
           </div>
           <div class="dl-meta">
             <span class="dl-ver-pill" id="dl-version-pill">
-              <span id="dl-channel-label" data-i18n="dl.stable">最新预览版</span><span id="dl-version-number"> v0.3.46-beta.28</span>
+              <span id="dl-channel-label" data-i18n="dl.stable">最新预览版</span><span id="dl-version-number"></span>
             </span>
             <a
               class="dl-meta-link"
               id="dl-notes-link"
-              href="https://github.com/atmamis/atmamis/releases/tag/v0.3.46-beta.28"
+              href="https://github.com/atmamis/atmamis/releases"
               target="_blank"
               rel="noopener"
               data-i18n="dl.notes"
@@ -737,7 +693,7 @@
                 <div class="dl-card-links">
                   <a
                     class="dl-link is-main"
-                    href="https://github.com/atmamis/atmamis/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28-macos-arm64.dmg"
+                    href="https://github.com/atmamis/atmamis/releases"
                     data-asset="-macos-arm64.dmg"
                     target="_blank"
                     rel="noopener"
@@ -746,7 +702,7 @@
                   </a>
                   <a
                     class="dl-link"
-                    href="https://github.com/atmamis/atmamis/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28-macos-x64.dmg"
+                    href="https://github.com/atmamis/atmamis/releases"
                     data-asset="-macos-x64.dmg"
                     target="_blank"
                     rel="noopener"
@@ -767,7 +723,7 @@
                 <div class="dl-card-links">
                   <a
                     class="dl-link is-main"
-                    href="https://github.com/atmamis/atmamis/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28-windows-x64-setup.exe"
+                    href="https://github.com/atmamis/atmamis/releases"
                     data-asset="-windows-x64-setup.exe"
                     target="_blank"
                     rel="noopener"
@@ -777,11 +733,10 @@
                   <a
                     class="dl-link"
                     href="https://github.com/atmamis/atmamis/releases"
-                    data-asset="-windows-x64.msi"
                     target="_blank"
                     rel="noopener"
                   >
-                    <span data-i18n="dl.windows.all">全部版本 / MSI</span><code>Releases</code>
+                    <span data-i18n="dl.windows.all">全部版本</span><code>Releases</code>
                   </a>
                 </div>
                 <p class="dl-tip" data-i18n="dl.windows.tip">运行安装程序，按向导完成安装。</p>
@@ -797,7 +752,7 @@
                 <div class="dl-card-links">
                   <a
                     class="dl-link is-main"
-                    href="https://github.com/atmamis/atmamis/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28-linux-x64.AppImage"
+                    href="https://github.com/atmamis/atmamis/releases"
                     data-asset="-linux-x64.AppImage"
                     target="_blank"
                     rel="noopener"
@@ -806,7 +761,7 @@
                   </a>
                   <a
                     class="dl-link"
-                    href="https://github.com/atmamis/atmamis/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28-linux-x64.deb"
+                    href="https://github.com/atmamis/atmamis/releases"
                     data-asset="-linux-x64.deb"
                     target="_blank"
                     rel="noopener"
@@ -827,7 +782,7 @@
                 <div class="dl-card-links">
                   <a
                     class="dl-link is-main"
-                    href="https://github.com/atmamis/atmamis/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28-android-arm64.apk"
+                    href="https://github.com/atmamis/atmamis/releases"
                     data-asset="-android-arm64.apk"
                     target="_blank"
                     rel="noopener"
@@ -848,7 +803,7 @@
                 <div class="dl-card-links">
                   <a
                     class="dl-link is-main"
-                    href="https://github.com/atmamis/atmamis/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28-harmonyos-arm64.hap"
+                    href="https://github.com/atmamis/atmamis/releases"
                     data-asset="-harmonyos-arm64.hap"
                     target="_blank"
                     rel="noopener"
@@ -869,7 +824,7 @@
                 <div class="dl-card-links">
                   <a
                     class="dl-link is-main"
-                    href="https://github.com/atmamis/atmamis/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28-ios-arm64.ipa"
+                    href="https://github.com/atmamis/atmamis/releases"
                     data-asset="-ios-arm64.ipa"
                     target="_blank"
                     rel="noopener"
@@ -890,7 +845,7 @@
                 <div class="dl-card-links">
                   <a
                     class="dl-link is-main"
-                    href="https://github.com/atmamis/atmamis/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28.tar.gz"
+                    href="https://github.com/atmamis/atmamis/releases"
                     data-asset=".tar.gz"
                     target="_blank"
                     rel="noopener"
@@ -908,7 +863,7 @@
                 <a
                   class="dl-meta-link"
                   id="dl-sums-link"
-                  href="https://github.com/atmamis/atmamis/releases/download/v0.3.46-beta.28/SHA256SUMS"
+                  href="https://github.com/atmamis/atmamis/releases"
                   target="_blank"
                   rel="noopener"
                 >
@@ -941,7 +896,45 @@
           <span data-i18n="photo.close">关闭</span>
         </button>
       </div>
-      <div class="read-body" tabindex="0"><img id="read-image" alt="" /></div>
+      <div class="read-body" tabindex="0">
+        <img
+                        class="wb-scene-img" hidden
+                        loading="lazy"
+                        data-capture="assets/showcase/desktop-light.webp"
+                        width="2304"
+                        height="1366"
+                        alt="分屏查看会话中的改动与终端里的检查结果"
+                        data-name="name.workspace"
+                      />
+        <img
+                        class="wb-scene-img" hidden
+                        data-capture="assets/showcase/assistant-light.webp"
+                        width="2160"
+                        height="1350"
+                        alt="助理在两台电脑的会话中找到需要确认的配色"
+                        data-name="name.assistant"
+                        loading="lazy"
+                      />
+        <img
+                        class="wb-scene-img" hidden
+                        data-capture="assets/showcase/browser-ai-light.webp"
+                        width="1920"
+                        height="1200"
+                        alt="项目的浏览器页签里打开了发布检查页面"
+                        data-name="name.browser"
+                        loading="lazy"
+                      />
+        <img
+                        class="wb-scene-img" hidden
+                        data-capture="assets/showcase/telemetry-light.webp"
+                        width="2160"
+                        height="1350"
+                        alt="两台电脑的硬件状态、当前负载与我的电脑入口"
+                        data-name="name.desktop"
+                        loading="lazy"
+                      />
+      </div>
+      <div class="read-step"><button type="button" id="read-prev" data-i18n="photo.prev">上一张</button><output id="read-index"></output><button type="button" id="read-next" data-i18n="photo.next">下一张</button></div>
     </dialog>
 
     <!-- ============================== MINIMAL FOOTER ============================== -->
@@ -1001,10 +994,10 @@
             <span data-i18n="video.loading">正在加载短片…</span>
           </div>
           <div hidden id="video-unavailable" role="status">
-            <p data-i18n="video.unavailable">当前网络下短片暂时无法加载。你可以重试播放，或直接浏览本页真实工作台画面。</p>
+            <p data-i18n="video.unavailable">当前网络下短片暂时无法加载。你可以重试播放，或直接操作工作台。</p>
             <div class="vmodal-fallback-actions">
               <button type="button" class="vmodal-fallback-btn" id="video-retry-btn" data-i18n="video.retry">重试播放</button>
-              <button type="button" class="vmodal-fallback-btn is-ghost" id="video-goto-workbench" data-i18n="video.gotoWorkbench">查看工作台实拍</button>
+              <button type="button" class="vmodal-fallback-btn is-ghost" id="video-goto-workbench" data-i18n="video.gotoWorkbench">体验工作台</button>
             </div>
           </div>
         </div>

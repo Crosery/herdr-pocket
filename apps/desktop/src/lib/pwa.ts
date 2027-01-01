@@ -199,7 +199,9 @@ function readNativeSafeAreaInsets(): { top: number; bottom: number } {
 export function initH5Pwa(opts?: { canReloadNow?: () => boolean }): () => void {
   const h5 = isH5Web();
   const harmony = isHarmonyClient();
-  if ((!h5 && !harmony) || typeof window === "undefined" || typeof document === "undefined") {
+  // An opaque web embed has no installable origin. Even reading
+  // navigator.serviceWorker throws there; do not start update polling either.
+  if ((!h5 && !harmony) || typeof window === "undefined" || typeof document === "undefined" || (h5 && window.origin === "null")) {
     return () => {};
   }
 

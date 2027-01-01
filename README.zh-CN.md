@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://crosery.github.io/herdr-pocket/">
+  <a href="https://atmamis.github.io/atmamis/">
     <img src="docs/readme/logo.png" alt="Atmamis Logo" width="96" height="96" />
   </a>
 </p>
@@ -7,8 +7,23 @@
 <h1 align="center">Atmamis</h1>
 
 <p align="center">
-  <strong>每台电脑上的 AI 编程 Agent，尽在一处从容掌控。</strong><br />
-  通过 macOS、Windows、Linux、iOS、Android、HarmonyOS NEXT 与 Web，实时查看、接管并编排各台电脑上的 Claude Code、Codex、Gemini CLI、OpenCode、OMP 与原生终端。
+  <strong>用手机跟进多台电脑上的编程任务。</strong><br />
+  不在工位，也能看到各个 Agent 的进度，知道哪些任务需要你处理。
+</p>
+
+<p align="center">
+  <a href="https://atmamis.github.io/atmamis/#pocket-preview"><strong>在官网体验桌面和手机两种布局</strong></a><br />
+  在手机里点开「需要你」，选一个方案，再看电脑上同步的回执。<br />
+  两个视图都运行网页版，使用内置示例数据，无需安装，也不会连接你的电脑。
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> &middot;
+  <strong>简体中文</strong> &middot;
+  <a href="#快速开始">快速开始</a> &middot;
+  <a href="#安装包下载">安装包下载</a> &middot;
+  <a href="#升级">升级</a> &middot;
+  <a href="docs/deploy/README.md">自建指南</a>
 </p>
 
 <p align="center">
@@ -19,17 +34,6 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> &middot;
-  <strong>简体中文</strong> &middot;
-  <a href="https://crosery.github.io/herdr-pocket/">官方网站</a> &middot;
-  <a href="#快速开始">快速开始</a> &middot;
-  <a href="#安装包下载">安装包下载</a> &middot;
-  <a href="docs/deploy/README.md">自托管文档</a>
-</p>
-
-<br />
-
-<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/readme/preview-dark.webp" />
     <source media="(prefers-color-scheme: light)" srcset="docs/readme/preview-light.webp" />
@@ -37,7 +41,66 @@
   </picture>
 </p>
 
----
+## 快速开始
+
+**已有中转服务？** 不用重新部署。在已连接的设备上生成一次性邀请，或在已接入的电脑上运行 `atma pair --kind viewer`。[下载客户端](#安装包下载)后，扫码或粘贴邀请链接即可加入。要接入另一台运行 Agent 的电脑，直接看[第 2 步](#2-接入运行-agent-的电脑)。
+
+**第一次搭建？** 一个工作台只需要一个中转服务。每台运行 Agent 的电脑再各装一个后台服务。
+
+### 1. 部署中转服务
+
+使用 [Docker 和 HTTPS](docs/deploy/docker.md) 时，先把域名指向 Linux 服务器，开放 80、443 端口。请将以下命令中的 `pocket.example.com` 换成自己的域名。无法开放入站端口时，可用 [Cloudflare Tunnel](docs/deploy/cloudflare-tunnel.md)。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
+```
+
+记下安装结束时显示的一次性设置码。它只供第一台设备使用，30 分钟内有效。
+
+### 2. 接入运行 Agent 的电脑
+
+请用日常登录的普通用户执行安装命令。首次接入时，按提示输入上一步的设置码。已有配对设备时，用那台设备扫码批准。其他接入方式见[电脑端安装指南](docs/deploy/host.md)。
+
+**macOS / Linux：**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
+```
+
+**Windows (PowerShell)：**
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.ps1))) -Server https://pocket.example.com
+```
+
+### 3. 配对手机或桌面客户端
+
+在已接入的电脑上运行 `atma pair --kind viewer`。用手机扫码，或在客户端粘贴邀请链接。使用浏览器时，请把 `https://pocket.example.com/app/` 中的域名换成**自己的中转域名**，打开后按提示配对。
+
+## 升级
+
+- **电脑端**：先用 `atma update --check` 检查版本，再用 `atma update` 安装。下载慢时可运行 `atma update --probe` 比较镜像速度。
+- **中转服务**：用上述脚本安装的服务可运行 `sudo atmamis-relay update`，旧版可用 `sudo herdr-pocket-relay update`。其他部署方式见[升级指南](docs/deploy/updates.md)。
+- **从 Herdr Pocket 升级**：保留现有安装即可。旧命令 `hrp`、`herdr-pocket` 和新命令 `atma` 可并用。目录迁移和兼容规则见 [CLI 兼容指南](docs/migration/atmamis-cli-compatibility.md)。
+
+## 安装包下载
+
+[GitHub Releases](https://github.com/atmamis/atmamis/releases) 提供正式版、预览版、更新说明和 `SHA256SUMS`。按系统和处理器架构选包，安装与签名要求以对应版本的说明为准。
+
+下表直链固定为 **v0.3.45**，保留发布时的 `herdr-pocket-` 文件名。
+
+| 平台 | 架构 / 格式 | 正式版直链 | 说明 |
+| --- | --- | --- | --- |
+| **macOS** | Apple Silicon (`arm64`) `.dmg` | [herdr-pocket-0.3.45-macos-arm64.dmg](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-arm64.dmg) | 公证签名 Tauri v2 原生桌面端 |
+| **macOS** | Intel (`x64`) `.dmg` | [herdr-pocket-0.3.45-macos-x64.dmg](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-x64.dmg) | 公证签名 Intel Mac 桌面端 |
+| **Windows** | `x64` NSIS 安装器 `.exe` | [herdr-pocket-0.3.45-windows-x64-setup.exe](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64-setup.exe) | 推荐的标准安装向导 |
+| **Windows** | `x64` `.msi` 安装包 | [herdr-pocket-0.3.45-windows-x64.msi](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64.msi) | 静默 / 批量部署包 |
+| **Linux** | `x64` `.AppImage` | [herdr-pocket-0.3.45-linux-x64.AppImage](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.AppImage) | 免安装 X11 / Wayland 便携镜像 |
+| **Linux** | `x64` Debian / Ubuntu `.deb` | [herdr-pocket-0.3.45-linux-x64.deb](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.deb) | `apt` / `dpkg` 安装包 |
+| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.45-android-arm64.apk](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-android-arm64.apk) | 原生 WebRTC 直连、应用内更新与语音通话 |
+| **HarmonyOS NEXT** | `arm64` `.hap` | [herdr-pocket-0.3.45-harmonyos-arm64.hap](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-harmonyos-arm64.hap) | Stage 模型 ArkTS 原生外壳 |
+| **iOS** | `arm64` `.ipa` | [herdr-pocket-0.3.45-ios-arm64.ipa](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-ios-arm64.ipa) | AltStore / SideStore / TrollStore 侧载 |
+| **中转与守护进程** | 跨平台源码包 `.tar.gz` | [herdr-pocket-0.3.45.tar.gz](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45.tar.gz) | 供 `install-host` 与 `atma update` 使用 |
 
 ## 视觉一览
 
@@ -62,57 +125,6 @@
 | :---: | :---: | :---: |
 | ![小羊日历与定时唤醒](apps/site/public/assets/showcase/xiaoyang-calendar.webp) | ![小羊实时遥测与主机状态](apps/site/public/assets/showcase/xiaoyang-telemetry.webp) | ![小羊移动端随身操控](apps/site/public/assets/showcase/xiaoyang-mobile.webp) |
 | **小羊替你盯进度。** 设定周期巡检与日程唤醒，跑完或卡住主动提醒，并汇总今日进展。 | **端口、额度与悬浮回传。** 实时掌握本机监听端口、模型额度、开销统计与低延迟加密直连视窗。 | **离开工位也能从容拍板。** 在 iOS、Android 与鸿蒙随时审批确认、看终端或发起实时语音指挥。 |
-
-## 快速开始
-
-三样东西、两分钟跑通：**你的中转服务器**、**每台电脑的守护进程**、**任意客户端**。
-
-> **Atmamis**（原名 Herdr Pocket）支持老版本无感原地升级：配置目录首次启动自动复制迁移至 `~/.config/atmamis`（旧目录保留），`atma` 与 `hrp` / `herdr-pocket` 命令长期并存，多端应用包名保持不变（详见 [品牌过渡与 CLI 兼容指南](docs/migration/atmamis-cli-compatibility.md)）。
-
-### 1. 部署自托管中转服务器
-
-支持 Docker Compose、原生 Node + systemd、Fly.io、Render、Kubernetes 及免开端口的 Cloudflare Tunnel（详见 [部署文档](docs/deploy/README.md)）：
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
-```
-
-### 2. 在受控电脑接入 `hostd`
-
-**macOS / Linux：**
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
-```
-
-**Windows (PowerShell)：**
-
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.ps1))) -Server https://pocket.example.com
-```
-
-> **中国大陆加速提示：** 在上述脚本地址前拼接 `https://ghfast.top/` 即可加速拉取；安装后运行 `atma update --probe` 可自动测速并记住最快的镜像源。
-
-### 3. 在桌面、手机或浏览器配对
-
-从下方 [安装包下载](#安装包下载) 安装对应客户端，运行 `atma pair` 扫码或打开一次性配对链接加入，或直接在任意浏览器访问 `https://<你的中转域名>/app/`。
-
-## 安装包下载
-
-全部多端产物均由 GitHub Actions 自动构建、公证签名并附带 `SHA256SUMS` 与中文更新日志，完整正式版与 `beta` 预发布版见 [GitHub Releases](https://github.com/atmamis/atmamis/releases)。
-
-| 平台 | 架构 / 格式 | 正式版直链 | 说明 |
-| --- | --- | --- | --- |
-| **macOS** | Apple Silicon (`arm64`) `.dmg` | [herdr-pocket-0.3.45-macos-arm64.dmg](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-arm64.dmg) | 公证签名 Tauri v2 原生桌面端 |
-| **macOS** | Intel (`x64`) `.dmg` | [herdr-pocket-0.3.45-macos-x64.dmg](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-x64.dmg) | 公证签名 Intel Mac 桌面端 |
-| **Windows** | `x64` NSIS 安装器 `.exe` | [herdr-pocket-0.3.45-windows-x64-setup.exe](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64-setup.exe) | 推荐的标准安装向导 |
-| **Windows** | `x64` `.msi` 安装包 | [herdr-pocket-0.3.45-windows-x64.msi](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64.msi) | 静默 / 批量部署包 |
-| **Linux** | `x64` `.AppImage` | [herdr-pocket-0.3.45-linux-x64.AppImage](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.AppImage) | 免安装 X11 / Wayland 便携镜像 |
-| **Linux** | `x64` Debian / Ubuntu `.deb` | [herdr-pocket-0.3.45-linux-x64.deb](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.deb) | `apt` / `dpkg` 安装包 |
-| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.45-android-arm64.apk](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-android-arm64.apk) | 原生 WebRTC 直连、应用内更新与语音通话 |
-| **HarmonyOS NEXT** | `arm64` `.hap` | [herdr-pocket-0.3.45-harmonyos-arm64.hap](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-harmonyos-arm64.hap) | Stage 模型 ArkTS 原生外壳 |
-| **iOS** | `arm64` `.ipa` | [herdr-pocket-0.3.45-ios-arm64.ipa](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-ios-arm64.ipa) | AltStore / SideStore / TrollStore 侧载 |
-| **中转与守护进程** | 跨平台源码包 `.tar.gz` | [herdr-pocket-0.3.45.tar.gz](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45.tar.gz) | 供 `install-host` 与 `atma update` 使用 |
 
 ## 系统架构与安全边界
 
@@ -145,8 +157,8 @@ flowchart LR
 
 ### 信任与安全边界
 
-- **完全自主掌控的中转模型**：客户端与电脑通信全程 TLS 传输加密（局域网与 WebRTC 直连路径采用 ChaCha20-Poly1305 / DTLS）；中转路径在服务端内存中交换消息，不面向运维方做盲盒端到端密文，因此优先提供两分钟一键自托管，把全部数据与密钥留在你自己的基础设施上。
-- **可吊销身份与落盘加密**：设备令牌仅存 `SHA-256` 哈希；配对邀请一次性有效且 10 分钟过期；模型密钥、搜索密钥与 Webhook 密钥均经 AES-256-GCM 密封落盘并在接口回读中脱敏。
+- **完全自主掌控的中转模型**：客户端与电脑通信全程 TLS 传输加密（局域网与 WebRTC 直连路径采用 ChaCha20-Poly1305 / DTLS）；中转路径在服务端内存中交换消息，不面向运维方做盲盒端到端密文，请将中转服务部署在你信任的服务器上。
+- **可吊销身份与落盘加密**：设备令牌仅存 `SHA-256` 哈希；配对邀请只能使用一次，有效期以生成时的提示为准；模型密钥、搜索密钥与 Webhook 密钥均经 AES-256-GCM 密封落盘并在接口回读中脱敏。
 - **出厂默认零启用**：AI 浏览器、OpenCU（`computer-use`）、`webfetch` 与 Webhook 插件默认全部关闭（`false`）；外发网页请求强制校验 DNS 与目标 IP 阻断私网/回环 SSRF；人工接管即时中止所有自动化操作。
 
 <details>

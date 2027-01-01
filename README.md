@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://crosery.github.io/herdr-pocket/">
+  <a href="https://atmamis.github.io/atmamis/">
     <img src="docs/readme/logo.png" alt="Atmamis logo" width="96" height="96" />
   </a>
 </p>
@@ -7,8 +7,23 @@
 <h1 align="center">Atmamis</h1>
 
 <p align="center">
-  <strong>Every coding agent on every computer, under one quiet command.</strong><br />
-  Observe, steer, and orchestrate Claude Code, Codex, Gemini CLI, OpenCode, OMP, and live shells across macOS, Windows, Linux, iOS, Android, HarmonyOS NEXT, and Web.
+  <strong>Follow your coding agents from your phone.</strong><br />
+  Check progress across computers and see which tasks need your attention.
+</p>
+
+<p align="center">
+  <a href="https://atmamis.github.io/atmamis/#pocket-preview"><strong>Try the web app in desktop and phone layouts</strong></a><br />
+  Answer a pending request on the phone and watch the same decision appear on the desktop.<br />
+  Both views use built-in sample data. No installation or connection to your computers is needed.
+</p>
+
+<p align="center">
+  <strong>English</strong> &middot;
+  <a href="README.zh-CN.md">简体中文</a> &middot;
+  <a href="#quickstart">Quickstart</a> &middot;
+  <a href="#downloads">Downloads</a> &middot;
+  <a href="#upgrading">Upgrading</a> &middot;
+  <a href="docs/deploy/README.md">Self-hosting guide</a>
 </p>
 
 <p align="center">
@@ -19,17 +34,6 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> &middot;
-  <a href="README.zh-CN.md">简体中文</a> &middot;
-  <a href="https://crosery.github.io/herdr-pocket/">Website</a> &middot;
-  <a href="#quickstart">Quickstart</a> &middot;
-  <a href="#downloads">Downloads</a> &middot;
-  <a href="docs/deploy/README.md">Self-Hosting</a>
-</p>
-
-<br />
-
-<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/readme/preview-dark.webp" />
     <source media="(prefers-color-scheme: light)" srcset="docs/readme/preview-light.webp" />
@@ -37,7 +41,66 @@
   </picture>
 </p>
 
----
+## Quickstart
+
+**Already have a relay?** Get a one-time invitation from a connected device, or run `atma pair --kind viewer` on a connected computer. [Download a client](#downloads) and scan or paste the invitation. To add a computer that runs agents, go to [step 2](#2-connect-each-computer-that-runs-agents).
+
+**Setting up your first workspace?** You need one relay for the workspace and a host service on each computer that runs agents.
+
+### 1. Set up one relay
+
+For the [Docker and HTTPS setup](docs/deploy/docker.md), point your domain at the Linux server and open ports 80 and 443. Replace `pocket.example.com` in the commands below with your domain. If you cannot open inbound ports, see [Cloudflare Tunnel](docs/deploy/cloudflare-tunnel.md).
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
+```
+
+Save the one-time setup code printed by the installer. It is valid for 30 minutes and only works for the first device.
+
+### 2. Connect each computer that runs agents
+
+Run the installer as your regular user. For the first computer, enter the setup code when prompted. If a device is already paired, approve the computer from that device. See the [host installation guide](docs/deploy/host.md) for other options.
+
+**macOS / Linux:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
+```
+
+**Windows (PowerShell):**
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.ps1))) -Server https://pocket.example.com
+```
+
+### 3. Pair your phone or desktop client
+
+Run `atma pair --kind viewer` on a connected computer. Scan the QR code with the app or paste the invitation link into your client. For browser access, open `https://pocket.example.com/app/` on **your own relay** and follow the pairing prompts.
+
+## Upgrading
+
+- **Computer:** Run `atma update --check` to check for an update, then `atma update` to install it. If downloads are slow, `atma update --probe` compares mirrors.
+- **Relay:** If you used the installer above, run `sudo atmamis-relay update` (`sudo herdr-pocket-relay update` on older installations). For other deployment methods, see the [upgrade guide](docs/deploy/updates.md).
+- **Coming from Herdr Pocket?** Keep your existing installation. The `hrp` and `herdr-pocket` commands still work alongside `atma`. See [CLI and configuration compatibility](docs/migration/atmamis-cli-compatibility.md) for migration details.
+
+## Downloads
+
+[GitHub Releases](https://github.com/atmamis/atmamis/releases) lists stable builds and previews, release notes and `SHA256SUMS`. Choose your platform and architecture, then check the installation and signing instructions for that release.
+
+The direct links below are pinned to **v0.3.45** and retain the original `herdr-pocket-` filenames.
+
+| Platform | Target / Format | Stable Direct Download | Notes |
+| --- | --- | --- | --- |
+| **macOS** | Apple Silicon (`arm64`) `.dmg` | [herdr-pocket-0.3.45-macos-arm64.dmg](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-arm64.dmg) | Notarized Tauri v2 desktop app |
+| **macOS** | Intel (`x64`) `.dmg` | [herdr-pocket-0.3.45-macos-x64.dmg](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-x64.dmg) | Notarized Tauri v2 desktop app |
+| **Windows** | `x64` NSIS Installer `.exe` | [herdr-pocket-0.3.45-windows-x64-setup.exe](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64-setup.exe) | Recommended desktop installer |
+| **Windows** | `x64` MSI Package `.msi` | [herdr-pocket-0.3.45-windows-x64.msi](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64.msi) | Silent / enterprise rollout |
+| **Linux** | `x64` `.AppImage` | [herdr-pocket-0.3.45-linux-x64.AppImage](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.AppImage) | Portable X11 / Wayland bundle |
+| **Linux** | `x64` Debian / Ubuntu `.deb` | [herdr-pocket-0.3.45-linux-x64.deb](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.deb) | `apt` / `dpkg` package |
+| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.45-android-arm64.apk](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-android-arm64.apk) | Native WebRTC direct link, in-app updates & voice |
+| **HarmonyOS NEXT** | `arm64` `.hap` | [herdr-pocket-0.3.45-harmonyos-arm64.hap](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-harmonyos-arm64.hap) | Stage-model ArkTS shell |
+| **iOS** | `arm64` `.ipa` | [herdr-pocket-0.3.45-ios-arm64.ipa](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-ios-arm64.ipa) | AltStore / SideStore / TrollStore |
+| **Relay & Hostd** | Cross-platform `.tar.gz` | [herdr-pocket-0.3.45.tar.gz](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45.tar.gz) | Used by `install-host` & `atma update` |
 
 ## Product Tour
 
@@ -62,57 +125,6 @@
 | :---: | :---: | :---: |
 | ![Xiaoyang Scheduled Routines](apps/site/public/assets/showcase/xiaoyang-calendar.webp) | ![Xiaoyang Hardware Telemetry](apps/site/public/assets/showcase/xiaoyang-telemetry.webp) | ![Xiaoyang Pocket Mobile](apps/site/public/assets/showcase/xiaoyang-mobile.webp) |
 | **Xiaoyang remembers & wakes.** Set recurring checks, receive proactive alerts when runs finish or stall, and review daily digests. | **Ports, processes & remote PiP.** Track live dev ports, host quotas, spend, and floating remote windows over encrypted LAN direct links. | **Full control from your phone.** Approve prompts, read transcripts, inspect terminals, or jump into voice calls on iOS, Android & HarmonyOS NEXT. |
-
-## Quickstart
-
-Three parts, under two minutes: **your relay**, **each computer**, and **any client**.
-
-> Atmamis (formerly Herdr Pocket) upgrades existing installations in place: config migrates automatically to `~/.config/atmamis` (keeping the legacy folder), `atma` / `hrp` / `herdr-pocket` CLIs coexist, and app identifiers stay unchanged (see [CLI Compatibility Guide](docs/migration/atmamis-cli-compatibility.md)).
-
-### 1. Deploy Your Self-Hosted Relay
-
-Supports Docker Compose, native Node + systemd, Fly.io, Render, Kubernetes, and Cloudflare Tunnel with zero open firewall ports (see [Deployment Guide](docs/deploy/README.md)):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
-```
-
-### 2. Connect Each Computer (`hostd`)
-
-**macOS / Linux:**
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
-```
-
-**Windows (PowerShell):**
-
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.ps1))) -Server https://pocket.example.com
-```
-
-> **Mainland China mirror tip:** prepend `https://ghfast.top/` before the script URL, or run `atma update --probe` to benchmark and pin the fastest release mirror automatically.
-
-### 3. Pair Any Client
-
-Install a native app from [Downloads](#downloads), scan the one-time QR code printed by `atma pair`, or open `https://<your-relay>/app/` in any desktop or mobile browser.
-
-## Downloads
-
-Signed desktop installers, mobile packages, `SHA256SUMS`, and full release notes are published automatically on [GitHub Releases](https://github.com/atmamis/atmamis/releases) (including `beta` prereleases for early adopters).
-
-| Platform | Target / Format | Stable Direct Download | Notes |
-| --- | --- | --- | --- |
-| **macOS** | Apple Silicon (`arm64`) `.dmg` | [herdr-pocket-0.3.45-macos-arm64.dmg](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-arm64.dmg) | Notarized Tauri v2 desktop app |
-| **macOS** | Intel (`x64`) `.dmg` | [herdr-pocket-0.3.45-macos-x64.dmg](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-x64.dmg) | Notarized Tauri v2 desktop app |
-| **Windows** | `x64` NSIS Installer `.exe` | [herdr-pocket-0.3.45-windows-x64-setup.exe](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64-setup.exe) | Recommended desktop installer |
-| **Windows** | `x64` MSI Package `.msi` | [herdr-pocket-0.3.45-windows-x64.msi](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64.msi) | Silent / enterprise rollout |
-| **Linux** | `x64` `.AppImage` | [herdr-pocket-0.3.45-linux-x64.AppImage](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.AppImage) | Portable X11 / Wayland bundle |
-| **Linux** | `x64` Debian / Ubuntu `.deb` | [herdr-pocket-0.3.45-linux-x64.deb](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.deb) | `apt` / `dpkg` package |
-| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.45-android-arm64.apk](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-android-arm64.apk) | Native WebRTC direct link, in-app updates & voice |
-| **HarmonyOS NEXT** | `arm64` `.hap` | [herdr-pocket-0.3.45-harmonyos-arm64.hap](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-harmonyos-arm64.hap) | Stage-model ArkTS shell |
-| **iOS** | `arm64` `.ipa` | [herdr-pocket-0.3.45-ios-arm64.ipa](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-ios-arm64.ipa) | AltStore / SideStore / TrollStore |
-| **Relay & Hostd** | Cross-platform `.tar.gz` | [herdr-pocket-0.3.45.tar.gz](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45.tar.gz) | Used by `install-host` & `atma update` |
 
 ## Architecture & Security
 
@@ -146,7 +158,7 @@ flowchart LR
 ### Trust & Security Boundaries
 
 - **Self-hosted control**: All client and host traffic uses TLS in transit (direct LAN and WebRTC links use ChaCha20-Poly1305 / DTLS). When a direct link is unavailable, your self-hosted relay forwards frames in memory rather than blind E2E ciphertext — keeping setup simple so every credential and stream stays on hardware you own.
-- **Revocable identity & sealed secrets**: Device tokens are stored exclusively as `SHA-256` hashes; pairing invites are single-use and expire in 10 minutes; model keys, web-search keys, and webhook secrets are AES-256-GCM sealed at rest and masked on read.
+- **Revocable identity & sealed secrets**: Device tokens are stored exclusively as `SHA-256` hashes; pairing invites are single-use and expire at the time shown; model keys, web-search keys, and webhook secrets are AES-256-GCM sealed at rest and masked on read.
 - **Zero-trust plugin defaults**: AI Browser, OpenCU (`computer-use`), `webfetch`, and webhook tools stay disabled (`false`) out of the box; outbound web fetches enforce DNS/IP SSRF blocking against loopback, link-local, and private ranges; human takeover halts agent automation immediately.
 
 <details>

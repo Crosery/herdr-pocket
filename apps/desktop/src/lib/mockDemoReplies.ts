@@ -476,7 +476,18 @@ export function buildDemoAssistantReply(opts: {
   };
 }
 
-const REFUSAL_CHOICE_RE = /拒绝|否|先保留|取消|跳过|不执行|不改|暂不|deny|reject|decline|cancel/i;
+// Keep Chinese and ASCII word boundaries separate: `\b` never matches CJK characters (`\W`).
+const SEND_REFUSAL_ZH_RE =
+  /^(?:否|不要|不行|不用|不必|拒绝|取消|算了|先保留|保留现状|别|不(?:$|[\s，,。！？!?;；]|(?:了|执行|改|发|删|做|动|跑|继续|同意|允许)))/;
+const SEND_REFUSAL_EN_RE = /^(?:no|nope|cancel|reject|deny|abort)\b/i;
+
+// Match the decision, not a verb in its object ("校验并拒绝旧令牌").
+// Both shortcut lookup and the final receipt must agree on the same choice.
+function isRefusalChoice(label: string) {
+  const action = label.trim().replace(/^(?:(?:这次|本次|请|我|还是)\s*)+/, "");
+  return SEND_REFUSAL_ZH_RE.test(action) || SEND_REFUSAL_EN_RE.test(action) ||
+    /^(?:暂不|先不|跳过|decline\b)/i.test(action);
+}
 const INTERRUPT_KEY_SET = new Set(["esc", "escape", "ctrl+c", "c-c"]);
 const REJECT_KEY_SET = new Set(["n", "no", "reject", "deny", "cancel"]);
 
@@ -584,13 +595,14 @@ export function applyDemoTerminalKeys(opts: {
         break;
       }
       const directIdx = choices.findIndex((c) => c.key.toLowerCase() === k);
-      if (directIdx >= 0) {
+      if (directIdx >= 0 && !REJECT_KEY_SET.has(k)) {
         index = directIdx;
         confirmed = true;
         continue;
       }
       if (REJECT_KEY_SET.has(k)) {
-        const rejectIdx = choices.findIndex((c) => REFUSAL_CHOICE_RE.test(c.label));
+        const rejectIdx = directIdx >= 0 ? directIdx : choices.findIndex((c) =>
+          REJECT_KEY_SET.has(c.key.toLowerCase()) || isRefusalChoice(c.label));
         if (rejectIdx >= 0) {
           index = rejectIdx;
           confirmed = true;
@@ -639,7 +651,7 @@ export function applyDemoTerminalKeys(opts: {
 
     const chosen = choices[index]!;
     const cleanLabel = chosen.label.replace(/\s*\(Recommended\)$/, "");
-    const isRefusal = REFUSAL_CHOICE_RE.test(cleanLabel);
+    const isRefusal = REJECT_KEY_SET.has(chosen.key.toLowerCase()) || isRefusalChoice(cleanLabel);
     const text = isRefusal
       ? `演示已选择保留现状 · ${cleanLabel}（未执行改动）`
       : opts.choiceReply?.(agent, chosen.key) ?? `演示已选择 · ${cleanLabel}`;
@@ -672,11 +684,6 @@ export function applyDemoTerminalKeys(opts: {
   return null;
 }
 
-// Keep Chinese and ASCII word boundaries separate: `\b` never matches CJK characters (`\W`).
-const SEND_REFUSAL_ZH_RE =
-  /^(?:否|不要|不行|不用|不必|拒绝|取消|算了|先保留|保留现状|别|不(?:$|[\s，,。！？!?;；]|(?:了|执行|改|发|删|做|动|跑|继续|同意|允许)))/;
-const SEND_REFUSAL_EN_RE = /^(?:no|nope|cancel|reject|deny|abort)\b/i;
-
 export function resolveDemoTerminalSendReply(opts: {
   agent: Agent | undefined;
   text: string;
@@ -692,10 +699,7 @@ export function resolveDemoTerminalSendReply(opts: {
   }
   const trimmed = text.trim();
   if (agent?.status === "blocked") {
-    const isRefusal =
-      SEND_REFUSAL_ZH_RE.test(trimmed) ||
-      SEND_REFUSAL_EN_RE.test(trimmed) ||
-      REFUSAL_CHOICE_RE.test(trimmed);
+    const isRefusal = isRefusalChoice(trimmed);
     const replyText = isRefusal
       ? `（演示模式：已按要求保留现状，未执行改动：${trimmed}）`
       : `（演示模式已收到确认回复：${trimmed}）`;

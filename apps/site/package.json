@@ -5,9 +5,11 @@
   "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "product": "pnpm --dir ../desktop exec vite build --mode showcase",
+    "dev": "pnpm product && vite",
+    "build": "tsc --noEmit && pnpm product && vite build",
     "preview": "vite preview",
+    "check:product": "node scripts/check-product.mjs",
     "typecheck": "tsc --noEmit",
     "assets": "sh scripts/prepare-assets.sh",
     "fonts": "python3 -I scripts/subset-fonts.py"
@@ -15,6 +17,7 @@
   "devDependencies": {
     "@types/node": "^24.19.2",
     "@types/three": "^0.187.0",
+    "puppeteer-core": "23.11.1",
     "typescript": "^5.9.3",
     "vite": "^7.3.8"
   },

@@ -5,7 +5,7 @@ name: Site
 on:
   push:
     branches: [main]
-    paths: ["apps/site/**", ".github/workflows/site.yml"]
+    paths: ["apps/site/**", "apps/desktop/src/**", "apps/desktop/showcase.html", "apps/desktop/vite.config.ts", "apps/desktop/package.json", "apps/desktop/pnpm-lock.yaml", "packages/protocol/src/**", ".github/workflows/site.yml"]
   workflow_dispatch:
 
 permissions:
@@ -30,12 +30,16 @@ jobs:
       - id: pages
         uses: actions/configure-pages@v6
       - run: pnpm install --frozen-lockfile
+        working-directory: apps/desktop
+      - run: pnpm install --frozen-lockfile
         working-directory: apps/site
       # Absolute address for the social cards (og:image, canonical).
       - run: pnpm build
         working-directory: apps/site
         env:
           SITE_URL: ${{ steps.pages.outputs.base_url }}/
+      - run: pnpm check:product
+        working-directory: apps/site
       - uses: actions/upload-pages-artifact@v5
         with:
           path: apps/site/dist

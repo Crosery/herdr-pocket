@@ -1,6 +1,8 @@
 import {
   SITE,
   commandHtml,
+  completeShelf,
+  releaseAssetUrl,
   commandPrompt,
   fillCommand,
   needsServer,
@@ -392,7 +394,12 @@ export function initDownloads(): void {
       );
       if (!candidates.length) return;
       candidates.sort((a, b) => cmpSemver(String(b.tag_name), String(a.tag_name)));
-      const best = candidates[0];
+      const suffixes = assetLinks.map(a => a.dataset.asset!).filter(Boolean);
+      const best = candidates.find(entry => completeShelf(
+        String(entry.tag_name).trim().slice(1),
+        new Set((entry.assets ?? []).map(asset => typeof asset?.name === "string" ? asset.name : "")), suffixes,
+      ));
+      if (!best) return;
       const tag = String(best.tag_name).trim();
       const ver = tag.slice(1);
       // Never downgrade the site below the pinned latestVersion baked into this release.
@@ -404,24 +411,9 @@ export function initDownloads(): void {
         const isPre = Boolean(best.prerelease) || ver.includes("-");
         channelLabel.textContent = isPre ? (isEn ? "Latest preview" : "最新预览版") : isEn ? "Stable" : "稳定版";
       }
-      if (notesLink && typeof best.html_url === "string" && best.html_url) {
-        notesLink.href = best.html_url;
-      }
-      const assets = Array.isArray(best.assets) ? best.assets : [];
-      const sums = assets.find((x) => x.name === "SHA256SUMS" && typeof x.browser_download_url === "string");
-      if (sumsLink && typeof sums?.browser_download_url === "string") {
-        sumsLink.href = sums.browser_download_url;
-      }
-      for (const a of assetLinks) {
-        const suffix = a.dataset.asset;
-        if (!suffix) continue;
-        const found = assets.find(
-          (x) => typeof x.name === "string" && x.name.endsWith(suffix) && typeof x.browser_download_url === "string",
-        );
-        if (found && typeof found.browser_download_url === "string") {
-          a.href = found.browser_download_url;
-        }
-      }
+      if (notesLink) notesLink.href = SITE.releasesUrl + "/tag/" + tag;
+      if (sumsLink) sumsLink.href = SITE.releasesUrl + "/download/" + tag + "/SHA256SUMS";
+      for (const a of assetLinks) a.href = releaseAssetUrl(a.dataset.asset!, ver);
     })
     .catch(() => {
       // Keep deterministic release URLs when GitHub API is unreachable or rate-limited.
@@ -468,6 +460,7 @@ export function initNav(): void {
   const nav = $("#nav");
   if (!nav) return;
 
+  const hero = document.querySelector<HTMLElement>(".hero");
   let lastY = window.scrollY;
   let anchorY = lastY;
   let goingDown = false;
@@ -475,11 +468,15 @@ export function initNav(): void {
 
   const onScroll = () => {
     const y = window.scrollY;
-    nav.classList.toggle("is-scrolled", y > 20);
+    // Let the header scroll with the cover. It must not intercept either CTA
+    // when the browser centers the embedded client or restores a scroll offset.
+    const onCover = !!hero && y < hero.offsetHeight;
+    nav.classList.toggle("on-cover", onCover);
+    nav.classList.toggle("is-scrolled", !onCover);
     const down = y > lastY;
     if (down !== goingDown) anchorY = lastY;
     if (
-      y < window.innerHeight / 2 ||
+      onCover ||
       nav.dataset.open === "true" ||
       nav.matches(":has(:focus-visible)") ||
       (!down && anchorY - y > nav.clientHeight / 4)

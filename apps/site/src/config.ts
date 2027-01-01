@@ -6,7 +6,7 @@ const raw = `https://raw.githubusercontent.com/${repo}/main`;
 export const SITE = {
   name: "Atmamis",
   repo,
-  latestVersion: "0.3.46-beta.31",
+  latestVersion: "0.3.46-beta.32",
   stableVersion: "0.3.45",
   githubUrl: `https://github.com/${repo}`,
   releasesUrl: `https://github.com/${repo}/releases`,
@@ -107,4 +107,12 @@ export function commandHtml(cmd: string, prompt: string): string {
 export function releaseAssetUrl(suffix: string, version: string = SITE.latestVersion): string {
   const clean = version.trim().replace(/^v/i, "") || SITE.latestVersion;
   return `https://github.com/${SITE.repo}/releases/download/v${clean}/atmamis-${clean}${suffix}`;
+}
+
+/** A release is usable only when the entire advertised shelf is present.
+ * Don't mix a newly created tag with downloads left over from an older one. */
+export function completeShelf(version: string, names: Set<string>, suffixes: readonly string[]) {
+  return names.has("SHA256SUMS") && suffixes.length > 0 && suffixes.every(
+    suffix => names.has(`atmamis-${version}${suffix}`),
+  );
 }

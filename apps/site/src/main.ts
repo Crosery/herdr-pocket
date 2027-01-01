@@ -11,7 +11,8 @@ import "./styles/modals.css";
 import { initHandoff } from "./handoff";
 import { initHero } from "./hero";
 import { getLang, initI18n, setLang } from "./i18n";
-import { initCaptureReader, initMobilePreview } from "./mobilePreview";
+import { initCaptureReader } from "./mobilePreview";
+import { initProduct } from "./product";
 import {
   initCommands,
   initDesktopShowcase,
@@ -27,7 +28,7 @@ document.documentElement.classList.add("js");
 
 initI18n();
 initHandoff();
-initMobilePreview();
+initProduct();
 
 // Lock site strictly to warm Japanese manga paper light theme.
 const root = document.documentElement;
