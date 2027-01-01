@@ -43,6 +43,7 @@ import {
   installHrpSkillForDetectedHarnesses,
 } from "./hrpSkill.ts";
 import { isUnboundLiveAgent, SessionBindings } from "./sessionBinding.ts";
+import { SessionDropGraceTracker } from "./sessionStreamGrace.ts";
 import { StaleBlockedResumeTracker, UnboundAgentBindEscalator, buildEmptyHostUsageResult, canResumeStaleBlocked, computeStreamCatchupDelivery, fetchThreadPageWithAnchorSeek, parseSessionStreamCatchupParams, shouldRunFollowupDarwinFdProbe } from "./sessionSyncHelpers.ts";
 import { HerdrDocCoalescer, loadPersistedLaunches, savePersistedLaunches } from "./sessionBindingPersistence.ts";
 import { assertStillBound, discoverTabPeers } from "./peerDiscovery.ts";
@@ -439,7 +440,7 @@ export function classifyRpcHandlerError(e: unknown): RpcError {
   if (e instanceof SupersededSessionRead) return { code: "conflict", message: e.message };
   if (e instanceof AssistantWorkspaceError) return { code: e.code, message: e.message };
   const message = e instanceof Error ? e.message : String(e);
-  if (e instanceof Error && e.name === "TimeoutError") return { code: "timeout", message };
+  if (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError" || /\btimed?\s*out\b/i.test(message))) return { code: "timeout", message };
   if (GONE_TARGET_RE.test(message)) return { code: "not_found", message };
   return { code: "internal", message };
 }
@@ -771,6 +772,7 @@ export class Host {
   private inlineErrorNotedByAgent = new InlineErrorNoteDedup();
   private darwinFdRefreshInFlight: Promise<boolean> | null = null;
   private darwinFdRefreshPending: { agents: readonly Agent[]; force: boolean } | null = null;
+  private sessionDropGrace = new SessionDropGraceTracker();
   private sessionReads = new SessionRpcReader({
     target: (agent, sub) => this.sessionTarget(agent, sub),
     current: a => this.resolve(a.key),
@@ -4454,6 +4456,7 @@ export class Host {
     this.streamReplyBinary?.delete(id);
     this.streamPeerBufferedBytes?.delete(id);
     this.streamSentPortalFrame.delete(id);
+    this.sessionDropGrace.clear(id);
     if (meta) {
       this.note("info", "stream", `${meta.kind} stream closed ${meta.agent || "(global)"} (${this.who(meta.from)})`);
     }
@@ -4581,41 +4584,37 @@ export class Host {
         // Clean `/clear` or `/new` drop: keep stream open and emit `session_cleared` instead of crash `not_found`.
         if (sessionDropped) {
           if (clearedAt) {
+            this.sessionDropGrace.clear(id);
             if (meta.lastClearedAt !== clearedAt) {
               meta.lastClearedAt = clearedAt;
               meta.agentSessionKey = undefined;
               meta.sessionKey = undefined;
               meta.clearSession?.();
               const clearInfo = this.sessionClearedByAgent.get(next.key);
-              this.sendStream(id, {
-                kind: "session_cleared",
-                ...(boundSession ? { prevSessionKey: boundSession } : {}),
-                nextSessionKey: null,
-                ...(clearInfo?.command ? { command: clearInfo.command } : {}),
-                boundaryTs: clearedAt,
-                at: Date.now(),
-              });
+              this.sendStream(id, { kind: "session_cleared", ...(boundSession ? { prevSessionKey: boundSession } : {}), nextSessionKey: null, ...(clearInfo?.command ? { command: clearInfo.command } : {}), boundaryTs: clearedAt, at: Date.now() });
             }
+            continue;
+          }
+          const grace = this.sessionDropGrace.check(id, Date.now());
+          if (grace.action === "grace") {
+            if (grace.first) { meta.sessionKey = undefined; meta.clearSession?.(); this.sendStream(id, { kind: "stale", message: "会话索引同步中，正在自动重连", at: Date.now() }); }
             continue;
           }
           this.closeStreamWithError(id, { code: "not_found", message: "这个 agent 已退出会话" });
           continue;
         }
-        // Clean session rotation on the same live process (or post-clear new session arrival): rebind in place!
-        if (next.sessionKey && (sessionRotated || (!meta.sessionKey && meta.lastClearedAt !== undefined))) {
+        // Clean session rotation on the same live process (or post-clear / grace recovery): rebind in place!
+        const recoveredFromGrace = this.sessionDropGrace.clear(id);
+        if (next.sessionKey && (sessionRotated || (!meta.sessionKey && meta.lastClearedAt !== undefined) || recoveredFromGrace)) {
           const prevKey = boundSession ?? this.sessionClearedByAgent.get(next.key)?.prevSessionKey;
           const boundaryTs = clearedAt ?? Date.now();
-          meta.agentSessionKey = next.sessionKey;
-          meta.sessionKey = next.sessionKey;
-          const clearInfo = this.sessionClearedByAgent.get(next.key);
-          this.sendStream(id, {
-            kind: "session_cleared",
-            ...(prevKey ? { prevSessionKey: prevKey } : {}),
-            nextSessionKey: next.sessionKey,
-            ...(clearInfo?.command ? { command: clearInfo.command } : {}),
-            boundaryTs,
-            at: Date.now(),
-          });
+          const emitCleared = clearedAt !== undefined || meta.lastClearedAt !== undefined;
+          meta.agentSessionKey = next.sessionKey; meta.sessionKey = next.sessionKey;
+          if (recoveredFromGrace) this.sendStream(id, { kind: "alive", at: Date.now() });
+          if (emitCleared) {
+            const clearInfo = this.sessionClearedByAgent.get(next.key);
+            this.sendStream(id, { kind: "session_cleared", ...(prevKey ? { prevSessionKey: prevKey } : {}), nextSessionKey: next.sessionKey, ...(clearInfo?.command ? { command: clearInfo.command } : {}), boundaryTs, at: Date.now() });
+          }
           meta.rebindSession?.(next.sessionKey);
         }
       }
@@ -5357,7 +5356,7 @@ export class Host {
     if (!key) return null;
     const bound = this.resolve(agent);
     const owner = sessionOwner(bound);
-    if ((stamp && stamp !== owner) || prior.programPid !== bound.programPid ||
+    if ((stamp && stamp !== owner) || ((prior.programPid !== undefined || prior.sessionKey !== undefined) && prior.programPid !== bound.programPid) ||
         prior.sessionClearedAt !== bound.sessionClearedAt || (!sub && key !== bound.sessionKey))
       throw new RpcFailure("conflict", "会话已切换，请重新读取");
     const target = { agent: bound, key, owner, lineage };

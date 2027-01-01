@@ -1512,24 +1512,28 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       const responseCooldown = filteredEvents.length === 0 ? extractResponseCooldownFailure(res) : null;
       if (!responseCooldown) goneSessionRef.current = null;
       setSessionEventsError(responseCooldown && eventsLenRef.current === 0 ? responseCooldown : null);
+      const wasHydratedFromSwr = hydratedFromSwrRef.current;
       if (kind === "initial") {
         hydratedFromSwrRef.current = false;
-        if (!isDelta && filteredEvents.length === 0 && verdict.nextOwner.sessionKey) {
+        if (!isDelta && !responseCooldown && filteredEvents.length === 0 && verdict.nextOwner.sessionKey) {
           invalidateCachedSession(reqAgentKey, verdict.nextOwner.sessionKey);
         }
       }
       if (verdict.olderCursor !== undefined && !isDelta) {
         setOlderCursor(verdict.olderCursor);
       }
+      const shouldReplaceAuthoritative =
+        !isDelta &&
+        (verdict.action === "replace" ||
+          (kind === "initial" && wasHydratedFromSwr && !responseCooldown && (res.more !== true || filteredEvents.length === 0)));
       if (opts?.merger) {
         opts.merger.onInitialPage(filteredEvents, {
-          replace: !isDelta && verdict.action === "replace",
+          replace: shouldReplaceAuthoritative,
           sessionKey: verdict.nextOwner.sessionKey,
           clearBoundaryTs: clearBoundaryTsRef.current,
         });
       } else {
-        const mode = !isDelta && verdict.action === "replace" ? "page" : "merge";
-        setEventsState(prev => advanceChatThread(prev, verdict.nextOwner.sessionKey, filteredEvents, mode));
+        setEventsState(prev => advanceChatThread(prev, verdict.nextOwner.sessionKey, filteredEvents, shouldReplaceAuthoritative ? "page" : "merge"));
       }
     },
     [agent.deviceId, filterByClearBoundary, resetSessionViewState],
@@ -1824,10 +1828,16 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         lastStreamEventAtRef.current = Date.now();
         trackHostClockSample(ev);
         if (ev.kind === "session_cleared") {
+          const evBoundaryTs =
+            typeof ev.boundaryTs === "number" && ev.boundaryTs > 0
+              ? ev.boundaryTs
+              : typeof ev.at === "number" && ev.at > 0
+                ? ev.at
+                : ev.ts || Date.now();
           performCleanSessionReset({
             agentKey: agent.key,
             command: ev.command,
-            boundaryTs: ev.ts || Date.now(),
+            boundaryTs: evBoundaryTs,
             nextSessionKey: ev.nextSessionKey ?? null,
             program,
           });
@@ -2275,7 +2285,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       nextVisible: visible,
       streamHibernated: streamHibernated || prev.streamHibernated,
       isShell: Boolean(agent.isShell),
-      chatVisited: chatVisited || !agent.sessionKey,
+      chatVisited: chatVisited && Boolean(agent.sessionKey),
       agentChanged,
       lastCatchupAt,
       nowMs,
@@ -3240,7 +3250,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         scrollEl.scrollTop = computeClampedBottomScrollTop(scrollEl.scrollHeight, scrollEl.clientHeight);
         prevScrollTopRef.current = scrollEl.scrollTop;
       }
-    } else if (gap?.anomaly === "underfilled_with_more" && olderCursorRef.current === committedOlderCursorRef.current && shouldAutoFillOlderHistory({ visible: visibleRef.current, activeMode, hasActiveSub: activeSubRef.current, isPlainShellChat: isPlainShellChatRef.current, initialPositioned: initialPositionedRef.current, olderCursor: olderCursorRef.current, loadingOlder: loadingOlderRef.current, inFlight: inFlightCursorRef.current !== null, loadOlderError: loadOlderErrorRef.current, clientHeight: scrollEl.clientHeight, scrollHeight: scrollEl.scrollHeight, autoFillCount: autoFillCountRef.current, loadedEventCount: eventsLenRef.current, visibleRowCount: foldedRowsLenRef.current })) {
+    } else if (gap?.anomaly === "underfilled_with_more" && olderCursorRef.current === committedOlderCursorRef.current && shouldAutoFillOlderHistory({ visible: visibleRef.current, activeMode, hasActiveSub: activeSubRef.current, isPlainShellChat: isPlainShellChatRef.current, initialPositioned: initialPositionedRef.current, olderCursor: olderCursorRef.current, loadingOlder: loadingOlderRef.current, inFlight: inFlightCursorRef.current !== null, loadOlderError: loadOlderErrorRef.current, clientHeight: scrollEl.clientHeight, scrollHeight: scrollEl.scrollHeight, autoFillCount: autoFillCountRef.current, loadedEventCount: eventsLenRef.current, visibleRowCount: foldedRowsLenRef.current, maxAutoFillCount: autoFillCountRef.current < 3 || foldedRowsLenRef.current <= 3 || (foldedRowsLenRef.current <= 6 && eventsLenRef.current < 400) ? CHAT_AUTO_FILL_MAX_ROUNDS : 3 })) {
       autoFillCountRef.current += 1;
       void loadOlderEventsRef.current({ autoFill: true });
     }
@@ -3330,7 +3340,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         syncReadingPosition(el, true);
       }
     }
-    if (shouldAutoFillOlderHistory({ visible, activeMode, hasActiveSub: Boolean(activeSub), isPlainShellChat, initialPositioned: initialPositionedRef.current, olderCursor: olderCursorRef.current ?? olderCursor, loadingOlder: loadingOlder || loadingOlderRef.current, inFlight: inFlightCursorRef.current !== null, loadOlderError, clientHeight: el.clientHeight, scrollHeight: el.scrollHeight, autoFillCount: autoFillCountRef.current, loadedEventCount: eventsLenRef.current, visibleRowCount: foldedRows.length, maxAutoFillCount: autoFillCountRef.current < 3 || foldedRows.length <= 3 ? CHAT_AUTO_FILL_MAX_ROUNDS : 3 })) {
+    if (shouldAutoFillOlderHistory({ visible, activeMode, hasActiveSub: Boolean(activeSub), isPlainShellChat, initialPositioned: initialPositionedRef.current, olderCursor: olderCursorRef.current ?? olderCursor, loadingOlder: loadingOlder || loadingOlderRef.current, inFlight: inFlightCursorRef.current !== null, loadOlderError, clientHeight: el.clientHeight, scrollHeight: el.scrollHeight, autoFillCount: autoFillCountRef.current, loadedEventCount: eventsLenRef.current, visibleRowCount: foldedRows.length, maxAutoFillCount: autoFillCountRef.current < 3 || foldedRows.length <= 3 || (foldedRows.length <= 6 && eventsLenRef.current < 400) ? CHAT_AUTO_FILL_MAX_ROUNDS : 3 })) {
       autoFillCountRef.current += 1;
       void loadOlderEvents({ autoFill: true });
     } else if (initialPositionedRef.current && hasAnyRows && !loadingOlder) {

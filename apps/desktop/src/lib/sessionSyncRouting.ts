@@ -440,10 +440,8 @@ export class SessionStreamCursorTracker {
     let bestNum: number | null = null;
     for (const [id, pos] of map) {
       const n = parsePosNum(pos);
-      if (bestId === null || (n !== null && bestNum !== null && n < bestNum)) {
-        bestId = id;
-        bestPos = pos;
-        bestNum = n;
+      if (bestId === null || (n !== null && (bestNum === null || n < bestNum))) {
+        bestId = id; bestPos = pos; bestNum = n;
       }
     }
     return bestId ? { id: bestId, pos: bestPos } : null;
@@ -567,7 +565,7 @@ export class SessionStreamCursorTracker {
       const openCount = recentWindow.reduce((acc, item) => acc + (item.partial ? 1 : 0), 0);
       this.upsert(subId, {
         sessionKey: evSession,
-        lastPos: posRegressed ? prev!.lastPos : (winTail?.pos ?? nextPos),
+        lastPos: posRegressed ? prev!.lastPos : (winTail ? winTail.pos : (evId ? evPos : nextPos)),
         lastEventId: posRegressed ? prev!.lastEventId : (winTail?.id ?? evId ?? prev?.lastEventId ?? null),
         lastEventSig: posRegressed ? prev?.lastEventSig : (winTail?.sig ?? evSig ?? prev?.lastEventSig),
         lastTs: Math.max(prev?.lastTs ?? 0, typeof ev.ts === "number" ? ev.ts : 0),
@@ -608,8 +606,9 @@ export class SessionStreamCursorTracker {
     const cur = this.cursors.get(subId);
     const earliestPartial = this.earliestPartialOf(subId);
     const pendingPartialIds = this.pendingIdsOf(subId);
-    const afterId = earliestPartial?.id ?? cur?.lastEventId ?? undefined;
-    const afterPos = earliestPartial?.pos ?? cur?.lastPos ?? undefined;
+    const anchor = earliestPartial ?? (cur?.lastEventId || cur?.lastPos ? { id: cur.lastEventId, pos: cur.lastPos } : null);
+    const afterId = anchor?.id ?? undefined;
+    const afterPos = anchor?.pos ?? undefined;
     return {
       ...(rawParams as Record<string, unknown>),
       resync: true,
