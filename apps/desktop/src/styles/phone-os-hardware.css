@@ -704,12 +704,17 @@
   margin: 8px 12px 4px;
   padding: 3px;
   border-radius: 12px;
-  background: color-mix(in srgb, var(--ap-surface-soft) 92%, var(--ap-line));
-  border: 1px solid color-mix(in srgb, var(--ap-line) 75%, transparent);
+  background: color-mix(in srgb, var(--ap-line) 52%, var(--ap-surface-soft));
+  border: 1px solid color-mix(in srgb, var(--ap-line) 72%, transparent);
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 3px;
   flex: none;
+}
+
+:root[data-theme="dark"] .ap-shell[data-standard] .ap-screen [data-testid="phone-partner-directory-switch"] {
+  background: color-mix(in srgb, var(--ap-screen) 76%, var(--ap-surface-soft));
+  border-color: color-mix(in srgb, var(--ap-line) 88%, transparent);
 }
 
 .ap-shell[data-standard] .ap-screen [data-testid="phone-partner-directory-switch"] .pk-btn {
@@ -732,7 +737,10 @@
 }
 
 :root[data-theme="dark"] .ap-shell[data-standard] .ap-screen [data-testid="phone-partner-directory-switch"] .pk-btn[aria-pressed="true"]:enabled {
-  background: color-mix(in srgb, var(--ap-surface-soft) 92%, var(--ap-line));
+  background: color-mix(in srgb, var(--ap-ink) 13%, var(--ap-surface-soft));
+  color: var(--ap-ink);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--ap-shadow-near) 80%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--ap-ink) 10%, transparent);
 }
 
 /* Team hub styling inside 伙伴 -> 协作小队 */

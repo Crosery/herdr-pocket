@@ -205,32 +205,48 @@
   flex: 1;
 }
 
-.ap-shell .ap-screen .ap-partner-create .ap-inbox-filter {
+.ap-shell[data-standard] .ap-screen .ap-partner-create .ap-inbox-filter {
   margin: 8px 12px 4px;
   padding: 3px;
+  gap: 3px;
   border-radius: 12px;
-  background: color-mix(in srgb, var(--ap-surface-soft) 92%, var(--ap-line));
+  background: color-mix(in srgb, var(--ap-line) 52%, var(--ap-surface-soft));
   border: 1px solid color-mix(in srgb, var(--ap-line) 72%, transparent);
+  box-shadow: none;
 }
 
-.ap-shell .ap-screen .ap-partner-create .ap-inbox-filter .pk-btn[aria-pressed] {
+:root[data-theme="dark"] .ap-shell[data-standard] .ap-screen .ap-partner-create .ap-inbox-filter {
+  background: color-mix(in srgb, var(--ap-screen) 76%, var(--ap-surface-soft));
+  border-color: color-mix(in srgb, var(--ap-line) 88%, transparent);
+}
+
+.ap-shell[data-standard] .ap-screen .ap-partner-create .ap-inbox-filter .pk-btn[aria-pressed] {
   min-height: 30px;
   height: 30px;
   border-radius: 9px;
   box-shadow: none;
   border: 0;
+  font-size: 12px;
+  font-weight: 600;
   color: var(--ap-muted);
   background: transparent;
 }
 
-.ap-shell .ap-screen .ap-partner-create .ap-inbox-filter .pk-btn[aria-pressed="true"] {
+.ap-shell[data-standard] .ap-screen .ap-partner-create .ap-inbox-filter .pk-btn[aria-pressed="true"]:enabled {
   color: var(--ap-ink);
   background: var(--ap-screen);
   font-weight: 700;
   box-shadow: 0 1px 4px color-mix(in srgb, var(--ap-shadow-near) 65%, transparent);
 }
 
-.ap-shell .ap-screen .ap-partner-create .ap-inbox-filter .pk-btn[aria-pressed="false"]:hover {
+:root[data-theme="dark"] .ap-shell[data-standard] .ap-screen .ap-partner-create .ap-inbox-filter .pk-btn[aria-pressed="true"]:enabled {
+  color: var(--ap-ink);
+  background: color-mix(in srgb, var(--ap-ink) 13%, var(--ap-surface-soft));
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--ap-shadow-near) 80%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--ap-ink) 10%, transparent);
+}
+
+.ap-shell[data-standard] .ap-screen .ap-partner-create .ap-inbox-filter .pk-btn[aria-pressed="false"]:hover {
   color: var(--ap-ink);
 }
 

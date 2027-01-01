@@ -719,6 +719,83 @@ test("B33 Companion Phone OS Full 5-Tab & All Secondary Subpages Pixel Visual Au
       assert.equal(report.hasNativeCheckbox, false, `${theme}/${pageSlug}: 0 native checkboxes allowed`);
     };
 
+    /** Shift-Left computed-style contrast check for segmented controls and active filter pills. */
+    const assertActiveControlContrast = async (
+      theme: string,
+      pageSlug: string,
+      spec: {
+        containerSel: string;
+        activeSel: string;
+        inactiveSel: string;
+        requireElevatedOnTrack?: boolean;
+        requirePillRadius?: boolean;
+      },
+    ) => {
+      const res = await page.evalJson(`(() => {
+        const parseRgba = (raw) => {
+          const s = String(raw || "");
+          const ms = s.match(/color\\(srgb\\s+([\\d.]+)\\s+([\\d.]+)\\s+([\\d.]+)(?:\\s*\\/\\s*([\\d.]+))?\\)/);
+          if (ms) {
+            return { r: +ms[1] * 255, g: +ms[2] * 255, b: +ms[3] * 255, a: ms[4] === undefined ? 1 : +ms[4] };
+          }
+          const m = s.match(/rgba?\\((\\d+(?:\\.\\d+)?),\\s*(\\d+(?:\\.\\d+)?),\\s*(\\d+(?:\\.\\d+)?)(?:,\\s*(\\d+(?:\\.\\d+)?))?\\)/);
+          if (!m) return { r: 0, g: 0, b: 0, a: 0 };
+          return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] };
+        };
+        const compositeOver = (fg, bg) => ({
+          r: fg.r * fg.a + bg.r * (1 - fg.a),
+          g: fg.g * fg.a + bg.g * (1 - fg.a),
+          b: fg.b * fg.a + bg.b * (1 - fg.a),
+          a: 1,
+        });
+        const luma = (c) => 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        const maxDelta = (a, b) => Math.max(Math.abs(a.r - b.r), Math.abs(a.g - b.g), Math.abs(a.b - b.b));
+
+        const screen = document.querySelector('[data-testid="assistant-phone-shell"] .ap-screen');
+        const container = screen?.querySelector(${JSON.stringify(spec.containerSel)});
+        const active = container?.querySelector(${JSON.stringify(spec.activeSel)});
+        const inactive = container?.querySelector(${JSON.stringify(spec.inactiveSel)});
+        if (!screen || !container || !active || !inactive) {
+          return { ok: false, reason: "missing-nodes", found: { screen: Boolean(screen), container: Boolean(container), active: Boolean(active), inactive: Boolean(inactive) } };
+        }
+        const screenBg = parseRgba(getComputedStyle(screen).backgroundColor);
+        const trackRaw = parseRgba(getComputedStyle(container).backgroundColor);
+        const activeRaw = parseRgba(getComputedStyle(active).backgroundColor);
+        const inactiveRaw = parseRgba(getComputedStyle(inactive).backgroundColor);
+        const trackEff = compositeOver(trackRaw, screenBg);
+        const activeEff = compositeOver(activeRaw, trackEff);
+        const inactiveEff = compositeOver(inactiveRaw, trackEff);
+        const activeColor = getComputedStyle(active).color;
+        const inactiveColor = getComputedStyle(inactive).color;
+        const radiusPx = parseFloat(getComputedStyle(active).borderTopLeftRadius || "0");
+        return {
+          ok: true,
+          trackBg: getComputedStyle(container).backgroundColor,
+          activeBg: getComputedStyle(active).backgroundColor,
+          inactiveBg: getComputedStyle(inactive).backgroundColor,
+          activeColor,
+          inactiveColor,
+          radiusPx,
+          deltaActiveVsTrack: Math.round(maxDelta(activeEff, trackEff) * 10) / 10,
+          deltaActiveVsInactive: Math.round(maxDelta(activeEff, inactiveEff) * 10) / 10,
+          activeLuma: Math.round(luma(activeEff) * 10) / 10,
+          trackLuma: Math.round(luma(trackEff) * 10) / 10,
+        };
+      })()`);
+      assert.equal(res.ok, true, `${theme}/${pageSlug}: contrast target missing (${JSON.stringify(res)})`);
+      assert.notEqual(res.activeBg, res.inactiveBg, `${theme}/${pageSlug}: active control bg must differ from inactive (${JSON.stringify(res)})`);
+      assert.ok(res.deltaActiveVsInactive >= 8, `${theme}/${pageSlug}: active vs inactive bg contrast delta must be >= 8 (got ${JSON.stringify(res)})`);
+      if (spec.requireElevatedOnTrack) {
+        assert.notEqual(res.activeBg, res.trackBg, `${theme}/${pageSlug}: active segment bg must differ from track (${JSON.stringify(res)})`);
+        assert.ok(res.deltaActiveVsTrack >= 8, `${theme}/${pageSlug}: active segment vs track delta must be >= 8 (got ${JSON.stringify(res)})`);
+        assert.ok(res.activeLuma > res.trackLuma, `${theme}/${pageSlug}: active segment must be elevated/brighter than recessed track (got ${JSON.stringify(res)})`);
+      }
+      if (spec.requirePillRadius) {
+        assert.ok(res.radiusPx >= 99, `${theme}/${pageSlug}: filter pill borderRadius must be pill-shaped >= 99px (got ${res.radiusPx}px)`);
+        assert.notEqual(res.activeColor, res.inactiveColor, `${theme}/${pageSlug}: active filter pill text color must differ from inactive (${JSON.stringify(res)})`);
+      }
+    };
+
     await page.setViewport(1440, 900);
 
     for (const theme of ["light", "dark"] as const) {
@@ -739,6 +816,12 @@ test("B33 Companion Phone OS Full 5-Tab & All Secondary Subpages Pixel Visual Au
       await clickTestId("assistant-phone-tab-partners");
       await wait("assistant-phone-partners");
       await auditAndCapture(theme, "03-tab-partners");
+      await assertActiveControlContrast(theme, "03-tab-partners", {
+        containerSel: '[data-testid="phone-partner-directory-switch"]',
+        activeSel: '.pk-btn[aria-pressed="true"]',
+        inactiveSel: '.pk-btn[aria-pressed="false"]',
+        requireElevatedOnTrack: true,
+      });
 
       await clickTestId("phone-contact-row");
       await wait("phone-peer-profile");
@@ -749,22 +832,46 @@ test("B33 Companion Phone OS Full 5-Tab & All Secondary Subpages Pixel Visual Au
       await clickTestId("phone-add-partner");
       await wait("phone-new-invite");
       await auditAndCapture(theme, "05-partners-add");
+      await assertActiveControlContrast(theme, "05-partners-add", {
+        containerSel: '.ap-partner-create .ap-inbox-filter',
+        activeSel: '.pk-btn[aria-pressed="true"]',
+        inactiveSel: '.pk-btn[aria-pressed="false"]',
+        requireElevatedOnTrack: true,
+      });
       await clickTestId("phone-partner-back");
       await wait("assistant-phone-partners");
 
       await clickTestId("assistant-phone-tab-contacts");
       await wait("phone-team-hub");
       await auditAndCapture(theme, "06-partners-team");
+      await assertActiveControlContrast(theme, "06-partners-team", {
+        containerSel: '[data-testid="phone-partner-directory-switch"]',
+        activeSel: '.pk-btn[aria-pressed="true"]',
+        inactiveSel: '.pk-btn[aria-pressed="false"]',
+        requireElevatedOnTrack: true,
+      });
 
       // 3. Tab 3: 动态 (Purified Feed + Detail)
       await clickTestId("assistant-phone-tab-journal");
       await wait("phone-journal-tab");
       await auditAndCapture(theme, "07-tab-journal", { expectShortTitle: "动态" });
+      await assertActiveControlContrast(theme, "07-tab-journal", {
+        containerSel: '.pfc-filters',
+        activeSel: '.pfc-filter-pill[aria-pressed="true"]',
+        inactiveSel: '.pfc-filter-pill[aria-pressed="false"]',
+        requirePillRadius: true,
+      });
 
       // 4. Tab 4: 记忆 (Unified Memory Core + Recall)
       await clickTestId("assistant-phone-tab-memo");
       await wait("phone-memory-tab");
       await auditAndCapture(theme, "08-tab-memory", { expectShortTitle: "记忆" });
+      await assertActiveControlContrast(theme, "08-tab-memory", {
+        containerSel: '.pmo-filters',
+        activeSel: '.pmo-filter-pill[aria-pressed="true"]',
+        inactiveSel: '.pmo-filter-pill[aria-pressed="false"]',
+        requirePillRadius: true,
+      });
 
       // 5. Tab 5: 设置 (Root — verify Hero Card >= 68px, 48px avatar, single guide row!)
       await clickTestId("assistant-phone-tab-settings");
@@ -796,9 +903,21 @@ test("B33 Companion Phone OS Full 5-Tab & All Secondary Subpages Pixel Visual Au
       await wait("phone-settings-subpage-reply");
       await clickTestId("assistant-mode-acp-btn");
       await auditAndCapture(theme, "10-sub-reply-acp", { expectShortTitle: "回复方式" });
+      await assertActiveControlContrast(theme, "10-sub-reply-acp", {
+        containerSel: '.pso-segmented',
+        activeSel: '.pso-seg-btn.is-active',
+        inactiveSel: '.pso-seg-btn:not(.is-active)',
+        requireElevatedOnTrack: true,
+      });
 
       await clickTestId("assistant-mode-model-btn");
       await auditAndCapture(theme, "11-sub-reply-api", { expectShortTitle: "回复方式" });
+      await assertActiveControlContrast(theme, "11-sub-reply-api", {
+        containerSel: '.pso-segmented',
+        activeSel: '.pso-seg-btn.is-active',
+        inactiveSel: '.pso-seg-btn:not(.is-active)',
+        requireElevatedOnTrack: true,
+      });
       await clickTestId("assistant-mode-acp-btn");
 
       await clickTestId("phone-settings-subpage-back");

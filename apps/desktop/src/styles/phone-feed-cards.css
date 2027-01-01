@@ -48,9 +48,11 @@
   display: none;
 }
 
+.ap-shell[data-standard] .ap-screen .rd-journal.pfc-feed-page .pfc-filters .pk-btn.pfc-filter-pill,
 .pk-btn.pfc-filter-pill {
   flex: none;
   height: 26px;
+  min-height: 26px;
   padding: 0 9px;
   gap: 4px;
   border-radius: 999px;
@@ -59,8 +61,10 @@
   color: var(--ap-muted);
   background: var(--ap-surface-soft);
   border: 1px solid transparent;
+  box-shadow: none;
 }
 
+.ap-shell[data-standard] .ap-screen .rd-journal.pfc-feed-page .pfc-filters .pk-btn.pfc-filter-pill[aria-pressed="true"]:enabled,
 .pk-btn.pfc-filter-pill[aria-pressed="true"] {
   background: var(--accent-soft);
   color: var(--accent-text);
