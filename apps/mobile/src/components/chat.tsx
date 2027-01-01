@@ -100,6 +100,7 @@ import {
 } from "../lib/smoothStream";
 import { applog } from "../lib/applog";
 import { registerDefaultMobileTraceLogSink, useMobilePersistentTraceOpen } from "../lib/mobileTraceCollapseState";
+import { MobileCompactTraceCardHeader } from "./MobileCompactTraceCardHeader";
 import {
   createInitialMobileSessionState,
   isMobileLiveBusyAgent,
@@ -1630,6 +1631,7 @@ const ToolGroup = memo(function ToolGroup({
   defaultOpen,
   hasFollowingAssistant,
   categorySummary,
+  endTs,
 }: {
   groupId?: string;
   items: Extract<Row, { type: "tool" }>[];
@@ -1641,6 +1643,7 @@ const ToolGroup = memo(function ToolGroup({
   defaultOpen?: boolean;
   hasFollowingAssistant?: boolean;
   categorySummary?: string;
+  endTs?: number;
 }) {
   const p = usePalette();
   const subs = useContext(SubCtx);
@@ -1721,42 +1724,35 @@ const ToolGroup = memo(function ToolGroup({
   const hiddenEntryCount = !searched && !showAllSteps && totalEntryCount > STEP_WINDOW ? totalEntryCount - STEP_WINDOW : 0;
   const visibleEntries = entries ? (hiddenEntryCount > 0 ? entries.slice(-STEP_WINDOW) : entries) : undefined;
   const visibleTools = hiddenEntryCount > 0 ? tools.slice(-STEP_WINDOW) : tools;
-  const lastToolKind = tools.length > 0 ? classifyMinimalTraceAction(tools[tools.length - 1]!.call.name) : "thinking";
-  const settledSummary = tools.length > 0
-    ? buildMinimalSettledSummary(tools.map((t) => classifyMinimalTraceAction(t.call.name)), { thoughtCount: thoughts?.length ?? 0, failedCount: failed })
-    : `思考与分析（${thoughts?.length ?? 0}）`;
   return (
     <View style={{ alignSelf: "stretch", paddingRight: 14 }}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ expanded: open }}
-        accessibilityLabel={`${tools.length ? settledSummary : `思考与记录（${entries?.length ?? thoughts?.length ?? 0}）`}${activeGroup ? "，还在运行" : ""}，${open ? "点按收起" : "点按展开"}`}
+      <MobileCompactTraceCardHeader
+        tools={tools}
+        thoughtCount={thoughts?.length ?? 0}
+        noteCount={notes?.length ?? 0}
+        totalEntryCount={totalEntryCount}
+        failed={failed}
+        runningCount={running.length}
+        isThinkingLive={isThinkingLive}
+        activeGroup={activeGroup}
+        open={open}
+        thoughtPreview={thoughtText}
+        endTs={endTs}
         onPress={() => { userToggledRef.current = true; toggleCtrl.toggle("user_click"); }}
-        style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 6, paddingVertical: 3, minHeight: 28, borderRadius: 8, backgroundColor: pressed ? p.surface2 : "transparent", transform: [{ scale: pressed ? 0.97 : 1 }] })}
-      >
-        <View style={{ width: 22, height: 22, borderRadius: 7, borderWidth: 1, borderColor: p.dark ? "#2A3040" : "#DCE1EA", backgroundColor: p.dark ? "rgba(26, 30, 40, 0.90)" : "rgba(247, 248, 250, 0.94)", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-          {activeGroup ? <PocketSpinner size={12} color={p.dark ? "#38BDF8" : "#0284C7"} /> : <MaterialCommunityIcons name={mobileTraceActionIconName(lastToolKind) as never} size={13} color={failed ? (p.dark ? "#F87171" : "#DC2626") : p.muted} />}
-        </View>
-        <Text numberOfLines={1} style={{ fontFamily: fonts.bodySemi, color: failed ? p.error : isThinkingLive ? p.accentText : p.ink, fontSize: 12.5, flex: !activeGroup ? 1 : undefined, flexShrink: activeGroup ? 0 : 1 }}>
-          {running.length ? `执行中 · ${tools.length} 步` : isThinkingLive ? (tools.length ? `思考中… · ${tools.length} 步` : "思考中…") : settledSummary}
-        </Text>
-        {activeGroup ? <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: p.faint }}>{names}</Text> : null}
-        {failed && activeGroup ? <Text style={{ color: p.error, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>{failed} 失败</Text> : null}
-        <MaterialCommunityIcons name={open ? "chevron-down" : "chevron-right"} size={14} color={p.faint} />
-      </Pressable>
+      />
       {!open && current && currentMeta ? (
-        <Text numberOfLines={1} style={{ paddingLeft: 33, paddingBottom: 3, fontFamily: currentMsgTool ? fonts.body : fonts.mono, fontSize: 11.5, color: p.muted }}>
+        <Text numberOfLines={1} style={{ paddingLeft: 34, paddingTop: 3, fontFamily: currentMsgTool ? fonts.body : fonts.mono, fontSize: 11.5, color: p.muted }}>
           {currentMeta.label}{currentMsgTool ? ` · ${currentMsgTool.statusLabel}` : ""}{currentSummary ? ` · ${currentSummary}` : ""}
         </Text>
       ) : !open && activeGroup && thoughtText ? (
-        <Text numberOfLines={1} style={{ paddingLeft: 33, paddingBottom: 3, fontSize: 11.5, color: p.muted }}>
+        <Text numberOfLines={1} style={{ paddingLeft: 34, paddingTop: 3, fontSize: 11.5, color: p.muted }}>
           {thoughtText}
         </Text>
       ) : null}
       {latestTodoItems.length > 0 ? <MobileTodoChecklistCard resetKey={groupId} items={latestTodoItems} /> : null}
       {!open && subs ? children.map((s) => <SubLink key={s.key} s={s} onPress={() => subs.open(s)} />) : null}
       {open ? (
-        <View style={{ marginLeft: 14, paddingLeft: 10, marginTop: 3, marginBottom: 4, borderLeftWidth: 2, borderLeftColor: guideColor, gap: 2 }}>
+        <View style={{ marginLeft: 12, paddingLeft: 11, marginTop: 5, marginBottom: 4, borderLeftWidth: 1.5, borderLeftColor: p.accentBorder || guideColor, gap: 5 }}>
           {hiddenEntryCount > 0 ? (
             <Pressable
               accessibilityRole="button"
@@ -1995,6 +1991,7 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
           defaultOpen={item.defaultOpen}
           hasFollowingAssistant={item.hasFollowingAssistant}
           categorySummary={item.categorySummary}
+          endTs={item.ts}
         />
       );
     case "assistant":

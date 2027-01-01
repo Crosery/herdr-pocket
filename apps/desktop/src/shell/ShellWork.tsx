@@ -73,6 +73,8 @@ import {
   type AttentionCategory,
 } from "../lib/attentionCenter";
 import { foldConvEvents } from "../lib/chatFold";
+import { useCompactTraceStyle } from "../lib/compactTraceMode";
+import { resolveEffectiveChatFoldMode } from "../lib/compactTraceChips";
 import { useSubagentSessionStream } from "../lib/useSubagentSessionStream";
 import { getComposerDraft, setComposerDraftText } from "../lib/composerDrafts";
 import { useClientConfig } from "../lib/config";
@@ -5328,7 +5330,7 @@ function NativeWebSpaceTabHost({
 function SubagentAsidePanel() {
   const aside = shellStore.use((s) => s.subagentAside);
   const parentAgent = useAgent(aside?.agentKey);
-  const chatDisplayMode = settingsStore.use((s) => s.chatDisplayMode);
+  const chatDisplayMode = resolveEffectiveChatFoldMode(settingsStore.use((s) => s.chatDisplayMode), useCompactTraceStyle());
   const [trail, setTrail] = useState<SubSession[]>(aside?.trail ?? []);
   const [rootSubs, setRootSubs] = useState<SubSession[]>([]);
   const [optimisticNotices, setOptimisticNotices] = useState<SubagentOptimisticNotice[]>([]);

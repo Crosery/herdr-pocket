@@ -1702,20 +1702,20 @@ function foldConvEventsInternal(
     const first = pending[0]!;
     const last = pending[pending.length - 1]!;
     const firstId = first.id;
-    if (tools.length === 0 && thoughts.length === 1 && notes.length === 0) {
+    if (mode !== "compact" && tools.length === 0 && thoughts.length === 1 && notes.length === 0) {
       const only = pending[0]!;
       if (only.kind === "thinking") {
         rows.push({ ...only, ...(mode === "expanded" ? { defaultOpen: true } : {}) });
         if (only.streaming) activeStreamingRowIdx = rows.length - 1;
       }
-    } else if (tools.length === 0 && thoughts.length === 0 && (notes.length <= 1 || mode === "expanded")) {
+    } else if (mode !== "compact" && tools.length === 0 && thoughts.length === 0 && (notes.length <= 1 || mode === "expanded")) {
       for (const item of pending) rows.push(item);
     } else if (mode === "expanded" && tools.length === 0) {
       for (const item of pending) {
         rows.push(item.kind === "thinking" ? { ...item, defaultOpen: true } : item);
         if (item.kind === "thinking" && item.streaming) activeStreamingRowIdx = rows.length - 1;
       }
-    } else if (tools.length === 1 && thoughts.length === 0 && notes.length === 0) {
+    } else if (mode !== "compact" && tools.length === 1 && thoughts.length === 0 && notes.length === 0) {
       rows.push({ kind: "tool", id: firstId, ts: first.ts, pos: first.pos, step: tools[0]! });
     } else {
       rows.push({
