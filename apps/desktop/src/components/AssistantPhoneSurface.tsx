@@ -577,7 +577,7 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
                 : alert && partnerUnread ? () => openPhone("partners") : undefined
             }
             onBack={handlePhoneBack}
-            canReturn={!sourceSetup && !phone.lightboxImage && !(route === "memo" && memoEditing) && (Boolean(teamRoom) || Boolean(activeSettingsSubPage) || route === "dress" || route === "sources" || Boolean(command && !page && !activeThread && !activeBrief))}
+            canReturn={!sourceSetup && !phone.lightboxImage && !(route === "memo" && memoEditing) && (Boolean(teamRoom) || route === "dress" || route === "sources" || Boolean(command && !page && !activeThread && !activeBrief))}
           />
         )}
         {!showSwitcher && phone.lightboxImage && (

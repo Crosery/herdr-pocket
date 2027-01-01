@@ -8,18 +8,47 @@
 /* Shared config panels normally inherit desktop-wide success and control
  * tokens. Keep them inside the phone's factory palette, including dark mode. */
 .ap-shell[data-standard] .phone-sources {
-  --primary: var(--ap-action);
-  --on-primary: var(--ap-on-action);
-  --mint-soft: var(--source-hover);
-  --mint-text: var(--source-link);
-  --accent-soft: var(--source-hover);
-  --accent-text: var(--source-link);
-  --csc-ok-bg: var(--source-hover);
-  --csc-ok-fg: var(--source-link);
-  --csc-ok-border: var(--source-rule);
+  --source-link: var(--accent-text);
+  --source-hover: var(--accent-soft);
+  --source-rule: color-mix(in srgb, var(--ap-line) 78%, transparent);
+  background: var(--ap-canvas, var(--ap-surface-soft));
+}
+.ap-shell[data-standard] .phone-sources .ap-page-scroll {
+  padding: 12px 12px 20px;
+  gap: 14px;
+}
+.ap-shell[data-standard] .phone-sources section[data-testid="assistant-phone-account-roster"],
+.ap-shell[data-standard] .phone-sources section[data-testid="assistant-phone-subscriptions"] {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ap-shell[data-standard] .phone-sources .phone-source-heading {
+  border-bottom: 0;
+  padding: 0 4px;
+  min-height: 28px;
+}
+.ap-shell[data-standard] .phone-sources .ap-roster-list,
+.ap-shell[data-standard] .phone-sources .phone-source-list,
+.ap-shell[data-standard] .phone-sources .phone-notifications {
+  border-radius: 16px;
+  border: 1px solid var(--ap-hairline, var(--ap-line));
+  background: var(--ap-card-bg, var(--ap-screen));
+  box-shadow: var(--ap-card-shadow, none);
+  padding: 6px;
+}
+.ap-shell[data-standard] .phone-sources .phone-notifications {
+  border-top: 1px solid var(--ap-hairline, var(--ap-line));
+  padding: 11px 13px;
+}
+.ap-shell[data-standard] .phone-sources .phone-source-list li {
+  padding: 10px 8px;
+}
+.ap-shell[data-standard] .phone-sources .phone-source-list li + li {
+  border-top: 1px solid color-mix(in srgb, var(--ap-line) 68%, transparent);
 }
 .ap-shell[data-standard] .phone-sources .pk-switch[data-state="checked"] .pk-switch-thumb {
-  background: var(--ap-on-action);
+  background: var(--on-primary);
 }
 .ap-screen .phone-sources .ap-page-scroll {
   gap: 12px;
@@ -71,19 +100,22 @@
   color: var(--radio-muted);
 }
 .phone-sources.rd-matrix .ap-roster-search {
-  padding: 7px 0 4px;
+  padding: 4px 0;
   position: relative;
+  display: flex;
+  align-items: center;
 }
 .phone-sources .ap-roster-search > svg {
   position: absolute;
-  left: 10px;
+  left: 11px;
+  top: 50%;
+  transform: translateY(-50%);
   pointer-events: none;
   color: var(--radio-muted);
 }
+.ap-shell[data-standard] .ap-screen .phone-sources.rd-matrix .ap-roster-search .pk-input,
 .ap-screen .phone-sources.rd-matrix .ap-roster-search .pk-input {
-  padding-left: 30px;
-  border: 0;
-  box-shadow: none;
+  padding-left: 32px;
 }
 .phone-sources.rd-matrix .ap-roster-list {
   display: flex;

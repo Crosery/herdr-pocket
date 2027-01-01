@@ -1,11 +1,11 @@
 /**
- * Companion Phone OS "设置" App — iOS-style grouped rounded cards housing all
- * assistant controls inside the phone OS (zero external desktop Settings page):
- * 1. Assistant Profile card (taps into 名字与语音).
- * 2. Core Assistant Settings (回复方式 / 服务商与模型 / 名字与语音 / 快速引导 -> pushed phone subpages).
- * 3. Connections & Appearance ("来源与外部渠道" / "手机外观装扮" / "重新查看助理引导").
- * 4. Assistant Plugins (`enabled / total`) with live PocketSwitch toggles.
- * 5. Partner E2EE Privacy & Security toggle (`teaHouseEnabled`).
+ * Companion Phone OS "设置" App — native mobile inset-grouped architecture:
+ * 1. Large Title header (zero overlap with status bar).
+ * 2. Hero Assistant Profile Card (48px circular avatar, full 2-line layout, anti-squash).
+ * 3. Core Assistant Settings (回复方式 / 服务商与模型 / 名字与语音 / unified 快速引导 + 导览).
+ * 4. Connections & Appearance ("来源与外部渠道" / "手机外观装扮").
+ * 5. Assistant Plugins (`enabled / total`) with live PocketSwitch toggles.
+ * 6. Partner E2EE Privacy & Security toggle (`teaHouseEnabled`).
  */
 import { memo, useEffect, useMemo, useState } from "react";
 import {
@@ -124,8 +124,8 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
   }, [cfg]);
 
   const voiceSummary = useMemo(() => {
-    if (!cfg) return "助理名称、实时语音与说话风格";
-    const voiceState = cfg.voice?.provider ? `语音已开启` : "语音未开启";
+    if (!cfg) return "头像昵称、实时语音与说话风格";
+    const voiceState = cfg.voice?.provider ? "语音已开启" : "语音未开启";
     return `${cfg.name || "小羊"} · ${voiceState} · 说话风格`;
   }, [cfg]);
 
@@ -165,7 +165,7 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
       </header>
 
       <div className="pso-scroll">
-        {/* Group 1: Assistant Profile */}
+        {/* Group 1: Hero Assistant Profile Card */}
         {isMain ? (
           <button
             type="button"
@@ -174,22 +174,27 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
             onClick={() => openPhoneSettingsPage("voice", "main")}
           >
             <span className="pso-avatar" aria-hidden="true">
-              {avatarSrc ? <img src={avatarSrc} alt="" draggable={false} /> : <UserRound size={18} />}
+              {avatarSrc ? <img src={avatarSrc} alt="" draggable={false} /> : <UserRound size={22} />}
             </span>
             <div className="pso-profile-meta">
-              <strong className="truncate">{assistant.name}</strong>
-              <small className="truncate">{replySummary}</small>
+              <div className="pso-profile-name-row">
+                <strong className="pso-profile-name truncate">{assistant.name}</strong>
+                <span className="pso-role-tag">主助理</span>
+              </div>
+              <small className="pso-profile-sub truncate">{replySummary}</small>
             </div>
-            <ChevronRight size={15} className="pso-chevron" aria-hidden="true" />
+            <ChevronRight size={16} className="pso-chevron" aria-hidden="true" />
           </button>
         ) : (
           <div className="pso-card pso-profile-card" data-testid="phone-settings-profile-card">
             <span className="pso-avatar" aria-hidden="true">
-              {avatarSrc ? <img src={avatarSrc} alt="" draggable={false} /> : <UserRound size={18} />}
+              {avatarSrc ? <img src={avatarSrc} alt="" draggable={false} /> : <UserRound size={22} />}
             </span>
             <div className="pso-profile-meta">
-              <strong className="truncate">{assistant.name}</strong>
-              <small className="truncate">{assistant.roleLabel}</small>
+              <div className="pso-profile-name-row">
+                <strong className="pso-profile-name truncate">{assistant.name}</strong>
+              </div>
+              <small className="pso-profile-sub truncate">{assistant.roleLabel}</small>
             </div>
           </div>
         )}
@@ -206,7 +211,7 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
                 onClick={() => openPhoneSettingsPage("reply", "main")}
               >
                 <span className="pso-row-ic is-pink" aria-hidden="true">
-                  <Bot size={14} />
+                  <Bot size={15} />
                 </span>
                 <span className="pso-row-copy">
                   <strong>回复方式</strong>
@@ -222,7 +227,7 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
                 onClick={() => openPhoneSettingsPage("models", "main")}
               >
                 <span className="pso-row-ic is-sky" aria-hidden="true">
-                  <KeyRound size={14} />
+                  <KeyRound size={15} />
                 </span>
                 <span className="pso-row-copy">
                   <strong>服务商与模型</strong>
@@ -238,7 +243,7 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
                 onClick={() => openPhoneSettingsPage("voice", "main")}
               >
                 <span className="pso-row-ic is-lav" aria-hidden="true">
-                  <Mic size={14} />
+                  <Mic size={15} />
                 </span>
                 <span className="pso-row-copy">
                   <strong>名字与语音</strong>
@@ -247,26 +252,39 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
                 <ChevronRight size={15} className="pso-chevron" aria-hidden="true" />
               </button>
 
-              <button
-                type="button"
-                className="pso-nav-row"
-                data-testid="phone-settings-guide-row"
-                onClick={() => openPhoneSettingsPage("guide", "main")}
-              >
-                <span className="pso-row-ic is-mint" aria-hidden="true">
-                  <Compass size={14} />
-                </span>
-                <span className="pso-row-copy">
-                  <strong>快速引导</strong>
-                  <small className="truncate">2 步选好回复引擎与每日自动整理</small>
-                </span>
-                <ChevronRight size={15} className="pso-chevron" aria-hidden="true" />
-              </button>
+              {/* Single unified Guide row combining engine wizard + quick stage tour replay */}
+              <div className="pso-split-row">
+                <button
+                  type="button"
+                  className="pso-split-main"
+                  data-testid="phone-settings-guide-row"
+                  onClick={() => openPhoneSettingsPage("guide", "main")}
+                >
+                  <span className="pso-row-ic is-mint" aria-hidden="true">
+                    <Compass size={15} />
+                  </span>
+                  <span className="pso-row-copy">
+                    <strong>快速引导</strong>
+                    <small className="truncate">选好回复引擎与日常习惯</small>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="pso-split-pill"
+                  data-testid="phone-settings-replay-guide-row"
+                  aria-label="重新查看助理引导"
+                  title="重播 3 步交互导览"
+                  onClick={() => replayAssistantStageGuide()}
+                >
+                  <Sparkles size={11.5} aria-hidden="true" />
+                  <span>导览</span>
+                </button>
+              </div>
             </div>
           </div>
         ) : null}
 
-        {/* Group 3: Connections & Sources + Phone Dress-Up */}
+        {/* Group 3: Connections & Appearance */}
         <div className="pso-group">
           <div className="pso-group-label">连接与外观</div>
           <div className="pso-card pso-list-card">
@@ -277,11 +295,11 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
               onClick={() => openPhone("sources")}
             >
               <span className="pso-row-ic is-sky" aria-hidden="true">
-                <RadioTower size={14} />
+                <RadioTower size={15} />
               </span>
               <span className="pso-row-copy">
                 <strong>来源与外部渠道</strong>
-                <small>
+                <small className="truncate">
                   {totalAccounts > 0
                     ? `${onlineAccounts}/${totalAccounts} 渠道在线 · ${enabledSourceCount} 项订阅`
                     : `接入微信/飞书/QQ 与 ${enabledSourceCount} 项订阅`}
@@ -297,27 +315,11 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
               onClick={() => openPhone("dress")}
             >
               <span className="pso-row-ic is-pink" aria-hidden="true">
-                <Palette size={14} />
+                <Palette size={15} />
               </span>
               <span className="pso-row-copy">
                 <strong>手机外观装扮</strong>
-                <small>当前材质：{skinName}</small>
-              </span>
-              <ChevronRight size={15} className="pso-chevron" aria-hidden="true" />
-            </button>
-
-            <button
-              type="button"
-              className="pso-nav-row"
-              data-testid="phone-settings-replay-guide-row"
-              onClick={() => replayAssistantStageGuide()}
-            >
-              <span className="pso-row-ic is-mint" aria-hidden="true">
-                <Sparkles size={14} />
-              </span>
-              <span className="pso-row-copy">
-                <strong>重新查看助理引导</strong>
-                <small>3 步交互导览，随时可跳过</small>
+                <small className="truncate">当前材质：{skinName}</small>
               </span>
               <ChevronRight size={15} className="pso-chevron" aria-hidden="true" />
             </button>
@@ -339,7 +341,7 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
 
             <div className="pso-card pso-plugins-card">
               <label className="pso-search">
-                <Search size={12} aria-hidden="true" />
+                <Search size={13} aria-hidden="true" />
                 <input
                   type="search"
                   className="pso-search-input"
@@ -413,11 +415,11 @@ export const AssistantPhoneSettingsTab = memo(function AssistantPhoneSettingsTab
             <div className="pso-card pso-list-card">
               <div className="pso-switch-row">
                 <span className="pso-row-ic is-lav" aria-hidden="true">
-                  <ShieldCheck size={14} />
+                  <ShieldCheck size={15} />
                 </span>
                 <div className="pso-row-copy">
                   <strong>伙伴端到端加密</strong>
-                  <small>
+                  <small className="truncate">
                     {!teaEnabled
                       ? "未开启"
                       : teaVaultLocked

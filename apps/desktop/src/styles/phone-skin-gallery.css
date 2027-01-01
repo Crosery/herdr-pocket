@@ -724,22 +724,24 @@
   --studio-text: var(--ap-ink);
   --studio-muted: var(--ap-muted);
   --studio-line: var(--ap-line);
-  --studio-tint: var(--ap-accent-soft);
-  --studio-accent: var(--ap-accent);
-  --studio-action: var(--ap-action);
-  --studio-on-action: var(--ap-on-action);
+  --studio-tint: var(--accent-soft);
+  --studio-accent: var(--accent-text);
+  --studio-action: var(--primary);
+  --studio-on-action: var(--on-primary);
 }
 .ap-shell[data-route="dress"]:not([data-standard]) {
   border: 1px solid var(--ap-bezel);
   border-radius: 26px;
   box-shadow: inset 0 1px 0 var(--ap-highlight), 0 12px 32px -8px var(--ap-shadow-far);
 }
-.ap-shell[data-route="dress"] .ap-screen {
+.ap-shell[data-route="dress"]:not([data-standard]) .ap-screen {
   border-radius: 20px;
+}
+.ap-shell[data-route="dress"] .ap-screen {
   background: var(--studio-base);
   border: 1px solid var(--studio-line);
 }
-.ap-shell[data-route="dress"] .ap-receiver {
+.ap-shell[data-route="dress"] .ap-receiver:not(.ap-os-statusbar) {
   --ap-key-ink: var(--studio-text);
   --ap-key-muted: var(--studio-muted);
   --ap-key-hover: var(--studio-soft);
@@ -747,14 +749,12 @@
   padding: 10px 10px 8px 9px;
   gap: 4px;
 }
-.ap-shell[data-route="dress"] .ap-head-avatar {
+.ap-shell[data-route="dress"] .ap-receiver:not(.ap-os-statusbar) .ap-head-avatar {
   width: 28px;
   height: 28px;
   background: var(--studio-tint);
   color: var(--studio-accent);
 }
-.ap-shell[data-route="dress"] .ap-asst-select > svg { color: var(--studio-muted); }
-.ap-shell[data-route="dress"] .ap-receiver .ap-head-title { font-weight: 690; }
 .ap-shell[data-route="dress"] .ap-home-bar { background: var(--studio-base); }
 .ap-shell[data-route="dress"] .ap-home-pill { background: var(--studio-line); }
 .ap-shell[data-route="dress"] .ap-screen::before { content: none; }
@@ -775,6 +775,12 @@
   overflow: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
+}
+.psg-studio.is-compact > * {
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 .psg-studio.is-modal {
   display: grid;
