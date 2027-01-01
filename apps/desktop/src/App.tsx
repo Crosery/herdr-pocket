@@ -15,15 +15,16 @@ import { ProjectBotDrawer } from "./components/ProjectBotDrawer";
 import { H5InstallAppCard } from "./components/H5InstallAppCard";
 const H5PasskeyPromptModal = lazy(() => import("./components/H5PasskeyPromptModal").then((m) => ({ default: m.H5PasskeyPromptModal })));
 import { classifyAccountServerTarget } from "./lib/entryScreenMeta";
-import { TutorialSandboxStage, closeInteractiveTutorialReplay, tutorialReplayStore } from "./components/TutorialSandboxStage";
+import { TutorialSandboxStage, tutorialReplayStore } from "./components/TutorialSandboxStage";
 import "./lib/desktopRelayFeatures";
 import { SourceLinkViewer } from "./components/SourceLinkViewer";
 import { UpdatePrompt } from "./components/UpdatePrompt";
 import { VoiceHud } from "./components/VoiceInput";
-import { OnboardingView, type OnboardStep } from "./views/OnboardingView";
+import { useAssistantVisit, useWorkspaceGuide } from "./views/useWorkspaceGuide";
+import { OnboardingView } from "./views/OnboardingView";
 import type { SettingsSection } from "./views/SettingsView";
 import { assistantConfigStore, assistantOnboardingModalStore, assistantStore,
-  closeAssistantOnboardingModal, shouldAutoOpenDesktopAssistantOnboarding,
+  closeAssistantOnboardingModal, isLocalAssistantOnboardingDismissed, shouldAutoOpenDesktopAssistantOnboarding,
 } from "./lib/assistant";
 import { useBotCollaborationLifecycle } from "./lib/botLifecycle";
 import { detectPlatform, getHostdStatus, isH5Web, isHarmony, isTauri, loadSession, resolveDocumentPlatformAttr } from "./lib/bridge";
@@ -56,7 +57,7 @@ import { portalStore } from "./lib/portalClient";
 import { startAutoUpdateChecks } from "./lib/updates";
 import {
   answerJoinRequest, applyAuthenticatedPairResponse, cancelPendingLocalHostPairing, completePairing, getActiveToken, getJoinRequest,
-  pairWithLocalHostWithin, pingRelay, setTutorialStatus, signOut, startLocalDirectOnly, startRelayLink, stopRelayLink,
+  pairWithLocalHostWithin, pingRelay, signOut, startLocalDirectOnly, startRelayLink, stopRelayLink,
 } from "./lib/relay";
 import { allAgents, applyThemeAttribute, liveStore, settingsStore, spacedTitle, updateSettings } from "./lib/store";
 import { useEnergyAttributes, useViewportTier } from "./lib/layout";
@@ -235,7 +236,6 @@ function PocketAppShell() {
   const textScale = settingsStore.use((s) => s.textScale);
   const uiFontFamily = clientConfigStore.use((s) => s.config.general.fontFamily);
   const collapsedPref = settingsStore.use((s) => s.sidebarCollapsed);
-  const onboarding = settingsStore.use((s) => s.onboarding);
   const tutorialStatus = settingsStore.use((s) => s.tutorialStatus);
   const tutorialServerSynced = liveStore.use((s) => s.tutorialServerSynced);
   const lifecycle = liveStore.use((s) => s.lifecycle);
@@ -273,18 +273,18 @@ function PocketAppShell() {
   const [cmdOpen, setCmdOpen] = useState(false);
   const [pairOpen, setPairOpen] = useState(false);
   const [relayOpen, setRelayOpen] = useState(false);
-  const [guide, setGuide] = useState<{ step: OnboardStep; error: string | null } | null>(null);
   const [autoError, setAutoError] = useState<string | null>(null);
   const [h5Hint, setH5Hint] = useState<IdentityHintResponse | null>(null);
   const [pendingApproveId, setPendingApproveId] = useState<string | null>(null);
   const [approveReq, setApproveReq] = useState<{ id: string; name: string; platform?: string } | null>(null);
   const [approveBusy, setApproveBusy] = useState(false);
-  // Desktop without a relay: the guide floats over the (empty) shell and can be closed.
+  // Only the optional chat entry can be closed. The unconfigured shell is never a destination.
   const [firstGuideClosed, setFirstGuideClosed] = useState(false);
   const [autoSyncGraceElapsed, setAutoSyncGraceElapsed] = useState(false);
   const autoLoginEpochRef = useRef(0);
   const overlayCoord = useSyncExternalStore(subscribeFirstRunOverlay, getFirstRunOverlaySnapshot, getFirstRunOverlaySnapshot);
   const overlayScopeKey = firstRunOverlayScopeKey(server, deviceId);
+  const { guide, pending, reopen, close: closeGuide, showPairingSteps, endTour } = useWorkspaceGuide(overlayScopeKey);
   const prevOverlayScopeRef = useRef<string | null>(overlayScopeKey);
   const mobileRef = useRef(mobileLayout);
   mobileRef.current = mobileLayout;
@@ -349,10 +349,13 @@ function PocketAppShell() {
   const phoneOpen = assistantPhoneStore.use(s=>s.open);
   const partnerIntent = teaHouseStore.use(s=>Boolean(s.confirmInvite || s.pendingOpenRoomId || s.inviteEnablePromptUrl));
   const assistantPageOnboardingSeen = assistantPageOnboardingStore.use(s=>s.seenByScope);
+  const visited = useAssistantVisit(overlayScopeKey, inAssistantView, Boolean(boot !== "ready" || guide || pending || tutorialReplayOpen));
+  const hasExistingMessages = assistantStore.use(s => s.items.length > 0);
+  const historyReady = assistantStore.use(s => s.loaded && !s.error);
   const showAutoAssistantOnboarding = !partnerIntent && !phoneOpen && shouldAutoOpenDesktopAssistantOnboarding({
     bootReady: boot === "ready",
     hasServer: Boolean(server),
-    guideOpen: Boolean(guide),
+    guideOpen: Boolean(guide || pending),
     lifecycleServerSynced,
     lifecycle,
     lifecycleLegacyFallback,
@@ -364,14 +367,16 @@ function PocketAppShell() {
     localDismissed: assistantOnboardingDismissSeq < 0 ? true : undefined,
   });
   const firstAssistantEntryEligible = shouldAutoOpenAssistantPageFirstEntry({
-    bootReady: boot === "ready", scopeKey: overlayScopeKey, inAssistantView, guideOpen: Boolean(guide),
+    bootReady: boot === "ready", scopeKey: overlayScopeKey, inAssistantView, guideOpen: Boolean(guide || pending),
     phoneOpen, partnerIntent, seenByScope: assistantPageOnboardingSeen, server, lifecycleServerSynced,
     lifecycle, configLoaded: assistantCfgLoaded, legacyOnboardingCompleted: assistantCfg?.onboardingCompleted,
-    hasExistingMessages: assistantStore.get().items.length > 0, localDismissed: assistantOnboardingDismissSeq < 0 || undefined,
+    hasExistingMessages, localDismissed: assistantOnboardingDismissSeq < 0 || undefined,
   });
   const guidedDemo = isMockServer(server) && isGuidedDemoDevice(deviceId);
-  const autoAssistantEligible = !guidedDemo && Boolean((showAutoAssistantOnboarding || firstAssistantEntryEligible) && !(firstChat && (!assistantCfgLoaded || assistantCfg?.firstConversation)));
-  const autoTutorialEligible = !guidedDemo && Boolean(
+  const autoAssistantEligible = (visited || firstChat) && !guidedDemo && historyReady && !hasExistingMessages && !isLocalAssistantOnboardingDismissed(server) &&
+    !(overlayScopeKey && assistantPageOnboardingSeen[overlayScopeKey]) && Boolean((showAutoAssistantOnboarding || firstAssistantEntryEligible) && !(firstChat && (!assistantCfgLoaded || assistantCfg?.firstConversation)));
+  // Interactive desktop enrollment owns its checklist; restored sessions simply resume.
+  const autoTutorialEligible = (isH5Web() || isMockServer(server)) && !guidedDemo && Boolean(
     boot === "ready" && server && !guide && !partnerIntent && !firstAssistantEntryEligible &&
     !(phoneOpen && phoneNavigationStore.get().page?.kind === "room") &&
     !(firstChat && showAutoAssistantOnboarding) && tutorialStatus === 0 && (tutorialServerSynced || autoSyncGraceElapsed),
@@ -381,7 +386,7 @@ function PocketAppShell() {
     firstRunOverlayScopeKey(overlayCoord.pendingPasskey.server, overlayCoord.pendingPasskey.deviceId) === overlayScopeKey,
   );
   const activeFirstRunOverlay = resolveActiveFirstRunOverlay({
-    bootReady: boot === "ready", scopeKey: overlayScopeKey, guideOpen: Boolean(guide),
+    bootReady: boot === "ready", scopeKey: overlayScopeKey, guideOpen: Boolean(guide || pending),
     manualAssistantOnboardingOpen, tutorialReplayOpen,
     autoAssistantOnboardingEligible: autoAssistantEligible, autoTutorialEligible,
     autoPasskeyEligible: pendingPasskeyMatchesScope, autoSyncSettled,
@@ -408,18 +413,13 @@ function PocketAppShell() {
       setPageContext({ l1: "onboarding", l2: "h5_auth" });
       return;
     }
-    if (!server && mobileLayout) {
-      const step = autoError || onboarding !== "new" ? "relay" : "welcome";
-      setPageContext({ l1: "onboarding", l2: `mobile:${step}` });
-      return;
-    }
     if (guide) {
       setPageContext({ l1: "onboarding", l2: `guide:${guide.step}` });
       return;
     }
-    if (!server && !mobileLayout && !firstGuideClosed) {
-      const step = autoError || onboarding !== "new" ? "relay" : "welcome";
-      setPageContext({ l1: "onboarding", l2: `desktop:${step}` });
+    if (!server) {
+      const layout = mobileLayout ? "mobile" : "desktop";
+      setPageContext({ l1: "onboarding", l2: `${layout}:${autoError ? "relay" : "welcome"}` });
       return;
     }
     if (mobileLayout) {
@@ -437,7 +437,7 @@ function PocketAppShell() {
       return;
     }
     return subscribeDesktopShellPageTelemetry();
-  }, [autoError, boot, firstGuideClosed, guide, mobileLayout, onboarding, selectedAgent, server, settingsSection, tab]);
+  }, [autoError, boot, guide, mobileLayout, selectedAgent, server, settingsSection, tab]);
 
   useEffect(() => {
     if (!activeTutorialMode) return;
@@ -786,7 +786,6 @@ function PocketAppShell() {
         if (!alive || autoLoginEpochRef.current !== attemptEpoch) return;
         toast(`已用这台电脑的 atma 登录连上 ${(local.server ?? "").replace(/^https?:\/\//, "")}`);
         logger.info("startup", "connected through the local herdr-pocket login");
-        if (!firstChat && settingsStore.get().onboarding !== "done") setGuide({ step: "phone", error: null });
       } catch (err) {
         if (!alive || autoLoginEpochRef.current !== attemptEpoch) return;
         const msg = (err as Error).message;
@@ -949,18 +948,15 @@ function PocketAppShell() {
     setTab("agents");
   }, []);
 
-  const handleToggleSidebar = useCallback(() => {
-    updateSettings({ sidebarCollapsed: !settingsStore.get().sidebarCollapsed });
-  }, []);
+  const handleToggleSidebar = useCallback(() => updateSettings({ sidebarCollapsed: !settingsStore.get().sidebarCollapsed }), []);
   const handlePairPhone = useCallback(() => setPairOpen(true), []);
   const handleConnectRelay = useCallback(() => setRelayOpen(true), []);
   const handleReopenGuide = useCallback(() => {
     if(firstChat && !settingsStore.get().server && !settingsStore.get().lastServer && !settingsStore.get().tutorialStatus){setFirstGuideClosed(false);updateSettings({onboarding:"new"});}
-    else setGuide({ step: "welcome", error: null });
-  }, []);
+    else reopen();
+  }, [reopen]);
   const handleCloseCmd = useCallback(() => setCmdOpen(false), []);
 
-  const showPairingSteps = () => setGuide({ step: "local", error: null });
   const openDemoQuestion = () => {
     setFirstGuideClosed(false);
     const key = demoQuestion(isMockServer(settingsStore.get().server), allAgents(liveStore.get().agents));
@@ -1038,19 +1034,18 @@ function PocketAppShell() {
     );
   }
 
-  const firstGuide = !server && !guide && (mobileLayout || !firstGuideClosed) ? (
+  const firstGuide = !server && !guide ? (
     <OnboardingView
       key={autoError ?? "guide"}
       onDemo={openDemoQuestion}
       onPaired={showPairingSteps}
       overlay={!mobileLayout}
       frame={!mobileLayout}
-      initialStep={autoError || onboarding !== "new" ? "relay" : "welcome"}
+      initialStep={autoError ? "relay" : "welcome"}
       initialError={autoError}
       onClose={() => {
         setAutoError(null);
-        if (!mobileLayout) setFirstGuideClosed(!settingsStore.get().server);
-        else if (firstChat && firstGuideClosed) handleReopenGuide();
+        if (firstChat && firstGuideClosed) handleReopenGuide();
       }}
     />
   ) : null;
@@ -1133,14 +1128,13 @@ function PocketAppShell() {
           onConnectRelay={handleConnectRelay}
         />
       ) : null}
-      {guide ? (
+      {guide && !activeAssistantOnboardingMode && !activeTutorialMode ? (
         <OnboardingView
           onDemo={openDemoQuestion}
           overlay
           frame={!mobileLayout}
           initialStep={guide.step}
-          initialError={guide.error}
-          onClose={() => setGuide(null)}
+          onClose={closeGuide}
         />
       ) : null}
       <VoiceHud />
@@ -1210,7 +1204,24 @@ function PocketAppShell() {
         ) : null}
       </PocketModal>
       {passkeyModalOpen ? <Suspense fallback={null}><H5PasskeyPromptModal open={passkeyModalOpen} prompt={overlayCoord.pendingPasskey} onCompleted={() => { markFirstRunAutoOverlayHandled(overlayScopeKey, "passkey", "completed"); clearFirstRunPasskeyPrompt(); }} onDeferred={() => { markFirstRunAutoOverlayHandled(overlayScopeKey, "passkey", "deferred"); clearFirstRunPasskeyPrompt(); }} /></Suspense> : null}
-      {activeAssistantOnboardingMode ? <Suspense fallback={null}><AssistantOnboardingModal open mode={activeAssistantOnboardingMode} onClose={() => { if (overlayScopeKey) { markAssistantPageOnboardingSeen(overlayScopeKey, "dismissed"); if (activeAssistantOnboardingMode === "auto") markFirstRunAutoOverlayHandled(overlayScopeKey, "assistant_onboarding", "dismissed"); } closeAssistantOnboardingModal(); }} onEnterAssistant={() => { if (mobileRef.current) setTab("assistant"); else setWorkbenchMode("assistant"); }} /></Suspense> : null}
+      {activeAssistantOnboardingMode ? (
+        <Suspense fallback={null}>
+          <AssistantOnboardingModal open mode={activeAssistantOnboardingMode}
+            onClose={() => {
+              if (overlayScopeKey && !assistantPageOnboardingStore.get().seenByScope[overlayScopeKey]) {
+                markAssistantPageOnboardingSeen(overlayScopeKey, "dismissed");
+                if (activeAssistantOnboardingMode === "auto") markFirstRunAutoOverlayHandled(overlayScopeKey, "assistant_onboarding", "dismissed");
+              }
+              closeAssistantOnboardingModal();
+            }}
+            onEnterAssistant={() => {
+              markAssistantPageOnboardingSeen(overlayScopeKey, "completed");
+              closeGuide();
+              if (mobileRef.current) setTab("assistant");
+              else setWorkbenchMode("assistant");
+            }} />
+        </Suspense>
+      ) : null}
       <ProjectBotDrawer />
       <BotActivityPanel />
       {activeTutorialMode ? (
@@ -1223,22 +1234,10 @@ function PocketAppShell() {
           canToggleSidebar={tier !== "rail"}
           onSetSidebarCollapsed={(next) => updateSettings({ sidebarCollapsed: next })}
           onComplete={() => {
-            if (activeTutorialMode === "replay") {
-              closeInteractiveTutorialReplay();
-              return;
-            }
-            markFirstRunAutoOverlayHandled(overlayScopeKey, "tutorial", "completed");
-            if (!isMockServer(server)) void setTutorialStatus(2);
-            toast("新手引导已完成，开始使用工作台吧");
+            endTour(activeTutorialMode, true);
+            if (activeTutorialMode === "auto") toast("新手引导已完成，开始使用工作台吧");
           }}
-          onSkip={() => {
-            if (activeTutorialMode === "replay") {
-              closeInteractiveTutorialReplay();
-              return;
-            }
-            markFirstRunAutoOverlayHandled(overlayScopeKey, "tutorial", "dismissed");
-            if (!isMockServer(server)) void setTutorialStatus(1);
-          }}
+          onSkip={() => endTour(activeTutorialMode, false)}
         />
       ) : null}
     </>

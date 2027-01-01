@@ -616,11 +616,11 @@ function WorkspaceTour({
       if (hasRealDialog) return;
       e.preventDefault();
       e.stopImmediatePropagation();
-      finishAndClose(clampedStep >= totalSteps - 1 ? "complete" : "skip");
+      finishAndClose("skip");
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [clampedStep, finishAndClose, totalSteps]);
+  }, [finishAndClose]);
 
   // Continuously track real DOM state (modals, popups, panels, layout bounds) cleanly via MutationObserver + RAF.
   const syncLiveDom = useCallback(() => {

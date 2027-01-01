@@ -18,6 +18,7 @@ import { COMPACT_TRACE_STYLE_OPTIONS, useCompactTraceStyle } from "../../lib/com
 import { PermissionCards, prettyHotkey } from "../../components/VoiceInput";
 import { serverLabel } from "../../components/Sidebar";
 import { appVersion, copyToClipboard, detectPlatform } from "../../lib/bridge";
+import { CF_QUICK_TUNNEL_CMD, LAN_RELAY_CMD, RELAY_INSTALL_SCRIPT_URL } from "../../lib/quickRelaySetup";
 import { partitionDevices, type ClassifiedDevice } from "../../lib/deviceRole";
 import { buildDirectRemoteDesktopOpenParams } from "../../lib/hostMetricsFormat";
 import { openPortalSurface } from "../../lib/portalClient";
@@ -1240,10 +1241,6 @@ function DeviceRow({
   );
 }
 
-const RELAY_INSTALL_SCRIPT_URL =
-  "https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-relay.sh";
-const LAN_RELAY_CMD = `curl -fsSL ${RELAY_INSTALL_SCRIPT_URL} | sudo bash -s -- --port 7420`;
-const CF_QUICK_TUNNEL_CMD = `curl -fsSL ${RELAY_INSTALL_SCRIPT_URL} | sudo bash -s -- --tunnel quick`;
 const CF_FIXED_TUNNEL_CMD = `curl -fsSL ${RELAY_INSTALL_SCRIPT_URL} | sudo bash -s -- --tunnel <token> --domain pocket.example.com`;
 const SELF_HOSTED_RELAY_CMD = `curl -fsSL ${RELAY_INSTALL_SCRIPT_URL} | sudo bash -s -- --domain pocket.example.com`;
 const ACCESS_COPY_FEEDBACK_MS = 1_500;

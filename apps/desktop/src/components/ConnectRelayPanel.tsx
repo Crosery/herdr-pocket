@@ -231,7 +231,7 @@ export function ConnectRelayPanel({
       // The relay's log records whether the code came from a pasted invite or was typed.
       const fromLink = onboarding ? viaInvite : parsePairInput(paste)?.code?.toUpperCase() === code.trim().toUpperCase();
       const res = await completePairing(address, pairingCode, name.trim() || defaultDeviceName(), fromLink ? "link" : "typed");
-      toast("连接成功");
+      if (!onboarding) toast("连接成功");
       onConnected?.(res);
     } catch (err) {
       const msg = (err as Error)?.message ?? "";
@@ -374,9 +374,11 @@ export function ConnectRelayPanel({
               <PocketInput value={name} onChange={(e) => setName(e.target.value)} />
             </label>
           </details>
-          <PocketButton variant="ghost" className="wf-text-btn" onClick={() => void openExternalUrl(RELAY_DEPLOY_DOCS)}>
-            如何搭建服务器 <ExternalLink size={13} />
-          </PocketButton>
+          {initialError && (
+            <PocketButton variant="ghost" className="wf-text-btn" onClick={() => void openExternalUrl(RELAY_DEPLOY_DOCS)}>
+              如何搭建服务器 <ExternalLink size={13} />
+            </PocketButton>
+          )}
         </form>
       ) : (
         <div className="choice-card column" data-testid="h5-manual-connect-card">

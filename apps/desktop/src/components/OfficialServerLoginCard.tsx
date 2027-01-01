@@ -99,6 +99,7 @@ function prepareLogin(): OfficialLoginWindow {
 type Props = {
   server?: string | null;
   fixedServer?: string | null;
+  introductory?: boolean;
   defaultExpanded?: boolean;
   autoConnectOnSignIn?: boolean;
   deviceName?: string;
@@ -110,6 +111,7 @@ type Props = {
 export function OfficialServerLoginCard({
   server,
   fixedServer,
+  introductory = false,
   defaultExpanded = false,
   autoConnectOnSignIn,
   deviceName,
@@ -281,7 +283,7 @@ export function OfficialServerLoginCard({
   const open = isFixedOfficial || expanded || Boolean(account);
   const message = issue || ("issue" in view && view.issue);
   const targetMeta = classifyAccountServerTarget(address || effectiveServer);
-  const heading = isFixedOfficial ? "官方服务器登录" : targetMeta.heading;
+  const heading = isFixedOfficial ? (introductory ? "官方登录" : "官方服务器登录") : targetMeta.heading;
   const serverKind = isFixedOfficial ? "official" : targetMeta.kind;
   const cardClass = isFixedOfficial
     ? "choice-card primary column official-server-card official-server-card-primary"
@@ -330,7 +332,7 @@ export function OfficialServerLoginCard({
           </strong>
           {isFixedOfficial ? (
             <span data-testid="official-hk-node-badge">
-              <PocketBadge tone="pink">{OFFICIAL_RELAY_DISPLAY_NAME}</PocketBadge>
+              <PocketBadge tone="pink">{introductory ? OFFICIAL_RELAY_REGION_BADGE : OFFICIAL_RELAY_DISPLAY_NAME}</PocketBadge>
             </span>
           ) : onConfiguredOfficial ? (
             <span data-testid="official-hk-node-badge">
@@ -408,7 +410,12 @@ export function OfficialServerLoginCard({
 
       {open ? (
         <>
-          {isFixedOfficial ? (
+          {isFixedOfficial && introductory && !isSwitchingFromOther ? (
+            <details className="wf-node" data-testid="official-trust-line">
+              <summary>连接官方高速节点 · 端到端加密</summary>
+              <span className="mono wrap-anywhere" dir="ltr" data-testid="official-fixed-address">{lockedAddress}</span>
+            </details>
+          ) : isFixedOfficial ? (
             <div className="official-trust-strip" data-testid="official-trust-line">
               <div className="official-trust-copy">
                 <ShieldCheck size={14} aria-hidden="true" className="official-trust-icon" />

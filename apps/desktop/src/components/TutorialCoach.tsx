@@ -457,7 +457,7 @@ export function TutorialCoach({
             type="button"
             className="tour-exit-btn"
             aria-label={mode === "replay" ? "退出引导" : "跳过引导"}
-            onClick={() => finishAndClose(mode === "replay" ? "complete" : "skip")}
+            onClick={() => finishAndClose("skip")}
           >
             <span>{mode === "replay" ? "退出" : "跳过"}</span>
             <X size={13} />

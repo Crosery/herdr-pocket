@@ -14,12 +14,15 @@ import {
   Play,
   Terminal,
 } from "lucide-react";
-import { readOfficialRelayUrl } from "@herdr-pocket/protocol";
+import { readOfficialRelayUrl, type PairResponse } from "@herdr-pocket/protocol";
 import { modalStackStore, PocketBadge, PocketButton, useToast } from "../components/PocketUI";
 import { WorkspaceImportModal } from "../components/WorkspaceImportModal";
 import { openWorkspaceImportModal } from "../lib/workspaceImportClient";
 import { ProductBrandAvatar } from "../components/ProductBrandAvatar";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
+import { AddDeviceModal } from "./DevicesView";
+import { SetupChecklist } from "./SetupChecklist";
+import { QuickRelayGuide } from "./QuickRelayGuide";
 import { ConnectRelayPanel } from "../components/ConnectRelayPanel";
 import { OfficialServerLoginCard } from "../components/OfficialServerLoginCard";
 import { PairPhonePanel } from "../components/PairPhoneModal";
@@ -43,7 +46,7 @@ import { markOnboardingStepCompleted } from "../lib/onboardingState";
 import { settingsStore, updateSettings } from "../lib/store";
 import { logger } from "../lib/log";
 
-export type OnboardStep = "welcome" | "local" | "relay" | "workspace" | "phone" | "voice" | "done";
+export type OnboardStep = "start" | "welcome" | "local" | "relay" | "workspace" | "phone" | "voice" | "done";
 
 /** Post-login 3-step lightweight onboarding sequence. */
 const QUICK_START_STEPS: readonly { id: OnboardStep; num: number; label: string }[] = [
@@ -56,6 +59,7 @@ const ORDER: OnboardStep[] = ["welcome", "local", "workspace", "phone", "done"];
 
 const TITLES: Record<OnboardStep, string> = {
   welcome: "欢迎使用 Atmamis",
+  start: "开始使用 Atmamis",
   local: "连接你的电脑",
   relay: "连接工作台",
   workspace: "从哪里开始？",
@@ -87,7 +91,7 @@ export function OnboardingView({
   onDemo,
   onPaired,
 }: {
-  onPaired?: () => void;
+  onPaired?: (pair?: PairResponse) => void;
   onDemo?: () => void;
   initialStep?: OnboardStep;
   initialError?: string | null;
@@ -103,15 +107,19 @@ export function OnboardingView({
   const [local, setLocal] = useState<HostdLocalStatus | null | undefined>(undefined);
   const [checking, setChecking] = useState(false);
   const [copiedUp, setCopiedUp] = useState(false);
+  const [preferences, setPreferences] = useState(false);
+  const [addingComputer, setAddingComputer] = useState(false);
   const [busyDemo, setBusyDemo] = useState(false);
   const [directRelay, setDirectRelay] = useState(false);
   const [phoneName, setPhoneName] = useState<string | null>(null);
 
   const connected = Boolean(server && !isMockServer(server));
+  const sameHost = Boolean(local?.configured && server && local.server?.replace(/\/+$/, "") === server.replace(/\/+$/, ""));
   const officialRelayUrl = readOfficialRelayUrl();
   const hasOfficialRelay = Boolean(officialRelayUrl);
   const idx = ORDER.indexOf(step);
-  const inQuickStart = step === "local" || step === "workspace" || step === "phone";
+  const checklist = initialStep === "start";
+  const inQuickStart = !checklist && (step === "local" || step === "workspace" || step === "phone");
 
   useEffect(() => {
     if (step !== "done" || !isTauri() || !native.voiceSupported()) return;
@@ -146,10 +154,10 @@ export function OnboardingView({
   }, [step]);
 
   useEffect(() => {
-    if (local?.configured && local?.running !== false) {
+    if (sameHost && local?.running) {
       markOnboardingStepCompleted("connect");
     }
-  }, [local?.configured, local?.running]);
+  }, [sameHost, local?.running]);
 
   useEffect(() => {
     if (phoneName) {
@@ -177,6 +185,7 @@ export function OnboardingView({
   }, [go, idx, step]);
 
   const back = useCallback(() => {
+    if (checklist) return go("start");
     if (step === "relay") {
       go("welcome");
       return;
@@ -191,40 +200,47 @@ export function OnboardingView({
     }
     const prevIdx = idx <= 0 ? 0 : idx - 1;
     go(ORDER[prevIdx]!);
-  }, [directRelay, go, idx, step]);
+  }, [checklist, directRelay, go, idx, step]);
 
   const finish = useCallback(() => {
+    if (!settingsStore.get().server) return go("welcome");
     if (step === "workspace") markOnboardingStepCompleted("workspace");
     if (phoneName) markOnboardingStepCompleted("phone");
     updateSettings({ onboarding: "done" });
     logger.info("onboarding", "entered workbench from " + step);
     onClose(true);
-  }, [onClose, phoneName, step]);
+  }, [go, onClose, phoneName, step]);
 
-  const paired = () => {
-    if (onPaired) onPaired();
+  const paired = (pair?: PairResponse) => {
+    if (onPaired) onPaired(pair);
     else go("local");
   };
 
   const close = useCallback(() => {
+    if (step === "start") return finish();
     if (settingsStore.get().onboarding !== "done") updateSettings({ onboarding: "later" });
     onClose(false);
-  }, [onClose]);
+  }, [finish, onClose, step]);
 
-  const canClose = overlay || Boolean(server);
+  const canClose = Boolean(server);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.key !== "Escape" || busyDemo || modalStackStore.get().stack.length) return;
+      if (preferences) {
+        e.preventDefault();
+        setPreferences(false);
+        return;
+      }
       if (canClose || step !== "welcome") {
         e.preventDefault();
-        if (step === "welcome") close();
+        if (step === "welcome" || step === "start") close();
         else back();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [back, busyDemo, canClose, close, step]);
+  }, [back, busyDemo, canClose, close, preferences, step]);
 
   const copyAtmaUp = async () => {
     const ok = await copyToClipboard(ATMA_UP_CMD);
@@ -275,72 +291,108 @@ export function OnboardingView({
   let primary: React.ReactNode = null;
 
   switch (step) {
+    case "start":
+      body = (
+        <SetupChecklist
+          localOnline={Boolean(sameHost && local?.running)}
+          onComputer={() => sameHost ? go("local") : setAddingComputer(true)}
+          onPhone={() => go("phone")}
+        />
+      );
+      primary = (
+        <PocketButton variant="primary" size="lg" data-testid="setup-enter" onClick={finish}>
+          进入工作台 <ArrowRight size={15} />
+        </PocketButton>
+      );
+      break;
+
     case "welcome":
       body = (
         <div className="wf-welcome">
-          <div className="wf-brand-hero" data-testid="onboarding-hero">
-            <div className="wf-brand-mark">
-              <ProductBrandAvatar
-                size={hasOfficialRelay ? 48 : 80}
-                testId={frame ? "onboarding-hero-brand-avatar" : "onboarding-product-brand-avatar"}
-              />
+          <div className="wf-routes" hidden={preferences}>
+            <div className="wf-brand-hero" data-testid="onboarding-hero">
+              <div className="wf-brand-mark">
+                <ProductBrandAvatar
+                  size={64}
+                  testId={frame ? "onboarding-hero-brand-avatar" : "onboarding-product-brand-avatar"}
+                />
+              </div>
+              <div className="wf-brand-copy">
+                <h2 className="wf-hero-heading">欢迎使用 Atmamis</h2>
+                <p className="wf-hero-sub" data-testid={hasOfficialRelay ? undefined : "onboarding-value-prop"}>
+                  在电脑上安排任务，用手机跟进进度。
+                </p>
+              </div>
             </div>
-            <div className="wf-brand-copy">
-              <h2 className="wf-hero-heading">欢迎使用 Atmamis</h2>
-              <p className="wf-hero-sub" data-testid="onboarding-value-prop">
-                {hasOfficialRelay ? "在电脑和手机间同步工作，代码与对话端到端加密。" : "用手机查看电脑上的任务，随时接着聊。"}
-              </p>
-            </div>
-          </div>
 
-          {hasOfficialRelay ? (
-            <div className="stack" style={{ gap: 10 }} data-testid="onboarding-official-hk-first">
-              <OfficialServerLoginCard
-                fixedServer={officialRelayUrl}
-                defaultExpanded
-                autoConnectOnSignIn
-                onConnected={paired}
-              />
-            </div>
-          ) : null}
+            {hasOfficialRelay ? (
+              <div className="stack" data-testid="onboarding-official-hk-first">
+                <div data-testid="onboarding-value-prop">
+                  <OfficialServerLoginCard
+                    fixedServer={officialRelayUrl}
+                    introductory
+                    defaultExpanded
+                    autoConnectOnSignIn
+                    onConnected={paired}
+                  />
+                </div>
+              </div>
+            ) : null}
 
-          <div className="wf-secondary-section" data-testid="onboarding-secondary-options">
-            <PocketButton
-              variant={hasOfficialRelay ? "ghost" : "primary"}
-              size="lg"
-              disabled={busyDemo}
-              data-testid="onboarding-connect-relay-btn"
-              onClick={() => {
-                setDirectRelay(true);
-                go("relay");
-              }}
-            >
-              {hasOfficialRelay ? "使用自建服务器 / 配对码" : connected ? "更换连接" : "连接工作台"}
-              <ArrowRight size={16} />
-            </PocketButton>
-            {!connected && (
+            <div className="wf-secondary-section" data-testid="onboarding-secondary-options">
               <PocketButton
-                variant="ghost"
+                variant={hasOfficialRelay ? "soft" : "primary"}
                 size="lg"
                 disabled={busyDemo}
-                data-testid="onboarding-demo-btn"
-                onClick={() => void enterDemo(true)}
+                data-testid="onboarding-connect-relay-btn"
+                onClick={() => {
+                  setDirectRelay(true);
+                  go("relay");
+                }}
               >
-                <Play size={15} />
-                {busyDemo ? "正在打开…" : "试用本地演示"}
+                {connected ? "更换连接" : "快速初始化"}
+                <ArrowRight size={16} />
               </PocketButton>
-            )}
-          </div>
+              {!connected && <p className="wf-route-note">自建推荐 Cloudflare Tunnel · 也可使用邀请链接</p>}
+              {!connected && !hasOfficialRelay && (
+                <PocketButton
+                  variant="ghost"
+                  className="wf-text-btn"
+                  disabled={busyDemo}
+                  data-testid="onboarding-demo-btn"
+                  onClick={() => void enterDemo(true)}
+                >
+                  <Play size={15} />
+                  {busyDemo ? "正在打开…" : "试用本地演示"}
+                </PocketButton>
+              )}
+            </div>
 
-          <details className="wf-preferences">
-            <summary data-testid="onboarding-more">更多选项 <ChevronDown size={14} /></summary>
+          </div>
+          <PocketButton
+            className="wf-text-btn wf-more"
+            variant="ghost"
+            data-testid="onboarding-more"
+            aria-expanded={preferences}
+            onClick={() => setPreferences(!preferences)}
+          >
+            {preferences ? <><ArrowLeft size={14} /> 返回</> : <>更多选项 <ChevronDown size={14} /></>}
+          </PocketButton>
+          <section className="wf-preferences" hidden={!preferences}>
+            <h2 className="wf-title">更多选项</h2>
             <div className="wf-utility-row">
+              {!connected && hasOfficialRelay && (
+                <PocketButton variant="ghost" disabled={busyDemo} data-testid="onboarding-demo-btn" onClick={() => void enterDemo(true)}>
+                  <Play size={15} />
+                  试用本地演示
+                </PocketButton>
+              )}
               <PocketButton variant="ghost" data-testid="onboarding-workspace-import-btn" onClick={() => openWorkspaceImportModal()}>
                 <FolderInput size={15} />
                 导入本机工作区
               </PocketButton>
-              {isTauri() && (
-                <PocketButton variant="ghost" onClick={() => { setDirectRelay(false); go("local"); }}>
+              {connected && isTauri() && (
+                <PocketButton variant="ghost" onClick={() => { setPreferences(false); setDirectRelay(false); go("local"); }}>
                   <Laptop size={15} />
                   检查本机
                 </PocketButton>
@@ -387,13 +439,13 @@ export function OnboardingView({
                 </div>
               </div>
             </div>
-          </details>
+          </section>
         </div>
       );
       break;
 
     case "local": {
-      const hostOnline = Boolean(local?.configured && local?.running !== false);
+      const hostOnline = Boolean(local?.configured && local.running && (!checklist || sameHost));
       body = (
         <div className="stack" style={{ gap: 12 }} data-testid="onboarding-step-computer">
           <div className={`wf-status-card${hostOnline ? " is-online" : ""}`}>
@@ -464,7 +516,7 @@ export function OnboardingView({
           ) : null}
         </div>
       );
-      primary = (
+      primary = !checklist && (
         <PocketButton variant="primary" size="lg" data-testid="onboarding-next-step" onClick={next}>
           <span>下一步：开启空间</span>
           <ArrowRight size={15} />
@@ -533,7 +585,8 @@ export function OnboardingView({
               <Check size={18} />
             </div>
           ) : null}
-          <ConnectRelayPanel onboarding initialError={initialError} autoFocus onConnected={paired} />
+          {!connected && !initialError && <QuickRelayGuide />}
+          <ConnectRelayPanel onboarding initialError={initialError} autoFocus={connected || Boolean(initialError)} onConnected={paired} />
         </div>
       );
       primary = connected && (
@@ -626,9 +679,9 @@ export function OnboardingView({
       data-step={step}
     >
       <header className="wf-head" data-tauri-drag-region="deep">
-        {canClose && (
+        {canClose && step !== "start" && (
           <PocketButton variant="ghost" size="sm" disabled={busyDemo} onClick={close} title="可在设置中重新打开引导">
-            {server ? "返回工作台" : "稍后设置"}
+            返回工作台
           </PocketButton>
         )}
       </header>
@@ -636,13 +689,16 @@ export function OnboardingView({
         <main className="wf-card">
           {step !== "welcome" && (
             <>
-              <PocketButton variant="ghost" className="wf-text-btn" data-testid="onboarding-back" onClick={back}>
-                <ArrowLeft size={15} />
-                返回
-              </PocketButton>
+              {step !== "start" && (
+                <PocketButton variant="ghost" className="wf-text-btn" data-testid="onboarding-back" onClick={back}>
+                  <ArrowLeft size={15} />
+                  {checklist ? "入门清单" : "返回"}
+                </PocketButton>
+              )}
               {quickStartStepper}
               <div className="wf-step-header">
-                <h2 className="wf-title">{TITLES[step]}</h2>
+                <h2 className="wf-title">{step === "relay" && !connected && !initialError ? "快速初始化" : TITLES[step]}</h2>
+                {step === "start" && <p className="wf-step-sub">任选一项开始，也可以从设置中重新打开。</p>}
                 {STEP_SUBTITLES[step] && <p className="wf-step-sub">{STEP_SUBTITLES[step]}</p>}
               </div>
             </>
@@ -651,6 +707,12 @@ export function OnboardingView({
           {primary && <footer className="wf-foot">{primary}</footer>}
         </main>
       </div>
+      {addingComputer && (
+        <AddDeviceModal open onOpenChange={open => {
+          setAddingComputer(open);
+          if (!open) void recheck();
+        }} />
+      )}
       <WorkspaceImportModal />
     </div>
   );
