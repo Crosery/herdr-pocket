@@ -183,7 +183,7 @@
     "apps/mobile/src/app/assistant-config/plugins.tsx": 2415,
     "apps/mobile/src/app/voiceprint.tsx": 874,
     "apps/mobile/src/components/AgentsHubV3.tsx": 833,
-    "apps/mobile/src/components/chat.tsx": 3701,
+    "apps/mobile/src/components/chat.tsx": 3691,
     "apps/mobile/src/components/detail.tsx": 5592,
     "apps/mobile/src/components/MobileAssistantOnboardingModal.tsx": 1426,
     "apps/mobile/src/components/MobileCalendarTab.tsx": 2460,
