@@ -5,6 +5,7 @@ import {
   resolvePartnerBumpPhaseMeta,
   type PartnerBumpPhase,
 } from "../lib/partnerPhoneBumpModel";
+import "../styles/partner-phone-bump.css";
 
 export interface PartnerPhoneBumpStageProps {
   /** Display name shown on the left ("我的手机") contact card. */

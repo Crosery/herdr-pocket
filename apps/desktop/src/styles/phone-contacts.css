@@ -1,61 +1,180 @@
-/* A single, stable list for partners. Pinning reorders a row instead of duplicating it. */
+/* Native mobile Partners directory, profile, and invite surfaces */
 .ap-screen .rd-panel.ap-directory .ap-page-head {
-  background: var(--radio-base);
+  background: transparent;
   border-bottom: 0;
+  min-height: 40px;
+  padding: 6px 12px 2px;
 }
-.ap-screen .rd-panel.ap-directory .ap-page-scroll { gap: 5px; padding-top: 2px; }
+
+.ap-screen .rd-panel.ap-directory .ap-page-head strong {
+  font-size: calc(16px * var(--ts, 1));
+  font-weight: 740;
+  letter-spacing: -0.01em;
+}
+
+.ap-screen .rd-panel.ap-directory .ap-page-scroll {
+  gap: 8px;
+  padding: 6px 12px 18px;
+}
+
 .ap-screen .rd-panel.ap-directory .ap-line {
-  padding: 8px 6px;
-  border-radius: 9px;
-  border: 0;
-  color: var(--radio-ink);
-  box-shadow: none;
+  padding: 10px 11px;
+  min-height: 54px;
+  border-radius: 15px;
+  border: 1px solid var(--ap-hairline, var(--ap-line));
+  background: var(--ap-card-bg, var(--ap-screen));
+  color: var(--ap-ink);
+  box-shadow: var(--ap-card-shadow, none);
 }
-.ap-screen .rd-panel.ap-directory .ap-line small { color: var(--radio-muted); }
+
+.ap-screen .rd-panel.ap-directory .ap-line small {
+  color: var(--ap-muted);
+}
+
 .ap-screen .rd-panel.ap-directory .ap-line .ap-face {
-  width: 36px;
-  height: 36px;
-  border: 0;
+  width: 38px;
+  height: 38px;
+  border: 1px solid color-mix(in srgb, var(--ap-line) 85%, transparent);
   border-radius: 50%;
-  background: var(--radio-sheet);
+  background: var(--ap-surface-soft);
 }
+
 .ap-screen .rd-panel.ap-directory .ap-directory-self {
-  background: var(--radio-sheet);
-  padding: 10px;
-  margin-bottom: 7px;
+  background: var(--ap-card-bg, var(--ap-screen));
+  min-height: 62px;
+  padding: 11px 12px;
+  border-radius: 17px;
+  margin-bottom: 2px;
 }
+
+.ap-screen .rd-panel.ap-directory .ap-directory-self .ap-face {
+  width: 44px;
+  height: 44px;
+}
+
 .ap-screen .ap-directory .ap-directory-view {
-  gap: 14px;
+  gap: 16px;
   justify-content: flex-start;
-  border-bottom: 1px solid var(--ap-line);
+  border-bottom: 1px solid var(--ap-hairline, var(--ap-line));
   display: flex;
-  padding: 0 5px;
+  padding: 0 4px;
 }
+
 .ap-screen .ap-directory .ap-directory-view .pk-btn {
   border: 0;
   flex: none;
-  color: var(--radio-muted);
+  color: var(--ap-muted);
   background: transparent;
   border-radius: 0;
-  padding-inline: 2px;
+  padding-inline: 4px;
   height: 34px;
+  font-weight: 620;
   box-shadow: none;
 }
-.ap-screen .ap-directory .ap-directory-view .pk-btn[aria-pressed=true] {
-  color: var(--radio-ink);
-  box-shadow: inset 0 -2px var(--ap-accent, currentColor);
+
+.ap-screen .ap-directory .ap-directory-view .pk-btn[aria-pressed="true"] {
+  color: var(--accent-text, var(--ap-ink));
+  font-weight: 720;
+  box-shadow: inset 0 -2px var(--primary, currentColor);
 }
-.ap-screen .ap-directory .ap-line:enabled:hover { background: var(--ap-accent-soft, var(--radio-sheet)); }
+
+.ap-screen .ap-directory .ap-line:enabled:hover {
+  background: color-mix(in srgb, var(--accent-soft) 50%, var(--ap-card-bg, var(--ap-screen)));
+}
+
+/* Native welcome & profile cards under standard finish */
+.ap-shell[data-standard] .rd-panel .ap-ticket,
+.ap-shell[data-standard] .rd-panel .ap-ticket.rd-pass {
+  border-radius: 18px;
+  border: 1px solid var(--ap-hairline);
+  background: var(--ap-card-bg);
+  box-shadow: var(--ap-card-shadow);
+  padding: 18px 14px;
+  gap: 8px;
+}
+
+.ap-shell[data-standard] .rd-panel .rd-profile-pass {
+  border-radius: 18px;
+  clip-path: none;
+  padding: 14px;
+  min-height: 88px;
+  background: var(--ap-card-bg);
+  color: var(--ap-ink);
+  border: 1px solid var(--ap-hairline);
+  box-shadow: var(--ap-card-shadow);
+}
+
+.ap-shell[data-standard] .rd-portrait {
+  width: 58px;
+  max-width: 58px;
+  padding: 0;
+  border-radius: 50%;
+  overflow: hidden;
+  transform: none;
+  background: var(--accent-soft);
+  border: 1.5px solid color-mix(in srgb, var(--primary) 28%, var(--ap-line));
+}
+
+.ap-shell[data-standard] .rd-panel .rd-person > span,
+.ap-shell[data-standard] .rd-panel .rd-person > small {
+  color: var(--ap-muted);
+}
+
+.ap-shell[data-standard] .rd-panel .rd-person > strong {
+  color: var(--ap-ink);
+  font-size: calc(16px * var(--ts, 1));
+}
+
+.ap-shell[data-standard] .rd-panel .rd-specialties span {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11.5px;
+  font-weight: 620;
+}
+
+.ap-shell[data-standard] .rd-panel .rd-bio {
+  margin: 0;
+  border-left: 3px solid color-mix(in srgb, var(--primary) 42%, var(--ap-line));
+  padding: 8px 12px;
+  border-radius: 0 12px 12px 0;
+  background: var(--ap-card-bg);
+  color: var(--ap-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.ap-shell[data-standard] .rd-panel .rd-manifest {
+  font-size: 11.5px;
+  font-weight: 660;
+  color: var(--ap-muted);
+  padding: 0 4px;
+}
+
+.ap-shell[data-standard] .rd-panel .rd-manifest::after {
+  border-top: 1px solid var(--ap-hairline);
+}
+
+.ap-shell[data-standard] .rd-panel .rd-common .pk-btn {
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 14px;
+  background: var(--ap-card-bg);
+  border: 1px solid var(--ap-hairline);
+}
+
 .ap-partner-create .ap-card-owner {
   display: flex;
   flex-direction: column;
   align-items: center;
   text-align: center;
-  gap: 6px;
+  gap: 8px;
   margin: auto;
-  padding: 20px 0;
+  padding: 20px 6px;
   overflow-wrap: anywhere;
 }
+
 .ap-partner-create .ap-card-owner .ap-face {
   width: 78px;
   height: 78px;
@@ -63,15 +182,58 @@
   border-radius: 50%;
   box-shadow: 0 0 0 1px var(--ap-line);
 }
-.ap-card-owner strong { font-size: calc(17px * var(--ts, 1)); margin-top: 9px; }
-.ap-screen .ap-card-owner .pk-btn { margin-top: 18px; min-height: 38px; }
-.ap-incoming-form { display: flex; flex-direction: column; gap: 12px; padding: 16px 2px; }
-.ap-shell .ap-screen .ap-identity-label span[title] { flex: 1; }
+
+.ap-card-owner strong {
+  font-size: calc(17px * var(--ts, 1));
+  margin-top: 9px;
+}
+
+.ap-screen .ap-card-owner .pk-btn {
+  margin-top: 14px;
+  min-height: 38px;
+  border-radius: 12px;
+}
+
+.ap-incoming-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 2px;
+}
+
+.ap-shell .ap-screen .ap-identity-label span[title] {
+  flex: 1;
+}
+
+.ap-shell .ap-screen .ap-partner-create .ap-inbox-filter {
+  margin: 8px 12px 4px;
+  padding: 3px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--ap-surface-soft) 92%, var(--ap-line));
+  border: 1px solid color-mix(in srgb, var(--ap-line) 72%, transparent);
+}
+
 .ap-shell .ap-screen .ap-partner-create .ap-inbox-filter .pk-btn[aria-pressed] {
-  min-height: 29px; box-shadow: none; border: 0; color: var(--radio-muted); background: transparent;
+  min-height: 30px;
+  height: 30px;
+  border-radius: 9px;
+  box-shadow: none;
+  border: 0;
+  color: var(--ap-muted);
+  background: transparent;
 }
-.ap-shell .ap-screen .ap-partner-create .ap-inbox-filter .pk-btn[aria-pressed=true] {
-  color: var(--radio-ink); background: var(--radio-base); box-shadow: var(--radio-shadow);
+
+.ap-shell .ap-screen .ap-partner-create .ap-inbox-filter .pk-btn[aria-pressed="true"] {
+  color: var(--ap-ink);
+  background: var(--ap-screen);
+  font-weight: 700;
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--ap-shadow-near) 65%, transparent);
 }
-.ap-shell .ap-screen .ap-partner-create .ap-inbox-filter .pk-btn[aria-pressed=false]:hover { color: var(--radio-ink); }
-.ap-screen .ap-directory .ap-directory-view .pk-btn.pk-btn { border-radius: 0; }
+
+.ap-shell .ap-screen .ap-partner-create .ap-inbox-filter .pk-btn[aria-pressed="false"]:hover {
+  color: var(--ap-ink);
+}
+
+.ap-screen .ap-directory .ap-directory-view .pk-btn.pk-btn {
+  border-radius: 0;
+}

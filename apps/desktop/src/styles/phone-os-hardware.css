@@ -1,5 +1,9 @@
-/* Flagship Companion Phone OS hardware bezel, concentric geometry, status bar, Dynamic Island, and 5-tab frosted glass dock */
+/* Flagship Companion Phone OS hardware bezel, strict CSS isolation, 3-zone status bar + Dynamic Island,
+   unified native mobile design tokens across all 5 tabs, and frosted glass bottom dock. */
 
+/* ==========================================================================
+   1. Hardware Bezel & Concentric Geometry (outer 36px - padding 5px = 31px)
+   ========================================================================== */
 .ap-shell[data-standard][data-finish] {
   --ap-case-radius: 36px;
   border-radius: 36px;
@@ -22,97 +26,244 @@
     0 0 0 1px rgba(255, 255, 255, 0.06);
 }
 
-/* Strict concentric radius: outer 36px - padding 5px = inner 31px */
+/* Keep .ap-screen background strictly var(--ap-screen) for standard finish contrast parity */
 .ap-shell[data-standard] .ap-screen {
   border-radius: 31px;
   border: 1px solid color-mix(in srgb, var(--ap-seam) 85%, transparent);
+  background-color: var(--ap-screen);
+  --ap-accent: var(--accent-text);
+  --ap-accent-soft: var(--accent-soft);
+  --ap-online: var(--accent-text);
+  --ap-online-soft: var(--accent-soft);
+  --ap-bubble-asst: var(--accent-soft);
+  --ap-canvas: color-mix(in srgb, var(--ap-surface-soft) 94%, var(--ap-screen));
+  --ap-card-bg: var(--ap-screen);
+  --ap-card-radius: 16px;
+  --ap-card-shadow: 0 1px 3px color-mix(in srgb, var(--ap-shadow-near) 48%, transparent),
+    0 4px 12px color-mix(in srgb, var(--ap-shadow-near) 26%, transparent);
+  --ap-hairline: color-mix(in srgb, var(--ap-line) 82%, transparent);
+  --ap-tint: var(--accent-text);
+  --ap-tint-soft: var(--accent-soft);
 }
 
-/* True 3-segment smartphone status bar + Dynamic Island */
-.ap-receiver.ap-os-statusbar {
+:root[data-theme="dark"] .ap-shell[data-standard] .ap-screen {
+  --ap-canvas: var(--ap-screen);
+  --ap-card-bg: color-mix(in srgb, var(--ap-surface-soft) 90%, var(--ap-screen));
+  --ap-card-shadow: 0 2px 8px color-mix(in srgb, var(--ap-shadow-far) 45%, transparent);
+}
+
+/* ==========================================================================
+   2. Strict Flex Anti-Squash & Desktop CSS Isolation Shield inside .ap-screen
+   ========================================================================== */
+.ap-shell .ap-screen :is(
+  .pso-scroll,
+  .pso-sub-scroll,
+  .pmo-scroll,
+  .pfc-scroll,
+  .ap-page-scroll,
+  .pth-scroll,
+  .ap-list-pane,
+  .ap-messages,
+  .ap-roster-list
+) > * {
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.ap-shell .ap-screen :is(
+  .ap-os-statusbar,
+  .pso-head,
+  .pso-sub-head,
+  .pmo-head,
+  .pfc-topbar,
+  .ap-inbox-head,
+  .ap-page-head,
+  .ap-navigation.ap-os-dock,
+  .ap-home-bar
+) {
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+
+/* ==========================================================================
+   3. True 3-Zone Smartphone Status Bar + Interactive Dynamic Island
+   ========================================================================== */
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-columns: 50px minmax(0, 1fr) 50px;
   align-items: center;
   gap: 6px;
-  min-height: 38px;
-  padding: 7px 10px 6px 12px;
-  border-bottom: 1px solid color-mix(in srgb, var(--ap-line) 75%, transparent);
-  background: color-mix(in srgb, var(--ap-screen) 92%, transparent);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  min-height: 42px;
+  padding: 6px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--ap-line) 72%, transparent);
+  background: color-mix(in srgb, var(--ap-screen) 94%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  z-index: 5;
 }
 
 .ap-os-sb-left {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 5px;
+  justify-content: flex-start;
   min-width: 0;
 }
 
 .ap-os-clock {
-  font-size: 11.5px;
-  font-weight: 700;
+  font-size: 12px;
+  font-weight: 740;
   color: var(--ap-ink);
-  letter-spacing: 0.01em;
+  letter-spacing: -0.01em;
+  line-height: 1;
+  padding-left: 3px;
   flex: none;
 }
 
 .ap-os-sb-center {
   display: flex;
+  align-items: center;
   justify-content: center;
   min-width: 0;
+  width: 100%;
 }
 
-.ap-island.ap-os-island {
-  max-width: 158px;
-  min-width: 72px;
-  height: 24px;
-  padding: 0 9px;
+/* Override legacy radio-phone .ap-island width cap so names have full breathing room */
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .ap-island.ap-os-island {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  height: 28px;
+  padding: 2px 10px 2px 4px;
   border-radius: 999px;
-  background: #17171c;
-  color: #f4f4f6;
+  background: #17171d;
+  color: #f4f4f7;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 2px 8px rgba(15, 15, 22, 0.16);
   transition:
-    max-width 260ms cubic-bezier(0.22, 1.12, 0.36, 1),
-    padding 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 160ms ease;
+    background-color 160ms ease,
+    border-color 160ms ease,
+    transform 120ms ease;
 }
 
-:root[data-theme="dark"] .ap-island.ap-os-island {
-  background: #07070a;
-  border-color: rgba(255, 255, 255, 0.14);
+:root[data-theme="dark"] .ap-shell .ap-head.ap-receiver.ap-os-statusbar .ap-island.ap-os-island {
+  background: #08080c;
+  border-color: rgba(255, 255, 255, 0.15);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
 }
 
-.ap-island.ap-os-island.is-expanded {
-  max-width: 174px;
-  padding: 0 11px;
-  background: color-mix(in srgb, #18141c 85%, var(--primary));
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .ap-island.ap-os-island.is-switcher {
+  padding: 0;
 }
 
-.ap-island.ap-os-island .ap-conn-line {
-  color: #e4e4ec;
-  font-size: 10.5px;
-  font-weight: 620;
-  gap: 5px;
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .ap-island.ap-os-island.is-expanded {
+  background: color-mix(in srgb, #18141c 80%, var(--primary));
+  border-color: color-mix(in srgb, var(--primary) 42%, rgba(255, 255, 255, 0.16));
 }
 
-.ap-island.ap-os-island .ap-conn-line[data-online="true"] i {
-  background: #34d399;
-  border-color: #34d399;
-}
-
-.ap-island.ap-os-island.is-clickable {
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .ap-island.ap-os-island.is-clickable {
   cursor: pointer;
 }
 
-.ap-os-sb-right {
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .pk-btn.ap-os-island-trigger {
+  height: 26px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 9px 0 3px;
+  gap: 5px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: #f4f4f7;
+  box-shadow: none;
   display: inline-flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: center;
+}
+
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .pk-btn.ap-os-island-trigger:hover,
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .pk-btn.ap-os-island-trigger[aria-expanded="true"] {
+  background: rgba(255, 255, 255, 0.1);
+  color: #f4f4f7;
+}
+
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .ap-os-island-owner {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+}
+
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .ap-head-avatar {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  flex: none;
+  background: rgba(255, 255, 255, 0.16);
+  color: #f4f4f7;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+}
+
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .ap-head-title {
+  color: #f7f7fa;
+  font-size: 12px;
+  font-weight: 680;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .ap-island-status {
+  display: inline-flex;
+  align-items: center;
   gap: 3px;
+  flex: none;
+  color: rgba(240, 240, 246, 0.78);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .ap-island-status i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: rgba(240, 240, 246, 0.42);
+  border: 0;
+}
+
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .ap-island-status[data-online="true"] i {
+  background: #34d399;
+  box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.22);
+}
+
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .ap-island-count {
+  max-width: 68px;
+  color: rgba(244, 244, 248, 0.84);
+}
+
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .ap-island-chev {
+  flex: none;
+  color: rgba(244, 244, 248, 0.72);
+  transition: transform 140ms ease;
+}
+
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .ap-os-island-trigger[aria-expanded="true"] .ap-island-chev {
+  transform: rotate(180deg);
+}
+
+.ap-os-sb-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
   min-width: 0;
 }
 
@@ -120,27 +271,97 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 18px;
+  height: 18px;
   color: #10b981;
   flex: none;
 }
 
-/* 5-Tab Frosted Glass Bottom Dock */
-.ap-navigation.ap-os-dock {
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .pk-icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  color: var(--ap-ink);
+  flex: none;
+}
+
+.ap-shell .ap-head.ap-receiver.ap-os-statusbar .pk-icon-btn:hover {
+  background: var(--ap-surface-soft);
+}
+
+/* Assistant switcher overlay page */
+.ap-switch-head {
+  flex: none;
+  padding: 12px 14px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ap-switch-head h2 {
+  margin: 0;
+  font-size: calc(18px * var(--ts, 1));
+  font-weight: 740;
+  color: var(--ap-ink);
+  line-height: 1.25;
+}
+
+.ap-switch-head small {
+  font-size: 11.5px;
+  color: var(--ap-muted);
+}
+
+.ap-shell[data-standard] .ap-identities {
+  background: var(--ap-canvas);
+}
+
+.ap-shell[data-standard] .ap-identities .ap-page-scroll {
+  padding: 4px 12px 16px;
+  gap: 8px;
+}
+
+.ap-shell[data-standard] .ap-identities .pk-btn.ap-identity {
+  min-height: 56px;
+  padding: 10px 12px;
+  border-radius: 16px;
+  border: 1px solid var(--ap-hairline);
+  background: var(--ap-card-bg);
+  box-shadow: var(--ap-card-shadow);
+}
+
+.ap-shell[data-standard] .ap-identities .ap-identity .ap-head-avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+}
+
+.ap-shell[data-standard] .ap-identities .ap-identity[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--primary) 38%, var(--ap-hairline));
+  color: var(--ap-ink);
+}
+
+.ap-shell[data-standard] .ap-identities .ap-identity[aria-pressed="true"] > svg {
+  color: var(--accent-text);
+}
+
+/* ==========================================================================
+   4. 5-Tab Frosted Glass Bottom Dock (Unified Warm-Pink Accent)
+   ========================================================================== */
+.ap-shell .ap-screen .ap-navigation.ap-os-dock {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   align-items: center;
-  gap: 2px;
+  gap: 3px;
   padding: 6px 8px 3px;
-  min-height: 52px;
-  border-top: 1px solid color-mix(in srgb, var(--ap-line) 80%, transparent);
-  background: color-mix(in srgb, var(--ap-screen) 86%, transparent);
+  min-height: 54px;
+  border-top: 1px solid color-mix(in srgb, var(--ap-line) 78%, transparent);
+  background: color-mix(in srgb, var(--ap-screen) 90%, transparent);
   backdrop-filter: blur(18px) saturate(155%);
   -webkit-backdrop-filter: blur(18px) saturate(155%);
 }
 
-.ap-navigation.ap-os-dock .pk-btn {
+.ap-shell .ap-screen .ap-navigation.ap-os-dock .pk-btn {
   position: relative;
   display: flex;
   flex-direction: column;
@@ -148,45 +369,58 @@
   justify-content: center;
   gap: 2px;
   height: 44px;
+  min-height: 44px;
   min-width: 0;
   padding: 4px 2px;
-  border-radius: 12px;
+  border-radius: 13px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
   font-size: 10.5px;
   font-weight: 560;
+  line-height: 1.15;
   color: var(--ap-muted);
   transition:
-    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    color 140ms ease,
-    transform 120ms ease;
+    background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 140ms ease;
 }
 
-.ap-navigation.ap-os-dock .pk-btn[aria-current="page"] {
+.ap-shell .ap-screen .ap-navigation.ap-os-dock .pk-btn:enabled:hover {
+  background: color-mix(in srgb, var(--ap-surface-soft) 90%, transparent);
+  color: var(--ap-ink);
+}
+
+.ap-shell .ap-screen .ap-navigation.ap-os-dock .pk-btn[aria-current="page"]:enabled {
   background: var(--accent-soft);
   color: var(--accent-text);
-  font-weight: 700;
+  font-weight: 720;
 }
 
-.ap-navigation.ap-os-dock .pk-btn svg {
-  width: 17px;
-  height: 17px;
+.ap-shell .ap-screen .ap-navigation.ap-os-dock .pk-btn svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
 }
 
-.ap-navigation.ap-os-dock .ap-nav-count {
+.ap-shell .ap-screen .ap-navigation.ap-os-dock .ap-nav-count {
   position: absolute;
   top: 2px;
   right: 6px;
+  transform: none;
   min-width: 15px;
   height: 15px;
   padding: 0 4px;
   font-size: 9.5px;
   line-height: 15px;
   border-radius: 999px;
+  background: var(--primary);
+  color: var(--on-primary);
 }
 
 /* Genuine Home Indicator bar */
 .ap-shell[data-standard] .ap-home-bar {
-  background: color-mix(in srgb, var(--ap-screen) 92%, transparent);
-  height: 13px;
+  background: color-mix(in srgb, var(--ap-screen) 94%, transparent);
+  height: 14px;
   display: grid;
   place-items: center;
 }
@@ -195,10 +429,335 @@
   width: 108px;
   height: 4px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--ap-ink) 24%, transparent);
+  background: color-mix(in srgb, var(--ap-ink) 22%, transparent);
 }
 
-/* Left collapsed miniature smartphone hardware trigger */
+/* ==========================================================================
+   5. Unified Native Messages Tab (Large Title + Soft Rows + Clean Bubbles)
+   ========================================================================== */
+.ap-inbox-head {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 14px 8px;
+  background: color-mix(in srgb, var(--ap-screen) 94%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--ap-line) 72%, transparent);
+  z-index: 4;
+}
+
+.ap-inbox-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ap-inbox-title-cluster {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.ap-inbox-title {
+  margin: 0;
+  font-size: calc(19px * var(--ts, 1));
+  font-weight: 760;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--ap-ink);
+}
+
+.ap-inbox-filter-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--ap-surface-soft);
+  color: var(--ap-muted);
+  font-size: 10.5px;
+  font-weight: 620;
+}
+
+.ap-inbox-filter-tag.is-filtered {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.ap-inbox-account-bar {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.ap-inbox-account-bar .ap-inbox-choice.pk-btn {
+  margin: 0;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 0;
+  font-size: 11.5px;
+  font-weight: 640;
+}
+
+.ap-inbox-filter-popover {
+  position: absolute;
+  right: 12px;
+  top: calc(100% + 4px);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px;
+  min-width: 118px;
+  border-radius: 14px;
+  background: var(--ap-screen);
+  border: 1px solid var(--ap-line);
+  box-shadow: 0 10px 28px -6px rgba(15, 23, 42, 0.18);
+}
+
+.ap-inbox-filter-popover .pk-btn {
+  justify-content: flex-start;
+  border-radius: 9px;
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 580;
+  color: var(--ap-ink);
+}
+
+.ap-inbox-filter-popover .pk-btn[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 680;
+}
+
+.ap-shell[data-standard] .ap-thread-list {
+  padding: 6px 10px 12px;
+}
+
+.ap-shell[data-standard] .ap-thread-list > li + li,
+.ap-shell[data-standard] .ap-thread-list + .ap-thread-list > li:first-child {
+  border-top: 1px solid color-mix(in srgb, var(--ap-line) 64%, transparent);
+}
+
+.ap-shell[data-standard] .ap-thread-list .pk-btn.ap-row {
+  border-radius: 14px;
+  padding: 10px 8px;
+  min-height: 60px;
+  gap: 10px;
+}
+
+.ap-shell[data-standard] .ap-row-avatar,
+.ap-shell[data-standard] .ap-row-avatar-img {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+}
+
+.ap-shell[data-standard] .ap-row-title {
+  font-size: calc(13.5px * var(--ts, 1));
+  font-weight: 680;
+  color: var(--ap-ink);
+}
+
+.ap-shell[data-standard] .ap-row-snippet {
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--ap-muted);
+}
+
+.ap-shell[data-standard] .ap-unread-pill {
+  border-radius: 999px;
+  padding: 0 6px;
+  min-width: 18px;
+  height: 18px;
+  background: var(--primary);
+  color: var(--on-primary);
+  font-weight: 720;
+}
+
+/* Native Message Bubbles under standard finish (clean mobile look, zero retro radio cutouts) */
+.ap-shell[data-standard] .rd-panel {
+  background: var(--ap-canvas);
+}
+
+.ap-shell[data-standard] .rd-panel :is(.ap-page-head, .ap-thread-head) {
+  min-height: 44px;
+  padding: 6px 10px;
+  background: color-mix(in srgb, var(--ap-screen) 94%, transparent);
+  border-bottom: 1px solid var(--ap-hairline);
+}
+
+.ap-shell[data-standard] .rd-panel .ap-page-head strong,
+.ap-shell[data-standard] .rd-panel .ap-thread-name {
+  font-size: calc(14px * var(--ts, 1));
+  font-weight: 700;
+}
+
+.ap-shell[data-standard] .ap-screen .rd-panel .pk-input {
+  border-radius: 12px;
+  min-height: 36px;
+  padding-inline: 11px;
+  background: var(--ap-surface-soft);
+  border: 1px solid var(--ap-hairline);
+  box-shadow: none;
+}
+
+.ap-shell[data-standard] .ap-screen .rd-panel .ap-roster-search .pk-input {
+  padding-left: 32px;
+}
+
+.ap-shell[data-standard] .ap-screen .rd-panel .pk-input:focus {
+  border-color: color-mix(in srgb, var(--primary) 55%, var(--ap-hairline));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 16%, transparent);
+}
+
+.ap-shell[data-standard] .ap-screen .pk-switch[data-state="checked"] .pk-switch-thumb {
+  background: var(--on-primary);
+}
+
+.ap-shell[data-standard] .ap-screen .rd-panel :is(.pk-btn, .pk-icon-btn) {
+  border-radius: 11px;
+  box-shadow: none;
+}
+
+.ap-shell[data-standard] .ap-screen .rd-panel .pk-btn.primary {
+  background: var(--primary);
+  color: var(--on-primary);
+  border: 0;
+  font-weight: 660;
+}
+
+.ap-shell[data-standard] .ap-screen .rd-panel .pk-btn.soft {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 0;
+  font-weight: 640;
+}
+
+.ap-shell[data-standard] .ap-screen .rd-panel [data-testid="phone-add-partner"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 0;
+  box-shadow: none;
+}
+
+.ap-shell[data-standard] .ap-screen .rd-dispatch.ap-msg .ap-bubble {
+  border-radius: 18px;
+  padding: 9px 13px;
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.48;
+  box-shadow: none;
+}
+
+.ap-shell[data-standard] .ap-screen .rd-dispatch.is-external .ap-bubble {
+  border-bottom-left-radius: 5px;
+  background: var(--ap-card-bg);
+  border: 1px solid var(--ap-hairline);
+  color: var(--ap-ink);
+}
+
+.ap-shell[data-standard] .ap-screen .rd-dispatch.is-assistant .ap-bubble {
+  border-bottom-right-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--ap-ink);
+  border: 1px solid color-mix(in srgb, var(--primary) 18%, transparent);
+}
+
+.ap-shell[data-standard] .ap-screen .rd-dispatch.is-owner_takeover .ap-bubble {
+  border-bottom-right-radius: 5px;
+  border-right: 0;
+  background: var(--primary);
+  color: var(--on-primary);
+}
+
+.ap-shell[data-standard] .rd-conversation .ap-composer {
+  padding: 8px 10px;
+  border-top: 1px solid var(--ap-hairline);
+  background: color-mix(in srgb, var(--ap-screen) 95%, transparent);
+}
+
+.ap-shell[data-standard] .rd-conversation .ap-composer-row .pk-input {
+  border-radius: 999px !important;
+  height: 36px;
+  min-height: 36px;
+  padding-inline: 13px !important;
+}
+
+.ap-shell[data-standard] .rd-conversation .ap-composer-row .pk-icon-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px !important;
+  border: 0 !important;
+  background: var(--primary) !important;
+  color: var(--on-primary) !important;
+}
+
+/* ==========================================================================
+   6. Unified Native Partners & Team Directory Segmented Bar
+   ========================================================================== */
+.ap-shell[data-standard] .ap-screen [data-testid="phone-partner-directory-switch"] {
+  margin: 8px 12px 4px;
+  padding: 3px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--ap-surface-soft) 92%, var(--ap-line));
+  border: 1px solid color-mix(in srgb, var(--ap-line) 75%, transparent);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+  flex: none;
+}
+
+.ap-shell[data-standard] .ap-screen [data-testid="phone-partner-directory-switch"] .pk-btn {
+  height: 30px;
+  min-height: 30px;
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ap-muted);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+.ap-shell[data-standard] .ap-screen [data-testid="phone-partner-directory-switch"] .pk-btn[aria-pressed="true"]:enabled {
+  background: var(--ap-screen);
+  color: var(--ap-ink);
+  font-weight: 700;
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--ap-shadow-near) 65%, transparent);
+}
+
+:root[data-theme="dark"] .ap-shell[data-standard] .ap-screen [data-testid="phone-partner-directory-switch"] .pk-btn[aria-pressed="true"]:enabled {
+  background: color-mix(in srgb, var(--ap-surface-soft) 92%, var(--ap-line));
+}
+
+/* Team hub styling inside 伙伴 -> 协作小队 */
+.pth-hub {
+  background: var(--ap-canvas, var(--ap-surface-soft));
+}
+
+.pth-scroll {
+  padding: 8px 12px 16px;
+  gap: 10px;
+}
+
+.pth-roster-card,
+.pth-internal-rooms {
+  border-radius: 16px;
+  border: 1px solid var(--ap-hairline, var(--ap-line));
+  background: var(--ap-card-bg, var(--ap-screen));
+  box-shadow: var(--ap-card-shadow, none);
+  padding: 10px;
+  flex-shrink: 0;
+}
+
+/* ==========================================================================
+   7. Left Collapsed Miniature Smartphone Hardware Trigger
+   ========================================================================== */
 .v3-assistant-stage.is-centered-dot .v3-asst-body > .asst-party-rail.is-phone-os-ear {
   padding: 0;
 }
@@ -257,14 +816,21 @@
   background: color-mix(in srgb, var(--muted) 55%, transparent);
 }
 
-/* Team hub styling inside 伙伴 -> 协作小队 */
-.pth-scroll {
-  gap: 10px;
-}
-
-.pth-roster-card {
-  border-radius: 14px;
-  border: 1px solid var(--ap-line);
-  background: var(--ap-screen);
-  padding: 8px;
+/* Short-height viewport resilience (keeps every button inside screen bounds) */
+@media (max-height: 480px) {
+  .ap-shell .ap-head.ap-receiver.ap-os-statusbar {
+    min-height: 36px;
+    padding: 4px 8px;
+  }
+  .ap-shell .ap-screen .ap-navigation.ap-os-dock {
+    min-height: 42px;
+    padding: 3px 6px 2px;
+  }
+  .ap-shell .ap-screen .ap-navigation.ap-os-dock .pk-btn {
+    height: 36px;
+    min-height: 36px;
+  }
+  .ap-shell[data-standard] .ap-home-bar {
+    height: 8px;
+  }
 }

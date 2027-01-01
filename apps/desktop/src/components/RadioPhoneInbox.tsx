@@ -29,51 +29,64 @@ export function PhoneInboxFilters({ filter, partners, accountName, onFilter }: {
   const visibleFilters = filters.filter(([key]) => partners || key !== "partners");
   const activeLabel = visibleFilters.find(([key]) => key === filter)?.[1] ?? "全部";
   return (
-    <div className="ap-inbox-filter-single" style={{ position: "relative", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, padding: "4px 10px 2px" }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-        <span className="faint" style={{ fontSize: 12, fontWeight: 600 }} data-testid="phone-active-filter-label">
-          {filter === "all" ? "全部消息" : `${activeLabel}消息`}
-        </span>
-        {accountName ? (
-          <PocketButton variant="ghost" className="ap-inbox-choice" data-testid="phone-clear-account"
-            aria-label={"取消账号筛选：" + accountName} onClick={() => onFilter("social")}>
-            <span className="truncate">{accountName}</span><X size={13} aria-hidden />
-          </PocketButton>
-        ) : null}
+    <header className="ap-inbox-head">
+      <div className="ap-inbox-head-row">
+        <div className="ap-inbox-title-cluster">
+          <h2 className="ap-inbox-title">消息</h2>
+          <span
+            className={`ap-inbox-filter-tag${filter !== "all" ? " is-filtered" : ""}`}
+            data-testid="phone-active-filter-label"
+          >
+            {filter === "all" ? "全部" : activeLabel}
+          </span>
+        </div>
+        <PocketIconButton
+          size="sm"
+          aria-label="筛选消息分类"
+          title="筛选消息"
+          aria-expanded={menuOpen}
+          active={menuOpen || filter !== "all"}
+          data-testid="phone-filter-toggle"
+          onClick={() => setMenuOpen((v) => !v)}
+        >
+          <SlidersHorizontal size={14} />
+        </PocketIconButton>
       </div>
-      <PocketIconButton
-        size="sm"
-        aria-label="筛选消息分类"
-        title="筛选消息"
-        aria-expanded={menuOpen}
-        active={menuOpen || filter !== "all"}
-        data-testid="phone-filter-toggle"
-        onClick={() => setMenuOpen((v) => !v)}
-      >
-        <SlidersHorizontal size={14} />
-      </PocketIconButton>
+      {accountName ? (
+        <div className="ap-inbox-account-bar">
+          <PocketButton
+            variant="ghost"
+            className="ap-inbox-choice"
+            data-testid="phone-clear-account"
+            aria-label={"取消账号筛选：" + accountName}
+            onClick={() => onFilter("social")}
+          >
+            <span className="truncate">{accountName}</span>
+            <X size={13} aria-hidden />
+          </PocketButton>
+        </div>
+      ) : null}
       {menuOpen ? (
         <nav
           className="ap-inbox-filter-popover"
           aria-label="筛选消息"
           data-testid="phone-filter-popover"
-          style={{
-            position: "absolute", right: 10, top: "100%", zIndex: 30, marginTop: 4,
-            display: "flex", flexDirection: "column", gap: 2, padding: 4, minWidth: 112,
-            borderRadius: 10, background: "var(--surface)", border: "1px solid var(--divider)", boxShadow: "var(--shadow-md)",
-          }}
         >
           {visibleFilters.map(([key, label]) => (
-            <PocketButton key={key} variant="ghost" size="sm" aria-pressed={filter === key}
+            <PocketButton
+              key={key}
+              variant="ghost"
+              size="sm"
+              aria-pressed={filter === key}
               data-testid={"phone-filter-" + key}
-              style={{ justifyContent: "flex-start" }}
-              onClick={() => { onFilter(key); setMenuOpen(false); }}>
+              onClick={() => { onFilter(key); setMenuOpen(false); }}
+            >
               {label}
             </PocketButton>
           ))}
         </nav>
       ) : null}
-    </div>
+    </header>
   );
 }
 

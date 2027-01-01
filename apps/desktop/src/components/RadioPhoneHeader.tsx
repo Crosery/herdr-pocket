@@ -45,7 +45,7 @@ export function RadioPhoneHeader({
   const [failed, setFailed] = useState<string>();
   const [clock, setClock] = useState(() => formatStatusClock(new Date()));
   const chooserId = useId();
-  const owner = useRef<HTMLDivElement>(null);
+  const islandHost = useRef<HTMLDivElement>(null);
   const choices = useRef<HTMLElement>(null);
   const wasSwitching = useRef(false);
 
@@ -62,7 +62,7 @@ export function RadioPhoneHeader({
       active?.focus({ preventScroll: true });
       active?.scrollIntoView({ block: "nearest" });
     } else if (wasSwitching.current) {
-      owner.current?.querySelector("button")?.focus({ preventScroll: true });
+      islandHost.current?.querySelector("button")?.focus({ preventScroll: true });
     }
     wasSwitching.current = switching;
   }, [switching]);
@@ -73,17 +73,20 @@ export function RadioPhoneHeader({
       {src && src !== failed ? (
         <img src={src} onError={() => setFailed(src)} alt="" draggable={false} />
       ) : (
-        <UserRound size={15} />
+        <UserRound size={12} />
       )}
     </span>
   );
-  const islandText = live || (online ? `${online} 在线` : accounts ? "待连接" : "就绪");
-  const statusAria = live || (online ? `${online} 个应用在线` : accounts ? `${accounts} 个应用待连接` : `${assistant.name} 就绪`);
+  const statusAria = live
+    || (online ? `${online} 个应用在线` : accounts ? `${accounts} 个应用待连接` : `${assistant.name} 就绪`);
+  const islandBadge = live || (online > 0 ? `${online}` : "");
+  const isOnline = online > 0 || Boolean(live);
 
   return (
     <>
       <header className="ap-receiver ap-head ap-os-statusbar" data-testid="assistant-phone-statusbar">
-        <div className="ap-os-sb-left" ref={owner} title={assistant.name}>
+        {/* Left zone: strictly clock OR back button (zero identity crowding) */}
+        <div className="ap-os-sb-left">
           {switching || canReturn ? (
             <PocketIconButton
               size="sm"
@@ -98,61 +101,83 @@ export function RadioPhoneHeader({
               {clock}
             </time>
           )}
+        </div>
+
+        {/* Center zone: interactive Dynamic Island housing full assistant identity & live status */}
+        <div className="ap-os-sb-center" ref={islandHost} title={`${assistant.name} · ${statusAria}`}>
           {options.length > 1 ? (
-            <PocketButton
-              size="sm"
-              variant="ghost"
-              className="ap-asst-select"
-              aria-label={`切换查看哪位助理的手机，当前${assistant.name}`}
-              aria-expanded={switching}
-              aria-controls={switching ? chooserId : undefined}
-              data-testid="phone-switch-trigger"
-              onClick={() => onSwitch(!switching)}
+            <div
+              className={`ap-island ap-os-island is-switcher${live ? " is-expanded" : ""}`}
+              data-testid="assistant-phone-island"
             >
-              {portrait}
-              <span className="ap-head-title truncate">{assistant.name}</span>
-              <ChevronDown size={12} aria-hidden />
-            </PocketButton>
+              <PocketButton
+                size="sm"
+                variant="ghost"
+                className="ap-asst-select ap-os-island-trigger"
+                aria-label={`切换查看哪位助理的手机，当前${assistant.name}`}
+                aria-expanded={switching}
+                aria-controls={switching ? chooserId : undefined}
+                data-testid="phone-switch-trigger"
+                onClick={() => onSwitch(!switching)}
+              >
+                {portrait}
+                <span className="ap-head-title truncate">{assistant.name}</span>
+                <span
+                  className="ap-conn-line ap-island-status"
+                  data-online={isOnline}
+                  data-testid="assistant-phone-conn-status"
+                  role="status"
+                  title={statusAria}
+                  aria-label={statusAria}
+                >
+                  {live ? <AudioLines size={11} aria-hidden /> : <i aria-hidden />}
+                  {islandBadge ? <span className="ap-island-count truncate">{islandBadge}</span> : null}
+                </span>
+                <ChevronDown size={11} className="ap-island-chev" aria-hidden />
+              </PocketButton>
+            </div>
           ) : (
-            <span className="ap-head-owner">
-              {portrait}
-              <span className="ap-head-title truncate">{assistant.name}</span>
-            </span>
+            <div
+              className={`ap-island ap-os-island${live ? " is-expanded" : ""}${onIslandClick ? " is-clickable" : ""}`}
+              data-testid="assistant-phone-island"
+              role={onIslandClick ? "button" : undefined}
+              tabIndex={onIslandClick ? 0 : undefined}
+              onClick={onIslandClick}
+              onKeyDown={
+                onIslandClick
+                  ? (e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onIslandClick();
+                      }
+                    }
+                  : undefined
+              }
+            >
+              <span className="ap-head-owner ap-os-island-owner">
+                {portrait}
+                <span className="ap-head-title truncate">{assistant.name}</span>
+                <span
+                  className="ap-conn-line ap-island-status"
+                  data-online={isOnline}
+                  data-testid="assistant-phone-conn-status"
+                  role="status"
+                  title={statusAria}
+                  aria-label={statusAria}
+                >
+                  {live ? <AudioLines size={11} aria-hidden /> : <i aria-hidden />}
+                  {live ? (
+                    <span className="ap-island-count truncate">{live}</span>
+                  ) : online > 0 ? (
+                    <span className="ap-island-count mono">{online} 在线</span>
+                  ) : null}
+                </span>
+              </span>
+            </div>
           )}
         </div>
 
-        <div className="ap-os-sb-center">
-          <div
-            className={`ap-island ap-os-island${live ? " is-expanded" : ""}${onIslandClick ? " is-clickable" : ""}`}
-            data-testid="assistant-phone-island"
-            role={onIslandClick ? "button" : undefined}
-            tabIndex={onIslandClick ? 0 : undefined}
-            onClick={onIslandClick}
-            onKeyDown={
-              onIslandClick
-                ? (e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      onIslandClick();
-                    }
-                  }
-                : undefined
-            }
-          >
-            <span
-              className="ap-conn-line"
-              data-online={online > 0 || Boolean(live)}
-              data-testid="assistant-phone-conn-status"
-              role="status"
-              title={statusAria}
-              aria-label={statusAria}
-            >
-              {live ? <AudioLines size={12} aria-hidden /> : <i aria-hidden />}
-              <span className="truncate">{islandText}</span>
-            </span>
-          </div>
-        </div>
-
+        {/* Right zone: E2EE status micro-icon & collapse */}
         <div className="ap-os-sb-right">
           {e2eeReady ? (
             <span
@@ -184,6 +209,10 @@ export function RadioPhoneHeader({
           data-testid="phone-switch-page"
           aria-label="切换助理"
         >
+          <header className="ap-switch-head">
+            <h2>切换助理手机</h2>
+            <small>每位助理拥有独立消息与外观</small>
+          </header>
           <div className="ap-page-scroll">
             {options.map((option) => {
               const current = assistant.id === option.id;
