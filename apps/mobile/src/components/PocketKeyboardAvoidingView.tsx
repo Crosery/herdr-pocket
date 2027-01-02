@@ -1,8 +1,23 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentRef } from "react";
-import { useIsFocused } from "expo-router";
-import { Dimensions, Keyboard, Platform, useWindowDimensions, type LayoutChangeEvent, type ViewProps } from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
-import Animated, { cancelAnimation, useAnimatedStyle, useSharedValue, withTiming } from "react-native-reanimated";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentType } from "react";
+import * as ExpoRouter from "expo-router";
+import * as RN from "react-native";
+import type { LayoutChangeEvent, ViewProps, ViewStyle } from "react-native";
+const Platform = RN.Platform ?? ({ OS: "web" } as typeof RN.Platform);
+const Dimensions = RN.Dimensions ?? ({ get: () => ({ width: 390, height: 844 }) } as unknown as typeof RN.Dimensions);
+const Keyboard = RN.Keyboard ?? ({ dismiss: () => undefined } as unknown as typeof RN.Keyboard);
+const useWindowDimensions = RN.useWindowDimensions ?? (() => ({ width: 390, height: 844 }));
+const useIsFocused = ExpoRouter.useIsFocused ?? (() => true);
+const View = RN.View ?? ("View" as unknown as typeof RN.View);
+let useSafeAreaInsetsImpl: () => { top: number; bottom: number; left: number; right: number } = () => ({ top: 0, bottom: 0, left: 0, right: 0 });
+try {
+  if (typeof require === "function") {
+    const sa = require("react-native-safe-area-context") as { useSafeAreaInsets?: typeof useSafeAreaInsetsImpl };
+    if (typeof sa?.useSafeAreaInsets === "function") useSafeAreaInsetsImpl = sa.useSafeAreaInsets;
+  }
+} catch {
+  // Minimal Node ESM test stubs without safe-area native module fall back to zero insets.
+}
+const useSafeAreaInsets = useSafeAreaInsetsImpl;
 import {
   initialKeyboardFocusGuard,
   stepKeyboardFocusGuard,
@@ -12,7 +27,45 @@ import {
 import { IME_MEASURE_SETTLE_DELAY_MS, resolveAndroidImeAvoidance } from "../lib/keyboardAvoidance";
 import { useKeyboardState } from "../lib/useKeyboardState";
 import { useReducedMotionFlag } from "../theme/pocketMotion";
-import { motion } from "../theme/tokens";
+import * as tokensMod from "../theme/tokens";
+
+type SharedNumLike = { value: number; set?: (next: number) => void };
+type ReanimatedLike = {
+  default?: { View?: ComponentType<ViewProps & { ref?: unknown }> };
+  View?: ComponentType<ViewProps & { ref?: unknown }>;
+  cancelAnimation?: (val: SharedNumLike) => void;
+  useAnimatedStyle?: (fn: () => ViewStyle) => ViewStyle;
+  useSharedValue?: (initial: number) => SharedNumLike;
+  withTiming?: (toValue: number, cfg?: Record<string, unknown>) => number;
+};
+
+let reanimatedMod: ReanimatedLike | null = null;
+try {
+  if (typeof require === "function") {
+    reanimatedMod = require("react-native-reanimated") as ReanimatedLike;
+  }
+} catch {
+  reanimatedMod = null;
+}
+
+const AnimatedView = (reanimatedMod?.default?.View ?? reanimatedMod?.View ?? View) as ComponentType<ViewProps & { ref?: unknown }>;
+const cancelAnimationImpl = reanimatedMod?.cancelAnimation ?? (() => undefined);
+const withTimingImpl = reanimatedMod?.withTiming ?? ((toValue: number) => toValue);
+const useAnimatedStyleImpl = reanimatedMod?.useAnimatedStyle ?? ((fn: () => ViewStyle) => fn());
+const useSharedValueImpl =
+  reanimatedMod?.useSharedValue ??
+  ((initial: number): SharedNumLike => {
+    const box = useRef<SharedNumLike | null>(null);
+    if (!box.current) {
+      box.current = {
+        value: initial,
+        set(next: number) {
+          this.value = next;
+        },
+      };
+    }
+    return box.current;
+  });
 
 export interface PocketKeyboardAvoidingViewProps extends ViewProps {
   keyboardVerticalOffset?: number;
@@ -46,7 +99,7 @@ function PocketKeyboardAvoidingInner({
   skipStaleGuard: boolean;
   insideModal?: boolean;
 }) {
-  const viewRef = useRef<ComponentRef<typeof Animated.View>>(null);
+  const viewRef = useRef<unknown>(null);
   const [frame, setFrame] = useState<RawKeyboardFrameLayout | null>(null);
   const [windowFrame, setWindowFrame] = useState<RawKeyboardFrameLayout | null>(null);
   const kb = useKeyboardState();
@@ -115,14 +168,14 @@ function PocketKeyboardAvoidingInner({
   useEffect(() => {
     if (!active) return;
     measureSelfInWindow();
-    const raf = requestAnimationFrame(measureSelfInWindow);
+    const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame(measureSelfInWindow) : null;
     // Re-measure once Android adjustResize or Gboard frame transitions finish settling.
     const settleTimer =
       Platform.OS === "android"
         ? setTimeout(measureSelfInWindow, IME_MEASURE_SETTLE_DELAY_MS)
         : null;
     return () => {
-      cancelAnimationFrame(raf);
+      if (raf !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
       if (settleTimer !== null) clearTimeout(settleTimer);
     };
   }, [active, insets.bottom, insets.top, kb.keyboardOpen, kb.keyboardHeight, kb.keyboardScreenY, kb.showSeq, windowHeight, measureSelfInWindow]);
@@ -146,7 +199,7 @@ function PocketKeyboardAvoidingInner({
       : { effectiveFrame: windowFrame ?? frame, effectiveOffset: 0, paddingBottom: 0, alreadyResized: false };
   const bottomPadding = avoidance.paddingBottom;
 
-  const pad = useSharedValue(bottomPadding);
+  const pad = useSharedValueImpl(bottomPadding);
   const prevKbRef = useRef(kb);
   const prevActiveRef = useRef(active);
 
@@ -164,21 +217,24 @@ function PocketKeyboardAvoidingInner({
       kbChanged &&
       kb.animationDuration > 16
     ) {
-      pad.set(withTiming(bottomPadding, { duration: kb.animationDuration, easing: motion.glide }));
+      const nextVal = withTimingImpl(bottomPadding, { duration: kb.animationDuration, easing: tokensMod.motion?.glide });
+      if (typeof pad.set === "function") pad.set(nextVal);
+      else pad.value = nextVal;
     } else {
-      cancelAnimation(pad);
-      pad.set(bottomPadding);
+      cancelAnimationImpl(pad);
+      if (typeof pad.set === "function") pad.set(bottomPadding);
+      else pad.value = bottomPadding;
     }
   }, [active, bottomPadding, kb, pad, reducedMotion]);
 
-  useEffect(() => () => cancelAnimation(pad), [pad]);
+  useEffect(() => () => cancelAnimationImpl(pad), [pad]);
 
-  const animStyle = useAnimatedStyle(() => ({
+  const animStyle = useAnimatedStyleImpl(() => ({
     paddingBottom: pad.value,
   }));
 
   return (
-    <Animated.View
+    <AnimatedView
       ref={viewRef}
       collapsable={false}
       {...rest}
@@ -186,7 +242,7 @@ function PocketKeyboardAvoidingInner({
       style={[style, animStyle]}
     >
       {children}
-    </Animated.View>
+    </AnimatedView>
   );
 }
 

@@ -15,7 +15,7 @@ import {
   isMobileDemoMode, listMobileFeishuGroups, pollMobileFeishuBotProvision, resolveFeishuConsoleUrl,
   revokeMobileFeishuBotBinding, syncMobileFeishuBotIdentity, updateMobileFeishuBotBinding,
   upsertMobileFeishuRoomPolicy, readFeishuClientError, validateFeishuBindingReadBack, type FeishuBotIdentityView, type FeishuBotProvisionAttemptView,
-  type FeishuBotRegion, type FeishuGroupSummary, type FeishuRoomPolicyView, type FeishuTargetKind,
+  type FeishuBotRegion, type FeishuGroupSummary, type FeishuRoomPolicyView, type FeishuScenarioMode, type FeishuTargetKind,
   type MobileFeishuBindingClientOptions,
 } from "../lib/feishuBotBindings";
 import { fonts, makePalette, radius, space, type Palette } from "../theme/tokens";
@@ -86,6 +86,9 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
   const [errorText, setErrorText] = useState<string | null>(null);
   const [noticeText, setNoticeText] = useState<string | null>(null);
   const [region, setRegion] = useState<FeishuBotRegion>("feishu");
+  const [initScenario, setInitScenario] = useState<FeishuScenarioMode>(targetKind === "project" ? "multi_bot_war_room" : "work_group_oncall");
+  const [initAllowPeerDm, setInitAllowPeerDm] = useState(false);
+  const [initScenarioSheetOpen, setInitScenarioSheetOpen] = useState(false);
   const [attempt, setAttempt] = useState<FeishuBotProvisionAttemptView | null>(null);
   const [scenarioSheetOpen, setScenarioSheetOpen] = useState(false);
   const [regionSheetOpen, setRegionSheetOpen] = useState(false);
@@ -192,7 +195,7 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
       const res = await beginMobileFeishuBotProvision({
         targetKind, ...(targetKind === "project" && botId ? { botId } : {}), region,
         ...(includeExplicitName && cleanName ? { name: cleanName } : {}),
-        ...(cleanDesc ? { desc: cleanDesc } : {}), scenario: targetKind === "project" ? "multi_bot_war_room" : "owner_dm",
+        ...(cleanDesc ? { desc: cleanDesc } : {}), scenario: initScenario, allowPeerDm: initAllowPeerDm,
       }, apiOptions);
       if (!mountedRef.current) return;
       attemptIdRef.current = res.attempt.id; setAttempt(res.attempt);
@@ -202,7 +205,7 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
         setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "暂时无法发起飞书 Bot 申请");
       }
     } finally { if (mountedRef.current) setBusy(null); }
-  }, [apiOptions, assistantDesc, assistantName, botId, region, targetKind]);
+  }, [apiOptions, assistantDesc, assistantName, botId, initAllowPeerDm, initScenario, region, targetKind]);
 
   const handleSync = useCallback(async (direction: "probe" | "pull_to_assistant") => {
     if (!binding) return;
@@ -308,6 +311,7 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
         }
         const verified = checked.binding;
         const mismatch = (patch.defaultScenario !== undefined && verified.defaultScenario !== patch.defaultScenario)
+          || (patch.allowPeerDm !== undefined && Boolean(verified.allowPeerDm) !== patch.allowPeerDm)
           || (patch.pureLlmReplyEnabled !== undefined && verified.pureLlmReplyEnabled !== patch.pureLlmReplyEnabled)
           || (patch.botToBotThreadEnabled !== undefined && verified.botToBotThreadEnabled !== patch.botToBotThreadEnabled)
           || (patch.maxBotChainDepth !== undefined && verified.maxBotChainDepth !== clampFeishuBotChainDepth(patch.maxBotChainDepth));
@@ -488,6 +492,11 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
     icon: opt.value === "owner_dm" ? "account-outline" : opt.value === "multi_bot_war_room" ? "account-group-outline" : opt.value === "work_group_oncall" ? "forum-outline" : "eye-outline",
     onPress: () => { void handlePatch({ defaultScenario: opt.value }); },
   }));
+  const initScenarioActions: SheetAction[] = FEISHU_SCENARIO_OPTIONS.filter((opt) => opt.value !== "quiet_observer").map((opt) => ({
+    key: opt.value, label: opt.value === "work_group_oncall" ? "群聊 @ 响应（安全隔离 · 推荐）" : opt.label, sub: opt.hint,
+    icon: opt.value === "owner_dm" ? "account-outline" : opt.value === "multi_bot_war_room" ? "account-group-outline" : "forum-outline",
+    onPress: () => { setInitScenario(opt.value); },
+  }));
   const regionActions: SheetAction[] = [
     { key: "feishu", label: "飞书（中国版）", sub: "连接飞书开放平台机器人", icon: "web", onPress: () => setRegion("feishu") },
     { key: "lark", label: "Lark（国际版）", sub: "连接 Lark 开放平台机器人", icon: "earth", onPress: () => setRegion("lark") },
@@ -531,6 +540,23 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
 
       {!binding ? (
         <View style={{ gap: space.sm }}>
+          <Pressable testID="mobile-feishu-init-scenario-picker" accessibilityRole="button" accessibilityLabel="群聊响应策略"
+            disabled={busy !== null} onPress={() => setInitScenarioSheetOpen(true)}
+            style={[styles.selectRow, { backgroundColor: p.surface, borderColor: p.divider }]}>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={{ fontFamily: fonts.body, fontSize: 11.5, color: p.muted }}>群聊响应策略</Text>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{formatFeishuScenarioLabel(initScenario)}</Text>
+            </View>
+            <MaterialCommunityIcons name="chevron-right" size={19} color={p.muted} />
+          </Pressable>
+          <View style={styles.switchRow}>
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.ink }}>允许其他同事私聊（安全隔离回复）</Text>
+              <Text style={{ fontFamily: fonts.body, fontSize: 11.5, color: p.muted }}>非机主私聊走隔离沙箱，绝不触达私人记忆与本机权限</Text>
+            </View>
+            <PocketThemedSwitch testID="mobile-feishu-init-peer-dm-switch" label="允许其他同事私聊" value={initAllowPeerDm}
+              disabled={busy !== null} palette={p} onChange={setInitAllowPeerDm} />
+          </View>
           <View style={styles.actionRow}>
             <Pressable testID="mobile-feishu-region-picker" accessibilityRole="button" onPress={() => setRegionSheetOpen(true)}
               style={[styles.selectRow, { flex: 1, backgroundColor: p.surface, borderColor: p.divider }]}>
@@ -613,6 +639,15 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
 
           <View style={styles.switchRow}>
             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.ink }}>允许其他同事私聊（安全隔离回复）</Text>
+              <Text style={{ fontFamily: fonts.body, fontSize: 11.5, color: p.muted }}>开启后非机主同事私聊机器人也能收到隔离模式回复，绝不触达私人记忆与本机权限</Text>
+            </View>
+            <PocketThemedSwitch testID="mobile-feishu-peer-dm-switch" label="允许其他同事私聊" value={Boolean(binding.allowPeerDm)}
+              disabled={busy !== null} palette={p} onChange={(allowPeerDm) => void handlePatch({ allowPeerDm })} />
+          </View>
+
+          <View style={styles.switchRow}>
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
               <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.ink }}>自主判断是否回复</Text>
               <Text style={{ fontFamily: fonts.body, fontSize: 11.5, color: p.muted }}>群消息由模型结合上下文自主判断是否回复，不依赖死板关键词</Text>
             </View>
@@ -685,6 +720,7 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
       {errorText ? <Text testID="mobile-feishu-error" style={{ fontFamily: fonts.body, fontSize: 12, color: p.error }}>{errorText}</Text> : null}
 
       {PocketActionSheet ? <PocketActionSheet visible={scenarioSheetOpen} onDismiss={() => setScenarioSheetOpen(false)} title="选择飞书对话场景" actions={scenarioActions} /> : null}
+      {PocketActionSheet ? <PocketActionSheet visible={initScenarioSheetOpen} onDismiss={() => setInitScenarioSheetOpen(false)} title="初始化群聊响应策略" actions={initScenarioActions} /> : null}
       {PocketActionSheet ? <PocketActionSheet visible={regionSheetOpen} onDismiss={() => setRegionSheetOpen(false)} title="选择飞书区域" actions={regionActions} /> : null}
       <PocketDialog visible={revokeOpen} onDismiss={() => setRevokeOpen(false)} title="解除飞书机器人绑定？"
         body="解除后该助理将停止接收飞书私聊与群聊消息，不会删除已有历史记录，之后可随时重新绑定。"

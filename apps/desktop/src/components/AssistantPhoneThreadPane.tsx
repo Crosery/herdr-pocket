@@ -16,7 +16,7 @@ import {
 } from "../lib/assistantPhoneState";
 import { AssistantPhoneAttachmentGrid, AssistantPhoneThreadRouteBar } from "./AssistantPhoneAccountRoster";
 import { PhoneCircularAvatar } from "./PhoneCircularAvatar";
-import { PocketButton, PocketIconButton, PocketInput } from "./PocketUI";
+import { PocketButton, PocketCheckbox, PocketIconButton, PocketInput } from "./PocketUI";
 import { continuesDispatch, RadioDispatch } from "./RadioDispatch";
 
 // Pointer actions next to a live draft should not blur its input. Keyboard
@@ -37,6 +37,8 @@ export interface AssistantPhoneThreadPaneProps {
   threadScrollRef: RefObject<HTMLDivElement | null>;
   onSendTakeover?: () => void;
   onHandoff?: () => void;
+  takeOverOnSend?: boolean;
+  onTakeOverOnSendChange?: (next: boolean) => void;
   busy?: boolean;
 }
 
@@ -51,6 +53,8 @@ export const AssistantPhoneThreadPane = memo(function AssistantPhoneThreadPane({
   threadScrollRef,
   onSendTakeover,
   onHandoff,
+  takeOverOnSend = false,
+  onTakeOverOnSendChange,
   busy,
 }: AssistantPhoneThreadPaneProps) {
   const ime = useImeKeyGuard();
@@ -196,6 +200,19 @@ export const AssistantPhoneThreadPane = memo(function AssistantPhoneThreadPane({
           </div>
         )}
         {repeated && onSendTakeover && <small role="status">上一条结果待确认，请勿重复发送。</small>}
+        {onSendTakeover && !thread.takenOver && onTakeOverOnSendChange ? (
+          <div className="ap-owner-control ap-takeover-opt" data-testid="assistant-phone-takeover-opt">
+            <label className="ap-takeover-opt-label">
+              <PocketCheckbox
+                checked={takeOverOnSend}
+                onCheckedChange={onTakeOverOnSendChange}
+                ariaLabel="发送并接管对话（暂停自动回复）"
+                data-testid="assistant-phone-takeover-checkbox"
+              />
+              <span>发送并接管对话（暂停自动回复）</span>
+            </label>
+          </div>
+        ) : null}
         {onSendTakeover ? (
           <div className="ap-composer-row">
             <PocketInput

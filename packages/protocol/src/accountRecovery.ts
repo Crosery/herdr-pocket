@@ -5,10 +5,10 @@
  */
 
 import {
-  type AccountSwitchErrorCode, type ManagedAccountProvider, type RegisteredAccountView,
+  type AccountSwitchErrorCode, type AccountSwitchReceiptFields, type AccountSwitchScope,
+  type ManagedAccountProvider, type RegisteredAccountView,
   normalizeManagedAccountProvider, shouldSkipStandbyQuotaProbe,
 } from "./accountRegistry.ts";
-import type { AccountSwitchReceiptFields, AccountSwitchScope } from "./accountPoolSync.ts";
 import type { CompactActionCard } from "./actionCardCompact.ts";
 import { canonicalUnifloHarnessId } from "./harnessRegistry.ts";
 import { isQuotaOrRateLimitErrorText } from "./agentErrorCategory.ts";

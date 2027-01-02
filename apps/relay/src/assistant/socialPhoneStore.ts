@@ -282,13 +282,15 @@ export class SocialPhoneStore {
           input.statusTag?.trim().slice(0, 64) || null, now,
         );
 
-      const nextTakenOver = input.setTakenOver === true || input.senderKind === "owner_takeover" ? true : thread.takenOver;
+      const nextTakenOver = input.setTakenOver === false
+        ? thread.takenOver
+        : (input.setTakenOver === true || input.senderKind === "owner_takeover" ? true : thread.takenOver);
       const hasPendingApproval = this.hasActivePendingApproval(thread.id, now);
       let nextStatus: SocialPhoneThreadStatus = thread.status;
       if (nextTakenOver) nextStatus = "taken_over";
       else if (hasPendingApproval) nextStatus = "pending_approval";
       else if (input.senderKind === "external") nextStatus = "unreplied";
-      else if (input.senderKind === "assistant" && input.deliveryState !== "failed" && input.deliveryState !== "unverified") {
+      else if ((input.senderKind === "assistant" || input.senderKind === "owner_takeover") && input.deliveryState !== "failed" && input.deliveryState !== "unverified") {
         nextStatus = this.hasUnansweredLatestExternalMessage(thread.id) ? "unreplied" : "replied";
       }
 

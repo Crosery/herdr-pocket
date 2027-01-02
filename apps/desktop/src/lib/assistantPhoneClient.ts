@@ -408,6 +408,7 @@ function acceptRoomReceipt(expected: AssistantPhoneThread, received?: SocialPhon
 export async function sendSocialPhoneReplyRemote(
   threadId: string,
   text: string,
+  opts?: { takeOver?: boolean },
 ): Promise<{ ok: boolean; deliveryState?: "sent" | "failed" | "unverified"; error?: string }> {
   const expected = currentRemoteRoom(threadId, "reply");
   const creds = activeRelayCreds();
@@ -421,7 +422,11 @@ export async function sendSocialPhoneReplyRemote(
     }>(creds.server, `${PHONE_API_PREFIX}/threads/${encodeURIComponent(threadId)}/reply`, {
       token: creds.token,
       method: "POST",
-      body: JSON.stringify({ text, replyToMessageId: expected.topicReplyToMessageId }),
+      body: JSON.stringify({
+        text,
+        replyToMessageId: expected.topicReplyToMessageId,
+        ...(typeof opts?.takeOver === "boolean" ? { takeOver: opts.takeOver } : {}),
+      }),
     });
     if (!currentSession(creds)) return { ok: false, error: "session_changed" };
     if (!acceptRoomReceipt(expected, res.thread, creds.server)) return { ok: false, deliveryState: "unverified" };

@@ -469,11 +469,12 @@ export class SocialPhoneService {
     return thread;
   }
 
-  /** Sends a REAL owner reply through the bound channel adapter, setting takeover=true and reporting honest receipts. */
+  /** Sends a REAL owner reply through the bound channel adapter; `takeOver` defaults to true for API compatibility and may be set false for one-off replies without muting auto-reply. */
   async replyToThread(input: {
     threadId: string;
     text: string;
     replyToMessageId?: string;
+    takeOver?: boolean;
     actor?: string;
     timeoutMs?: number;
   }): Promise<SocialPhoneDeliveryOutcome> {
@@ -490,8 +491,9 @@ export class SocialPhoneService {
       scenario: this.deps.getFeishuScenario?.(),
       connectors: this.deps.getEnrichedConnectors(),
     });
+    const shouldTakeOver = input.takeOver !== false;
     const replyTarget = resolveFeishuTopicReplyTarget(this.store, thread, input.replyToMessageId);
-    this.turns.takeover(thread.id);
+    if (shouldTakeOver) this.turns.takeover(thread.id);
     this.emitActivity({
       opId, assistantId: thread.assistantId, channel: thread.channel, threadId: thread.id,
       phase: "sending", targetLabel: thread.title, detail: clean.slice(0, 60),
@@ -525,8 +527,8 @@ export class SocialPhoneService {
       deliveryState: delivery.deliveryState,
       deliveryError: delivery.error,
       statusTag,
-      setTakenOver: true,
-      takenOverBy: actor,
+      setTakenOver: shouldTakeOver,
+      ...(shouldTakeOver ? { takenOverBy: actor } : {}),
     });
 
     this.emitActivity({

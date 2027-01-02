@@ -38,6 +38,45 @@ export const FEISHU_GROUP_CAPABILITIES = [
 ] as const;
 export type FeishuGroupCapability = (typeof FEISHU_GROUP_CAPABILITIES)[number];
 
+/**
+ * Single source of truth for baseline Feishu/Lark bot tenant scopes required by all
+ * Atmamis `/open-apis/` calls (DM + group receive/send/reply/update, reactions read/write,
+ * image/file resources, chat & member read/invite, and sender display-name/avatar lookup).
+ */
+export const FEISHU_BASE_BOT_TENANT_SCOPES = [
+  "im:message",
+  "im:message.group_msg",
+  "im:message:send_as_bot",
+  "im:message:update",
+  "im:message.p2p_msg:readonly",
+  "im:message.group_at_msg:readonly",
+  "im:message:readonly",
+  "im:message.reactions:read",
+  "im:message.reactions:write_only",
+  "im:resource",
+  "im:chat:read",
+  "im:chat:readonly",
+  "im:chat.members:read",
+  "im:chat.members:write_only",
+  "im:chat.members:bot_access",
+  "contact:user.base:readonly",
+] as const;
+
+/** Additional Feishu tenant scopes enabling multi-bot / bot-to-bot group visibility. */
+export const FEISHU_BOT_TO_BOT_TENANT_SCOPES = [
+  "im:message.group_msg.include_bot:read",
+  "im:message.group_at_msg.include_bot:readonly",
+] as const;
+
+/** Complete one-shot Feishu bot tenant scopes granted during bot initialization & manual JSON import. */
+export const FEISHU_ALL_BOT_TENANT_SCOPES = [
+  ...FEISHU_BASE_BOT_TENANT_SCOPES,
+  ...FEISHU_BOT_TO_BOT_TENANT_SCOPES,
+] as const;
+
+/** Required Feishu interactive callback subscriptions for bot initialization. */
+export const FEISHU_BOT_REQUIRED_CALLBACKS = ["card.action.trigger"] as const;
+
 /** Lifecycle states for an assistant-to-Feishu-bot channel binding. */
 export const FEISHU_BINDING_STATUSES = [
   "active",
@@ -132,6 +171,8 @@ export interface FeishuBotIdentityView {
   consoleUrl?: string;
   groupMsgCapability: FeishuGroupCapability;
   defaultScenario: FeishuScenarioMode;
+  /** When true, colleagues (non-owners) who DM this bot receive isolated sandbox replies without owner privileges. */
+  allowPeerDm?: boolean;
   pureLlmReplyEnabled: boolean;
   botToBotThreadEnabled: boolean;
   maxBotChainDepth: number;
@@ -257,6 +298,8 @@ export interface ComputeFeishuSyncStatesInput {
   baselineFeishuAvatarFingerprint?: string;
   groupMsgCapability: FeishuGroupCapability;
   defaultScenario: FeishuScenarioMode;
+  /** When true, colleagues (non-owners) who DM this bot receive isolated sandbox replies without owner privileges. */
+  allowPeerDm?: boolean;
   pureLlmReplyEnabled: boolean;
   botToBotThreadEnabled: boolean;
   lastProbedAt?: number;

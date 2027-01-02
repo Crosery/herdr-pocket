@@ -127,11 +127,13 @@ export async function handleSocialPhoneRoutes(deps: SocialPhoneRouteDeps): Promi
       const body = (await readJson(req, MAX_SOCIAL_PHONE_BODY_BYTES)) ?? {};
       const text = typeof body.text === "string" ? body.text : "";
       const replyToMessageId = typeof body.replyToMessageId === "string" ? body.replyToMessageId.trim() || undefined : undefined;
+      const takeOver = typeof body.takeOver === "boolean" ? body.takeOver : undefined;
       const timeoutMs = typeof body.timeoutMs === "number" && Number.isFinite(body.timeoutMs) ? body.timeoutMs : undefined;
       const outcome = await service.replyToThread({
         threadId,
         text,
         replyToMessageId,
+        ...(takeOver !== undefined ? { takeOver } : {}),
         actor: actorName,
         timeoutMs,
       });

@@ -1,12 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowRightLeft, CheckCircle2, Cloud, Copy, Download, Laptop, RefreshCw, Server, ShieldCheck, Trash2, Wifi } from "lucide-react";
+import { ArrowRightLeft, CheckCircle2, Cloud, Copy, Laptop, RefreshCw, Server, ShieldCheck, Trash2, Wifi } from "lucide-react";
 import { classifyHostMigrationSupport, MIN_HOST_MIGRATION_VERSION, type HostMigrationSupport } from "@herdr-pocket/protocol";
-import {
-  buildManualHostReconnectCommand,
+import * as serverProfilesMod from "../lib/serverProfiles";
+import type {
+  HostMigrationStatus,
+  PendingOfflineHostMigration,
+  SavedServerHostSnapshot,
+} from "../lib/serverProfiles";
+import { copyToClipboard } from "../lib/bridge";
+import { isMockServer } from "../lib/mock";
+import * as relayMod from "../lib/relay";
+import { liveStore, settingsStore } from "../lib/store";
+import { classifyServerMode } from "../shell/ShellSidebar";
+import { PocketBadge, PocketButton, PocketCheckbox, PocketIconButton, PocketSelect, useToast } from "./PocketUI";
+import { OfficialServerLoginCard } from "./OfficialServerLoginCard";
+
+const {
   fetchServerProfileHosts,
-  formatMigrationErrorForUser,
   officialMigrationEndpoint,
-  probeSourceMigrationCapabilities,
   queuePendingOfflineHost,
   removePendingOfflineHost,
   removeServerProfile,
@@ -14,18 +25,18 @@ import {
   serverProfilesStore,
   snapshotCurrentServerProfile,
   switchToServerProfile,
-  upgradeLegacySourceHostAndMigrate,
-  type HostMigrationStatus,
-  type PendingOfflineHostMigration,
-  type SavedServerHostSnapshot,
-} from "../lib/serverProfiles";
-import { copyToClipboard } from "../lib/bridge";
-import { isMockServer } from "../lib/mock";
-import { createPairCode, getActiveToken, normalizeServer } from "../lib/relay";
-import { liveStore, settingsStore } from "../lib/store";
-import { classifyServerMode } from "../shell/ShellSidebar";
-import { PocketBadge, PocketButton, PocketCheckbox, PocketIconButton, PocketSelect, useToast } from "./PocketUI";
-import { OfficialServerLoginCard } from "./OfficialServerLoginCard";
+} = serverProfilesMod;
+const { getActiveToken, normalizeServer } = relayMod;
+
+function UpgradeDownloadIcon() {
+  return (
+    <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+      <polyline points="7 10 12 15 17 10" />
+      <line x1={12} y1={15} x2={12} y2={3} />
+    </svg>
+  );
+}
 
 const HOST_STATUS_LABEL: Record<HostMigrationStatus, { text: string; tone: "mint" | "sky" | "lav" | "warn" | "danger" | "neutral" }> = {
   idle: { text: "待迁入", tone: "neutral" },
@@ -133,7 +144,9 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
     const generation = ++probeGeneration.current;
     setProbingSource(true);
     try {
-      const probed = await probeSourceMigrationCapabilities(activeSourceServer, activeSourceToken);
+      const probed = typeof serverProfilesMod.probeSourceMigrationCapabilities === "function"
+        ? await serverProfilesMod.probeSourceMigrationCapabilities(activeSourceServer, activeSourceToken)
+        : { hosts: await fetchServerProfileHosts(activeSourceServer, activeSourceToken), relayVersion: undefined, workspaceSupport: "unknown" as HostMigrationSupport };
       if (generation !== probeGeneration.current) return;
       const fresh = probed.hosts;
       setHosts(fresh);
@@ -209,7 +222,7 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
       setResultSummary(line);
       if (res.migrated > 0) void refreshSourceHosts(true);
     } catch (error) {
-      setResultSummary(formatMigrationErrorForUser(error));
+      setResultSummary(typeof serverProfilesMod.formatMigrationErrorForUser === "function" ? serverProfilesMod.formatMigrationErrorForUser(error) : (error instanceof Error ? error.message : String(error)));
     } finally { setMigrating(false); setIncludeSecrets(false); }
   };
 
@@ -218,7 +231,7 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
     if (!activeSource || !currentServer || !targetToken || busy) return;
     setUpgradingHostId(host.id);
     try {
-      const outcome = await upgradeLegacySourceHostAndMigrate({
+      const outcome = await serverProfilesMod.upgradeLegacySourceHostAndMigrate({
         sourceServer: activeSource.server,
         sourceToken: activeSource.token,
         targetServer: currentServer,
@@ -267,15 +280,15 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
     if (!currentServer || !targetToken || copyingCmdHostId) return;
     setCopyingCmdHostId(host.id);
     try {
-      const pair = await createPairCode(currentServer, targetToken, "host");
-      const cmd = buildManualHostReconnectCommand(currentServer, pair);
+      const pair = await relayMod.createPairCode(currentServer, targetToken, "host");
+      const cmd = serverProfilesMod.buildManualHostReconnectCommand(currentServer, pair);
       const copied = await copyToClipboard(cmd);
       toast(
         copied ? `已复制 ${host.name} 的手动重连命令（一次性配对码）` : `请在 ${host.name} 终端运行：${cmd}`,
         !copied,
       );
     } catch (err) {
-      toast(formatMigrationErrorForUser(err, host.version), true);
+      toast(typeof serverProfilesMod.formatMigrationErrorForUser === "function" ? serverProfilesMod.formatMigrationErrorForUser(err, host.version) : (err instanceof Error ? err.message : String(err)), true);
     } finally {
       setCopyingCmdHostId(null);
     }
@@ -409,7 +422,7 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
                       {showRecoveryActions ? (
                         <div className="sf-mig-row-actions" style={{ marginTop: 6, flexWrap: "wrap", gap: 6 }}>
                           <PocketButton size="sm" variant="soft" disabled={busy || !currentOnline} data-testid={`upgrade-and-migrate-host-btn-${h.id}`} onClick={() => void handleUpgradeAndMigrateHost(h)}>
-                            <Download size={13} aria-hidden />
+                            <UpgradeDownloadIcon />
                             <span>{upgradingHostId === h.id ? "正在升级并迁入…" : "一键升级并迁入"}</span>
                           </PocketButton>
                           <PocketButton size="sm" variant="ghost" disabled={Boolean(copyingCmdHostId) || !currentOnline} data-testid={`copy-manual-reconnect-btn-${h.id}`} onClick={() => void handleCopyManualReconnect(h)}>

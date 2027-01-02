@@ -76,6 +76,7 @@ export interface FeishuBindingRecord {
   requestedScopes: string[];
   verifiedScopes: string[];
   defaultScenario: FeishuScenarioMode;
+  allowPeerDm: boolean;
   pureLlmReplyEnabled: boolean;
   botToBotThreadEnabled: boolean;
   maxBotChainDepth: number;
@@ -283,6 +284,9 @@ export class FeishuBindingStore {
       if (!bindingCols.has("baseline_feishu_avatar_fingerprint")) {
         this.db.exec("ALTER TABLE feishu_bot_bindings ADD COLUMN baseline_feishu_avatar_fingerprint TEXT");
       }
+      if (!bindingCols.has("allow_peer_dm")) {
+        this.db.exec("ALTER TABLE feishu_bot_bindings ADD COLUMN allow_peer_dm INTEGER NOT NULL DEFAULT 0");
+      }
       const approvalCols = new Set(
         (this.db.prepare("PRAGMA table_info(feishu_pending_approvals)").all() as Array<{ name?: string }>).map((c) => String(c.name ?? "")),
       );
@@ -320,6 +324,7 @@ export class FeishuBindingStore {
     requestedScopes?: string[];
     verifiedScopes?: string[];
     defaultScenario?: FeishuScenarioMode;
+    allowPeerDm?: boolean;
     pureLlmReplyEnabled?: boolean;
     botToBotThreadEnabled?: boolean;
     maxBotChainDepth?: number;
@@ -357,16 +362,16 @@ export class FeishuBindingStore {
             binding_id, auth_domain, tenant_key, target_kind, bot_id, bot_generation, bot_generation_uid,
             connector_id, region, app_id, bot_open_id, feishu_name, feishu_avatar_url, feishu_avatar_fingerprint,
             baseline_assistant_avatar_id, baseline_feishu_avatar_fingerprint,
-            group_msg_capability, requested_scopes_json, verified_scopes_json, default_scenario,
+            group_msg_capability, requested_scopes_json, verified_scopes_json, default_scenario, allow_peer_dm,
             pure_llm_reply_enabled, bot_to_bot_thread_enabled, max_bot_chain_depth, binding_version,
             status, last_probed_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
         ).run(
           bindingId, input.authDomain, input.tenantKey ?? "", input.targetKind, targetBotId, botGeneration, input.botGenerationUid ?? "",
           input.connectorId, input.region, appId, input.botOpenId ?? null, input.feishuName ?? null, input.feishuAvatarUrl ?? null,
           input.feishuAvatarFingerprint ?? null, input.baselineAssistantAvatarId ?? null, input.baselineFeishuAvatarFingerprint ?? null,
           input.groupMsgCapability ?? "unknown", JSON.stringify(input.requestedScopes ?? []),
-          JSON.stringify(input.verifiedScopes ?? []), scenario, input.pureLlmReplyEnabled ? 1 : 0, input.botToBotThreadEnabled ? 1 : 0,
+          JSON.stringify(input.verifiedScopes ?? []), scenario, input.allowPeerDm ? 1 : 0, input.pureLlmReplyEnabled ? 1 : 0, input.botToBotThreadEnabled ? 1 : 0,
           maxDepth, status, input.lastProbedAt ?? null, now, now,
         );
         this.db.prepare("DELETE FROM feishu_revoked_connectors WHERE connector_id = ?").run(input.connectorId);
@@ -432,7 +437,7 @@ export class FeishuBindingStore {
     botOpenId?: string; feishuName?: string; feishuAvatarUrl?: string; feishuAvatarFingerprint?: string;
     baselineAssistantAvatarId?: string; baselineFeishuAvatarFingerprint?: string;
     groupMsgCapability?: FeishuGroupCapability; verifiedScopes?: string[]; defaultScenario?: FeishuScenarioMode;
-    pureLlmReplyEnabled?: boolean; botToBotThreadEnabled?: boolean; maxBotChainDepth?: number;
+    allowPeerDm?: boolean; pureLlmReplyEnabled?: boolean; botToBotThreadEnabled?: boolean; maxBotChainDepth?: number;
     status?: FeishuBindingStatus; lastProbedAt?: number; bumpVersion?: boolean;
   }): FeishuBindingRecord {
     return this.atomic(() => {
@@ -448,7 +453,7 @@ export class FeishuBindingStore {
         `UPDATE feishu_bot_bindings SET
           bot_open_id = ?, feishu_name = ?, feishu_avatar_url = ?, feishu_avatar_fingerprint = ?,
           baseline_assistant_avatar_id = ?, baseline_feishu_avatar_fingerprint = ?,
-          group_msg_capability = ?, verified_scopes_json = ?, default_scenario = ?,
+          group_msg_capability = ?, verified_scopes_json = ?, default_scenario = ?, allow_peer_dm = ?,
           pure_llm_reply_enabled = ?, bot_to_bot_thread_enabled = ?, max_bot_chain_depth = ?,
           binding_version = ?, status = ?, last_probed_at = ?, updated_at = ? WHERE binding_id = ?`,
       ).run(
@@ -459,7 +464,7 @@ export class FeishuBindingStore {
         patch.baselineAssistantAvatarId !== undefined ? patch.baselineAssistantAvatarId || null : cur.baselineAssistantAvatarId ?? null,
         patch.baselineFeishuAvatarFingerprint !== undefined ? patch.baselineFeishuAvatarFingerprint || null : cur.baselineFeishuAvatarFingerprint ?? null,
         patch.groupMsgCapability ?? cur.groupMsgCapability, JSON.stringify(patch.verifiedScopes ?? cur.verifiedScopes),
-        nextScenario, (patch.pureLlmReplyEnabled ?? cur.pureLlmReplyEnabled) ? 1 : 0,
+        nextScenario, (patch.allowPeerDm ?? cur.allowPeerDm) ? 1 : 0, (patch.pureLlmReplyEnabled ?? cur.pureLlmReplyEnabled) ? 1 : 0,
         (patch.botToBotThreadEnabled ?? cur.botToBotThreadEnabled) ? 1 : 0, nextDepth,
         nextVersion, patch.status ?? cur.status, patch.lastProbedAt ?? cur.lastProbedAt ?? null, this.now(), bindingId,
       );
@@ -731,6 +736,7 @@ export class FeishuBindingStore {
       requestedScopes: parseJsonSafe<string[]>(r.requested_scopes_json, []),
       verifiedScopes: parseJsonSafe<string[]>(r.verified_scopes_json, []),
       defaultScenario: isFeishuScenarioMode(r.default_scenario) ? r.default_scenario : "owner_dm",
+      allowPeerDm: Number(r.allow_peer_dm) !== 0,
       pureLlmReplyEnabled: Number(r.pure_llm_reply_enabled) !== 0,
       botToBotThreadEnabled: Number(r.bot_to_bot_thread_enabled) !== 0,
       maxBotChainDepth: clampFeishuBotChainDepth(Number(r.max_bot_chain_depth)),

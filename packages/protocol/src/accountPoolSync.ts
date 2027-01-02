@@ -11,7 +11,18 @@
  *   `atmamis.e2ee.v1` (`resourceKind: "credential"`) with canonical AAD binding
  *   `atmamis.account-reveal.v1|hostId|sessionId`.
  */
-import type { ManagedAccountProvider, RegisteredAccountView } from "./accountRegistry.ts";
+import type {
+  AccountSwitchManualActionItem,
+  AccountSwitchReceiptFields,
+  AccountSwitchScope,
+  ManagedAccountProvider,
+  RegisteredAccountView,
+} from "./accountRegistry.ts";
+export type {
+  AccountSwitchManualActionItem,
+  AccountSwitchReceiptFields,
+  AccountSwitchScope,
+};
 import { E2EE_KEY_BYTES, E2eeEnvelopeError, openE2eeEnvelope, sealE2eeEnvelope, type E2eeCipherEnvelopeV1 } from "./e2eeEnvelope.ts";
 import {
   base64UrlToBytes, bytesToBase64Url, bytesToHex, hkdfSha256, sha256,
@@ -27,29 +38,6 @@ export const ACCOUNT_SYNC_SESSION_TTL_MS = 60_000;
 export const ACCOUNT_SYNC_MAX_ITEMS = 64;
 /** Canonical email hash hex length (16 lowercase hex chars = 64 bits). */
 export const CANONICAL_EMAIL_HASH_HEX_LEN = 16;
-
-/** Controls which running provider sessions are restarted/recovered when switching accounts. */
-export type AccountSwitchScope =
-  | "quota_stuck_only"
-  | "stuck_and_idle"
-  | "all_provider_agents"
-  | "credentials_only";
-
-export interface AccountSwitchManualActionItem {
-  reason: string;
-  agentKeys?: string[];
-  hint?: string;
-}
-
-/** Truthful switch effect receipt shared across `accounts.switch` and `accounts.switchAndRecover`. */
-export interface AccountSwitchReceiptFields {
-  verifiedLiveIdentity?: boolean;
-  runningAgentsAffected?: number;
-  restartedAgentKeys?: string[];
-  stillOnOldAccountKeys?: string[];
-  manualActionRequired?: AccountSwitchManualActionItem[];
-  keychainAclBlocked?: boolean;
-}
 
 export interface EphemeralX25519Keypair {
   readonly privateKey: Uint8Array;

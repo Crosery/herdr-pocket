@@ -329,7 +329,7 @@ export function toggleAssistantPhoneTakeover(threadId: string, nextTakenOverOver
 export function sendOwnerTakeoverMessage(
   threadId: string,
   text: string,
-  opts?: { isolationKey?: string; deliveryState?: "sending" | "sent" | "failed" | "unverified" },
+  opts?: { isolationKey?: string; deliveryState?: "sending" | "sent" | "failed" | "unverified"; takeOver?: boolean },
 ): boolean {
   const clean = text.trim();
   const current = currentPhoneThread(assistantPhoneStore.get(), threadId);
@@ -337,6 +337,7 @@ export function sendOwnerTakeoverMessage(
   const now = new Date();
   const timeLabel = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
   const draftKey = opts?.isolationKey ?? threadId;
+  const nextTakenOver = opts?.takeOver === false ? current.takenOver : true;
   assistantPhoneStore.set((s) => ({
     ...s,
     draftsByKey: { ...s.draftsByKey, [draftKey]: "" },
@@ -358,8 +359,8 @@ export function sendOwnerTakeoverMessage(
       };
       return {
         ...t,
-        takenOver: true,
-        status: "taken_over",
+        takenOver: nextTakenOver,
+        status: nextTakenOver ? "taken_over" : "replied",
         lastMessageAt: now.getTime(),
         timeLabel,
         senderSummary: "你代发",

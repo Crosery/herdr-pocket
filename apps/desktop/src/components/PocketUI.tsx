@@ -377,12 +377,14 @@ export function PocketCheckbox({
   disabled,
   ariaLabel,
   className = "",
+  "data-testid": testId,
 }: {
   checked: boolean;
   onCheckedChange: (next: boolean) => void;
   disabled?: boolean;
   ariaLabel?: string;
   className?: string;
+  "data-testid"?: string;
 }) {
   return (
     <button
@@ -390,6 +392,7 @@ export function PocketCheckbox({
       role="checkbox"
       aria-checked={checked}
       aria-label={ariaLabel}
+      data-testid={testId}
       disabled={disabled}
       className={`pk-checkbox${checked ? " checked" : ""}${className ? ` ${className}` : ""}`}
       onClick={(e) => {

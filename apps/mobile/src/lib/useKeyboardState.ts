@@ -1,15 +1,15 @@
 import { useSyncExternalStore } from "react";
-import {
-  AppState,
-  Dimensions,
-  Keyboard,
-  Platform,
-  TextInput,
-  type EmitterSubscription,
-  type KeyboardEvent,
-  type NativeEventSubscription,
-  type ScaledSize,
+import * as RN from "react-native";
+import type {
+  EmitterSubscription,
+  KeyboardEvent,
+  NativeEventSubscription,
+  ScaledSize,
 } from "react-native";
+const Platform = RN.Platform ?? ({ OS: "web" } as typeof RN.Platform);
+const Dimensions = RN.Dimensions ?? ({ get: () => ({ width: 390, height: 844 }), addEventListener: () => ({ remove() {} }) } as unknown as typeof RN.Dimensions);
+const Keyboard = RN.Keyboard ?? ({ addListener: () => ({ remove() {} }), metrics: () => undefined } as unknown as typeof RN.Keyboard);
+const TextInput = RN.TextInput ?? ({ State: undefined } as unknown as typeof RN.TextInput);
 import { sanitizeKeyboardCoordinates } from "./keyboardMetrics";
 import { shouldIgnoreForeignKeyboardEvent } from "./keyboardAvoidance";
 import { resolveKeyboardFrameTransition, resolveNextKeyboardShowSeq } from "./mobileKeyboardLayout";
@@ -25,6 +25,11 @@ export interface KeyboardState {
 }
 
 type KeyboardStateListener = (state: KeyboardState) => void;
+
+/** Post-foreground fast keyboard reconcile delay (ms) after iOS/Android app resume. */
+const FOREGROUND_RECONCILE_FAST_DELAY_MS = 80;
+/** Post-foreground settle keyboard reconcile delay (ms) after iOS UIScene / IME animation finishes. */
+const FOREGROUND_RECONCILE_SETTLE_DELAY_MS = 220;
 
 const CLOSED_STATE: KeyboardState = {
   keyboardOpen: false,
@@ -79,7 +84,7 @@ function readWindowBounds(): { width: number; height: number; screenHeight: numb
 function resolveAnimationDuration(duration?: number): number {
   if (
     Platform.OS !== "ios" ||
-    AppState.currentState !== "active" ||
+    (RN.AppState?.currentState ?? "active") !== "active" ||
     typeof duration !== "number" ||
     !Number.isFinite(duration) ||
     duration <= 16
@@ -359,8 +364,8 @@ function ensureStarted() {
           Keyboard.addListener("keyboardDidHide", (e) => handleHide(e, "keyboardDidHide")),
         ];
 
-  let prevAppState: string = AppState.currentState ?? "active";
-  const appSub: NativeEventSubscription = AppState.addEventListener("change", (nextAppState) => {
+  let prevAppState: string = RN.AppState?.currentState ?? "active";
+  const appSub: NativeEventSubscription | undefined = RN.AppState?.addEventListener?.("change", (nextAppState) => {
     const wasInactive = prevAppState !== "active";
     prevAppState = nextAppState;
     if (nextAppState !== "active") {
@@ -373,8 +378,8 @@ function ensureStarted() {
     const activatedAt = Date.now();
     reconcileAfterForeground(activatedAt, false);
     reconcileTimers = [
-      setTimeout(() => reconcileAfterForeground(activatedAt, false), 80),
-      setTimeout(() => reconcileAfterForeground(activatedAt, true), 220),
+      setTimeout(() => reconcileAfterForeground(activatedAt, false), FOREGROUND_RECONCILE_FAST_DELAY_MS),
+      setTimeout(() => reconcileAfterForeground(activatedAt, true), FOREGROUND_RECONCILE_SETTLE_DELAY_MS),
     ];
   });
 
@@ -413,7 +418,7 @@ function ensureStarted() {
     hiding = false;
     hidingSince = 0;
     for (const sub of kbSubs) sub.remove();
-    appSub.remove();
+    appSub?.remove();
     dimSub.remove();
     activeCleanup = null;
   };

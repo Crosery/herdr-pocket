@@ -90,7 +90,7 @@ export const MobilePhoneSourceConnectView = memo(function MobilePhoneSourceConne
     initialMode === "apps" ? (initialPlatform ?? (isMain ? null : "feishu")) : null,
   );
   const [feishuRegion, setFeishuRegion] = useState<FeishuBotRegion>("feishu");
-  const [feishuScenario, setFeishuScenario] = useState<FeishuScenarioMode>(isMain ? "owner_dm" : "multi_bot_war_room");
+  const [feishuScenario, setFeishuScenario] = useState<FeishuScenarioMode>(isMain ? "work_group_oncall" : "multi_bot_war_room");
   const [feishuBinding, setFeishuBinding] = useState<FeishuBotIdentityView | null>(null);
   const [feishuProbing, setFeishuProbing] = useState(false);
   const [feishuProbeError, setFeishuProbeError] = useState<string | null>(null);

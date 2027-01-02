@@ -9,7 +9,6 @@
  */
 
 import type { AgentQuotaBar } from "./usageContracts.ts";
-import type { AccountSwitchReceiptFields } from "./accountPoolSync.ts";
 import { sanitizeAccountLabel } from "./quotaSummary.ts";
 
 /** Providers supporting local host multi-account vaulting and atomic fast switch. */
@@ -170,6 +169,29 @@ export type AccountSwitchErrorCode =
   | "busy"
   | "unsupported"
   | "forbidden";
+
+/** Controls which running provider sessions are restarted/recovered when switching accounts. */
+export type AccountSwitchScope =
+  | "quota_stuck_only"
+  | "stuck_and_idle"
+  | "all_provider_agents"
+  | "credentials_only";
+
+export interface AccountSwitchManualActionItem {
+  reason: string;
+  agentKeys?: string[];
+  hint?: string;
+}
+
+/** Truthful switch effect receipt shared across `accounts.switch` and `accounts.switchAndRecover`. */
+export interface AccountSwitchReceiptFields {
+  verifiedLiveIdentity?: boolean;
+  runningAgentsAffected?: number;
+  restartedAgentKeys?: string[];
+  stillOnOldAccountKeys?: string[];
+  manualActionRequired?: AccountSwitchManualActionItem[];
+  keychainAclBlocked?: boolean;
+}
 
 export interface AccountSwitchResult extends AccountSwitchReceiptFields {
   ok: boolean;

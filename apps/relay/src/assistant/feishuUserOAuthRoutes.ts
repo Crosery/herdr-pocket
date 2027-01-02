@@ -51,6 +51,7 @@ export async function handleSocialProvisionAndFeishuOAuthRoutes(deps: SocialAndO
         ...(typeof body.name === "string" && body.name.trim() ? { name: body.name.trim().slice(0, 64) } : {}),
         ...(typeof body.desc === "string" && body.desc.trim() ? { desc: body.desc.trim().slice(0, 160) } : {}),
         ...(isFeishuScenarioMode(body.scenario) ? { scenario: body.scenario } : {}),
+        ...(typeof body.allowPeerDm === "boolean" ? { allowPeerDm: body.allowPeerDm } : {}),
         actor: startActor,
       });
       sendJson(res, 200, view);

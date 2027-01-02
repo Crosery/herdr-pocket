@@ -1,7 +1,16 @@
-import { Easing } from "react-native-reanimated";
 import type { AgentStatus } from "@herdr-pocket/protocol";
 import { contrast, ensureReadable } from "../lib/ansi";
 import type { MobileThemePackV1 } from "../lib/extensions";
+
+let glideEasing: (t: number) => number = (t: number) => t;
+try {
+  if (typeof require === "function") {
+    const mod = require("react-native-reanimated") as { Easing?: { bezier?: (x1: number, y1: number, x2: number, y2: number) => (t: number) => number } };
+    if (typeof mod?.Easing?.bezier === "function") glideEasing = mod.Easing.bezier(0.32, 0.72, 0, 1);
+  }
+} catch {
+  // Node ESM test harnesses without native Reanimated use linear fallback.
+}
 
 /** Spacing scale (dp). */
 export const space = { xxs: 2, xs: 4, sm: 8, md: 12, lg: 16, xl: 20, xxl: 24, xxxl: 32 } as const;
@@ -14,7 +23,7 @@ export const motion = {
   quick: 160,
   standard: 240,
   breathe: 2400,
-  glide: Easing.bezier(0.32, 0.72, 0, 1),
+  glide: glideEasing,
 } as const;
 
 export const fonts = {

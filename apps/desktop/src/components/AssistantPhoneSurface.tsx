@@ -488,6 +488,7 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
       })
       .finally(() => markBusy(activeThreadIsoKey, false));
   }, [activeThread, activeThreadIsoKey, handoff, canAct, markBusy, epoch, toast]);
+  const [takeOverOnSend, setTakeOverOnSend] = useState(false);
   const handleSendQuickReply = useCallback(() => {
     if (!activeThread || !activeThreadIsoKey || !canAct("reply")) return;
     const original = phone.draftsByKey[activeThreadIsoKey] ?? "";
@@ -495,13 +496,13 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
     if (!draft || assistantPhoneStore.get().draftsByKey[activeThreadIsoKey] !== original) return;
     if (reply === "remote") {
       markBusy(activeThreadIsoKey, true);
-      void sendSocialPhoneReplyRemote(activeThread.id, draft)
+      void sendSocialPhoneReplyRemote(activeThread.id, draft, { takeOver: takeOverOnSend })
         .then((res) => {
           const session = settingsStore.get();
           if (session.server !== server || session.deviceId !== deviceId || assistantPhoneStore.get().previewActive) return;
           if (res.ok && res.deliveryState === "sent") {
             if (assistantPhoneStore.get().draftsByKey[activeThreadIsoKey] === original) updateAssistantPhoneDraft(activeThreadIsoKey, "");
-            toast("已发出消息");
+            toast(takeOverOnSend ? "已发出消息并接管该会话" : "已发出消息");
           } else if (res.deliveryState === "unverified") {
             if (assistantPhoneStore.get().draftsByKey[activeThreadIsoKey] === original) updateAssistantPhoneDraft(activeThreadIsoKey, "");
             toast("发送超时，请稍后核对原渠道", true);
@@ -514,7 +515,7 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
     }
     if (!sendOwnerTakeoverMessage(activeThread.id, draft, { isolationKey: activeThreadIsoKey })) return;
     toast("已发出消息");
-  }, [activeThread, activeThreadIsoKey, phone.draftsByKey, canAct, markBusy, reply, toast, server, deviceId]);
+  }, [activeThread, activeThreadIsoKey, phone.draftsByKey, canAct, markBusy, reply, takeOverOnSend, toast, server, deviceId]);
 
   const activeThreadAccount = activeThread ? threadAccount(activeThread, accounts) ?? null : null;
 
@@ -705,6 +706,8 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
                   threadScrollRef={threadScrollRef}
                   onSendTakeover={reply === "readonly" ? undefined : handleSendQuickReply}
                   onHandoff={handoff === "readonly" ? undefined : handBack}
+                  takeOverOnSend={takeOverOnSend}
+                  onTakeOverOnSendChange={reply === "remote" ? setTakeOverOnSend : undefined}
                   busy={Boolean(activeThreadIsoKey && busyRooms.has(activeThreadIsoKey))}
                 />
               ) : null}

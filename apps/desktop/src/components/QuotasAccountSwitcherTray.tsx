@@ -285,7 +285,7 @@ export function QuotasAccountSwitcherTray({
                         </PocketBadge>
                       ) : null}
                       {isPausedAuto && !acct.isActive ? (
-                        <span className="sf-quota-plan-text" data-testid="quotas-paused-auto-badge">已暂停自动</span>
+                        <span className="sf-quota-plan-text" data-testid="quotas-paused-auto-badge">已暂停自动切换</span>
                       ) : null}
                     </div>
                     <div className="sf-quota-switcher-sub">

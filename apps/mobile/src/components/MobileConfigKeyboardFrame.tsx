@@ -3,11 +3,34 @@
  * Uses unconditional static ESM imports and top-level hooks matching `provider.tsx` / `voice.tsx`.
  */
 import type { ReactNode } from "react";
-import { Platform, useWindowDimensions, type StyleProp, type ViewStyle } from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useHeaderHeight } from "expo-router/react-navigation";
+import * as RN from "react-native";
+import type { StyleProp, ViewStyle } from "react-native";
 import { solveMobileBottomBoundary } from "../lib/mobileBottomBoundary";
 import { PocketKeyboardAvoidingView } from "./PocketKeyboardAvoidingView";
+
+const Platform = RN.Platform ?? ({ OS: "web" } as typeof RN.Platform);
+const useWindowDimensions = RN.useWindowDimensions ?? (() => ({ width: 390, height: 844 }));
+
+let useSafeAreaInsetsImpl: () => { top: number; bottom: number; left: number; right: number } = () => ({ top: 0, bottom: 0, left: 0, right: 0 });
+try {
+  if (typeof require === "function") {
+    const sa = require("react-native-safe-area-context") as { useSafeAreaInsets?: typeof useSafeAreaInsetsImpl };
+    if (typeof sa?.useSafeAreaInsets === "function") useSafeAreaInsetsImpl = sa.useSafeAreaInsets;
+  }
+} catch {
+  // Minimal Node ESM test stubs without safe-area native module fall back to zero insets.
+}
+const useSafeAreaInsets = useSafeAreaInsetsImpl;
+
+let useHeaderHeightImpl: () => number = () => 0;
+try {
+  if (typeof require === "function") {
+    const navMod = require("expo-router/react-navigation") as { useHeaderHeight?: () => number };
+    if (typeof navMod?.useHeaderHeight === "function") useHeaderHeightImpl = navMod.useHeaderHeight;
+  }
+} catch {
+  // Minimal Node ESM test stubs without react-navigation fall back to 0 header height.
+}
 
 export const CONFIG_SCROLL_FRAME_STYLE: ViewStyle = {
   flex: 1,
@@ -45,7 +68,7 @@ export function MobileConfigKeyboardFrame({
   style,
   children,
 }: MobileConfigKeyboardFrameProps) {
-  const headerHeight = useHeaderHeight();
+  const headerHeight = useHeaderHeightImpl();
   return (
     <PocketKeyboardAvoidingView
       testID={testID}

@@ -5,7 +5,7 @@ import * as Paper from "react-native-paper";
 import type { MD3Theme } from "react-native-paper";
 import type { MD3Type } from "react-native-paper/lib/typescript/types";
 import { phoneTheme } from "../lib/phoneAppearance";
-import { useSettings } from "../lib/store";
+import * as storeMod from "../lib/store";
 import { getActiveMobileThemePack, MOBILE_BUILTIN_THEMES, useExtensions } from "../lib/extensions";
 import { fonts, makePalette, type Palette } from "./tokens";
 
@@ -82,7 +82,7 @@ function paperTheme(p: Palette): MD3Theme {
 
 export function ThemeRoot({ children }: { children: ReactNode }) {
   const scheme = RN.useColorScheme ? RN.useColorScheme() : "light";
-  const mode = useSettings((s) => s.themeMode);
+  const mode = typeof storeMod.useSettings === "function" ? storeMod.useSettings((s) => s.themeMode) : "system";
   const activeThemeId = useExtensions((s) => s.activeThemeId);
   const installedThemes = useExtensions((s) => s.installedThemes);
   // A new look re-renders everything on screen. Deferred, the tap that picked it is answered

@@ -19,7 +19,7 @@ export interface FeishuBotIdentityView {
   feishuName?: string; feishuAvatarUrl?: string; assistantName: string; assistantAvatarId?: string;
   syncStates: FeishuIdentitySyncState[]; consoleUrl?: string;
   groupMsgCapability: "full" | "mention_only" | "include_bot" | "unknown";
-  defaultScenario: FeishuScenarioMode; pureLlmReplyEnabled: boolean; botToBotThreadEnabled: boolean;
+  defaultScenario: FeishuScenarioMode; allowPeerDm?: boolean; pureLlmReplyEnabled: boolean; botToBotThreadEnabled: boolean;
   maxBotChainDepth: number; lastProbedAt?: number; status: "active" | "pending" | "revoked" | "error";
 }
 export interface FeishuRoomPolicyView {
@@ -31,8 +31,8 @@ export interface FeishuRoomPolicyView {
 export interface FeishuGroupSummary { chatId: string; name: string; memberCount?: number }
 export type FeishuBotProvisionAttemptView = SocialProvisionAttemptView & { targetKind?: FeishuTargetKind; targetBotId?: string };
 export interface FeishuBindingsResponse { ok: true; bindings: FeishuBotIdentityView[]; roomPolicies: FeishuRoomPolicyView[] }
-export interface FeishuBeginProvisionParams { targetKind: FeishuTargetKind; botId?: string; region?: FeishuBotRegion; name?: string; desc?: string; scenario?: FeishuScenarioMode }
-export interface FeishuBindingPatch { defaultScenario?: FeishuScenarioMode; pureLlmReplyEnabled?: boolean; botToBotThreadEnabled?: boolean; maxBotChainDepth?: number }
+export interface FeishuBeginProvisionParams { targetKind: FeishuTargetKind; botId?: string; region?: FeishuBotRegion; name?: string; desc?: string; scenario?: FeishuScenarioMode; allowPeerDm?: boolean }
+export interface FeishuBindingPatch { defaultScenario?: FeishuScenarioMode; allowPeerDm?: boolean; pureLlmReplyEnabled?: boolean; botToBotThreadEnabled?: boolean; maxBotChainDepth?: number }
 export interface FeishuRoomPolicyInput {
   bindingId: string; roomName?: string; scenario: FeishuScenarioMode; pureLlmEnabled: boolean;
   allowBotToBotInThread: boolean; allowInternalConsult?: boolean; maxBotChainDepth?: number;
@@ -98,6 +98,7 @@ function demoComplete(rec: { attempt: FeishuBotProvisionAttemptView; params: Fei
     region, appIdHint, botOpenId: `ou_mob_${bindingId}`, feishuName, assistantName: baseName, syncStates: ["name_drift"],
     consoleUrl: `https://${region === "lark" ? "open.larksuite.com" : "open.feishu.cn"}/app/${appIdHint}/baseinfo`,
     groupMsgCapability: "include_bot", defaultScenario: params.scenario ?? (params.targetKind === "project" ? "multi_bot_war_room" : "owner_dm"),
+    allowPeerDm: params.allowPeerDm === true,
     pureLlmReplyEnabled: true, botToBotThreadEnabled: params.targetKind === "project", maxBotChainDepth: FEISHU_GROUP_MAX_BOT_CHAIN_DEPTH, lastProbedAt: Date.now(), status: "active",
   };
   demoBindings = [...demoBindings.filter((b) => !(b.targetKind === binding.targetKind && (binding.targetKind === "main" || b.botId === binding.botId))), binding];

@@ -2079,7 +2079,7 @@ class SocketClient {
     if (!this.silentUpgradeAbort || this.silentUpgradeAbort.signal.aborted) this.silentUpgradeAbort = new AbortController();
     const signal = this.silentUpgradeAbort.signal; const localId = localHostIdStore.get(); const now = Date.now();
     const subIds = new Set([...this.subs.values()].map((s) => s.to));
-    const remoteHostIds = Object.values(liveStore.get().devices).filter((d) => d.kind === "host" && d.online && d.id !== localId && this.relayOnlineByHost.get(d.id) !== false).map((d) => d.id);
+    const remoteHostIds = Object.values(liveStore.get().devices).filter((d) => d.kind === "host" && d.online && d.id !== localId && this.relayOnlineByHost.get(d.id) !== false && (subIds.has(d.id) || this.netbirdKnownHosts.has(d.id))).map((d) => d.id);
     if (remoteHostIds.length === 0) return;
     this.silentUpgrade.sweepHosts({
       remoteHostIds, subscribedHostIds: subIds, netbirdKnownHostIds: this.netbirdKnownHosts, maxPerSweep: REMOTE_DIRECT_CONCURRENCY, signal,
@@ -3080,7 +3080,7 @@ export async function applyAuthenticatedPairResponse(serverInput: string, res: P
   const server = normalizeServer(serverInput); if (!server) throw new RelayError("bad_request", "请填写服务器地址");
   (pairWithLocalHost as { _gen?: number })._gen = ((pairWithLocalHost as { _gen?: number })._gen ?? 0) + 1;
   const curSettings = settingsStore.get();
-  serverProfileTransitionHook?.({ prevServer: curSettings.server, prevToken: currentToken, prevDeviceId: curSettings.deviceId, prevDeviceName: curSettings.deviceName, nextServer: server, nextPair: res, meta });
+  if (typeof serverProfileTransitionHook === "function") serverProfileTransitionHook({ prevServer: curSettings.server, prevToken: currentToken, prevDeviceId: curSettings.deviceId, prevDeviceName: curSettings.deviceName, nextServer: server, nextPair: res, meta });
   const mockTarget = isMockServer(server), leavingMock = !mockTarget && isMockServer(curSettings.server);
   const safeLast = mockTarget ? (isMockServer(curSettings.lastServer) ? null : curSettings.lastServer) : server;
   await saveSession({ server, token: res.token, deviceId: res.device.id, deviceName: res.device.name, lastServer: safeLast ?? undefined });
@@ -3192,7 +3192,7 @@ export async function signOut(): Promise<void> {
   clearSoundEventGateScope(normalizeSoundGateScope(server, deviceId));
   resetUiStateSyncSession();
   if (server && !wasMock && token && deviceId) void revokeDevice(server, token, deviceId).catch(() => {});
-  serverProfileSignOutHook?.(wasMock ? null : server);
+  if (typeof serverProfileSignOutHook === "function") serverProfileSignOutHook(wasMock ? null : server);
   await clearSession();
   updateSettings({
     server: null, deviceId: null, hostFilter: null,

@@ -79,7 +79,7 @@ import { fonts, radius, space, type Palette } from "../theme/tokens";
 import * as mdMod from "./md";
 const { Md, MdImageContext } = mdMod;
 const MarkdownWebContext = mdMod.MarkdownWebContext ?? (React.createContext ?? (() => ({ Provider: ({ children }: { children?: unknown }) => children })))<((url: string) => boolean | void) | undefined>(undefined);
-import { checkedMobileMediaTicket, isAuthorizedMobileStream, usableMobileMediaEndpoint, resolveMobileRemoteLink, sourceFailureMessage } from "../lib/mobileRemoteLinkRouter.ts"; import { useMobileRemoteLinks } from "./mobileRemoteLinkSurfaces";
+import { checkedMobileMediaTicket, isAuthorizedMobileStream, usableMobileMediaEndpoint, resolveMobileRemoteLink, sourceFailureMessage } from "../lib/mobileRemoteLinkRouter.ts"; import { useMobileRemoteLinks } from "./mobileRemoteLinkSurfaces.ts";
 import { DocumentImage, useHtmlImageResolver } from "./DocumentImage";
 import { chooseImageUri, imageReadKey, isDocumentIllustration, resolveDocumentLink } from "../lib/documentMedia";
 import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";

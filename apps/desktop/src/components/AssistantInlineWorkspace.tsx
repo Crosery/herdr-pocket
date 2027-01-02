@@ -18,7 +18,7 @@ const LazyFeishuSocialAccountsEnhance = lazy(() =>
 );
 import {
   ACP_INLINE_INITIAL_VISIBLE_MODELS, ACP_INLINE_SEARCH_THRESHOLD, ACP_PICKER_PAGE_INCREMENT,
-  COMMON_ACP_HARNESS_CATALOG, OFFICIAL_ASSISTANT_PLUGIN_CATALOG, QR_COMPLETE_AUTO_RETURN_MS,
+  COMMON_ACP_HARNESS_CATALOG, FEISHU_ALL_BOT_TENANT_SCOPES, OFFICIAL_ASSISTANT_PLUGIN_CATALOG, QR_COMPLETE_AUTO_RETURN_MS,
   clampAcpModelEffort, filterAndWindowAcpModels, formatAcpHarnessLabel, formatEffortLabel,
   isSocialProvisionCompleteStatus, mergeAcpHarnessModelChoices, resolveAcpModelThinkingLevels,
   type AcpHarnessInfoView, type AcpModelOptionView,
@@ -878,26 +878,7 @@ const SOCIAL_PLATFORMS: Record<SocialQrPlatform, SocialPlatformSpec> = {
 };
 
 const FEISHU_PERMISSIONS_IMPORT_JSON = JSON.stringify(
-  {
-    scopes: {
-      tenant: [
-        "im:message",
-        "im:message.group_msg",
-        "im:message:send_as_bot",
-        "im:message:update",
-        "im:message.p2p_msg:readonly",
-        "im:message.group_at_msg:readonly",
-        "im:message:readonly",
-        "im:message.reactions:write_only",
-        "im:resource",
-        "im:chat:read",
-        "im:chat:readonly",
-        "im:chat.members:read",
-        "im:chat.members:bot_access",
-      ],
-      user: [],
-    },
-  },
+  { scopes: { tenant: [...FEISHU_ALL_BOT_TENANT_SCOPES], user: [] } },
   null,
   2,
 );

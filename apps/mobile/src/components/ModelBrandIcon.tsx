@@ -1,8 +1,38 @@
-import { useId } from "react";
+import * as React from "react";
+import type { ComponentType } from "react";
 import { View, type StyleProp, type ViewStyle } from "react-native";
-import Svg, { Circle, Defs, Ellipse, LinearGradient, Path, Stop } from "react-native-svg";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { MODEL_BRAND_ICONS, resolveModelBrand } from "@herdr-pocket/protocol";
+
+type SvgModLike = {
+  default?: ComponentType<Record<string, unknown>>;
+  Svg?: ComponentType<Record<string, unknown>>;
+  Circle?: ComponentType<Record<string, unknown>>;
+  Defs?: ComponentType<Record<string, unknown>>;
+  Ellipse?: ComponentType<Record<string, unknown>>;
+  LinearGradient?: ComponentType<Record<string, unknown>>;
+  Path?: ComponentType<Record<string, unknown>>;
+  Stop?: ComponentType<Record<string, unknown>>;
+};
+
+let svgMod: SvgModLike | null = null;
+try {
+  if (typeof require === "function") {
+    svgMod = require("react-native-svg") as SvgModLike;
+  }
+} catch {
+  svgMod = null;
+}
+
+const Svg = svgMod?.default ?? svgMod?.Svg ?? null;
+const Circle = svgMod?.Circle ?? null;
+const Defs = svgMod?.Defs ?? null;
+const Ellipse = svgMod?.Ellipse ?? null;
+const LinearGradient = svgMod?.LinearGradient ?? null;
+const Path = svgMod?.Path ?? null;
+const Stop = svgMod?.Stop ?? null;
+
+let fallbackIconSeq = 0;
 
 export interface ModelBrandIconProps {
   model?: string | null;
@@ -25,9 +55,9 @@ export function ModelBrandIcon({
   color,
   style,
 }: ModelBrandIconProps) {
-  const uid = useId().replace(/:/g, "");
+  const uid = (typeof React.useId === "function" ? React.useId() : `mbi${++fallbackIconSeq}`).replace(/:/g, "");
   const brandId = resolveModelBrand(model, { provider, label });
-  if (!brandId) {
+  if (!brandId || !Svg || !Path || !Circle || !Ellipse || !Defs || !LinearGradient || !Stop) {
     return (
       <MaterialCommunityIcons
         name="cpu-64-bit"

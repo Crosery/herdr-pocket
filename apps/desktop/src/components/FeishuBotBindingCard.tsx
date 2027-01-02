@@ -30,6 +30,11 @@ const REGION_OPTIONS: SelectOption[] = [
   { value: "lark", label: "Lark（国际版）" },
 ];
 const SCENARIO_OPTIONS: SelectOption[] = FEISHU_SCENARIO_OPTIONS.map((item) => ({ value: item.value, label: item.label }));
+const INIT_GROUP_MODE_OPTIONS: SelectOption[] = [
+  { value: "work_group_oncall", label: "群聊 @ 响应（安全隔离 · 推荐）" },
+  { value: "multi_bot_war_room", label: "多助理项目群协同（安全隔离）" },
+  { value: "owner_dm", label: "仅机主可用（群友 @ 默认不回）" },
+];
 
 export interface FeishuBotBindingCardProps {
   targetKind: FeishuTargetKind;
@@ -61,6 +66,8 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
   const [busy, setBusy] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [region, setRegion] = useState<FeishuBotRegion>("feishu");
+  const [initScenario, setInitScenario] = useState<FeishuScenarioMode>(targetKind === "project" ? "multi_bot_war_room" : "work_group_oncall");
+  const [initAllowPeerDm, setInitAllowPeerDm] = useState(false);
   const [attempt, setAttempt] = useState<FeishuBotProvisionAttemptView | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [avatarFailed, setAvatarFailed] = useState(false);
@@ -184,7 +191,9 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
       const res = await beginFeishuBotProvision({
         targetKind, ...(targetKind === "project" && botId ? { botId } : {}), region,
         ...(includeExplicitName && cleanName ? { name: cleanName } : {}),
-        ...(cleanDesc ? { desc: cleanDesc } : {}), scenario: targetKind === "project" ? "multi_bot_war_room" : "owner_dm",
+        ...(cleanDesc ? { desc: cleanDesc } : {}),
+        scenario: initScenario,
+        allowPeerDm: initAllowPeerDm,
       }, apiOptions);
       if (!mountedRef.current) return;
       attemptIdRef.current = res.attempt.id;
@@ -195,7 +204,7 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
     } finally {
       if (mountedRef.current) setBusy(null);
     }
-  }, [apiOptions, assistantDesc, assistantName, botId, region, targetKind]);
+  }, [apiOptions, assistantDesc, assistantName, botId, initAllowPeerDm, initScenario, region, targetKind]);
 
   const cancelProvision = useCallback(() => {
     const id = attemptIdRef.current;
@@ -305,6 +314,7 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
         }
         const verified = checked.binding;
         const mismatch = (patch.defaultScenario !== undefined && verified.defaultScenario !== patch.defaultScenario)
+          || (patch.allowPeerDm !== undefined && Boolean(verified.allowPeerDm) !== patch.allowPeerDm)
           || (patch.pureLlmReplyEnabled !== undefined && verified.pureLlmReplyEnabled !== patch.pureLlmReplyEnabled)
           || (patch.botToBotThreadEnabled !== undefined && verified.botToBotThreadEnabled !== patch.botToBotThreadEnabled)
           || (patch.maxBotChainDepth !== undefined && verified.maxBotChainDepth !== clampFeishuBotChainDepth(patch.maxBotChainDepth));
@@ -518,6 +528,27 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
 
       {!binding ? (
         <>
+          <div className="fbb-init-policy" data-testid="feishu-bot-init-policy">
+            <div className="fbb-field">
+              <span className="fbb-field-label">群聊响应策略</span>
+              <PocketSelect size="sm" ariaLabel="初始化群聊响应策略" value={initScenario} disabled={busy !== null} options={INIT_GROUP_MODE_OPTIONS}
+                onValueChange={(v) => setInitScenario(v as FeishuScenarioMode)} />
+              <span className="fbb-toggle-desc">
+                {initScenario === "owner_dm"
+                  ? "仅回复你的私聊；群里同事 @ 助理默认不会回复。"
+                  : "同事在群里 @ 助理即可获得安全隔离回复，绝不访问你的私人记忆或本机权限。"}
+              </span>
+            </div>
+            <label className="fbb-toggle-row">
+              <span className="fbb-toggle-copy">
+                <span className="fbb-toggle-title">允许其他同事私聊（安全隔离回复）</span>
+                <span className="fbb-toggle-desc">开启后同事直接私聊机器人也能收到隔离模式回复，不会触达你的私人记忆与电脑工具</span>
+              </span>
+              <PocketSwitch label="允许其他同事私聊" data-testid="feishu-bot-init-peer-dm-switch" checked={initAllowPeerDm}
+                disabled={busy !== null} onCheckedChange={setInitAllowPeerDm} />
+            </label>
+            <span className="fbb-toggle-desc">扫码创建将自动申请群聊收发、图片附件、表情回应、交互卡片与成员资料等全部必要权限。</span>
+          </div>
           <div className="fbb-unbound-bar">
             <div className="fbb-region-wrap">
               <PocketSelect size="sm" ariaLabel="选择飞书区域" value={region} disabled={busy !== null} options={REGION_OPTIONS}
@@ -611,6 +642,15 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
               onValueChange={(v) => void handlePatch({ defaultScenario: v as FeishuScenarioMode })} />
             {scenarioHint ? <span className="fbb-toggle-desc">{scenarioHint}</span> : null}
           </div>
+
+          <label className="fbb-toggle-row">
+            <span className="fbb-toggle-copy">
+              <span className="fbb-toggle-title">允许其他同事私聊（安全隔离回复）</span>
+              <span className="fbb-toggle-desc">开启后非机主同事私聊机器人也可收到安全隔离回复，绝不触达私人记忆与本机权限</span>
+            </span>
+            <PocketSwitch label="允许其他同事私聊" data-testid="feishu-bot-peer-dm-switch" checked={Boolean(binding.allowPeerDm)}
+              disabled={busy !== null} onCheckedChange={(allowPeerDm) => void handlePatch({ allowPeerDm })} />
+          </label>
 
           <label className="fbb-toggle-row">
             <span className="fbb-toggle-copy">

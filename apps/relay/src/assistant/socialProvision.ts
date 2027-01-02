@@ -43,16 +43,9 @@ export {
 };
 
 export interface SocialProvisionTargetOptions {
-  targetKind?: FeishuTargetKind;
-  targetBotId?: string;
-  botGeneration?: number;
-  botGenerationUid?: string;
-  region?: FeishuChannelRegion;
-  name?: string;
-  desc?: string;
-  scenario?: FeishuScenarioMode;
-  includeBotEvents?: boolean;
-  expectedBindingVersion?: number;
+  targetKind?: FeishuTargetKind; targetBotId?: string; botGeneration?: number; botGenerationUid?: string;
+  region?: FeishuChannelRegion; name?: string; desc?: string; scenario?: FeishuScenarioMode;
+  allowPeerDm?: boolean; includeBotEvents?: boolean; expectedBindingVersion?: number;
 }
 
 export interface SocialProvisionDiagnostic {

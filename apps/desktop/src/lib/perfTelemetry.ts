@@ -277,12 +277,14 @@ function summarizeRpcWindow(): Record<string, unknown> {
 }
 
 export function collectShellContext() {
-  const shell = workspace().store.get();
+  let ws: ReturnType<typeof workspace> | null = null;
+  try { ws = workspace(); } catch { ws = null; }
+  const shell = ws ? ws.store.get() : null;
   const live = liveStore.get(), byKey = getAgentByKeyIndex(live.agents);
   const mountedTabs = mountedTabsCountProvider?.() ?? 0;
-  const activeTabId = mountedTabs ? workspace().activeTabIdForSpace(shell, k => byKey.get(k), live.spaces) : null;
-  const activeTab = activeTabId ? shell.tabs.find(t => t.id === activeTabId) : null;
-  const leaves = activeTab ? workspace().tabLeaves(activeTab) : [];
+  const activeTabId = ws && shell && mountedTabs ? ws.activeTabIdForSpace(shell, k => byKey.get(k), live.spaces) : null;
+  const activeTab = activeTabId && shell ? shell.tabs.find(t => t.id === activeTabId) : null;
+  const leaves = ws && activeTab ? ws.tabLeaves(activeTab) : [];
   let termPanes = 0;
   let chatPanes = 0;
   for (const leaf of leaves) {
@@ -302,7 +304,7 @@ export function collectShellContext() {
       chatPanes,
       webglTerminals: webglCountProvider(),
       mountedTabs,
-      totalTabs: shell.tabs.length,
+      totalTabs: shell ? shell.tabs.length : 0,
     },
     totalAgents: byKey.size,
     workingAgents,
@@ -504,27 +506,16 @@ export function startDesktopPerfTelemetry(): () => void {
       longTasks = 0;
       longTaskMaxMs = 0;
       const continuousLongFrames = continuousDetector ? continuousDetector.drain() : null;
-      // Keep the original 24 FPS fields. Agent and viewport context travel with RPCs.
+      // Keep the original 24 FPS fields (logger caps at 24); emit continuous RAF & RPC distributions separately.
       const { layout, ...context } = collectShellContext();
-      const payload = buildPerfFpsPayload({
-        stats,
-        longTaskSupported,
-        longTasks: ltCount,
-        longTaskMaxMs: ltMax,
-        continuousLongFrames,
-        extra: layout,
-      });
-      if (isLowFpsStats(stats)) {
-        logger.warn("perf.fps", `low client fps (${stats.fpsAvg} fps, p95 ${stats.frameP95Ms}ms)`, payload);
-      } else {
-        logger.info("perf.fps", `client fps ${stats.fpsAvg} (p95 ${stats.frameP95Ms}ms)`, payload);
-      }
-      logger.info("perf.rpc", "client RPC and input latency", {
-        ...context,
-        ...summarizeRpcWindow(),
-        ...summarizeClickWindow(),
-        ...summarizeKeyWindow(),
-      });
+      const payload = buildPerfFpsPayload({ stats, longTaskSupported, longTasks: ltCount, longTaskMaxMs: ltMax, extra: layout });
+      if (isLowFpsStats(stats)) logger.warn("perf.fps", `low client fps (${stats.fpsAvg} fps, p95 ${stats.frameP95Ms}ms)`, payload);
+      else logger.info("perf.fps", `client fps ${stats.fpsAvg} (p95 ${stats.frameP95Ms}ms)`, payload);
+      if (continuousLongFrames) logger.info("perf.raf_continuous", "continuous RAF long-frame summary", { ...continuousLongFrames });
+      const rpcFull = summarizeRpcWindow();
+      const { rpcNormalCount, rpcSlowCount, rpcP50Ms, rpcByMethod, ...rpcCore } = rpcFull;
+      logger.info("perf.rpc", "client RPC and input latency", { ...context, ...rpcCore, ...summarizeClickWindow(), ...summarizeKeyWindow() });
+      if (Number(rpcCore.rpcCount) > 0) logger.info("perf.rpc_dist", "client RPC distribution", { rpcNormalCount, rpcSlowCount, rpcP50Ms, rpcByMethod });
     });
   };
 

@@ -15,12 +15,13 @@
 import { serveBridgeTurn } from "./bridgeReplySemantics.ts";
 import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
-import type {
-  AssistantConnectorConfig,
-  AssistantConnectorLiveState,
-  AssistantConnectorTestResult,
-  AssistantOrigin,
-  SocialPhoneMessageAttachment,
+import {
+  FEISHU_BASE_BOT_TENANT_SCOPES,
+  type AssistantConnectorConfig,
+  type AssistantConnectorLiveState,
+  type AssistantConnectorTestResult,
+  type AssistantOrigin,
+  type SocialPhoneMessageAttachment,
 } from "@herdr-pocket/protocol";
 import type { ConnectorSecretRecord, FeishuConnectorSecret } from "./configContract.ts";
 import {
@@ -69,18 +70,7 @@ const REGION_OPEN_API_BASE: Record<FeishuRegion, string> = {
   lark: "https://open.larksuite.com",
 };
 
-export const FEISHU_REQUIRED_TENANT_SCOPES = [
-  "im:message:send_as_bot",
-  "im:message:update",
-  "im:message.p2p_msg:readonly",
-  "im:message.group_at_msg:readonly",
-  "im:message:readonly",
-  "im:message.reactions:write_only",
-  "im:resource",
-  "im:chat:read",
-  "im:chat.members:read",
-  "im:chat.members:bot_access",
-] as const;
+export const FEISHU_REQUIRED_TENANT_SCOPES = FEISHU_BASE_BOT_TENANT_SCOPES;
 
 export const FEISHU_REQUIRED_EVENTS = ["im.message.receive_v1", "im.message.recalled_v1"] as const;
 

@@ -95,6 +95,20 @@
   min-width: 0;
 }
 
+.fbb-init-policy {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+}
+
+.fbb-card.is-compact .fbb-init-policy {
+  background: var(--surface);
+}
+
 .fbb-region-wrap {
   min-width: 130px;
   flex: 0 1 160px;

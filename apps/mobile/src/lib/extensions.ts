@@ -23,7 +23,7 @@ import {
   type PluginWebhookPreset,
   type PocketPluginId,
 } from "@herdr-pocket/protocol";
-import { safeAsyncStorage } from "./store";
+import * as storeMod from "./store";
 import { MOBILE_BUILTIN_THEME_JSON } from "./themePresets";
 
 export type ExtensionUpstreamAttribution = NonNullable<PluginPackV1["upstream"]>;
@@ -703,7 +703,7 @@ export const useExtensions = create<ExtensionsState>()(
     }),
     {
       name: "herdr-pocket-mobile-extensions-v1",
-      storage: createJSONStorage(() => safeAsyncStorage),
+      storage: createJSONStorage(() => storeMod.safeAsyncStorage ?? { getItem: async () => null, setItem: async () => {}, removeItem: async () => {} }),
       partialize: (s) => ({
         activeThemeId: s.activeThemeId,
         installedThemes: s.installedThemes,

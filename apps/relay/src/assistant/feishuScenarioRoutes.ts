@@ -96,6 +96,7 @@ export async function handleFeishuScenarioRoutes(deps: FeishuScenarioRouteDeps):
       const scenario: FeishuScenarioMode | undefined = isFeishuScenarioMode(body.scenario)
         ? body.scenario
         : undefined;
+      const allowPeerDm = typeof body.allowPeerDm === "boolean" ? body.allowPeerDm : undefined;
       const attempt = await coordinator.beginProvision({
         targetKind,
         ...(botId ? { botId } : {}),
@@ -103,6 +104,7 @@ export async function handleFeishuScenarioRoutes(deps: FeishuScenarioRouteDeps):
         ...(name ? { name } : {}),
         ...(desc ? { desc } : {}),
         ...(scenario ? { scenario } : {}),
+        ...(allowPeerDm !== undefined ? { allowPeerDm } : {}),
         actor: actorName,
       });
       sendJson(res, 200, { ok: true, attempt });
@@ -126,6 +128,7 @@ export async function handleFeishuScenarioRoutes(deps: FeishuScenarioRouteDeps):
           ...(optString(body.name, 64) ? { name: optString(body.name, 64) } : {}),
           ...(optString(body.desc, 160) ? { desc: optString(body.desc, 160) } : {}),
           ...(isFeishuScenarioMode(body.scenario) ? { scenario: body.scenario } : {}),
+          ...(typeof body.allowPeerDm === "boolean" ? { allowPeerDm: body.allowPeerDm } : {}),
           actor: actorName,
         });
         sendJson(res, 200, { ok: true, attempt });
@@ -162,6 +165,7 @@ export async function handleFeishuScenarioRoutes(deps: FeishuScenarioRouteDeps):
         }
         const binding = coordinator.patchBinding(bindingId, {
           ...(body.defaultScenario !== undefined ? { defaultScenario: body.defaultScenario as FeishuScenarioMode } : {}),
+          ...(typeof body.allowPeerDm === "boolean" ? { allowPeerDm: body.allowPeerDm } : {}),
           ...(typeof body.pureLlmReplyEnabled === "boolean" ? { pureLlmReplyEnabled: body.pureLlmReplyEnabled } : {}),
           ...(typeof body.botToBotThreadEnabled === "boolean" ? { botToBotThreadEnabled: body.botToBotThreadEnabled } : {}),
           ...(optNumber(body.maxBotChainDepth) !== undefined ? { maxBotChainDepth: optNumber(body.maxBotChainDepth) } : {}),

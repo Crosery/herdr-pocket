@@ -773,20 +773,6 @@ function countDocRootTerminals(node: any): number {
   return 0;
 }
 
-function demoSpacesForHost(hostId: string) {
-  const entry = demos.current.demoHerdrDocs[hostId];
-  if (!entry) return [];
-  return entry.value.spaces.map((sp, i) => ({
-    id: sp.id,
-    name: sp.name,
-    folder: sp.folder,
-    tabs: sp.tabs.length,
-    terminals: sp.tabs.reduce((n, tb) => n + countDocRootTerminals(tb.root), 0),
-    ...(DEMO_SPACE_COLORS[sp.id] ? { color: DEMO_SPACE_COLORS[sp.id] } : {}),
-    ...(i === 0 ? { active: true } : {}),
-  }));
-}
-
 const demoAutoInstallByHost = new Map<string, boolean>();
 const demoToolUpdates = createDemoToolUpdates({
   "dev-mac": {
@@ -1527,42 +1513,6 @@ type MockTermWatcher = {
 };
 const demoTermWatchers = new Set<MockTermWatcher>();
 
-function demoTerminalLines(key: string): string[] {
-  const { DEMO_AGENTS, DEMO_TERMINALS } = demos.current;
-  const menu = DEMO_AGENTS.find(a => a.key === key)?.interaction;
-  const lines = [...(DEMO_TERMINALS[key] ?? ["(demo terminal)"])];
-  if (menu?.choices?.length) {
-    lines.push(menu.prompt ?? "", ...menu.choices.map(c => `${c.selected ? "›" : " "} ${c.key}. ${c.label}`));
-  }
-  return lines;
-}
-
-function buildDemoRawTerminalPayload(agentKey: string): string {
-  const existing = demos.current.DEMO_TERMINALS[agentKey] ?? [`\x1b[38;5;212mHerdr Agent\x1b[0m · ${agentKey}`];
-  if (demos.guided) return demoTerminalLines(agentKey).join("\r\n") + "\r\n";
-  const lines: string[] = [];
-  for (let i = 1; i <= 120; i += 1) {
-    lines.push(`\x1b[90m[${String(i).padStart(3, "0")}]\x1b[0m 检查分屏宽度重排与跨端同步基线状态，验证中文宽字符自动折行对齐 (${agentKey})`);
-  }
-  lines.push(
-    "\x1b[90m+------------------+--------------------+--------------------+----------------------------+\x1b[0m",
-    "| 服务模块         | 独立容器架构       | 前端宿主路径       | 改 UI 要不要重打发布包     |",
-    "|------------------+--------------------+--------------------+----------------------------|",
-    "| api-gateway      | 独立容器运行       | /apps/:appId       | 不需要，直接部署服务端即可 |",
-    "| cron-runner      | 已拆出至总控台     | apps/console/dist  | 需随总控台版本统一构建发布 |",
-    "\x1b[90m+------------------+--------------------+--------------------+----------------------------+\x1b[0m",
-  );
-  lines.push(...existing);
-  lines.push(
-    "\x1b[90m────────────────────────────────────────────────────────────────────────────────────\x1b[0m",
-    "\x1b[1;34m>\x1b[0m ",
-    "\x1b[90m────────────────────────────────────────────────────────────────────────────────────\x1b[0m",
-    "\x1b[32m●\x1b[0m [16:55:10] cron (every 3 minutes) running",
-    "\x1b[90mGemini 4 Neon (XHigh) · 32% ctx · idle\x1b[0m",
-  );
-  return `${lines.join("\r\n")}\r\n`;
-}
-
 function emitMockTermRaw(agentKey: string, textChunk: string): void {
   const b64 = demoBytesToBase64(new TextEncoder().encode(textChunk));
   for (const w of demoTermWatchers) {
@@ -1752,6 +1702,56 @@ const demos = createDemoScenes({
   DEMO_DEVICES, DEMO_AGENTS, DEMO_EVENTS, DEMO_TERMINALS,
   demoAssistantState, demoPortals, demoBrowserSpaces,
 });
+
+function demoSpacesForHost(hostId: string) {
+  const entry = demos.current.demoHerdrDocs[hostId];
+  if (!entry) return [];
+  return entry.value.spaces.map((sp, i) => ({
+    id: sp.id,
+    name: sp.name,
+    folder: sp.folder,
+    tabs: sp.tabs.length,
+    terminals: sp.tabs.reduce((n, tb) => n + countDocRootTerminals(tb.root), 0),
+    ...(DEMO_SPACE_COLORS[sp.id] ? { color: DEMO_SPACE_COLORS[sp.id] } : {}),
+    ...(i === 0 ? { active: true } : {}),
+  }));
+}
+
+function demoTerminalLines(key: string): string[] {
+  const { DEMO_AGENTS, DEMO_TERMINALS } = demos.current;
+  const menu = DEMO_AGENTS.find(a => a.key === key)?.interaction;
+  const lines = [...(DEMO_TERMINALS[key] ?? ["(demo terminal)"])];
+  if (menu?.choices?.length) {
+    lines.push(menu.prompt ?? "", ...menu.choices.map(c => `${c.selected ? "›" : " "} ${c.key}. ${c.label}`));
+  }
+  return lines;
+}
+
+function buildDemoRawTerminalPayload(agentKey: string): string {
+  const existing = demos.current.DEMO_TERMINALS[agentKey] ?? [`\x1b[38;5;212mHerdr Agent\x1b[0m · ${agentKey}`];
+  if (demos.guided) return demoTerminalLines(agentKey).join("\r\n") + "\r\n";
+  const lines: string[] = [];
+  for (let i = 1; i <= 120; i += 1) {
+    lines.push(`\x1b[90m[${String(i).padStart(3, "0")}]\x1b[0m 检查分屏宽度重排与跨端同步基线状态，验证中文宽字符自动折行对齐 (${agentKey})`);
+  }
+  lines.push(
+    "\x1b[90m+------------------+--------------------+--------------------+----------------------------+\x1b[0m",
+    "| 服务模块         | 独立容器架构       | 前端宿主路径       | 改 UI 要不要重打发布包     |",
+    "|------------------+--------------------+--------------------+----------------------------|",
+    "| api-gateway      | 独立容器运行       | /apps/:appId       | 不需要，直接部署服务端即可 |",
+    "| cron-runner      | 已拆出至总控台     | apps/console/dist  | 需随总控台版本统一构建发布 |",
+    "\x1b[90m+------------------+--------------------+--------------------+----------------------------+\x1b[0m",
+  );
+  lines.push(...existing);
+  lines.push(
+    "\x1b[90m────────────────────────────────────────────────────────────────────────────────────\x1b[0m",
+    "\x1b[1;34m>\x1b[0m ",
+    "\x1b[90m────────────────────────────────────────────────────────────────────────────────────\x1b[0m",
+    "\x1b[32m●\x1b[0m [16:55:10] cron (every 3 minutes) running",
+    "\x1b[90mGemini 4 Neon (XHigh) · 32% ctx · idle\x1b[0m",
+  );
+  return `${lines.join("\r\n")}\r\n`;
+}
 
 export const mockApi = {
   pair(_code: string, name: string, platform: string): PairResponse {

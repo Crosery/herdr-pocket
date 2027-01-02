@@ -6,31 +6,18 @@
  * interception (delegating group execution & bot-to-bot handoffs to `FeishuScenarioDispatcher`).
  */
 import {
-  FEISHU_GROUP_MAX_BOT_CHAIN_DEPTH,
-  isFeishuScenarioMode,
-  isFeishuTargetKind,
-  type FeishuBotIdentityView,
-  type FeishuChannelRegion,
-  type FeishuGroupCapability,
-  type FeishuProvisionAttemptView,
-  type FeishuRoomPolicyView,
-  type FeishuScenarioMode,
-  type FeishuTargetKind,
-  type SocialPhoneMessageAttachment,
+  FEISHU_GROUP_MAX_BOT_CHAIN_DEPTH, isFeishuScenarioMode, isFeishuTargetKind,
+  type FeishuBotIdentityView, type FeishuChannelRegion, type FeishuGroupCapability,
+  type FeishuProvisionAttemptView, type FeishuRoomPolicyView, type FeishuScenarioMode,
+  type FeishuTargetKind, type SocialPhoneMessageAttachment,
 } from "@herdr-pocket/protocol";
 import {
-  FeishuBindingStore,
-  FeishuBindingStoreError,
-  buildFeishuAuthDomain,
-  type FeishuBindingRecord,
-  type FeishuRoomPolicyRecord,
+  FeishuBindingStore, FeishuBindingStoreError, buildFeishuAuthDomain,
+  type FeishuBindingRecord, type FeishuRoomPolicyRecord,
 } from "./feishuBindingStore.ts";
 import {
-  type FeishuApiClient,
-  type FeishuBridgeInboundRequest,
-  type FeishuBridgeInterceptContext,
-  type FeishuBridgeManager,
-  type FeishuChatSummary,
+  type FeishuApiClient, type FeishuBridgeInboundRequest, type FeishuBridgeInterceptContext,
+  type FeishuBridgeManager, type FeishuChatSummary,
 } from "./feishuBridge.ts";
 import {
   buildFeishuCandidateCard, decodeFeishuRecalledEvent, dispatchProjectDirectFeishuReply,
@@ -40,31 +27,17 @@ import {
   type FeishuScenarioCoordinatorDeps, type ParsedFeishuInboundContent,
 } from "./feishuScenarioDirect.ts";
 import {
-  FeishuGroupContextStore,
-  decodeFeishuEventSender,
-  extractStructuredMentions,
-  validateFeishuEventReceiverHeader,
-  type DecodedFeishuSender,
+  FeishuGroupContextStore, decodeFeishuEventSender, extractStructuredMentions,
+  validateFeishuEventReceiverHeader, type DecodedFeishuSender,
 } from "./feishuGroupContext.ts";
 import { FeishuLoopGuard } from "./feishuLoopGuard.ts";
-import {
-  FeishuReplyArbiter,
-  type ArbiterCandidatePublicCard,
-} from "./feishuReplyArbiter.ts";
+import { FeishuReplyArbiter, type ArbiterCandidatePublicCard } from "./feishuReplyArbiter.ts";
 import { FeishuScenarioDispatcher, type FeishuHandoffTelemetry } from "./feishuScenarioDispatch.ts";
 import {
-  FEISHU_PENDING_RESUME_BATCH_SIZE,
-  FeishuBoundedMentionWaitQueue,
-  FeishuDeferredIdentityQueue,
-  backfillLegacyFeishuConnectors,
-  buildFeishuBindingViewHelper,
-  drainPendingFeishuInboxBatches,
-  preparePendingFeishuInboxRow,
-  reconcileDanglingFeishuPublishSlots,
-  reconcileStaleFeishuProjectBindings,
-  resolveEffectiveFeishuRoomPolicy,
-  serializePendingInboundEnvelope,
-  syncFeishuBindingHelper,
+  FEISHU_PENDING_RESUME_BATCH_SIZE, FeishuBoundedMentionWaitQueue, FeishuDeferredIdentityQueue,
+  backfillLegacyFeishuConnectors, buildFeishuBindingViewHelper, drainPendingFeishuInboxBatches,
+  preparePendingFeishuInboxRow, reconcileDanglingFeishuPublishSlots, reconcileStaleFeishuProjectBindings,
+  resolveEffectiveFeishuRoomPolicy, serializePendingInboundEnvelope, syncFeishuBindingHelper,
   toFeishuRoomPolicyViewHelper,
 } from "./feishuGroupPolicyHelpers.ts";
 import type { ProvisionedConnectorPayload } from "./socialProvision.ts";
@@ -229,13 +202,15 @@ export class FeishuScenarioCoordinator {
     name?: string;
     desc?: string;
     scenario?: FeishuScenarioMode;
+    allowPeerDm?: boolean;
+    includeBotEvents?: boolean;
     actor?: string;
   }): Promise<FeishuProvisionAttemptView> {
     if (!isFeishuTargetKind(input.targetKind)) {
       throw new FeishuBindingStoreError(400, "bad_request", "targetKind 仅支持 main 或 project");
     }
     const region: FeishuChannelRegion = input.region === "lark" ? "lark" : "feishu";
-    const scenario: FeishuScenarioMode = isFeishuScenarioMode(input.scenario) ? input.scenario : "owner_dm";
+    const scenario: FeishuScenarioMode = isFeishuScenarioMode(input.scenario) ? input.scenario : "work_group_oncall";
 
     let targetBotId: string | undefined;
     let botGenerationUid = "main";
@@ -264,7 +239,8 @@ export class FeishuScenarioCoordinator {
       name: input.name?.trim() || defaultName,
       desc: input.desc?.trim() || defaultDesc,
       scenario,
-      includeBotEvents: scenario === "multi_bot_war_room",
+      ...(typeof input.allowPeerDm === "boolean" ? { allowPeerDm: input.allowPeerDm } : {}),
+      includeBotEvents: input.includeBotEvents ?? true,
     });
   }
 
@@ -318,6 +294,7 @@ export class FeishuScenarioCoordinator {
       ...(cred.botName ? { feishuName: cred.botName } : {}),
       ...(payload.feishuAvatarUrl ? { feishuAvatarUrl: payload.feishuAvatarUrl } : {}),
       groupMsgCapability, requestedScopes, defaultScenario: scenario,
+      allowPeerDm: target.allowPeerDm === true,
       pureLlmReplyEnabled: scenario === "work_group_oncall" || scenario === "multi_bot_war_room",
       botToBotThreadEnabled: scenario === "multi_bot_war_room",
       maxBotChainDepth: FEISHU_GROUP_MAX_BOT_CHAIN_DEPTH, status: "pending",
@@ -358,7 +335,7 @@ export class FeishuScenarioCoordinator {
   }
 
   patchBinding(bindingId: string, patch: {
-    defaultScenario?: FeishuScenarioMode; pureLlmReplyEnabled?: boolean; botToBotThreadEnabled?: boolean; maxBotChainDepth?: number;
+    defaultScenario?: FeishuScenarioMode; allowPeerDm?: boolean; pureLlmReplyEnabled?: boolean; botToBotThreadEnabled?: boolean; maxBotChainDepth?: number;
   }): FeishuBotIdentityView {
     this.reconcileStaleProjectBindings();
     const existing = this.store.getBinding(bindingId);
@@ -562,7 +539,12 @@ export class FeishuScenarioCoordinator {
     if (chatType === "p2p") {
       if (sender.kind !== "human" || !sender.openId) return true;
       const isVerifiedOwner = Boolean(ctx.ownerOpenId && sender.openId === ctx.ownerOpenId);
-      if (!isVerifiedOwner && !ctx.allowedOpenIds?.includes(sender.openId)) return true;
+      const dmAllowed = isVerifiedOwner || Boolean(ctx.allowedOpenIds?.includes(sender.openId)) || binding.allowPeerDm;
+      if (!dmAllowed) {
+        this.arbiter.metrics.noPermission += 1;
+        this.deps.onEvent?.("info", "feishu peer dm ignored: allowPeerDm disabled", { bindingId: binding.bindingId, targetKind: binding.targetKind, roomId: chatId });
+        return true;
+      }
       if (binding.targetKind === "main" && this.deps.onAskMainOwnerDm) {
         await this.replyViaMainAssistant({ receiptKey, ask: this.deps.onAskMainOwnerDm, binding, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner, chatId, messageId, isGroup: false, mentionedBot: false, text: effectiveModelText, displayText, attachments, ...imgOpt });
       } else if (binding.targetKind === "project" && binding.botId) {
@@ -585,6 +567,19 @@ export class FeishuScenarioCoordinator {
 
     if (!policy) {
       if (mentionedBot && isAllowedHuman && sender.openId && (parsed.hasProseContent || attachments.length > 0)) {
+        const unconfiguredAssistantId = binding.targetKind === "project" && binding.botId ? binding.botId : "main";
+        if (this.deps.isSocialThreadTakenOver?.({ assistantId: unconfiguredAssistantId, bindingId: binding.bindingId, roomId: chatId, externalThreadId: threadId })) {
+          this.deps.recordSocialInbound?.({
+            assistantId: unconfiguredAssistantId, bindingId: binding.bindingId, connectorId: binding.connectorId, roomId: chatId,
+            ...(threadId ? { externalThreadId: threadId } : {}), chatType: threadId ? "thread" : "group",
+            senderId: sender.openId, senderName: isVerifiedOwner ? "群内主人" : `群成员(${sender.senderId || "unknown"})`,
+            text: displayText, ...(attachments.length > 0 ? { attachments } : {}), externalMessageId: messageId,
+          });
+          this.deps.onEvent?.("info", "feishu group mention suppressed: thread taken over by owner", {
+            bindingId: binding.bindingId, roomId: chatId, ...(threadId ? { threadId } : {}), isOwner: isVerifiedOwner,
+          });
+          return true;
+        }
         if (binding.targetKind === "main" && this.deps.onAskMainGroupMention) {
           await this.replyViaMainAssistant({ receiptKey, ask: this.deps.onAskMainGroupMention, binding, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner, chatId, ...(threadId ? { threadId } : {}), messageId, isGroup: true, mentionedBot: true, text: effectiveModelText, displayText, attachments, ...imgOpt });
           return true;
@@ -652,6 +647,7 @@ export class FeishuScenarioCoordinator {
 
     if (this.deps.isSocialThreadTakenOver?.({ assistantId, bindingId: binding.bindingId, roomId: chatId, externalThreadId: threadId })) {
       recordConfiguredInbound();
+      if (mentionedBot) this.deps.onEvent?.("info", "feishu group mention suppressed: thread taken over by owner", { bindingId: binding.bindingId, roomId: chatId, ...(threadId ? { threadId } : {}) });
       return true;
     }
 

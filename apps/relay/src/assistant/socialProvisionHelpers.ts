@@ -5,8 +5,12 @@
 import { createDecipheriv } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import {
+  FEISHU_ALL_BOT_TENANT_SCOPES,
+  FEISHU_BASE_BOT_TENANT_SCOPES,
   FEISHU_BOT_DESC_MAX_CHARS,
   FEISHU_BOT_NAME_MAX_CHARS,
+  FEISHU_BOT_REQUIRED_CALLBACKS,
+  FEISHU_BOT_TO_BOT_TENANT_SCOPES,
   type FeishuScenarioMode,
 } from "@herdr-pocket/protocol";
 import { FEISHU_REQUIRED_EVENTS, FEISHU_REQUIRED_TENANT_SCOPES } from "./feishuBridge.ts";
@@ -17,38 +21,28 @@ const QQ_GCM_IV_BYTES = 12;
 const QQ_GCM_TAG_BYTES = 16;
 
 /** Additional Feishu tenant scopes required when multi-bot war-room / bot-to-bot perception is requested. */
-export const FEISHU_BOT_TO_BOT_SCOPES = [
-  "im:message.group_msg.include_bot:read",
-  "im:message.group_at_msg.include_bot:readonly",
-] as const;
+export const FEISHU_BOT_TO_BOT_SCOPES = FEISHU_BOT_TO_BOT_TENANT_SCOPES;
 
 export const FEISHU_RECALL_EVENT = "im.message.recalled_v1";
 
-/** Default pre-authorized Feishu tenant scopes and event subscriptions embedded in QR addons. */
+/** Default pre-authorized Feishu tenant scopes, events, and callbacks embedded in QR addons. */
 export const FEISHU_QR_ADDONS = {
   scopes: {
-    tenant: [
-      ...new Set([
-        ...FEISHU_REQUIRED_TENANT_SCOPES,
-        "im:message",
-        "im:message.group_msg",
-        "im:chat:readonly",
-        "contact:user.base:readonly",
-      ]),
-    ],
+    tenant: [...new Set([...FEISHU_REQUIRED_TENANT_SCOPES, ...FEISHU_ALL_BOT_TENANT_SCOPES])],
   },
   events: {
     items: {
       tenant: [...FEISHU_REQUIRED_EVENTS],
     },
   },
-  callbacks: { items: [] as string[] },
+  callbacks: { items: [...FEISHU_BOT_REQUIRED_CALLBACKS] },
 } as const;
 
 /**
- * Builds scenario-scoped Feishu QR addons following least privilege:
- * - Always requests baseline bot messaging & `im:message.group_msg` for group visibility when configured.
- * - Requests `include_bot` scopes ONLY when `scenario === "multi_bot_war_room"` or `includeBotEvents === true`.
+ * Builds Feishu QR pre-authorization addons:
+ * - Always requests complete baseline bot scopes (`FEISHU_BASE_BOT_TENANT_SCOPES`) and `card.action.trigger`.
+ * - Includes `include_bot` scopes when `includeBotEvents === true`, `scenario === "multi_bot_war_room"`,
+ *   or when no narrow scenario is specified (`includeBotEvents !== false`).
  */
 export function buildFeishuQrAddons(opts: {
   scenario?: FeishuScenarioMode;
@@ -58,14 +52,14 @@ export function buildFeishuQrAddons(opts: {
   events: { items: { tenant: string[] } };
   callbacks: { items: string[] };
 } {
-  const includeBot = opts.includeBotEvents === true || opts.scenario === "multi_bot_war_room";
+  const includeBot =
+    opts.includeBotEvents === true ||
+    opts.scenario === "multi_bot_war_room" ||
+    (opts.scenario === undefined && opts.includeBotEvents !== false);
   const tenantScopes = [
     ...new Set([
       ...FEISHU_REQUIRED_TENANT_SCOPES,
-      "im:message",
-      "im:message.group_msg",
-      "im:chat:readonly",
-      "contact:user.base:readonly",
+      ...FEISHU_BASE_BOT_TENANT_SCOPES,
       ...(includeBot ? FEISHU_BOT_TO_BOT_SCOPES : []),
     ]),
   ];
@@ -78,7 +72,7 @@ export function buildFeishuQrAddons(opts: {
   return {
     scopes: { tenant: tenantScopes },
     events: { items: { tenant: tenantEvents } },
-    callbacks: { items: [] },
+    callbacks: { items: [...FEISHU_BOT_REQUIRED_CALLBACKS] },
   };
 }
 
