@@ -207,7 +207,7 @@ jobs:
 
   bundle:
     needs: [meta, gate]
-    if: needs.meta.outputs.build_bundle == 'true'
+    if: always() && needs.meta.result == 'success' && needs.gate.result == 'success' && needs.meta.outputs.build_bundle == 'true'
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.meta.outputs.version }}
@@ -231,7 +231,7 @@ jobs:
 
   image:
     needs: [meta, gate]
-    if: needs.meta.outputs.build_image == 'true'
+    if: always() && needs.meta.result == 'success' && needs.gate.result == 'success' && needs.meta.outputs.build_image == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -280,7 +280,7 @@ jobs:
 
   android:
     needs: [meta, gate]
-    if: needs.meta.outputs.build_android == 'true'
+    if: always() && needs.meta.result == 'success' && needs.gate.result == 'success' && needs.meta.outputs.build_android == 'true'
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.meta.outputs.version }}
@@ -407,7 +407,7 @@ jobs:
 
   ios:
     needs: [meta, gate]
-    if: needs.meta.outputs.build_ios == 'true'
+    if: always() && needs.meta.result == 'success' && needs.gate.result == 'success' && needs.meta.outputs.build_ios == 'true'
     runs-on: macos-26
     timeout-minutes: 75
     env:
@@ -477,7 +477,7 @@ jobs:
   # Decoupled from `release` so App Store Connect upload latency never blocks GitHub Release publication.
   ios-testflight:
     needs: [meta, ios]
-    if: needs.meta.outputs.build_ios == 'true' && (github.event_name == 'push' || inputs.upload_testflight == true || inputs.upload_testflight == 'true')
+    if: always() && needs.meta.result == 'success' && needs.ios.result == 'success' && needs.meta.outputs.build_ios == 'true' && (github.event_name == 'push' || inputs.upload_testflight == true || inputs.upload_testflight == 'true')
     runs-on: macos-26
     timeout-minutes: 30
     env:
@@ -523,7 +523,7 @@ jobs:
 
   harmony:
     needs: [meta, gate]
-    if: needs.meta.outputs.build_harmony == 'true'
+    if: always() && needs.meta.result == 'success' && needs.gate.result == 'success' && needs.meta.outputs.build_harmony == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -579,7 +579,7 @@ jobs:
 
   desktop:
     needs: [meta, gate]
-    if: needs.meta.outputs.build_desktop == 'true'
+    if: always() && needs.meta.result == 'success' && needs.gate.result == 'success' && needs.meta.outputs.build_desktop == 'true'
     timeout-minutes: 45
     strategy:
       fail-fast: false
