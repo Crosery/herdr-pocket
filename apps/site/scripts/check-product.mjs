@@ -138,11 +138,15 @@ try {
       const lang = document.querySelector("#lang-toggle"), r = lang.getBoundingClientRect();
       return r.top >= 0 && lang.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
     });
+    const initialIsEn = await page.evaluate(() => document.documentElement.lang === "en");
+    const [firstLangSelector, secondLangSelector] = initialIsEn
+      ? ["html[lang^=zh]", "html[lang=en]"]
+      : ["html[lang=en]", "html[lang^=zh]"];
     await page.click("#lang-toggle");
-    await page.waitForSelector("html[lang=en]");
+    await page.waitForSelector(firstLangSelector);
     assert.equal(fresh, await frame("desktop"), "changing the site language preserves the client");
     await page.click("#lang-toggle");
-    await page.waitForSelector("html[lang^=zh]");
+    await page.waitForSelector(secondLangSelector);
     console.log("PASS", screen, "choice, receipt, theme, devices, expand, restore, reset, cancel, examples, 4 chapters, 3 assistant starters and language");
   }
   assert.deepEqual(errors, []);
