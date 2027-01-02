@@ -171,6 +171,8 @@ jobs:
           echo "ci_passed=$ci_ok" >> "$GITHUB_OUTPUT"
           echo "Exact commit $head_sha prior CI green: $ci_ok"
       - run: pnpm install --frozen-lockfile
+      - name: Install locked mobile lint engine for repository guardrails
+        run: pnpm -C apps/mobile install --frozen-lockfile --ignore-scripts
       - name: Parallel core typecheck, hygiene, contracts & guardrails
         run: |
           set -euo pipefail
