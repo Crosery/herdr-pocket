@@ -6775,7 +6775,7 @@ export class Assistant {
           ? resolveActionChainAccess(this.opts.actionChainSecrets, sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND)))
           : undefined;
         const pluginResult = await executePluginTool(name, input, {
-          plugins: imagePermissionsForChat(this.pluginMap(), name, turn.image, { allowComposedImageGen: this.direct(turn) && turn.occasion === "text" && !turn.isBackgroundTask && !turn.isExternalPartition && turnAuthority.verifiedOwner }),
+          plugins: imagePermissionsForChat(this.pluginMap(), name, turn.image),
           webhooks: this.storedWebhooks(),
           actionChainEnabled, actionChainBackend: access?.backend, actionChainApiKey: access?.apiKey,
           webSearchConfig: this.opts.webSearch?.(),

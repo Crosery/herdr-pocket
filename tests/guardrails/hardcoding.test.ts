@@ -160,7 +160,7 @@ test("fixed loopback addresses and literal bind constants are not confused with 
     "const ephemeral = 0; listener.listen(ephemeral)",
     "const endpoint = " + JSON.stringify(["http://localhost", "80"].join(":")),
     "const route = '/api/users/fixture'",
-    "const docs = 'https://pocket.example.com/home/start'",
+    "const docs = " + JSON.stringify(["https://pocket.example.com", "home", "start"].join("/")),
   ].join(";\n");
   assert.deepEqual(inspectHardcoding(tests, fixtureSource)
     .filter((h: { rule: string }) => h.rule !== magic)

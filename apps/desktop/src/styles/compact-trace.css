@@ -775,16 +775,10 @@
 /* ── Minimal grouped rail mode (`mode-t3`) ─────────────────────── */
 @keyframes ctv-t3-live-glow {
   0%, 100% {
-    border-color: color-mix(in srgb, var(--ctv-phase-live) 46%, var(--divider));
-    box-shadow:
-      0 1px 2px rgba(24, 24, 27, 0.04),
-      0 0 0 1px color-mix(in srgb, var(--ctv-phase-live) 14%, transparent);
+    opacity: 0.86;
   }
   50% {
-    border-color: color-mix(in srgb, var(--primary) 42%, var(--ctv-phase-live));
-    box-shadow:
-      0 2px 10px -2px color-mix(in srgb, var(--primary) 16%, transparent),
-      0 0 0 1px color-mix(in srgb, var(--primary) 18%, transparent);
+    opacity: 1;
   }
 }
 

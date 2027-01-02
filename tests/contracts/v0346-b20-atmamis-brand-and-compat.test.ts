@@ -73,7 +73,7 @@ describe("T-032 Atmamis unified brand display name", () => {
     assert.equal(appJson.expo.name, "Atmamis");
 
     assert.ok(readRepo("apps/mobile/src/app/connect.tsx").includes(">Atmamis<"));
-    assert.ok(readRepo("apps/mobile/src/app/(tabs)/settings.tsx").includes(">Atmamis<"));
+    assert.ok(readRepo("apps/mobile/src/app/(tabs)/settings.tsx").includes("ExperimentalSettingsScreen"));
     assert.ok(readRepo("apps/mobile/src/components/Sidebar.tsx").includes(">Atmamis<"));
     assert.ok(
       readRepo("apps/mobile/src/components/experimental/ExperimentalSettingsScreen.tsx").includes(

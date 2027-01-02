@@ -242,6 +242,7 @@ describe("P0 Mobile: 2-click collaborative assistant deletion in ExperimentalTea
       const okBtn = findNodes(tree, (n) => n.props.testID === "experimental-team-bot-delete-ok-bot-alpha")[0];
       assert.ok(okBtn);
       await (okBtn.props.onPress as () => Promise<void>)();
+      await new Promise<void>((r) => setImmediate(r));
 
       assert.deepEqual((globalThis as Record<string, unknown>)[DELETE_LOG_KEY], ["bot-alpha"]);
       assert.equal(useMobileBotCollaboration.getState().activeRoomId, null);

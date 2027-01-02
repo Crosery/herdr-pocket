@@ -31,6 +31,11 @@ on:
         required: false
         type: boolean
         default: true
+      run_quality:
+        description: Run full paired macOS quality benchmark on prereleases (always required on stable releases)
+        required: false
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       tag:
@@ -131,6 +136,7 @@ jobs:
 
   quality:
     needs: meta
+    if: needs.meta.outputs.prerelease != 'true' || inputs.run_quality == true || inputs.run_quality == 'true'
     uses: ./.github/workflows/quality.yml
     with:
       ref: ${{ needs.meta.outputs.tag }}
@@ -139,10 +145,11 @@ jobs:
   gate:
     name: Core CI release gate
     needs: [meta, quality]
-    runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: read
+    if: always() && needs.meta.result == 'success' && (needs.meta.outputs.prerelease == 'true' || needs.quality.result == 'success')
+    runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:

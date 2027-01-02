@@ -291,7 +291,7 @@ export function PairPhonePanel({
         )}
       </div>
       <div className="stack grow" style={{ gap: 10, minWidth: 0, width: "min(100%, 15rem)" }}>
-        <div>手机扫码，或在另一台设备的浏览器中打开邀请链接。</div>
+        <div>在手机上打开 Atmamis 扫码，或在另一台设备的浏览器中打开邀请链接。</div>
         <div className="muted">接入后可以查看和操作此工作台。只发给你信任的人。</div>
         {address && <div className="num" style={{ fontVariantNumeric: "tabular-nums" }}>仅限一次 · {remaining}</div>}
         {error && <div role="alert" className="inline-alert">{error}</div>}

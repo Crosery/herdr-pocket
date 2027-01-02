@@ -133,6 +133,13 @@
       "headBlob": "bf4e95fd6ffbcb938d53399745da9d2de879f69d",
       "reason": "Aligned historical quota/hive regression assertion with current display contract.",
       "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "tests/contracts/v0346-b20-atmamis-brand-and-compat.test.ts",
+      "baseBlob": "44c1f18b83244827fcf7740587b7fb1a69ae04f3",
+      "headBlob": "c711282e280d2a86d9c738a36bb1b4c46705c4ec",
+      "reason": "Mobile settings.tsx now delegates directly to ExperimentalSettingsScreen.tsx (which renders Atmamis vX.Y.Z).",
+      "auditedBy": "release-audit-b36"
     }
   ]
 }

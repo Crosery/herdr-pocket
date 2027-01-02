@@ -9,7 +9,7 @@ import {
   KITTY_MAX_DIACRITICS,
   KITTY_VIRTUAL_PLACEHOLDER,
   isKittyDiacritic,
-} from "../../../../packages/protocol/src/kittyPlaceholder.ts";
+} from "../../../../packages/protocol/src/public/kitty-placeholder.ts";
 
 export interface Sgr {
   fg?: string;

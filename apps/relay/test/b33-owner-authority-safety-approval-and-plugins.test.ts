@@ -46,7 +46,7 @@ function makeItem(overrides: Partial<AssistantItem> = {}): AssistantItem {
     text: "帮我检查协作助理列表",
     ts: Date.now(),
     origin: { channel: "app", chatType: "dm", direction: "inbound", sender: "Desktop" },
-    sourceDevice: { viewerDeviceId: "dev_owner", label: "Desktop", kind: "desktop" },
+    sourceDevice: { viewerDeviceId: "dev_owner", viewerDeviceName: "Desktop", viewerPlatform: "macos", clientKind: "desktop" },
     ...overrides,
   };
 }
@@ -63,7 +63,7 @@ test("directOwnerChat preserves verified owner authority & tickets across queued
   // 1. Queued turn with attachment: register on preview item, look up on cloned item sharing same id.
   const preview = makeItem({
     text: "删除协作助理「测试」",
-    sourceDevice: { viewerDeviceId: viewer.id, label: "Desktop", kind: "desktop" },
+    sourceDevice: { viewerDeviceId: viewer.id, viewerDeviceName: "Desktop", viewerPlatform: "macos", clientKind: "desktop" },
     attachments: [{ id: "att_1", kind: "image", name: "shot.png", mime: "image/png", size: 128 }],
   });
   registerDirectChat(services, fakeReq(bearer), viewer, {
@@ -99,7 +99,7 @@ test("resolveAssistantTurnAuthority freezes ingress userItem against mid-turn ex
 
   const ownerItem = makeItem({
     text: "改名为演示助理",
-    sourceDevice: { viewerDeviceId: viewer.id, label: "Desktop", kind: "desktop" },
+    sourceDevice: { viewerDeviceId: viewer.id, viewerDeviceName: "Desktop", viewerPlatform: "macos", clientKind: "desktop" },
   });
   registerDirectChat(services, fakeReq(bearer), viewer, { text: ownerItem.text }, ownerItem);
 
@@ -197,8 +197,8 @@ test("CollabBotCrudScope allows paired device reads with origin.sender and execu
 test("safety_boundary approval executes collab_bot_delete atomically once, rejects replay, and promotes confirmation_required to card", async (t) => {
   const store = new Store(":memory:");
   t.after(() => store.close());
-  const safetyApprovals = new SafetyApprovalStore(store);
-  const vault = new RuntimeVaultInjector(store);
+  const safetyApprovals = new SafetyApprovalStore(store as unknown as ConstructorParameters<typeof SafetyApprovalStore>[0]);
+  const vault = new RuntimeVaultInjector(store as unknown as ConstructorParameters<typeof RuntimeVaultInjector>[0]);
   const bots = [{ projectId: "proj_1", name: "测试" }];
   const fakeCollab = {
     execute: async (tool: string, args: Record<string, unknown>, _readOnly: boolean, auth?: { humanApproved?: boolean }) => {
@@ -221,7 +221,7 @@ test("safety_boundary approval executes collab_bot_delete atomically once, rejec
     listDevices: () => [],
     listAccounts: () => [],
     getSettings: () => ({ confirm: "always", busyMessageMode: "steer" }),
-    updateSettings: (patch) => patch,
+    updateSettings: (patch: Record<string, unknown>) => patch,
     getFeishuBridge: () => undefined,
   } as unknown as Parameters<typeof createAssistantCapabilityRegistry>[0]);
 

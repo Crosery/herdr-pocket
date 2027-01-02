@@ -4,7 +4,7 @@ import {
   KITTY_PLACEHOLDER_DIACRITICS,
   KITTY_PLACEHOLDER_UTF16,
   KITTY_VIRTUAL_PLACEHOLDER,
-} from "../../../../packages/protocol/src/kittyPlaceholder.ts";
+} from "../../../../packages/protocol/src/public/kitty-placeholder.ts";
 import type { TermKeyInput } from "./termKeys";
 
 export { KITTY_PLACEHOLDER_DIACRITICS };

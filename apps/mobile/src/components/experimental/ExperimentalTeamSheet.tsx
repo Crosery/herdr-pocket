@@ -11,7 +11,7 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { resolveBotLinkedSpaces, type CollabBotLinkedSpace } from "@herdr-pocket/protocol";
 import { mobileRouter as router } from "../../lib/routerReadiness";
 import { useMobileBotCollaboration, type BotRoomReplyMode } from "../../lib/mobileBotCollaborationClient";
-import { deleteMobileProjectBot, useMobileProjectBots } from "../../lib/mobileProjectBotClient";
+import { useMobileProjectBots } from "../../lib/mobileProjectBotClient";
 import { useSettings } from "../../lib/store";
 import { fonts, radius, space, type Palette } from "../../theme/tokens";
 import { MobileCollabBotLinkedSpaceChips, MobileCollabBotSpaceEditorCard, buildMobileLinkedSpaceSettingsPatch } from "../MobileCollabBotSpacePicker";
@@ -61,6 +61,7 @@ export const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
           (activeRoomId === `direct:${botId}` ||
             rooms.some((r) => r.roomId === activeRoomId && r.kind === "direct" && r.directBotId === botId)),
       );
+      const { deleteMobileProjectBot } = await import("../../lib/mobileProjectBotClient");
       await deleteMobileProjectBot(botId);
       if (deletingActiveDirect) {
         useMobileBotCollaboration.getState().setActiveRoomId(null);

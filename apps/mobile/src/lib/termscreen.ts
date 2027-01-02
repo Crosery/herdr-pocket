@@ -5,7 +5,7 @@
  * row does not render again).
  */
 import { applyRows, diffRows, type RowsChange, type TerminalRowsEvent } from "@herdr-pocket/protocol";
-import { stripKittyPlaceholders } from "../../../../packages/protocol/src/kittyPlaceholder.ts";
+import { stripKittyPlaceholders } from "../../../../packages/protocol/src/public/kitty-placeholder.ts";
 import { parseAnsiLine, runColors, sgrKey, type Sgr, type TermColorTheme } from "./ansi";
 
 export interface ShownRun {

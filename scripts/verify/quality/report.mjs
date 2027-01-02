@@ -30,7 +30,7 @@ function table(title, rows, last) {
   return `<h2>${title}</h2><section><table><thead><tr><th>项目</th><th>基线</th><th>候选</th><th>变化</th><th>${last}</th></tr></thead>
     <tbody>${rows.join("")}</tbody></table></section>`;
 }
-function items(title, values) {
+function items(title, values = []) {
   if (!values.length) return "";
   return `<details><summary>${title} · ${values.length}</summary><ul>${values.map(s => "<li>" + escape(s) + "</li>").join("")}</ul></details>`;
 }
@@ -76,7 +76,7 @@ export function renderPairHtml({ meta, before, after, quality: q }) {
   });
   const costs = b.metrics.map(m => {
     const old = a.metrics.find(v => v.metric === m.metric && v.scenario === m.scenario);
-    const { op, limit } = parseBudget(m.budget);
+    const { op, limit } = typeof m.budget === "number" ? { op: "<=", limit: m.budget } : parseBudget(m.budget);
     return row(m.scenario + " · " + m.metric, old?.median, m.median,
       [m.unit, "预算 " + m.budget, m.ok ? "通过" : "阻断", m.values.map(number).join(" / ")].filter(Boolean).join(" · "), op === "==" ? limit : op === "<=");
   });
@@ -84,7 +84,7 @@ export function renderPairHtml({ meta, before, after, quality: q }) {
   for (const key of ["p50", "p95", "p99", "p100"]) {
     elapsed.push(row("设备列表 · " + key, a.inventory[key], b.inventory[key], "HTTP 回环", true));
   }
-  const sample = (side) => side.probe.report.scenarios.find(s => s.id === "S6")?.metrics ?? {};
+  const sample = (side) => side.probe.report?.scenarios?.find(s => s.id === "S6")?.metrics ?? {};
   const steps = (sample(after).transitions ?? []).map(s => row(s.label,
     sample(before).transitions?.find(t => t.label === s.label)?.ms, s.ms, "触发至状态呈现", true));
   const graph = after.probe.graph, prev = before.probe.graph;

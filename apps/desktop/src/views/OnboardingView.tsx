@@ -128,7 +128,7 @@ export function OnboardingView({
               <ArrowLeft size={15} aria-hidden /> 返回
             </PocketButton> : <span className="wf-wordmark">
               <ProductBrandAvatar size={30} testId={frame ? "onboarding-hero-brand-avatar" : "onboarding-product-brand-avatar"} />
-              Atmamis
+              欢迎使用 Atmamis
             </span>}
             {!lesson && entry === "welcome" && official && (
               <PocketButton variant="ghost" className="wf-text-btn wf-enter" data-testid="onboarding-invited"
