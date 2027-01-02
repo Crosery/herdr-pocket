@@ -186,20 +186,15 @@ jobs:
           # Run guardrails & Linux WebKit bug suite with bounded concurrency after typecheck so
           # subprocess-spawning checks (e.g. relay-hostd-bugs) are never CPU-starved on 2-vCPU runners.
           node --test --test-concurrency=2 tests/guardrails/*.test.ts tests/bugs/issue98-linux-webkit-working-cpu-and-malloc-bugs.test.ts
-      - name: Parallel workspace unit tests (when exact-SHA CI has not yet passed)
+      - name: Workspace unit tests (sequential on 2-vCPU runner to avoid timing contention)
         if: steps.ci_check.outputs.ci_passed != 'true'
         run: |
           set -euo pipefail
-          # Run CPU-sensitive protocol crypto microbenchmarks before spawning relay/hostd suites on 2-vCPU runners.
           pnpm --filter @herdr-pocket/protocol test
           pnpm --filter @herdr-pocket/viewer-core test
           pnpm --filter @herdr-pocket/update test
-          pids=()
-          (pnpm --filter @herdr-pocket/relay test) & pids+=($!)
-          (pnpm --filter @herdr-pocket/hostd test) & pids+=($!)
-          fail=0
-          for p in "${pids[@]}"; do wait "$p" || fail=1; done
-          exit "$fail"
+          pnpm --filter @herdr-pocket/relay test
+          pnpm --filter @herdr-pocket/hostd test
       - name: Desktop & Mobile typecheck
         run: |
           set -euo pipefail
