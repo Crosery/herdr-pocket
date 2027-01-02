@@ -27,6 +27,7 @@ export function QuickRelayGuide({ onContinue, onOfficial, onPaired }: {
   const [error, setError] = useState("");
   const live = useRef(false);
   const lock = useRef(false);
+  const checkedOnce = useRef(false);
   const running = status === "started" || status === "running";
   const canStart = running || status === "ready" || status === "stopped";
 
@@ -77,7 +78,10 @@ export function QuickRelayGuide({ onContinue, onOfficial, onPaired }: {
 
   useEffect(() => {
     live.current = true;
-    if (isTauri()) void run("check");
+    if (isTauri() && !checkedOnce.current) {
+      checkedOnce.current = true;
+      void run("check");
+    }
     return () => { live.current = false; };
   }, []);
 

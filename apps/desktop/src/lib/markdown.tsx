@@ -14,8 +14,8 @@ import { parseTerminalChoices, type TerminalChoiceOption } from "@herdr-pocket/p
 import { IN_APP_LINK_TITLE_HINT, openChatOrDocUrl, useRemoteLinkSource } from "./inAppLinkRouter";
 import { findRemoteAddresses, type RemoteLinkSource } from "./remoteLinkRouter";
 import { useActiveColorScheme } from "./colorScheme";
-import { MermaidDiagramBlock } from "../components/MermaidDiagramBlock";
 import { isMarkdownFenceClosed, isMermaidFenceLanguage } from "./mermaidRenderer";
+import { getMermaidDiagramRenderer } from "./mermaidRendererRegistry";
 import {
   isSafeImageUrl,
   isSafeLinkUrl,
@@ -70,10 +70,9 @@ function CodeFence({
   streaming?: boolean;
 }) {
   const source = useRemoteLinkSource();
-  if (isMermaidFenceLanguage(lang) && !(source && findRemoteAddresses(code).length)) {
-    // Only honor live streaming double-buffering when the enclosing message is actually streaming;
-    // a finalized message (`streaming === false`) with a truncated unclosed fence must degrade cleanly.
-    return <MermaidDiagramBlock code={code} streaming={Boolean(streaming)} />;
+  const MermaidRenderer = getMermaidDiagramRenderer();
+  if (isMermaidFenceLanguage(lang) && !(source && findRemoteAddresses(code).length) && MermaidRenderer) {
+    return <MermaidRenderer code={code} streaming={Boolean(streaming)} />;
   }
   return <StandardCodeFence lang={lang} code={code} active={streaming} />;
 }

@@ -1,5 +1,8 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { registerMermaidDiagramRenderer } from "./lib/mermaidRendererRegistry";
+import { MermaidDiagramBlock } from "./components/MermaidDiagramBlock";
+registerMermaidDiagramRenderer(MermaidDiagramBlock);
 import "./styles/tokens.css";
 import "./styles/app.css";
 import "./styles/quotas-pricing.css";

@@ -190,8 +190,11 @@ jobs:
         if: steps.ci_check.outputs.ci_passed != 'true'
         run: |
           set -euo pipefail
+          # Run CPU-sensitive protocol crypto microbenchmarks before spawning relay/hostd suites on 2-vCPU runners.
+          pnpm --filter @herdr-pocket/protocol test
+          pnpm --filter @herdr-pocket/viewer-core test
+          pnpm --filter @herdr-pocket/update test
           pids=()
-          (pnpm --filter @herdr-pocket/protocol test && pnpm --filter @herdr-pocket/viewer-core test && pnpm --filter @herdr-pocket/update test) & pids+=($!)
           (pnpm --filter @herdr-pocket/relay test) & pids+=($!)
           (pnpm --filter @herdr-pocket/hostd test) & pids+=($!)
           fail=0
