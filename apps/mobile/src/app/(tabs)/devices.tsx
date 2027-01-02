@@ -217,25 +217,6 @@ const DeviceRow = memo(function DeviceRow({
             <MaterialCommunityIcons name="monitor" size={14} color={p.accentText} />
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText }}>远程桌面</Text>
           </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`查看 ${d.name} 实时硬件`}
-            onPress={() => onOpenMetrics(d)}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 5,
-              paddingHorizontal: 12,
-              paddingVertical: 6,
-              borderRadius: radius.pill,
-              backgroundColor: pressed ? p.surface3 : p.surface2,
-              borderWidth: 1,
-              borderColor: p.divider,
-            })}
-          >
-            <MaterialCommunityIcons name="chip" size={14} color={p.ink} />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}>实时硬件</Text>
-          </Pressable>
         </View>
       ) : null}
     </Card>
@@ -535,8 +516,20 @@ export default function DevicesScreen() {
         keyExtractor={(r, i) => (r.kind === "header" ? `h${i}` : r.d.id)}
         renderItem={renderDeviceItem}
         ListHeaderComponent={
-          <View style={{ gap: space.lg }}>
-            <PageTitle sub={headerSub}>我的设备</PageTitle>
+          <View style={{ gap: space.md }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <PageTitle sub={headerSub}>我的设备</PageTitle>
+              </View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+                <PocketButton size="sm" variant="soft" icon="qrcode" onPress={() => router.push("/pair-new")}>
+                  邀请
+                </PocketButton>
+                <PocketButton size="sm" icon="qrcode-scan" onPress={() => router.push("/scan")}>
+                  扫一扫
+                </PocketButton>
+              </View>
+            </View>
             {isDemo ? (
               <View
                 style={{
@@ -571,19 +564,6 @@ export default function DevicesScreen() {
                 </Pressable>
               </View>
             ) : null}
-            <View style={{ flexDirection: "row", gap: space.sm }}>
-              <PocketButton size="lg" grow icon="qrcode-scan" onPress={() => router.push("/scan")}>
-                扫一扫
-              </PocketButton>
-              <PocketButton size="lg" grow variant="soft" icon="qrcode" onPress={() => router.push("/pair-new")}>
-                邀请设备
-              </PocketButton>
-            </View>
-            <Text style={{ color: p.faint, fontSize: 12.5, lineHeight: 18, paddingHorizontal: space.xs }}>
-              {isDemo
-                ? "当前为演示模式：点「邀请设备」可体验模拟接入或退出演示；点「扫一扫」可扫描真实服务器的配对二维码。"
-                : "加电脑：在那台电脑上运行 atma up（兼容运行 hrp up），扫它显示的二维码。加手机：点“邀请设备”，让对方扫你的二维码。"}
-            </Text>
           </View>
         }
         ListEmptyComponent={<EmptyState mood="sleepy" title="还没有设备" body="用上面的“扫一扫”或“邀请设备”把电脑和手机加进来。" />}

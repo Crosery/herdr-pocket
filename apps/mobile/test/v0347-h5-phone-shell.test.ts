@@ -42,7 +42,7 @@ installMobileTsxHooks({
     "lucide-react": `export const Bot="Icon",ChevronLeft="Icon",ChevronRight="Icon",ChevronDown="Icon",ChevronUp="Icon",
       Laptop="Icon",MessageSquare="Icon",PhoneCall="Icon",Settings="Icon",CalendarDays="Icon",GripHorizontal="Icon",
       LayoutGrid="Icon",MessageSquareText="Icon",MonitorDown="Icon",ArrowUp="Icon",Check="Icon",Clock="Icon",Folder="Icon",
-      Monitor="Icon",Plus="Icon",Search="Icon",X="Icon";`,
+      Monitor="Icon",Plus="Icon",Search="Icon",Users="Icon",X="Icon";`,
     "../components/PeerMessageRow": 'export const PeerNavigator={Provider:"PeerProvider"};',
     "../components/AssistantPhoneMemoTab": 'export const AssistantPhoneMemoTab="Memo";',
     "../components/StatusIndicator": 'export const StatusIndicatorGlyph="Status";',
@@ -51,7 +51,7 @@ installMobileTsxHooks({
     "../components/QuotaAlertDock": 'export const QuotaAlertDock="Dock";',
     "../components/ProductBrandAvatar": 'export const ProductBrandAvatar="Brand";',
     "../components/MascotAndVendor": 'export const XiaoyangOrb="Portrait",VendorAvatar="Avatar";',
-    "../components/TeaHouseSurface": 'export const TeaHouseFullStage="Stage",TeaHouseModals="Dialogs";',
+    "../components/TeaHouseSurface": 'export const TeaHouseFullStage="Stage",TeaHouseSideCardPanel="SideCard",TeaHouseModals="Dialogs";',
     "../lib/uiStateSync": store + 'export const syncedUiStateStore=store,recordLocalFocusPosition=()=>{};',
     "../lib/assistant": store + 'export const assistantStore=store,useTeaHouseEnabled=()=>false,ackAssistantIncident=async()=>({ok:true});',
     "../lib/assistantPhoneState": store + 'export const assistantPhoneStore=store,setAssistantPhoneOpen=()=>{};',
@@ -111,15 +111,17 @@ function mount() {
   return { props, events, draw, get, act };
 }
 
-test("web: a remote focus change never opens a detail; manual handoff has one deterministic Back", () => {
+test("web: a remote focus change never opens a detail; manual handoff has one deterministic Back and 4-tab Settings keeps dock", () => {
   data.mobileUiV3 = true;
   data.status = "idle";
   data.items = [];
   const { props, events, act, get, draw } = mount();
   draw();
+  act("mp-exp-tab-agents");
+  events.length = 0;
   const next = agents[1]!.key;
   data.pendingRemoteFocus.selectedAgentKey = next;
-  act("mp-exp-tab-more");
+  act("mp-exp-scope-trigger");
   // A newer remote message cannot silently retarget the already visible action.
   data.pendingRemoteFocus.selectedAgentKey = agents[0]!.key;
   assert.deepEqual(events, []);
@@ -133,21 +135,24 @@ test("web: a remote focus change never opens a detail; manual handoff has one de
   }
   assert.deepEqual(events, before);
   act("Detail", "onBack");
-  assert.equal(props.tab, "assistant");
+  assert.equal(props.tab, "agents");
   assert.equal(props.selectedAgentKey, null);
-  act("phone-assistant-settings");
-  assert.equal(findNodes(draw(), n => n.tag === "nav").length, 0);
+  act("mp-exp-tab-settings");
+  assert.equal(props.tab, "settings");
+  assert.equal(findNodes(draw(), n => n.tag === "nav").length, 1, "4-tab dock stays visible on Tab 4 设置");
   act("Preferences", "onBack");
-  assert.equal(props.tab, "assistant");
+  assert.equal(props.tab, "agents");
 });
 
-test("web: a handoff that has returned to the shell since the drawer opened never navigates", () => {
+test("web: a handoff that has returned to the shell since the scope panel opened never navigates", () => {
   data.mobileUiV3 = true;
   const { act, draw, events } = mount();
   const target = agents[1]!;
   data.pendingRemoteFocus.selectedAgentKey = target.key;
   draw();
-  act("mp-exp-tab-more");
+  act("mp-exp-tab-agents");
+  events.length = 0;
+  act("mp-exp-scope-trigger");
   data.agents.host = agents.map(a => a.key === target.key ? { ...a, exitedToShell: true } : a);
   try {
     act("phone-handoff");
@@ -157,7 +162,7 @@ test("web: a handoff that has returned to the shell since the drawer opened neve
   }
 });
 
-test("web: only actionable rows contribute to the badge; active calls occupy a sibling pane above the dock", () => {
+test("web: only actionable rows contribute to the badge; 4-tab dock exposes 设置 directly and active calls sit above dock", () => {
   data.mobileUiV3 = true;
   data.items = [];
   data.status = "ready";
@@ -170,7 +175,8 @@ test("web: only actionable rows contribute to the badge; active calls occupy a s
   assert.equal(findNodes([bar], n => n.tag === "button").length, 4);
   assert.equal(findNodes([bar], n => n.tag === "Assistant").length, 0);
   assert.equal(findNodes(draw(), n => n.tag === "Assistant").length, 1);
-  assert.doesNotMatch(collectText([bar]), /设置/);
+  assert.match(collectText([bar]), /会话.*助理.*设备.*设置/);
+  assert.doesNotMatch(collectText([bar]), /更多/);
   act("mp-exp-tab-agents");
   const banners = findNodes(draw(), (n: RenderedNode) => n.props.className === "between mp-call-banner");
   assert.equal(banners.length, 1);

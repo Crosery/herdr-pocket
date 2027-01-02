@@ -476,25 +476,9 @@ export function useSidebarViewportFit(opts: SidebarViewportFitOptions) {
       }
 
       if (agentsBlock && agentsBody) {
-        if (collapsed) {
-          setOptionalCssVar(agentsBody, "--v3-agents-auto-max-h", null);
-        } else {
-          const availableBodyHeight = Math.floor(agentsBlock.getBoundingClientRect().height - agentsBody.offsetTop);
-          const cssMetrics = readSidebarBlockStyleMetrics(agentsBlock, agentsBody);
-          const rows = measureSidebarRowMetrics(
-            agentsBody,
-            ".v3-group-head, .v3-agent, .v3-empty-line",
-            ".v3-group-head",
-          );
-          const fittedBody = computeWholeRowFitHeight({
-            budget: availableBodyHeight,
-            headerHeight: 0,
-            rows,
-            paddingBottom: cssMetrics.paddingBottom,
-            minHeight: 0,
-          });
-          setOptionalCssVar(agentsBody, "--v3-agents-auto-max-h", fittedBody);
-        }
+        // Never cap `.v3-block-agents .v3-block-body` below its flex height: nothing below it can
+        // flex-grow to absorb slack, so capping leaves a ~60px blank void above `.v3-footer` on scroll.
+        setOptionalCssVar(agentsBody, "--v3-agents-auto-max-h", null);
         syncBlockScrollEdgeAttrs(agentsBlock, agentsBody);
       }
     };
@@ -527,7 +511,7 @@ export function useSidebarViewportFit(opts: SidebarViewportFitOptions) {
       if (spacesBlock && (collapsed || hasManualSpacesRatio)) {
         setOptionalCssVar(spacesBlock, "--v3-spaces-auto-max-h", null);
       }
-      if (agentsBody && collapsed) {
+      if (agentsBody) {
         setOptionalCssVar(agentsBody, "--v3-agents-auto-max-h", null);
       }
     };

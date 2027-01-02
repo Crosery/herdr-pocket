@@ -827,6 +827,7 @@ function enforceOpenTabsCap(state: ShellState): ShellState {
 function spacePanelTransition(
   s: ShellState,
   nextSpace: string | null,
+  inheritAutoPanel = false,
 ): Pick<ShellState, "panel" | "panelBySpace" | "subagentAside"> {
   if (nextSpace === s.selectedSpace) {
     return { panel: s.panel, panelBySpace: s.panelBySpace ?? {}, subagentAside: s.subagentAside };
@@ -834,15 +835,13 @@ function spacePanelTransition(
   const prevScope = s.selectedSpace ?? ALL_SPACES_KEY;
   const nextScope = nextSpace ?? ALL_SPACES_KEY;
   const savedPanel: PanelId | null = s.panel === "subagent" ? null : s.panel;
+  const rawPanelBySpace = s.panelBySpace ?? {};
+  const inherited = inheritAutoPanel && savedPanel && !Object.hasOwn(rawPanelBySpace, nextScope) ? savedPanel : null;
   const panelBySpace = prunePanelBySpace(
-    { ...(s.panelBySpace ?? {}), [prevScope]: savedPanel },
+    { ...rawPanelBySpace, [prevScope]: savedPanel, ...(inherited ? { [nextScope]: inherited } : {}) },
     new Set([prevScope, nextScope]),
   );
-  return {
-    panel: panelBySpace[nextScope] ?? null,
-    panelBySpace,
-    subagentAside: null,
-  };
+  return { panel: panelBySpace[nextScope] ?? null, panelBySpace, subagentAside: null };
 }
 
 function isDetachedDirtyFileTab(
@@ -879,7 +878,7 @@ export function setSelectedSpace(
       nextVisible[0]?.id ??
       (isDetachedDirtyFileTab(currentActiveTab, dirtyMap) ? s.active : s.tabs.find((t) => isDetachedDirtyFileTab(t, dirtyMap))?.id) ??
       null;
-    const panelPatch = spacePanelTransition(s, selectedSpace);
+    const panelPatch = spacePanelTransition(s, selectedSpace, opts?.trigger === "auto" && s.selectedSpace === null);
     if (s.selectedSpace !== selectedSpace) {
       logAction("ui", "ui.space", {
         allSpaces: selectedSpace === null,
@@ -3586,7 +3585,7 @@ export { stableSplitLeafKeys } from "./fileTabDedupe";
 
 attachWorkspace({
   store: shellStore, activeTabIdForSpace, tabLeaves, focusedLeafOfTab,
-  openFileTab, openWebTab, openAssistantInlineBrowser,
+  openFileTab, openPortalTab, openWebTab, closeTab, openAssistantInlineBrowser,
   revealAttentionAgent(agentKey) {
     openAgentTab(agentKey, undefined, { trigger: "attention" });
     for (const tab of shellStore.get().tabs) {

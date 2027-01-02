@@ -17,7 +17,7 @@ mod plain_clipboard;
 mod commands;
 mod config;
 pub mod cookies;
-pub mod diagnostics; pub mod direct_net; pub mod direct_udp;
+pub mod diagnostics; pub mod direct_net; pub mod direct_net_mesh; pub mod direct_udp;
 mod drag_paths;
 pub mod energy;
 pub mod file_encoding;
@@ -32,7 +32,7 @@ mod local_models;
 pub mod local_session_events;
 pub mod local_term;
 mod logging;
-mod mainwin;
+mod mainwin; mod media_open;
 mod net;
 mod notifications;
 mod perm_companion;
@@ -1358,7 +1358,7 @@ pub fn run() {
             commands::hrp_cli_status,
             commands::hrp_skill_action,
             commands::local_reveal_in_folder,
-            commands::local_open_file,
+            commands::local_open_file, media_open::local_materialize_and_open,
             commands::local_agent_btw,
             commands::query_os_modifiers,
             commands::query_traffic_light_metrics,

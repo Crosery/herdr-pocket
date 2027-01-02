@@ -18,6 +18,7 @@ import { findPrograms } from "../create.ts";
 import { HUMAN_INPUT_CDP_TIMEOUT_MS, HumanInputLane, HumanInputTimeoutError, resolveHumanInputViewport, withBoundedViewportFlush, type HumanInputBudget, type HumanInputLaneStats } from "./humanInputLane.ts";
 import { findChromiumBinary, resolvePlaywrightBrowserRoots, type FindChromiumOptions } from "./chromiumDiscovery.ts";
 import { downscaleJpegToFit } from "./thumbResize.ts";
+import { CdpPoolIdleSupervisor, CdpSessionIdleController, collectPortalRuntimeStats, PORTAL_POOL_IDLE_SHUTDOWN_MS, type PortalRuntimeStats } from "./cdpIdleLifecycle.ts";
 
 export { findChromiumBinary, resolvePlaywrightBrowserRoots, type FindChromiumOptions };
 
@@ -661,7 +662,7 @@ export function buildChromiumLaunchArgs(opts: {
 
 const VIEWPORT_W = 1280;
 const VIEWPORT_H = 820;
-const IDLE_SHUTDOWN_MS = 180_000;
+const IDLE_SHUTDOWN_MS = PORTAL_POOL_IDLE_SHUTDOWN_MS;
 export const MAX_NETWORK_ENTRIES = 1000;
 export const DEFAULT_MAX_BODY_CHARS = 2 * 1024 * 1024;
 export const MAX_BODY_CHARS_HARD_CAP = 16 * 1024 * 1024;
@@ -1650,6 +1651,7 @@ export class CdpSession {
   private lastFocusEditable = false;
   private readonly heldMouseButtons = new Map<"left" | "right" | "middle", { x: number; y: number }>();
   private readonly humanInputLane: HumanInputLane;
+  private readonly idleCtrl: CdpSessionIdleController;
   private viewportResizeInFlight = false;
   private viewportResizeGen = 0;
   private committedViewport: { width: number; height: number } | null = null;
@@ -1706,6 +1708,7 @@ export class CdpSession {
     this.browserContextId = browserContextId;
     this.isSoftwareRenderer = isSoftwareRenderer;
     this.humanInputLane = new HumanInputLane({ onPreemptPendingMove: () => { this.pendingMove = null; } });
+    this.idleCtrl = new CdpSessionIdleController({ autoFreeze: false, setLifecycleState: (state) => this.cdp("Page.setWebLifecycleState", { state }) });
     const norm = normalizeInitialViewport(initialViewport);
     if (norm) this.applyViewport(norm.width, norm.height, norm.dpr);
     this.committedViewport = { width: this.viewportW, height: this.viewportH };
@@ -1713,6 +1716,10 @@ export class CdpSession {
 
   markHumanInputViewportSynced(): void { this.humanInputLane.markViewportSynced(); }
   getHumanInputStats(): HumanInputLaneStats { return this.humanInputLane.getStats(); }
+  getIdleStats() { return { viewers: this.idleCtrl.viewerCount, activeCommands: this.idleCtrl.activeCommandCount, frozen: this.idleCtrl.isFrozen() }; }
+  setIdleActivityListener(listener: (() => void) | undefined): void { this.idleCtrl.setActivityListener(listener); }
+  armIdleIfUnused(): void { this.idleCtrl.armIfIdle(); }
+  beginAiCommand(): () => void { return this.idleCtrl.beginCommand("ai.command"); }
   getCommittedViewport(): { width: number; height: number } | null { return this.committedViewport ? { ...this.committedViewport } : null; }
 
   private applyViewport(width: number, height: number, dpr: number): void {
@@ -1796,6 +1803,7 @@ export class CdpSession {
   onFrame(cb: (frame: PortalFramePayload) => void): () => void {
     const wasEmpty = this.listeners.size === 0;
     this.listeners.add(cb);
+    this.idleCtrl.onViewerCountChanged(this.listeners.size);
     if (wasEmpty) this.listenerSessionGen += 1;
     if (this.screencastStopTimer) {
       clearTimeout(this.screencastStopTimer);
@@ -1807,6 +1815,7 @@ export class CdpSession {
     if (this.latestFrame) cb(this.latestFrame);
     return () => {
       this.listeners.delete(cb);
+      this.idleCtrl.onViewerCountChanged(this.listeners.size);
       if (this.listeners.size === 0) {
         this.listenerSessionGen += 1;
         if (!this.closed) {
@@ -3993,9 +4002,10 @@ export class CdpSession {
       });
     }
     const id = this.nextId++;
+    const endIdleCmd = this.idleCtrl.beginCommand(method);
     return new Promise((resolve, reject) => {
-      const cleanupAbort = () => { budget?.signal?.removeEventListener("abort", onAbort); };
-      const onAbort = () => { if (!this.pending.delete(id)) return; clearTimeout(timer); reject(new HumanInputTimeoutError(`CDP ${method} 已超时取消`)); };
+      const cleanupAbort = () => { budget?.signal?.removeEventListener("abort", onAbort); endIdleCmd(); };
+      const onAbort = () => { if (!this.pending.delete(id)) return; clearTimeout(timer); cleanupAbort(); reject(new HumanInputTimeoutError(`CDP ${method} 已超时取消`)); };
       const timer = setTimeout(() => { if (!this.pending.delete(id)) return; cleanupAbort(); reject(new Error(`CDP ${method} 超时`)); }, effectiveTimeoutMs);
       timer.unref?.();
       budget?.signal?.addEventListener("abort", onAbort, { once: true });
@@ -4399,6 +4409,7 @@ export class CdpSession {
       this.postLoadTimer = null;
     }
     const closeErr = new Error("浏览器已关闭");
+    this.idleCtrl.dispose();
     this.humanInputLane.close(closeErr);
     // Notify error waiters FIRST so strict `waitForLoadState()` rejects instead of resolving via `loadResolvers`.
     for (const errCb of [...this.loadErrorWaiters]) errCb(closeErr);
@@ -4473,7 +4484,7 @@ export class CdpBrowserPool {
   private browserPending = new Map<number, CdpPending>();
   private browserNextId = 1;
   private browserStarting: Promise<void> | null = null;
-  private idleTimer: NodeJS.Timeout | null = null;
+  private readonly idleSupervisor: CdpPoolIdleSupervisor;
   private prunedStale = false;
   private cachedBrowserUa: { cleanUa: string; userAgentMetadata: ChromiumClientHintsMetadata } | null = null;
   private standbySessions: CdpSession[] = [];
@@ -4527,17 +4538,27 @@ export class CdpBrowserPool {
 
   constructor(
     profileRoot = join(stateDir(), "portal-chrome"),
-    opts?: { preferHeadlessShell?: boolean; persistentProfile?: boolean; profileSubdir?: string; backingScale?: 1 | 2 },
+    opts?: { preferHeadlessShell?: boolean; persistentProfile?: boolean; profileSubdir?: string; backingScale?: 1 | 2; idleShutdownMs?: number },
   ) {
     this.profileRoot = profileRoot;
     this.preferHeadlessShell = opts?.preferHeadlessShell !== false;
     this.backingScale = opts?.backingScale ?? 1;
     this.isPersistentRuntime = Boolean(opts?.persistentProfile || opts?.profileSubdir);
-    this.runtimeDir = opts?.profileSubdir
-      ? join(this.profileRoot, opts.profileSubdir)
-      : opts?.persistentProfile
-        ? join(this.profileRoot, "ai-profile")
-        : join(this.profileRoot, `runtime-${process.pid}`);
+    this.runtimeDir = opts?.profileSubdir ? join(this.profileRoot, opts.profileSubdir) : opts?.persistentProfile ? join(this.profileRoot, "ai-profile") : join(this.profileRoot, `runtime-${process.pid}`);
+    this.idleSupervisor = new CdpPoolIdleSupervisor({
+      idleShutdownMs: opts?.idleShutdownMs ?? IDLE_SHUTDOWN_MS,
+      readActivity: () => {
+        const s = this.getRuntimeStats();
+        return { hasRunningBrowser: s.portalBrowserAlive, attachedExternalCef: this.attachedExternalCef, totalViewers: s.portalActiveViewers, totalActiveCommands: s.portalActiveCommands };
+      },
+      onIdleShutdown: () => { this.closeAll(); },
+    });
+  }
+
+  getRuntimeStats(): PortalRuntimeStats { return collectPortalRuntimeStats(this.sessions.values(), Boolean(this.browserProc && this.browserProc.exitCode === null && !this.browserProc.killed)); }
+  private registerSession(portalId: string, session: CdpSession): void {
+    this.sessions.set(portalId, session); this.sessionsByTargetId.set(session.targetId, session);
+    session.setIdleActivityListener(() => this.idleSupervisor.reconcile()); session.armIdleIfUnused();
   }
 
   onPopupCreated(cb: (info: PopupTargetInfo) => void): () => void {
@@ -4772,10 +4793,7 @@ export class CdpBrowserPool {
   }
 
   private cleanupSharedBrowser(killProc = true): void {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-    }
+    this.idleSupervisor.cancel();
     this.disposeStandbySessions(false);
     this.clearAllCookieDigestScopes();
     this.explicitTargets.clear();
@@ -4841,10 +4859,7 @@ export class CdpBrowserPool {
   }
 
   private async ensureSharedBrowser(): Promise<void> {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-    }
+    this.idleSupervisor.cancel();
     if (
       (this.attachedExternalCef || (this.browserProc && this.browserProc.exitCode === null && !this.browserProc.killed)) &&
       this.browserWs?.readyState === WebSocket.OPEN &&
@@ -5357,8 +5372,7 @@ export class CdpBrowserPool {
         continue;
       }
       entry.session.rebindPortalId(portalId);
-      this.sessions.set(portalId, entry.session);
-      this.sessionsByTargetId.set(entry.session.targetId, entry.session);
+      this.registerSession(portalId, entry.session);
       this.scheduleEphemeralStandbyRefill();
       return entry;
     }
@@ -5426,8 +5440,7 @@ export class CdpBrowserPool {
         ? { windowBoundsResize: (w, h) => this.syncTargetWindowBounds(targetId, w, h) }
         : {}),
     });
-    this.sessions.set(portalId, session);
-    this.sessionsByTargetId.set(targetId, session);
+    this.registerSession(portalId, session);
     return session;
   }
 
@@ -5658,8 +5671,7 @@ export class CdpBrowserPool {
     if (!mutedBrowser && !opts?.browserContextId && !this.attachedExternalCef) {
       const standby = this.claimStandbySession(portalId);
       if (standby) {
-        this.sessions.set(portalId, standby);
-        this.sessionsByTargetId.set(standby.targetId, standby);
+        this.registerSession(portalId, standby);
         // Pre-size standby tab to exact stage viewport BEFORE first frame or navigation (zero 1280×820 62% flash!).
         if (initialVp) {
           await standby.setViewport(initialVp.width, initialVp.height, initialVp.dpr).catch(() => {});
@@ -5700,8 +5712,7 @@ export class CdpBrowserPool {
         windowBoundsResize: (w, h) => this.syncTargetWindowBounds(targetId, w, h),
       });
       if (audio && !audio.current()) audio.revoke();
-      this.sessions.set(portalId, session);
-      this.sessionsByTargetId.set(targetId, session);
+      this.registerSession(portalId, session);
       if (!opts?.browserContextId) {
         this.scheduleStandbyRefill();
       }
@@ -5759,22 +5770,7 @@ export class CdpBrowserPool {
     } else {
       void this.browserCdpRaw("Target.closeTarget", { targetId: s.targetId }).catch(() => {});
     }
-    if (this.sessions.size === 0 && !this.idleTimer) {
-      this.idleTimer = setTimeout(() => {
-        this.idleTimer = null;
-        if (this.sessions.size === 0) {
-          this.cleanupSharedBrowser(true);
-          if (!this.isPersistentRuntime) {
-            try {
-              rmSync(this.runtimeDir, { recursive: true, force: true });
-            } catch {
-              // ignore
-            }
-          }
-        }
-      }, IDLE_SHUTDOWN_MS);
-      this.idleTimer.unref?.();
-    }
+    this.idleSupervisor.reconcile();
   }
 
   closeAll(): void {

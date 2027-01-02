@@ -2,6 +2,7 @@
 .mp-shell.is-v3 .phone-dock {
   flex: none;
   width: 100%;
+  box-sizing: border-box;
   padding-bottom: max(12px, var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
   background: var(--surface);
   border-top: 1px solid var(--divider);
@@ -214,8 +215,8 @@ button.phone-slot { cursor: pointer; }
 /* Short screens should open and settle on whole touch targets. Keep header
    and row heights on the same grid, and paint dividers inside that grid. */
 @supports (height: round(down, 100cqh, 44px)) {
-  /* Full card + four caption/gutter pairs + thirteen phone targets. */
-  @container preferences (88px <= height < calc(92px + 4 * 30px + 13 * 44px)) {
+  /* Full card + three caption/gutter pairs + seven phone targets. */
+  @container preferences (88px <= height < calc(92px + 3 * 30px + 7 * 44px)) {
     .phone-settings-inner {
       max-height: round(down, 100cqh, var(--touch-row));
       overflow-y: auto;

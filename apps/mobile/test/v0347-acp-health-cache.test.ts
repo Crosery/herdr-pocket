@@ -41,6 +41,7 @@ installMobileTsxHooks({ namespace: "acp-viewer", stubs: {
   "../../components/pocket":components("PocketButton","PocketSpinner","RowAction"),
   "../../components/AddModelSheet":components("AddModelSheet"),
   "../../components/ModelBrandIcon":components("ModelBrandIcon"),
+  "../../components/MobileConfigKeyboardFrame":`export const CONFIG_SCROLL_FRAME_STYLE={flex:1},useConfigScrollBottomPad=()=>0,MobileConfigKeyboardFrame="MobileConfigKeyboardFrame";`,
   "../../lib/assistantConfig":configModule, "./assistantConfig":configModule,
   "../../lib/format":'export const relTime=()=>"";',
   "../../lib/modelErrors":'export const modelErrorText=()=>"";',

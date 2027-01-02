@@ -5,7 +5,7 @@
  */
 import { hasPromptEvidence, promptStatus } from "../lib/agentPromptEvidence";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Bell, BookOpen, ChevronRight, Folder, Monitor, Plus, Trash2, Users } from "lucide-react";
+import { ArrowLeft, Bell, BookOpen, CalendarDays, ChevronDown, ChevronRight, Folder, Monitor, Plus, Trash2, Users } from "lucide-react";
 import { appendBotRoomMention, type BotRoomReplyMode, type Device } from "@herdr-pocket/protocol";
 import { AssistantPhoneMemoTab } from "../components/AssistantPhoneMemoTab";
 import { BotChatBusyIndicator, BotChatComposer, BotChatLiveReplyRow, BotChatMessageRow } from "../components/BotChatSurface";
@@ -145,11 +145,17 @@ export function resolveWebAssistantStatusLine(input: {
 export function ExperimentalAssistantHubWeb({
   onOpenAgent,
   onOpenWorkbench,
+  onOpenTasks,
+  openTasksCount = 0,
+  partners,
   onOpenAdvancedMemories,
   openMemoSignal,
 }: {
   onOpenAgent: (agentKey: string, tab?: "chat" | "term") => void;
   onOpenWorkbench?: (agentKey: string) => void;
+  onOpenTasks?: () => void;
+  openTasksCount?: number;
+  partners?: { unread: number; open: () => void };
   onOpenAdvancedMemories?: (ctx?: { assistantId?: string; assistantName?: string; memoId?: string }) => void;
   openMemoSignal?: number;
 }) {
@@ -364,10 +370,11 @@ export function ExperimentalAssistantHubWeb({
     }
   };
 
+  const mainQuickEntry = quickRailItems.find((it) => it.kind === "main") ?? null;
   return (
     <div ref={rootRef} className="mp-exp-asst-root" data-handoff-phase={h5HandoffPhase !== "idle" ? h5HandoffPhase : undefined} data-testid="experimental-assistant-hub-web">
       <div
-        className="mp-exp-asst-header"
+        className="mp-exp-asst-header is-compact-single" data-glass-bar="1"
         onTouchStart={(e) => {
           const t = e.touches[0];
           if (t) headerSwipeRef.current = { x: t.clientX, y: t.clientY };
@@ -382,79 +389,76 @@ export function ExperimentalAssistantHubWeb({
           if (dx <= -28 && Math.abs(dx) > Math.abs(dy) * 1.35) setTeamOpen(true);
         }}
       >
-        <div className="mp-exp-asst-row hp-hero-row">
-          <div className="hp-left-actions">
-            <PocketIconButton tooltip="团队与对话" active={Boolean(activeRoom)} onClick={() => setTeamOpen(true)}>
-              <Users size={19} />
-            </PocketIconButton>
-            <PocketIconButton tooltip={workspace} data-testid="experimental-web-workspace-pill" onClick={() => setWorkspaceOpen(true)}>
-              <Monitor size={19} />
-              {onlineHosts.length ? <span className="hp-station-dot" aria-hidden /> : null}
-            </PocketIconButton>
-            <MobileQuotaStatusDotWeb testId="experimental-web-assistant-quota-dot" onOpen={() => setQuotasOpen(true)} />
-          </div>
-          {activeRoom ? (
-            <PocketButton variant="ghost" className="hp-room mp-exp-handoff-header" onClick={() => setTeamOpen(true)}>
-              <strong className="truncate">{roomTitle}</strong>
-              <small className="truncate">{direct ? "专项助理 · 私聊" :
-                activeRoom.memberBotIds.length + " 位助理 · " + REPLY_MODES.find(m => m.value === activeRoom.replyMode)?.label}</small>
-            </PocketButton>
-          ) : <span className="mp-exp-handoff-header"><PhoneAssistantHeroWeb name={assistantName} status={statusLine} workspace={workspace} onOpenChange={setHeroOpen} /></span>}
-          <div className="hp-right-actions">
+        <div className="mp-exp-asst-row is-clean-bar">
+          <button
+            type="button"
+            className="mp-exp-asst-switcher"
+            data-testid="exp-web-assistant-switcher"
+            aria-label={activeRoom ? `${roomTitle}，切换助理或房间` : `${assistantName}，${statusLine}，切换助理或编辑形象`}
+            onClick={() => setTeamOpen(true)}
+          >
+            <span className="mp-exp-asst-avatar">
+              {mainQuickEntry ? (
+                <img src={mainQuickEntry.avatarSrc} alt="" width={28} height={28} />
+              ) : (
+                <span className="mp-exp-asst-avatar-fallback" aria-hidden>{assistantName.slice(0, 1)}</span>
+              )}
+              <span className={`mp-exp-asst-live-dot${online ? " is-online" : ""}`} aria-hidden />
+            </span>
+            <span className="mp-exp-asst-switcher-text">
+              <strong className="truncate">{activeRoom ? roomTitle : assistantName}</strong>
+              <small className="truncate">
+                {activeRoom
+                  ? (direct ? "专项助理 · 私聊" : `${activeRoom.memberBotIds.length} 位助理 · ${REPLY_MODES.find((m) => m.value === activeRoom.replyMode)?.label}`)
+                  : statusLine}
+              </small>
+            </span>
+            <ChevronDown size={15} className="mp-exp-asst-caret" aria-hidden />
+          </button>
+          <div className="mp-exp-asst-actions">
+            <MobileQuotaStatusDotWeb alertOnly testId="experimental-web-assistant-quota-dot" onOpen={() => setQuotasOpen(true)} />
+            {partners ? (
+              <PocketIconButton
+                tooltip={partners.unread > 0 ? `伙伴（${partners.unread} 条未读）` : "伙伴"}
+                aria-label="伙伴"
+                className="hp-need"
+                data-testid="phone-partners-entry"
+                onClick={partners.open}
+              >
+                <Users size={18} />
+                {partners.unread > 0 ? <span className="hp-need-dot" aria-hidden /> : null}
+              </PocketIconButton>
+            ) : null}
+            {onOpenTasks ? (
+              <PocketIconButton
+                tooltip={openTasksCount > 0 ? `任务与日程（${openTasksCount} 项待办）` : "任务与日程"}
+                aria-label="任务与日程"
+                data-testid="experimental-web-tasks-btn"
+                onClick={onOpenTasks}
+              >
+                <CalendarDays size={18} />
+              </PocketIconButton>
+            ) : null}
             <PocketIconButton
-              tooltip="备忘录" aria-label="备忘录"
-              data-testid="experimental-web-memo-btn" onClick={() => setMemoOpen(true)}
+              tooltip="备忘录"
+              aria-label="备忘录"
+              data-testid="experimental-web-memo-btn"
+              onClick={() => setMemoOpen(true)}
             >
               <BookOpen size={18} />
             </PocketIconButton>
             <PocketIconButton
-              tooltip={statusLine} aria-label={`需要你，${totalNeedsYou} 项，${statusLine}`}
-              className="hp-need" data-testid="experimental-web-needs-bell" onClick={() => setNeedsOpen(true)}
+              tooltip={statusLine}
+              aria-label={`需要你，${totalNeedsYou} 项，${statusLine}`}
+              className="hp-need"
+              data-testid="experimental-web-needs-bell"
+              onClick={() => setNeedsOpen(true)}
             >
-              <Bell size={19} />
+              <Bell size={18} />
               {totalNeedsYou > 0 ? <span className="hp-need-dot" aria-hidden /> : null}
             </PocketIconButton>
           </div>
         </div>
-        {quickRailItems.length > 1 ? (
-          <nav
-            className="mp-exp-quick-strip"
-            aria-label="快速切换助理"
-            data-testid="experimental-web-assistant-strip"
-          >
-            {quickRailItems.map((entry) => {
-              const isSelected =
-                entry.kind === "main"
-                  ? !activeRoom
-                  : Boolean(activeRoom?.kind === "direct" && activeRoom.directBotId === entry.id);
-              return (
-                <button
-                  key={entry.id}
-                  type="button"
-                  className={`mp-exp-quick-pill${isSelected ? " is-active" : ""}`}
-                  data-testid={`exp-web-quick-switch-${entry.id}`}
-                  aria-current={isSelected ? "page" : undefined}
-                  onClick={() => {
-                    if (entry.kind === "main") h5HandoffRef.current?.transitionTo(null);
-                    else void openDirectSpecialist(entry.id, entry.failedRoomId ?? entry.targetRoomId);
-                  }}
-                >
-                  {entry.kind === "main" ? (
-                    <span className="aqr-main-plate is-sm" style={{ width: 20, height: 20 }}>
-                      <img src={entry.avatarSrc} alt="" className="aqr-main-img" width={20} height={20} />
-                    </span>
-                  ) : (
-                    <BotAvatarImg bot={entry.avatarSubject} size={20} status="idle" alt="" />
-                  )}
-                  <span className="truncate" style={{ maxWidth: 96 }}>{entry.name}</span>
-                  {entry.status !== "idle" ? (
-                    <span className={`mp-exp-quick-dot is-${entry.status}`} aria-hidden="true" />
-                  ) : null}
-                </button>
-              );
-            })}
-          </nav>
-        ) : null}
       </div>
 
       {activeRoom ? (
@@ -564,9 +568,16 @@ export function ExperimentalAssistantHubWeb({
           setCreateRoomMode(false);
           if (room) { h5HandoffRef.current?.commitImmediate(room.roomId); setTeamOpen(false); }
         }} /> : <div className="stack" style={{ gap: 8 }}>
-          <button type="button" className={`mp-exp-modal-item${!activeRoom ? " active" : ""}`} onClick={() => { h5HandoffRef.current?.commitImmediate(null); setTeamOpen(false); }}>
-            <span className="grow"><strong>{assistantName}（主助理）</strong><span className="faint" style={{ display: "block", fontSize: 12 }}>全局调度、日常对话与提醒</span></span>
-          </button>
+          <div className="between" style={{ gap: 8, paddingBottom: 4 }}>
+            <PhoneAssistantHeroWeb name={assistantName} status={statusLine} workspace={workspace} onOpenChange={setHeroOpen} />
+            <div className="grow" style={{ minWidth: 0 }}>
+              <strong>{assistantName}（主助理）</strong>
+              <span className="faint" style={{ display: "block", fontSize: 12 }}>点左侧头像可编辑形象与称呼</span>
+            </div>
+            <PocketButton size="sm" variant={!activeRoom ? "primary" : "soft"} onClick={() => { h5HandoffRef.current?.commitImmediate(null); setTeamOpen(false); }}>
+              {!activeRoom ? "当前对话" : "切回主对话"}
+            </PocketButton>
+          </div>
           {(projectOverview?.projects ?? []).map((entry) => {
             const meta = quickRailItems.find((it) => it.id === entry.bot.projectId);
             const activeDirect = Boolean(activeRoom?.kind === "direct" && activeRoom.directBotId === entry.bot.projectId);

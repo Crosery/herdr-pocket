@@ -307,10 +307,16 @@
 
 @keyframes chatStreamSheen {
   0% {
-    background-position: 120% 0;
+    opacity: 0.62;
+    transform: translate3d(0, 0, 0);
+  }
+  48% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
   }
   100% {
-    background-position: -120% 0;
+    opacity: 0.92;
+    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -328,20 +334,9 @@
   .t3-inline-think-title.is-streaming,
   .t3-work-preview.is-streaming,
   .t3-live-shine {
-    background-image: linear-gradient(
-      105deg,
-      var(--faint) 0%,
-      var(--faint) 36%,
-      color-mix(in srgb, var(--ink) 78%, var(--faint)) 50%,
-      var(--faint) 64%,
-      var(--faint) 100%
-    );
-    background-size: 240% 100%;
-    -webkit-background-clip: text;
-    background-clip: text;
-    -webkit-text-fill-color: transparent;
-    /* Moving a text-clipped gradient repaints the transcript in WebKit.
-       Sweep once when the row starts streaming, then keep the text still. */
+    color: var(--muted);
+    /* Pure GPU-composited opacity sweep once when the row starts streaming
+       (zero background-position or text-clip repaints in WebKit). */
     animation: chatStreamSheen 1.8s linear 1;
   }
 
@@ -350,14 +345,7 @@
   :root[data-theme="dark"] .t3-inline-think-title.is-streaming,
   :root[data-theme="dark"] .t3-work-preview.is-streaming,
   :root[data-theme="dark"] .t3-live-shine {
-    background-image: linear-gradient(
-      105deg,
-      var(--muted) 0%,
-      var(--muted) 36%,
-      var(--ink) 50%,
-      var(--muted) 64%,
-      var(--muted) 100%
-    );
+    color: var(--ink);
   }
 
   .t3-thinking-block > .t3-thought-detail.is-streaming,

@@ -220,7 +220,7 @@ async function seedAndMount(theme) {
   });
 }
 
-function auditLayout(rootSelector = ".settings-frame") {
+function auditLayout(rootSelector = "body") {
   const container = document.querySelector(rootSelector);
   const vw = window.innerWidth;
   const vh = window.innerHeight;
@@ -228,9 +228,11 @@ function auditLayout(rootSelector = ".settings-frame") {
   const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
   const hasEmoji = emojiRe.test(container.innerText || "");
 
-  // Audit all server/migration cards, buttons, badges, checkboxes, and disclosure toggle.
+  // Audit all server/migration cards, buttons, badges, checkboxes, and disclosure toggle (inside modal when open).
+  const modal = document.querySelector('[role="dialog"]');
+  const scopeRoot = modal || container;
   const scope = [
-    ...container.querySelectorAll('[data-testid="current-server-card"], [data-testid="official-server-login"], [data-testid="server-migration-root"], [data-testid="self-hosted-deploy-disclosure"]'),
+    ...scopeRoot.querySelectorAll('[data-testid="current-server-card"], [data-testid="official-server-login"], [data-testid="server-migration-root"], [data-testid="self-hosted-deploy-disclosure"]'),
   ];
   const squashed = [];
   const clipped = [];
@@ -433,12 +435,17 @@ test("B-33 real Chromium E2E: official node label, collapsible deploy guide, 1-c
         for (const theme of THEMES) {
           const ctx = `${vp.name}/${theme}`;
           await page.evalJson(`window.run.seedAndMount(${JSON.stringify(theme)})`);
-          await page.waitFor('window.run.exists("[data-testid=\\"current-server-card\\"]") && window.run.exists("[data-testid=\\"server-migration-panel\\"]")');
+          await page.waitFor('window.run.exists("[data-testid=\\"current-server-card\\"]") && window.run.exists("[data-testid=\\"machines-open-migration-modal-btn\\"]")');
 
-          // 1. Official node accurately labeled「官方节点」— NEVER「自建云端中继」!
+          // 0. Main MachinesPane keeps current server clean & hides migration/deploy wizard inside modal until requested
+          assert.equal(await page.evalJson('window.run.exists("[data-testid=\\"server-migration-panel\\"]")'), false, `${ctx}: migration panel must stay inside modal until opened`);
           assert.equal(await page.evalJson('window.run.attr("[data-testid=\\"current-server-card\\"]", "data-server-mode")'), "official", `${ctx}: mode must be official`);
           const modeBadge = await page.evalJson('window.run.queryText("[data-testid=\\"current-server-mode-badge\\"]")');
           assert.equal(modeBadge, "官方节点", `${ctx}: badge must read 官方节点`);
+
+          // Open the Server Switch & Migration modal
+          await page.evalJson('window.run.click("[data-testid=\\"machines-open-migration-modal-btn\\"]")');
+          await page.waitFor('window.run.exists("[data-testid=\\"server-migration-panel\\"]")');
 
           // 2. Self-hosted 3-card deploy guide collapsed by default when connected, reversible toggle works,
           //    and expanding shows ZERO "当前模式" active highlight on self-hosted cards!
@@ -502,6 +509,11 @@ test("B-33 real Chromium E2E: official node label, collapsible deploy guide, 1-c
           await page.evalJson('window.run.click("[data-testid=\\"switch-server-profile-btn\\"]")');
           await page.waitFor('window.run.getCurrentServer() === "https://self.pocket.example.com"');
           assert.equal(await page.evalJson('window.run.attr("[data-testid=\\"current-server-card\\"]", "data-server-mode")'), "relay", `${ctx}: switched back to self-hosted relay`);
+
+          // 6b. Modal closes cleanly via Escape (bidirectional reversibility)
+          await page.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+          await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+          await page.waitFor('!window.run.exists("[data-testid=\\"server-migration-panel\\"]")');
         }
       }
 

@@ -419,6 +419,7 @@ describe("V326-CHROME-01: Real Headless Chrome multi-resolution Light/Dark & Mob
       assert.equal(EMOJI_RE.test(expSnap.text), false, "ExperimentalPane must contain zero emoji");
 
       await clickSelector('[data-section="machines"]');
+      await clickSelector('[data-testid="machines-advanced-disclosure-toggle"]');
       const autoCollab = '[data-testid="machines-graduated-section"] button[role="switch"][data-testid="machines-hrp-auto-collab-switch"]';
       const current = `document.querySelector(${JSON.stringify(autoCollab)})?.getAttribute("aria-checked")`;
       await waitForExpr(`Boolean(${current})`);
@@ -467,8 +468,8 @@ describe("V326-CHROME-01: Real Headless Chrome multi-resolution Light/Dark & Mob
       await resize(390, 844, true);
       await cdp("Page.navigate", { url: baseUrl });
       await cdp("Page.bringToFront");
-      // The single phone layout exposes Settings through More → Settings → Labs.
-      for (const id of ["mp-exp-tab-more", "phone-more-settings", "phone-setting-labs"]) {
+      // The 4-tab phone layout exposes Settings directly via Tab 4 → 关于与实验 → 实验室.
+      for (const id of ["mp-exp-tab-settings", "phone-setting-about", "phone-setting-labs"]) {
         const selector = `[data-testid="${id}"]`;
         await waitForExpr(`Boolean(document.querySelector(${JSON.stringify(selector)}))`);
         await settle();

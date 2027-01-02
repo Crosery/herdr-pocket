@@ -67,6 +67,7 @@ export interface SocialPhoneServiceDeps {
   deliveryTimeoutMs?: number;
   /** Relay bridges own a single-use delivery handle. A draft without that handle is not sent. */
   requireDelivery?: boolean;
+  onEvent?: (ev: { kind: string; level: "info" | "warn" | "error"; msg: string; data?: Record<string, unknown> }) => void;
   fetchImpl?: typeof fetch;
   now?: () => number;
 }
@@ -182,7 +183,15 @@ export class SocialPhoneService {
     }
 
     const lease = this.turns.begin({threadId,channel:input.channel,bindingId,roomId:input.roomId,externalMessageId:input.externalMessageId});
+    const startedAt = this.now();
+    const traceId = input.traceId?.trim() || `tr_sp_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const turnId = input.externalMessageId ? JSON.stringify([threadId, input.externalMessageId]) : opId;
+    const emitDelivery = (level: "info" | "warn" | "error", outcome: string, extra?: Record<string, unknown>) => {
+      this.deps.onEvent?.({
+        kind: "social.delivery", level, msg: `social ${input.channel} ${outcome}`,
+        data: { traceId, channel: input.channel, chatType, assistantId, bindingId, threadId, ms: Math.max(0, this.now() - startedAt), outcome, ...extra },
+      });
+    };
     const settle = () => this.emitActivity({ opId, turnId, assistantId, channel: input.channel, threadId, phase: "reading", targetLabel, settled: true });
     const markInboundDone = () => { if (recordedInboundId) this.store.setInboundProcessingState(recordedInboundId, "done"); };
     const markInboundFailed = (err: unknown) => {
@@ -197,7 +206,7 @@ export class SocialPhoneService {
       const isTakenOver = () => lease.signal.aborted ||
         this.store.isThreadTakenOver({ threadId, assistantId, bindingId, channel: input.channel, roomId: input.roomId, externalThreadId: input.externalThreadId });
       // Persistent per-thread owner takeover pauses assistant auto-reply cleanly.
-      if (isTakenOver() || (assistantId !== "main" && !input.askOverride)) { markInboundDone(); settle(); return ""; }
+      if (isTakenOver() || (assistantId !== "main" && !input.askOverride)) { markInboundDone(); settle(); emitDelivery("info", "suppressed", { reason: isTakenOver() ? "taken_over" : "non_main_without_override" }); return ""; }
 
       this.emitActivity({ opId, turnId, assistantId, channel: input.channel, threadId, phase: "drafting", targetLabel });
       const priorPartitionContext = !input.askOverride
@@ -211,7 +220,9 @@ export class SocialPhoneService {
       const ingestPayload: InboundChannelMessage = {
         text: input.text ?? "", origin: input.origin, senderRole: input.senderRole, isMentioned: input.isMentioned,
         ...(input.bypassSideJudge ? { bypassSideJudge: true } : {}),
+        ...(input.inboundImages?.length ? { inboundImages: input.inboundImages } : {}),
       };
+      Object.defineProperty(ingestPayload, "traceId", { value: traceId });
       if (priorPartitionContext) {
         Object.defineProperties(ingestPayload, {
           priorPartitionContext: {value: priorPartitionContext},
@@ -222,19 +233,21 @@ export class SocialPhoneService {
       const rawReply = input.askOverride
         ? await input.askOverride().catch((error) => {
             markInboundFailed(error);
+            emitDelivery("error", "generation_failed", { errorCode: error instanceof Error ? error.message.slice(0, 120) : String(error).slice(0, 120) });
             this.emitActivity({ opId, turnId, assistantId, channel: input.channel, threadId, phase: "failed", targetLabel });
             throw error;
           })
         : (await assistant.ingestChannelMessage(ingestPayload).catch((error) => {
             markInboundFailed(error);
+            emitDelivery("error", "generation_failed", { errorCode: error instanceof Error ? error.message.slice(0, 120) : String(error).slice(0, 120) });
             this.emitActivity({ opId, turnId, assistantId, channel: input.channel, threadId, phase: "failed", targetLabel });
             throw error;
           })).reply;
 
       // Re-verify takeover & source recall AFTER async generation so either aborts outbound send!
-      if (isTakenOver() || isSourceRecalled()) { markInboundDone(); settle(); return ""; }
+      if (isTakenOver() || isSourceRecalled()) { markInboundDone(); settle(); emitDelivery("info", "suppressed", { reason: isTakenOver() ? "taken_over" : "recalled" }); return ""; }
       const reply = rawReply?.trim() ?? "";
-      if (!reply) { markInboundDone(); settle(); return ""; }
+      if (!reply) { markInboundDone(); settle(); emitDelivery("warn", "empty_reply", { reason: "empty_reply" }); return ""; }
 
       this.emitActivity({ opId, turnId, assistantId, channel: input.channel, threadId, phase: "sending", targetLabel, detail: reply.slice(0, 60) });
       // Fence a crash after the provider accepts but before we can persist its receipt.
@@ -243,9 +256,10 @@ export class SocialPhoneService {
         ? await awaitBridgeReceipt(input.channel, this.defaultDeliveryTimeoutMs, active =>
             input.deliverReply!(reply, () => active() && !isTakenOver() && !isSourceRecalled()))
         : {ok: !this.deps.requireDelivery, error: "missing_bridge_delivery"};
-      if (delivery.suppressed) { markInboundDone(); settle(); return ""; }
+      if (delivery.suppressed) { markInboundDone(); settle(); emitDelivery("info", "suppressed", { reason: "delivery_suppressed" }); return ""; }
       if (!delivery.ok) {
         if (recordedInboundId) this.store.setInboundProcessingState(recordedInboundId, delivery.unverified ? "unverified" : "delivery_failed", delivery.error);
+        emitDelivery(delivery.unverified ? "warn" : "error", delivery.unverified ? "unverified" : "delivery_failed", { ...(delivery.error ? { errorCode: delivery.error.slice(0, 120) } : {}) });
         this.emitActivity({
           opId, turnId, assistantId, channel: input.channel, threadId,
           phase: delivery.unverified ? "unverified" : "failed", targetLabel, detail: delivery.error?.slice(0, 60),
@@ -261,6 +275,7 @@ export class SocialPhoneService {
         ...(externalReplyId ? { externalMessageId: externalReplyId } : {}),
         replyToMessageId: input.externalMessageId, deliveryState: "sent", statusTag: "自动回复",
       });
+      emitDelivery("info", "sent", { ...(externalReplyId ? { externalMessageId: externalReplyId } : {}) });
       this.emitActivity({ opId, turnId, assistantId, channel: input.channel, threadId, phase: "sent", targetLabel, detail: reply.slice(0, 60) });
       return reply;
     } finally {

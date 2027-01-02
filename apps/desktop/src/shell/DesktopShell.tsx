@@ -56,7 +56,11 @@ import {
 } from "../components/SessionRecoveryModal";
 import { PocketDroplet } from "../components/PocketDroplet";
 const AddDeviceModal = lazy(() => import("../views/DevicesView").then((m) => ({ default: m.AddDeviceModal })));
-import { reconcileHostSpacesWithOptimistic, registerOptimisticSpaceCreate } from "../lib/optimisticSpaceState";
+import {
+  commitCreatedDesktopSpace,
+  resolveDefaultNewSpaceHostId,
+  startOptimisticDesktopSpaceCreate,
+} from "../components/createSpace/optimisticSpaceCreate";
 import { CreateAgentModal } from "../views/AgentsView";
 import { buildSettingsNavGroups } from "../views/settings/settingsGroups";
 const SettingsFrame = onFirstMount(() => import("../views/settings/SettingsFrame").then(m => m.SettingsFrame));
@@ -161,7 +165,6 @@ import {
   openTasksPage,
   openWebTab,
   rebalanceTabSplits,
-  renameSpaceInShellStore,
   replaceAgentTabInPlace,
   setActiveTab,
   setPalette,
@@ -1095,93 +1098,8 @@ const DesktopCreateAgentHost = memo(function DesktopCreateAgentHost({
         const lookupNow = (k: string) => getAgentByKeyIndex(liveStore.get().agents).get(k);
         setSelectedSpace(targetSpaceKey, lookupNow, liveStore.get().spaces);
       }}
-      onCreated={(info) => {
-        const isShell = info.launcher === "shell";
-        const folderBase = (info.folder ?? "").replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "";
-        const resolvedSpaceName = info.spaceName?.trim() || folderBase || "workspace";
-        const localId = info.terminalId || info.agentKey.split("/").pop()?.replace(/^hc:/, "") || info.agentKey;
-        const optimisticCreatedAgent: Agent = {
-          key: info.agentKey,
-          deviceId: info.hostId,
-          source: "hc" as const,
-          localId,
-          harness: isShell ? "zsh" : info.launcher,
-          title: isShell ? "终端" : "新建 Agent",
-          where: resolvedSpaceName,
-          cwd: info.folder,
-          status: isShell ? ("idle" as const) : ("working" as const),
-          statusSince: Date.now(),
-          isShell,
-          updatedAt: Date.now(),
-        };
-        registerOptimisticAgent(optimisticCreatedAgent);
-        const optimisticSpace = {
-          id: info.spaceId || `sp-opt-${Date.now().toString(36)}`,
-          name: resolvedSpaceName,
-          ...(info.folder ? { folder: info.folder } : {}),
-          tabs: 1,
-          terminals: 1,
-          active: true,
-        };
-        registerOptimisticSpaceCreate(info.hostId, optimisticSpace);
-        liveStore.set((prev) => {
-          const curAgents = prev.agents[info.hostId] ?? [];
-          const nextAgents = curAgents.some((a) => a.key === info.agentKey)
-            ? curAgents
-            : [optimisticCreatedAgent, ...curAgents];
-          const curSpaces = prev.spaces[info.hostId] ?? [];
-          const hasSpace = curSpaces.some(
-            (sp) => (info.spaceId && sp.id === info.spaceId) || sp.name === resolvedSpaceName,
-          );
-          const nextSpaces = hasSpace
-            ? curSpaces.map((sp) => ({
-                ...sp,
-                active: (info.spaceId && sp.id === info.spaceId) || sp.name === resolvedSpaceName,
-              }))
-            : [...curSpaces.map((sp) => ({ ...sp, active: false })), optimisticSpace];
-          return {
-            ...prev,
-            agents: { ...prev.agents, [info.hostId]: nextAgents },
-            spaces: { ...prev.spaces, [info.hostId]: nextSpaces },
-            rev: prev.rev + 1,
-          };
-        });
-        const lookupNow = (k: string) => getAgentByKeyIndex(liveStore.get().agents).get(k);
-        if (localId) {
-          registerPendingTabPlacement(info.hostId, {
-            terminalId: localId,
-            agentKey: info.agentKey,
-            ...(info.spaceId ? { docSpaceId: info.spaceId } : {}),
-            docSpaceName: resolvedSpaceName,
-            ...(info.tabId ? { docTabId: info.tabId } : {}),
-            mode: "term",
-          });
-        }
-        // Single atomic transition (tab creation + selectedSpace switch) avoids intermediate work/empty flash.
-        openAgentTab(info.agentKey, "term", {
-          followSpace: true,
-          lookupAgent: lookupNow,
-          spacesMap: liveStore.get().spaces,
-          docMeta: {
-            docHostId: info.hostId,
-            ...(info.spaceId ? { docSpaceId: info.spaceId } : {}),
-            docSpaceName: resolvedSpaceName,
-            ...(info.tabId ? { docTabId: info.tabId } : {}),
-          },
-        });
-        void pullHostDocNow(info.hostId);
-        void rpcCall(info.hostId, "spaces.list", {})
-          .then((res) => {
-            const mergedSpaces = reconcileHostSpacesWithOptimistic(info.hostId, res.spaces);
-            liveStore.set((prev) => ({ ...prev, spaces: { ...prev.spaces, [info.hostId]: mergedSpaces }, rev: prev.rev + 1 }));
-            const serverSpace = info.spaceId ? mergedSpaces.find((sp) => sp.id === info.spaceId) : undefined;
-            if (serverSpace && serverSpace.name && serverSpace.name !== resolvedSpaceName) {
-              renameSpaceInShellStore(info.hostId, serverSpace.id, resolvedSpaceName, serverSpace.name);
-            }
-          })
-          .catch(() => {});
-        toast(isShell ? "已创建并打开终端" : "已创建并在终端中启动 Agent");
-      }}
+      onStartOptimisticCreate={(req) => startOptimisticDesktopSpaceCreate(req, toast)}
+      onCreated={(info) => commitCreatedDesktopSpace(info, toast)}
     />
   );
 });
@@ -1298,7 +1216,8 @@ export const DesktopShell = memo(function DesktopShell({
   }, []);
 
   const newSpace = useCallback((host?: string | null) => {
-    setCreate({ host: host ?? null, space: null, preferNewSpace: true });
+    const targetHost = resolveDefaultNewSpaceHostId(host, shellStore.get().selectedSpace, liveStore.get().devices);
+    setCreate({ host: targetHost, space: null, preferNewSpace: true });
   }, []);
   const newAgent = useCallback((host?: string | null, space?: string | null) => {
     if (host !== undefined || space !== undefined) {

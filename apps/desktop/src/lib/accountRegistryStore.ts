@@ -102,6 +102,34 @@ export function clearAccountRegistryFeedback(): void {
   }
 }
 
+export function setAccountRegistryFeedback(
+  feedback: { tone: "ok" | "error"; text: string } | null,
+): void {
+  currentFeedback = feedback ? { ...feedback, at: Date.now() } : null;
+  notify();
+}
+
+export function applyHostAccountsUpdate(
+  host: HostQuotaTarget,
+  accounts: readonly RegisteredAccountView[],
+  scopedProvider?: ManagedAccountProvider,
+): void {
+  const hostId = host.id.trim();
+  if (!hostId) return;
+  bumpHostEpoch(hostId);
+  const prev = hostEntries.get(hostId) ?? EMPTY_ENTRY;
+  const merged = mergeProviderAccounts(
+    prev.accounts,
+    attachHostIdentity(accounts, host),
+    scopedProvider,
+  );
+  setHostEntry(hostId, {
+    accounts: merged,
+    updatedAt: Date.now(),
+    loading: false,
+  });
+}
+
 export function resetAccountRegistryStoreForTest(): void {
   hostEntries.clear();
   inFlightReads.clear();
@@ -298,7 +326,19 @@ export async function switchHostAccount(
         loading: false,
       });
     }
-    if (res.ok) {
+    if (res.keychainAclBlocked === true) {
+      currentFeedback = {
+        tone: "error",
+        text: res.error || "macOS 钥匙串授权被拒，请解锁钥匙串或允许访问后重试",
+        at: Date.now(),
+      };
+    } else if (res.ok && res.verifiedLiveIdentity === false) {
+      currentFeedback = {
+        tone: "error",
+        text: res.error || "凭据已写入但实态校验未生效，请检查本机 CLI 登录状态或重试",
+        at: Date.now(),
+      };
+    } else if (res.ok) {
       const switchedRec = updatedAccounts.find((a) => a.provider === provider && a.id === (res.activeAccountId ?? accountId));
       const accountLabel = switchedRec?.label || switchedRec?.maskedEmail || accountId;
       currentFeedback = {

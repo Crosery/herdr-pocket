@@ -398,7 +398,6 @@ window.WebSocket = class {
 
 const params = new URLSearchParams(location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
-const v3 = params.get("v3") === "1";
 const server = params.get("server") || "https://t081-h5-qa.pocket.example.com";
 const withVodDup = params.get("vod") === "1";
 document.documentElement.dataset.theme = theme;
@@ -512,7 +511,6 @@ settingsStore.set((prev) => ({
   ...prev,
   server,
   deviceId: "phone-t081",
-  mobileUiV3: v3,
   theme,
   textScale: 1,
   showShells: false,
@@ -564,8 +562,8 @@ window.__t081Ready = true;
 `;
 }
 
-describe("T-081C real-browser E2E: 76 sessions / 23 projects across Classic & Experimental H5", () => {
-  test("390x844 Dark Classic + 320x680 Light Experimental: [已完成 15], project picker modal, collapse-all & agentTab", async (t) => {
+describe("T-081C real-browser E2E: 76 sessions / 23 projects on unified H5 Sessions Hub", () => {
+  test("390x844 Dark + 320x680 Light unified H5: [已完成 15], project locator, space folding, VOD disambiguation & server isolation", async (t) => {
     const chrome = findHeadlessChromeBinary();
     if (!chrome) {
       assert.ok(!process.env.CI, "desktop CI must have a browser");
@@ -618,12 +616,13 @@ describe("T-081C real-browser E2E: 76 sessions / 23 projects across Classic & Ex
     });
 
     const page = await launchRenderer(chrome);
-    t.after(async () => {
-      await page.close();
-    });
+    try {
 
+    // Polling cadence while waiting for Page.navigate to commit a fresh JS context.
+    const NAV_POLL_INTERVAL_MS = 40;
+    const NAV_TIMEOUT_MS = 20_000;
     const baseUrl = `http://127.0.0.1:${port}/`;
-    const navigateAndWait = async (url: string, readyExpr: string, timeoutMs = 20_000) => {
+    const navigateAndWait = async (url: string, readyExpr: string, timeoutMs = NAV_TIMEOUT_MS) => {
       try {
         await page.evalJson(`window.__t081PreNav = true`);
       } catch {
@@ -637,113 +636,135 @@ describe("T-081C real-browser E2E: 76 sessions / 23 projects across Classic & Ex
         } catch {
           // Ignore transient "Execution context was destroyed" while navigation commits.
         }
-        await new Promise((r) => setTimeout(r, 40));
+        await new Promise((r) => setTimeout(r, NAV_POLL_INTERVAL_MS));
       }
       throw new Error(`Timed out waiting after navigate(${url}) for: ${readyExpr}`);
     };
 
-    // --- 1) 390x844 Dark Classic MobileAgentsTab ---
+    const openProjectPicker = async () => {
+      await page.evalJson(`document.querySelector('[data-testid="mp-exp-scope-trigger"]')?.click()`);
+      await page.waitFor(`!!document.querySelector('[data-testid="mp-exp-scope-open-projects"]')`);
+      await page.evalJson(`document.querySelector('[data-testid="mp-exp-scope-open-projects"]')?.click()`);
+      await page.waitFor(`!!document.querySelector('[data-testid="mobile-project-picker-search"]')`);
+    };
+
+    const typeProjectSearch = async (query: string) => {
+      await page.evalJson(`(() => {
+        const input = document.querySelector('[data-testid="mobile-project-picker-search"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+        setter.call(input, ${JSON.stringify(query)});
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+    };
+
+    // --- 1) 390x844 Dark Unified H5 Sessions Hub (76 sessions / 23 projects) ---
     await page.send("Emulation.setDeviceMetricsOverride", {
       width: 390,
       height: 844,
       deviceScaleFactor: 2,
       mobile: true,
     });
-    await page.send("Page.navigate", { url: `${baseUrl}?theme=dark&v3=0` });
-    await page.waitFor('!!window.__t081Ready && !!document.querySelector(\'[data-testid="mobile-qf-project-trigger"]\')');
+    await navigateAndWait(
+      `${baseUrl}?theme=dark`,
+      '!!window.__t081Ready && !!document.querySelector(\'[data-testid="mp-exp-done-section"]\')',
+    );
 
-    const classicInitial = (await page.evalJson(`(() => {
+    const darkInitial = (await page.evalJson(`(() => {
       const vw = window.innerWidth;
-      const projText = document.querySelector('[data-testid="mobile-qf-project-trigger"]')?.textContent?.trim();
-      const doneText = document.querySelector('[data-testid="mobile-qf-done"]')?.textContent?.trim();
-      const collapseText = document.querySelector('[data-testid="mp-toggle-collapse-all-spaces"]')?.textContent?.trim();
-      const idleProjExpanded = document.querySelector('[data-testid="mp-space-toggle-h1:proj-16"]')?.getAttribute("aria-expanded");
-      const activeProjExpanded = document.querySelector('[data-testid="mp-space-toggle-h1:proj-01"]')?.getAttribute("aria-expanded");
+      const doneSec = document.querySelector('[data-testid="mp-exp-done-section"]');
+      const doneRows = [...(doneSec?.querySelectorAll('[data-testid^="mp-exp-session-row-"]') || [])];
+      const doneText = doneSec?.textContent || "";
       return {
         overflowX: document.documentElement.scrollWidth > vw,
-        projText,
-        doneText,
-        collapseText,
-        idleProjExpanded,
-        activeProjExpanded,
+        doneHeader: doneSec?.querySelector('.mp-v3-sec-head')?.textContent?.trim() || "",
+        doneRowCount: doneRows.length,
+        hasTavern: doneText.includes("酒馆"),
+        hasPlainIdleInDone: doneText.includes("空闲历史 1"),
+        hasOfflineInDone: doneText.includes("离线已完成不计入") || doneText.includes("离线未读不计入"),
+        hasShellInDone: doneText.includes("zsh 终端"),
+        hasDormantInDone: doneText.includes("休眠槽位"),
       };
     })()`)) as {
       overflowX: boolean;
-      projText?: string;
-      doneText?: string;
-      collapseText?: string;
-      idleProjExpanded: string | null;
-      activeProjExpanded: string | null;
+      doneHeader: string;
+      doneRowCount: number;
+      hasTavern: boolean;
+      hasPlainIdleInDone: boolean;
+      hasOfflineInDone: boolean;
+      hasShellInDone: boolean;
+      hasDormantInDone: boolean;
     };
 
-    assert.equal(classicInitial.overflowX, false);
-    assert.ok(classicInitial.projText?.includes("项目") && /\(\d+\)/.test(classicInitial.projText));
-    assert.ok(classicInitial.doneText?.includes("已完成") && classicInitial.doneText.includes("15"));
-    assert.equal(classicInitial.collapseText, "全部收起");
-    assert.equal(classicInitial.idleProjExpanded, "false", "Pure idle project space must default-collapse");
-    assert.equal(classicInitial.activeProjExpanded, "true", "Active project space must stay expanded");
+    assert.equal(darkInitial.overflowX, false, "Zero horizontal overflow at 390x844");
+    assert.equal(darkInitial.doneHeader, "已完成 · 15");
+    assert.equal(darkInitial.doneRowCount, 15, "Done section must list all 15 online non-shell non-dormant completed sessions");
+    assert.equal(darkInitial.hasTavern, true);
+    assert.equal(darkInitial.hasPlainIdleInDone, false);
+    assert.equal(darkInitial.hasOfflineInDone, false);
+    assert.equal(darkInitial.hasShellInDone, false);
+    assert.equal(darkInitial.hasDormantInDone, false);
 
-    // 1-tap 全部收起 collapses active spaces too; tapping again restores active spaces
-    await page.evalJson(`document.querySelector('[data-testid="mp-toggle-collapse-all-spaces"]')?.click()`);
-    await page.waitFor(`document.querySelector('[data-testid="mp-space-toggle-h1:proj-01"]')?.getAttribute("aria-expanded") === "false"`);
-    await page.evalJson(`document.querySelector('[data-testid="mp-toggle-collapse-all-spaces"]')?.click()`);
-    await page.waitFor(`document.querySelector('[data-testid="mp-space-toggle-h1:proj-01"]')?.getAttribute("aria-expanded") === "true"`);
+    // Space grouping toggle & per-space fold/expand roundtrip on the unified hub
+    await page.evalJson(`document.querySelector('button[aria-label="按空间分组"]')?.click()`);
+    await page.waitFor(`document.querySelectorAll('.mp-v3-space-row').length > 0`);
+    const beforeFoldCount = (await page.evalJson(`document.querySelectorAll('[data-testid^="mp-exp-session-row-"]').length`)) as number;
+    await page.evalJson(`document.querySelector('.mp-v3-space-row')?.click()`);
+    await page.waitFor(`document.querySelectorAll('[data-testid^="mp-exp-session-row-"]').length < ${beforeFoldCount}`);
+    await page.evalJson(`document.querySelector('.mp-v3-space-row')?.click()`);
+    await page.waitFor(`document.querySelectorAll('[data-testid^="mp-exp-session-row-"]').length === ${beforeFoldCount}`);
+    await page.evalJson(`document.querySelector('button[aria-label="按最近分组"]')?.click()`);
+    await page.waitFor(`document.querySelectorAll('.mp-v3-space-row').length === 0`);
 
-    // 1-tap [已完成 15] shows unread done + idle lastTurnDone (badged 已完成) and hides plain idle
-    await page.evalJson(`document.querySelector('[data-testid="mobile-qf-done"]')?.click()`);
-    await page.waitFor(`document.querySelector('[data-testid="mobile-qf-done"]')?.getAttribute("aria-pressed") === "true"`);
-    const doneFiltered = (await page.evalJson(`(() => {
-      const rows = [...document.querySelectorAll('.mp-scroll .agent-row')];
-      const text = rows.map((r) => r.textContent || "").join("\\n");
-      return {
-        rowCount: rows.length,
-        hasTavern: text.includes("酒馆"),
-        hasDoneBadge: text.includes("已完成"),
-        hasPlainIdle: text.includes("空闲历史 1"),
-      };
-    })()`)) as { rowCount: number; hasTavern: boolean; hasDoneBadge: boolean; hasPlainIdle: boolean };
-    assert.equal(doneFiltered.rowCount, 15);
-    assert.equal(doneFiltered.hasTavern, true);
-    assert.equal(doneFiltered.hasDoneBadge, true);
-    assert.equal(doneFiltered.hasPlainIdle, false);
-
-    // Two-step project locator: open project picker modal -> search "special-tavern" -> select proj-14
-    await page.evalJson(`document.querySelector('[data-testid="mobile-qf-all"]')?.click()`);
-    await page.evalJson(`document.querySelector('[data-testid="mobile-qf-project-trigger"]')?.click()`);
+    // Two-step project locator: open scope panel -> open project directory -> search "special-tavern" -> select proj-14
+    await page.evalJson(`document.querySelector('[data-testid="mp-exp-scope-trigger"]')?.click()`);
+    await page.waitFor(`!!document.querySelector('[data-testid="mp-exp-scope-open-projects"]')`);
+    const scopeDirLabel = (await page.evalJson(`document.querySelector('[data-testid="mp-exp-scope-open-projects"]')?.textContent?.trim() || ""`)) as string;
+    const dirCountMatch = scopeDirLabel.match(/(\d+)\s*个项目/);
+    assert.ok(dirCountMatch && Number(dirCountMatch[1]) >= 23, `Project directory entry must reflect >=23 projects, got: ${scopeDirLabel}`);
+    await page.evalJson(`document.querySelector('[data-testid="mp-exp-scope-open-projects"]')?.click()`);
     await page.waitFor(`!!document.querySelector('[data-testid="mobile-project-picker-search"]')`);
-    await page.evalJson(`(() => {
-      const input = document.querySelector('[data-testid="mobile-project-picker-search"]');
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-      setter.call(input, "special-tavern");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
+    await typeProjectSearch("special-tavern");
     await page.waitFor(`document.querySelectorAll('[data-testid^="mobile-project-picker-item-"]').length === 1`);
     await page.evalJson(`document.querySelector('[data-testid="mobile-project-picker-item-proj-14"]')?.click()`);
-    await page.waitFor(`!!document.querySelector('[data-testid="mobile-qf-project-clear"]')`);
-    const proj14Rows = (await page.evalJson(`(() => {
-      const rows = [...document.querySelectorAll('.mp-scroll .agent-row')].map((r) => r.textContent || "");
-      return { count: rows.length, joined: rows.join("\\n") };
-    })()`)) as { count: number; joined: string };
-    assert.equal(proj14Rows.count, 3);
-    assert.match(proj14Rows.joined, /酒馆/);
-    assert.match(proj14Rows.joined, /已输出最终样式补丁/);
-    assert.match(proj14Rows.joined, /desktop/);
+    await page.waitFor(`!!document.querySelector('[data-testid="mp-exp-active-project-bar"]')`);
 
-    // Clear project filter in 1 tap
-    await page.evalJson(`document.querySelector('[data-testid="mobile-qf-project-clear"]')?.click()`);
-    await page.waitFor(`!document.querySelector('[data-testid="mobile-qf-project-clear"]')`);
+    const proj14View = (await page.evalJson(`(() => {
+      const bar = document.querySelector('[data-testid="mp-exp-active-project-bar"]')?.textContent?.trim() || "";
+      const rows = [...document.querySelectorAll('[data-testid^="mp-exp-session-row-"]')].map((r) => r.textContent || "");
+      const scrollText = document.querySelector('[data-testid="mp-exp-sessions-scroll"]')?.textContent || "";
+      return {
+        bar,
+        count: rows.length,
+        joined: rows.join("\\n"),
+        hasEmptyNeedsYou: scrollText.includes("需要你 ·"),
+      };
+    })()`)) as { bar: string; count: number; joined: string; hasEmptyNeedsYou: boolean };
+    assert.match(proj14View.bar, /proj-14/);
+    assert.match(proj14View.bar, /\(3\)/);
+    assert.equal(proj14View.count, 3);
+    assert.match(proj14View.joined, /酒馆/);
+    assert.match(proj14View.joined, /已输出最终样式补丁/);
+    assert.match(proj14View.joined, /3/);
+    assert.equal(proj14View.hasEmptyNeedsYou, false, "Project with 0 blocked sessions must NOT render empty 需要你 header");
 
-    // --- 2) 320x680 Light ExperimentalSessionsHubWeb ---
+    // Clear project filter in 1 tap and verify full 15 completed sessions return
+    await page.evalJson(`document.querySelector('[data-testid="mp-exp-clear-project-btn"]')?.click()`);
+    await page.waitFor(`!document.querySelector('[data-testid="mp-exp-active-project-bar"]')`);
+    await page.waitFor(`(document.querySelector('[data-testid="mp-exp-done-section"]')?.textContent || "").includes("已完成 · 15")`);
+
+    // --- 2) 320x680 Light Compact Viewport ---
     await page.send("Emulation.setDeviceMetricsOverride", {
       width: 320,
       height: 680,
       deviceScaleFactor: 2,
       mobile: true,
     });
-    await page.send("Page.navigate", { url: `${baseUrl}?theme=light&v3=1` });
-    await page.waitFor('!!window.__t081Ready && !!document.querySelector(\'[data-testid="mp-exp-done-section"]\')');
+    await navigateAndWait(
+      `${baseUrl}?theme=light`,
+      '!!window.__t081Ready && !!document.querySelector(\'[data-testid="mp-exp-done-section"]\')',
+    );
 
-    const expCheck = (await page.evalJson(`(() => {
+    const compactCheck = (await page.evalJson(`(() => {
       const vw = window.innerWidth;
       const doneSec = document.querySelector('[data-testid="mp-exp-done-section"]');
       const doneText = doneSec?.textContent || "";
@@ -753,14 +774,11 @@ describe("T-081C real-browser E2E: 76 sessions / 23 projects across Classic & Ex
         hasTavernTab: doneText.includes("酒馆"),
       };
     })()`)) as { overflowX: boolean; hasDoneHeader: boolean; hasTavernTab: boolean };
-    assert.equal(expCheck.overflowX, false, "Zero horizontal overflow at 320x680");
-    assert.equal(expCheck.hasDoneHeader, true);
-    assert.equal(expCheck.hasTavernTab, true);
+    assert.equal(compactCheck.overflowX, false, "Zero horizontal overflow at 320x680");
+    assert.equal(compactCheck.hasDoneHeader, true);
+    assert.equal(compactCheck.hasTavernTab, true);
 
-    // Open scope panel -> open project picker -> pick proj-14 -> verify active project bar & clear
-    await page.evalJson(`document.querySelector('[data-testid="mp-exp-scope-trigger"]')?.click()`);
-    await page.waitFor(`!!document.querySelector('[data-testid="mp-exp-scope-open-projects"]')`);
-    await page.evalJson(`document.querySelector('[data-testid="mp-exp-scope-open-projects"]')?.click()`);
+    await openProjectPicker();
     await page.waitFor(`!!document.querySelector('[data-testid="mobile-project-picker-item-proj-14"]')`);
     await page.evalJson(`document.querySelector('[data-testid="mobile-project-picker-item-proj-14"]')?.click()`);
     await page.waitFor(`!!document.querySelector('[data-testid="mp-exp-active-project-bar"]')`);
@@ -780,20 +798,14 @@ describe("T-081C real-browser E2E: 76 sessions / 23 projects across Classic & Ex
       deviceScaleFactor: 2,
       mobile: true,
     });
-    await page.send("Page.navigate", {
-      url: `${baseUrl}?theme=dark&v3=0&vod=1&server=${encodeURIComponent(serverVodA)}`,
-    });
-    await page.waitFor('!!window.__t081Ready && !!document.querySelector(\'[data-testid="mobile-qf-project-trigger"]\')');
+    await navigateAndWait(
+      `${baseUrl}?theme=dark&vod=1&server=${encodeURIComponent(serverVodA)}`,
+      '!!window.__t081Ready && !!document.querySelector(\'[data-testid="mp-exp-scope-trigger"]\')',
+    );
 
     // Open project picker -> search "VOD开发" -> verify 2 disambiguated device rows (公司Mac & 家里Mac)
-    await page.evalJson(`document.querySelector('[data-testid="mobile-qf-project-trigger"]')?.click()`);
-    await page.waitFor(`!!document.querySelector('[data-testid="mobile-project-picker-search"]')`);
-    await page.evalJson(`(() => {
-      const input = document.querySelector('[data-testid="mobile-project-picker-search"]');
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-      setter.call(input, "VOD开发");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
+    await openProjectPicker();
+    await typeProjectSearch("VOD开发");
     await page.waitFor(`document.querySelectorAll('[data-testid^="mobile-project-picker-item-"]').length === 2`);
     const vodModalCheck = (await page.evalJson(`({
       hasOffice: !!document.querySelector('[data-testid="mobile-project-picker-item-office-VOD开发"]'),
@@ -808,81 +820,99 @@ describe("T-081C real-browser E2E: 76 sessions / 23 projects across Classic & Ex
       homeTag: "家里Mac",
     });
 
-    // Pick 公司Mac · VOD开发 -> top pill shows "VOD开发 · 公司Mac", list excludes 家里Mac
+    // Pick 公司Mac · VOD开发 -> scope title & active bar show "VOD开发 · 公司Mac", list excludes 家里Mac
     await page.evalJson(`document.querySelector('[data-testid="mobile-project-picker-item-office-VOD开发"]')?.click()`);
-    await page.waitFor(`!!document.querySelector('[data-testid="mobile-qf-project-clear"]')`);
+    await page.waitFor(`!!document.querySelector('[data-testid="mp-exp-active-project-bar"]')`);
     const officeFiltered = (await page.evalJson(`(() => {
-      const rows = [...document.querySelectorAll('.mp-scroll .agent-row')].map((r) => r.textContent || "");
+      const rows = [...document.querySelectorAll('[data-testid^="mp-exp-session-row-"]')].map((r) => r.textContent || "");
       return {
-        pill: document.querySelector('[data-testid="mobile-qf-project-trigger"]')?.textContent?.trim(),
-        headline: document.querySelector('.mp-page-sub')?.textContent?.trim(),
+        scopeTitle: document.querySelector('[data-testid="mp-exp-scope-trigger"]')?.textContent?.trim(),
+        bar: document.querySelector('[data-testid="mp-exp-active-project-bar"]')?.textContent?.trim(),
+        doneHeader: document.querySelector('[data-testid="mp-exp-done-section"] .mp-v3-sec-head')?.textContent?.trim(),
         count: rows.length,
         hasOffice: rows.some((t) => t.includes("公司端流媒体发布")),
+        hasOfficeDraft: rows.some((t) => t.includes("公司端草稿会话")),
         hasHome: rows.some((t) => t.includes("家里端播放器调试")),
       };
-    })()`)) as { pill?: string; headline?: string; count: number; hasOffice: boolean; hasHome: boolean };
-    assert.ok(officeFiltered.pill?.includes("VOD开发 · 公司Mac"), `Expected disambiguated pill, got: ${officeFiltered.pill}`);
-    assert.ok(officeFiltered.headline?.includes("2 个会话") && !officeFiltered.headline.includes("个运行中"), `Headline must say 个会话, got: ${officeFiltered.headline}`);
+    })()`)) as {
+      scopeTitle?: string;
+      bar?: string;
+      doneHeader?: string;
+      count: number;
+      hasOffice: boolean;
+      hasOfficeDraft: boolean;
+      hasHome: boolean;
+    };
+    assert.ok(officeFiltered.scopeTitle?.includes("VOD开发 · 公司Mac"), `Expected disambiguated scope title, got: ${officeFiltered.scopeTitle}`);
+    assert.ok(officeFiltered.bar?.includes("VOD开发 · 公司Mac") && officeFiltered.bar.includes("(2)"), `Expected disambiguated project bar with count (2), got: ${officeFiltered.bar}`);
+    assert.equal(officeFiltered.doneHeader, "已完成 · 1");
     assert.equal(officeFiltered.count, 2);
     assert.equal(officeFiltered.hasOffice, true);
+    assert.equal(officeFiltered.hasOfficeDraft, true);
     assert.equal(officeFiltered.hasHome, false, "Must NEVER mix 家里Mac VOD开发 into 公司Mac VOD开发");
 
-    // Enable [已完成] while scoped to 公司Mac · VOD开发, then RELOAD the same server page
-    await page.evalJson(`document.querySelector('[data-testid="mobile-qf-done"]')?.click()`);
-    await page.waitFor(`document.querySelector('[data-testid="mobile-qf-done"]')?.getAttribute("aria-pressed") === "true"`);
+    // RELOAD the same server page -> persisted 公司Mac · VOD开发 locator state restores cleanly
     await navigateAndWait(
-      `${baseUrl}?theme=dark&v3=0&vod=1&server=${encodeURIComponent(serverVodA)}`,
-      '!!window.__t081Ready && !!document.querySelector(\'[data-testid="mobile-qf-project-clear"]\')',
+      `${baseUrl}?theme=dark&vod=1&server=${encodeURIComponent(serverVodA)}`,
+      '!!window.__t081Ready && !!document.querySelector(\'[data-testid="mp-exp-active-project-bar"]\')',
     );
 
     const afterReload = (await page.evalJson(`(() => {
-      const rows = [...document.querySelectorAll('.mp-scroll .agent-row')];
+      const rows = [...document.querySelectorAll('[data-testid^="mp-exp-session-row-"]')];
+      const doneText = document.querySelector('[data-testid="mp-exp-done-section"]')?.textContent || "";
       return {
-        pill: document.querySelector('[data-testid="mobile-qf-project-trigger"]')?.textContent?.trim(),
-        donePressed: document.querySelector('[data-testid="mobile-qf-done"]')?.getAttribute("aria-pressed"),
+        bar: document.querySelector('[data-testid="mp-exp-active-project-bar"]')?.textContent?.trim(),
         rowCount: rows.length,
-        firstText: rows[0]?.textContent || "",
+        doneHasOffice: doneText.includes("公司端流媒体发布"),
+        hasHome: rows.some((r) => (r.textContent || "").includes("家里端播放器调试")),
       };
-    })()`)) as { pill?: string; donePressed: string | null; rowCount: number; firstText: string };
-    assert.ok(afterReload.pill?.includes("VOD开发 · 公司Mac"));
-    assert.equal(afterReload.donePressed, "true");
-    assert.equal(afterReload.rowCount, 1);
-    assert.match(afterReload.firstText, /公司端流媒体发布/);
+    })()`)) as { bar?: string; rowCount: number; doneHasOffice: boolean; hasHome: boolean };
+    assert.ok(afterReload.bar?.includes("VOD开发 · 公司Mac") && afterReload.bar.includes("(2)"));
+    assert.equal(afterReload.rowCount, 2);
+    assert.equal(afterReload.doneHasOffice, true);
+    assert.equal(afterReload.hasHome, false);
 
-    // Clicking the restored row opens strictly `office/vod-office-done` (zero mis-send to `home/...`)
-    await page.evalJson(`document.querySelector('.mp-scroll .agent-row')?.click()`);
+    // Clicking the restored completed row opens strictly `office/vod-office-done` (zero mis-send to `home/...`)
+    await page.evalJson(`document.querySelector('[data-testid="mp-exp-session-row-office/vod-office-done"]')?.click()`);
     await page.waitFor(`window.__openedAgents.length === 1`);
     const opened = (await page.evalJson(`window.__openedAgents`)) as string[];
     assert.deepEqual(opened, ["office/vod-office-done"]);
 
-    // Switching to another Relay server cleanly isolates locator state (no leak of VOD开发 or doneOnly)
+    // Switching to another Relay server cleanly isolates locator state (no leak of VOD开发)
     await navigateAndWait(
-      `${baseUrl}?theme=dark&v3=0&vod=1&server=${encodeURIComponent(serverVodB)}`,
-      '!!window.__t081Ready && !!document.querySelector(\'[data-testid="mobile-qf-project-trigger"]\')',
+      `${baseUrl}?theme=dark&vod=1&server=${encodeURIComponent(serverVodB)}`,
+      '!!window.__t081Ready && !!document.querySelector(\'[data-testid="mp-exp-scope-trigger"]\')',
     );
     const serverBState = (await page.evalJson(`({
-      hasActiveClear: !!document.querySelector('[data-testid="mobile-qf-project-clear"]'),
-      donePressed: document.querySelector('[data-testid="mobile-qf-done"]')?.getAttribute("aria-pressed"),
-    })`)) as { hasActiveClear: boolean; donePressed: string | null };
-    assert.equal(serverBState.hasActiveClear, false);
-    assert.equal(serverBState.donePressed, "false");
+      hasActiveBar: !!document.querySelector('[data-testid="mp-exp-active-project-bar"]'),
+      scopeTitle: document.querySelector('[data-testid="mp-exp-scope-trigger"]')?.textContent?.trim(),
+    })`)) as { hasActiveBar: boolean; scopeTitle?: string };
+    assert.equal(serverBState.hasActiveBar, false);
+    assert.equal(serverBState.scopeTitle, "全部会话");
 
-    // Stale persisted project auto-cleans back to "全部" once non-empty snapshot loads
+    // Stale persisted project auto-cleans back to all projects once non-empty snapshot loads
     const serverVodC = "https://vod-stale.pocket.example.com";
     await page.evalJson(`localStorage.setItem(${JSON.stringify(`herdr-pocket-h5-locator-state:v1:${serverVodC}`)}, JSON.stringify({ spaceFilter: "已删除项目", spaceDeviceId: "office", doneOnly: false, activeOnly: false, groupMode: "space" }))`);
     await navigateAndWait(
-      `${baseUrl}?theme=dark&v3=0&vod=1&server=${encodeURIComponent(serverVodC)}`,
-      '!!window.__t081Ready && !!document.querySelector(\'[data-testid="mobile-qf-all"]\')',
+      `${baseUrl}?theme=dark&vod=1&server=${encodeURIComponent(serverVodC)}`,
+      '!!window.__t081Ready && !!document.querySelector(\'[data-testid="mp-exp-scope-trigger"]\')',
     );
-    await page.waitFor(`document.querySelector('[data-testid="mobile-qf-all"]')?.getAttribute("aria-pressed") === "true"`);
+    await page.waitFor(`JSON.parse(localStorage.getItem(${JSON.stringify(`herdr-pocket-h5-locator-state:v1:${serverVodC}`)}) || "{}").spaceFilter === null`);
     const staleCleaned = (await page.evalJson(`({
-      hasActiveClear: !!document.querySelector('[data-testid="mobile-qf-project-clear"]'),
+      hasActiveBar: !!document.querySelector('[data-testid="mp-exp-active-project-bar"]'),
+      scopeTitle: document.querySelector('[data-testid="mp-exp-scope-trigger"]')?.textContent?.trim(),
       persisted: JSON.parse(localStorage.getItem(${JSON.stringify(`herdr-pocket-h5-locator-state:v1:${serverVodC}`)}) || "null"),
-    })`)) as { hasActiveClear: boolean; persisted: { spaceFilter: string | null } | null };
-    assert.equal(staleCleaned.hasActiveClear, false);
+    })`)) as { hasActiveBar: boolean; scopeTitle?: string; persisted: { spaceFilter: string | null } | null };
+    assert.equal(staleCleaned.hasActiveBar, false);
+    assert.equal(staleCleaned.scopeTitle, "全部会话");
     assert.equal(staleCleaned.persisted?.spaceFilter, null);
 
     assert.deepEqual(page.pageErrors, [], `Unexpected page errors: ${page.pageErrors.join("; ")}`);
     assert.deepEqual(page.consoleErrors, [], `Unexpected console errors: ${page.consoleErrors.join("; ")}`);
+    } finally {
+      await page.close();
+      page.proc?.stderr?.destroy();
+      page.proc?.unref?.();
+    }
   });
 });

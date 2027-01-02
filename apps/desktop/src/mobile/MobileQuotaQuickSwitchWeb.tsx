@@ -93,9 +93,12 @@ export function pickBestWebStandbyAccount(
 export const MobileQuotaStatusDotWeb = memo(function MobileQuotaStatusDotWeb({
   onOpen,
   testId = "mobile-web-topbar-quota-dot",
+  alertOnly = false,
 }: {
   onOpen: () => void;
   testId?: string;
+  /** When true, hide dot while quotas are healthy to keep mobile topbars calm. */
+  alertOnly?: boolean;
 }) {
   const devices = liveStore.use((s) => s.devices);
   const agents = liveStore.use((s) => s.agents);
@@ -106,6 +109,7 @@ export const MobileQuotaStatusDotWeb = memo(function MobileQuotaStatusDotWeb({
   if (onlineHosts.length === 0) return null;
   const hasExhausted = stuckCount > 0 || alerts.some((a) => a.severity === "exhausted");
   const hasWarn = alerts.some((a) => a.severity === "critical" || a.severity === "warn");
+  if (alertOnly && !hasExhausted && !hasWarn) return null;
   const dotColor = hasExhausted ? "var(--danger, #e11d48)" : hasWarn ? "var(--warn, #d97706)" : "var(--mint-text)";
   const tooltip = hasExhausted
     ? stuckCount > 0

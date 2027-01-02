@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ArrowLeftRight, ChevronUp, ShieldAlert, X } from "lucide-react";
+import { AlertTriangle, ArrowLeftRight, ChevronDown, ShieldAlert, X } from "lucide-react";
 import type { ManagedAccountProvider, QuotaAlertItem, RegisteredAccountView } from "@herdr-pocket/protocol";
 import { modalStackStore, topBannerVisibilityStore, useToast } from "./PocketUI";
 import { QuotaAlertSwitchPopover } from "./QuotaAlertSwitchPopover";
@@ -449,15 +449,6 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
         role="status"
         aria-live="polite"
       >
-        <QuotaAlertSwitchPopover
-          open={switcherOpen}
-          alerts={alerts}
-          onlineHosts={onlineHosts}
-          registeredAccounts={registeredAccounts}
-          onClose={() => setSwitcherOpen(false)}
-          onOpenSettings={handleOpenSettings}
-          onSwitchedSuccess={handleDismiss}
-        />
         <div
           className={`pk-quota-alert-card is-floating-card sev-${summary.severity}`}
           data-testid="quota-alert-card"
@@ -468,31 +459,23 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
           onFocus={() => setPaused(true)}
           onBlur={() => setPaused(false)}
         >
-          <div className="pk-quota-float-head">
-            <span className={`pk-quota-alert-icon sev-${summary.severity}`} aria-hidden="true">
-              {isCriticalTone ? <ShieldAlert size={14} /> : <AlertTriangle size={14} />}
+          <span className={`pk-quota-alert-icon sev-${summary.severity}`} aria-hidden="true">
+            {isCriticalTone ? <ShieldAlert size={14} /> : <AlertTriangle size={14} />}
+          </span>
+          <div className="pk-quota-float-copy">
+            <span className="pk-quota-float-title" title={summary.line}>
+              {summary.title}
             </span>
-            <div className="pk-quota-float-copy">
-              <div className="pk-quota-float-title truncate" title={summary.line}>
-                {summary.title}
-              </div>
-              {summary.subtitle ? (
-                <div className="pk-quota-float-sub mono truncate" title={summary.subtitle}>
+            {summary.subtitle ? (
+              <>
+                <span className="pk-quota-float-sep" aria-hidden="true">·</span>
+                <span className="pk-quota-float-sub mono" title={summary.subtitle}>
                   {summary.subtitle}
-                </div>
-              ) : null}
-            </div>
-            <button
-              type="button"
-              className="pk-quota-alert-close"
-              aria-label="关闭额度提醒"
-              data-testid="quota-alert-close-btn"
-              onClick={handleDismiss}
-            >
-              <X size={13} />
-            </button>
+                </span>
+              </>
+            ) : null}
           </div>
-          <div className={`pk-quota-float-actions${exhaustedRecoveryPlan ? "" : " is-single"}`}>
+          <div className="pk-quota-float-actions">
             {exhaustedRecoveryPlan ? (
               <button
                 type="button"
@@ -514,7 +497,7 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
               onClick={handleOpenQuotas}
             >
               <span>查看</span>
-              <ChevronUp
+              <ChevronDown
                 size={12}
                 aria-hidden="true"
                 style={{
@@ -523,8 +506,26 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
                 }}
               />
             </button>
+            <button
+              type="button"
+              className="pk-quota-alert-close"
+              aria-label="关闭额度提醒"
+              data-testid="quota-alert-close-btn"
+              onClick={handleDismiss}
+            >
+              <X size={13} />
+            </button>
           </div>
         </div>
+        <QuotaAlertSwitchPopover
+          open={switcherOpen}
+          alerts={alerts}
+          onlineHosts={onlineHosts}
+          registeredAccounts={registeredAccounts}
+          onClose={() => setSwitcherOpen(false)}
+          onOpenSettings={handleOpenSettings}
+          onSwitchedSuccess={handleDismiss}
+        />
       </div>
     );
   }

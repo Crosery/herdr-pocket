@@ -22,12 +22,14 @@ import { CreateAgentSheet, type CreateTarget } from "../CreateAgentSheet";
 import { HostMetricsSheet } from "../HostMetricsSheet";
 import { HostToolsSheet } from "../HostToolsSheet";
 import { MobileHeaderQuotaButton } from "../MobileHeaderQuotaButton";
+import { isMobileAgentQuotaStuck } from "../../lib/mobileQuotaRecoveryClient";
 import { MobilePortalModal } from "../MobilePortalModal";
 import { MobileActiveProjectChip, MobileProjectPickerSheet } from "../MobileProjectPickerSheet";
 import { MobileQuietSessionEmpty, MobileStatusCornerBadge, PocketStatusMark } from "../MobileSessionRow";
 import { ExperimentalSessionRow, sameExperimentalSessionRowProps, type ExperimentalSessionRowProps } from "./ExperimentalSessionRow";
 import { MobileSmartSearchResults, useMobileSmartSearch } from "../MobileSmartSearchResults";
 import { PocketDialog, PocketSearch, PocketSheet } from "../pocket";
+import { PocketGlassContainer, PocketGlassSurface } from "../PocketGlassSurface";
 import { HarnessAvatar, PageBackground, PocketToast } from "../ui";
 import {
   ExperimentalHostManageSheet,
@@ -183,6 +185,13 @@ export function ExperimentalSessionsHub() {
   const closingSpaceVer = (() => { const ver = useSyncExternalStore(subscribeMobileSpaceClosing, getMobileSpaceClosingVersion, getMobileSpaceClosingVersion); return `${closeScope}:${ver}:${mobileSpacesCacheSig(hosts, (id) => qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", id])?.spaces)}`; })();
   const resolveAgentSpace = useCallback((a: Agent) => resolveMobileAgentSpace(a, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId])?.spaces), [qc, closingSpaceVer]);
   const all = useMemo(() => allAgents(agentsByHost).filter((a) => { if (!showShells && a.isShell) return false; const cached = qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId]); const spName = resolveMobileAgentSpace(a, cached?.spaces); return !spName || !isMobileAgentHiddenBySpaceClose(a, spName, resolveAuthoritativeSpaceId(cached?.spaces, spName), closingSpaceVer); }), [agentsByHost, closingSpaceVer, qc, showShells]);
+  const quotaStuckCount = useMemo(() => {
+    let n = 0;
+    for (const a of all) {
+      if (isOnline(a) && isMobileAgentQuotaStuck(a, true)) n += 1;
+    }
+    return n;
+  }, [all, isOnline]);
   const hostScoped = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
   const persistSpaceScope = useCallback((activeSpaceScope: ActiveSpaceScope | null) => setSettings({ activeSpaceScope }), [setSettings]);
   const { duplicateSpaceNames, projectDirectory, activeScope: activeProjectScope, setScope: setPersistedProjectScope, activeLabel: activeProject, scoped: projectAgents } = useMobileProjectScopeView({
@@ -560,23 +569,13 @@ export function ExperimentalSessionsHub() {
               )}
             </Pressable>
 
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
-              <MobileHeaderQuotaButton palette={p} compact testID="experimental-sessions-quota-dot" />
-              <Pressable testID="experimental-search-btn" accessibilityRole="button" accessibilityLabel="搜索会话" onPress={() => setSearching(true)} style={({ pressed }) => [styles.bareIconBtn, { backgroundColor: pressed ? p.surface2 : "transparent" }]}>
-                <MaterialCommunityIcons name="magnify" size={22} color={p.ink} />
-              </Pressable>
-
-              {hosts.length > 0 ? (
-                <Pressable
-                  testID="experimental-scan-btn"
-                  accessibilityRole="button"
-                  accessibilityLabel="扫码连接电脑"
-                  onPress={() => router.push("/scan")}
-                  style={({ pressed }) => [styles.bareIconBtn, { backgroundColor: pressed ? p.surface2 : "transparent" }]}
-                >
-                  <MaterialCommunityIcons name="qrcode-scan" size={20} color={p.ink} />
+            <PocketGlassContainer spacing={8} style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              {quotaStuckCount > 0 ? <MobileHeaderQuotaButton palette={p} compact testID="experimental-sessions-quota-dot" /> : null}
+              <PocketGlassSurface variant="control" interactive palette={p} borderRadius={20}>
+                <Pressable testID="experimental-search-btn" accessibilityRole="button" accessibilityLabel="搜索会话" onPress={() => setSearching(true)} style={({ pressed }) => [styles.bareIconBtn, { opacity: pressed ? 0.72 : 1 }]}>
+                  <MaterialCommunityIcons name="magnify" size={21} color={p.ink} />
                 </Pressable>
-              ) : null}
+              </PocketGlassSurface>
 
               <Pressable
                 testID="experimental-create-btn"
@@ -588,16 +587,7 @@ export function ExperimentalSessionsHub() {
               >
                 <MaterialCommunityIcons name="plus" size={20} color={p.onPrimary} />
               </Pressable>
-              <Pressable
-                testID="experimental-sessions-settings"
-                accessibilityRole="button"
-                accessibilityLabel="设置"
-                onPress={() => router.navigate("/(tabs)/settings")}
-                style={({ pressed }) => [styles.bareIconBtn, { backgroundColor: pressed ? p.surface2 : "transparent" }]}
-              >
-                <MaterialCommunityIcons name="cog-outline" size={22} color={p.ink} />
-              </Pressable>
-            </View>
+            </PocketGlassContainer>
           </>
         )}
       </View>
@@ -670,28 +660,21 @@ export function ExperimentalSessionsHub() {
               pointerEvents="box-none"
               style={[styles.queuePillOverlay, { paddingLeft: padLeft, paddingRight: padRight }]}
             >
-              <Pressable
-                testID="experimental-queue-pill"
-                accessibilityRole="button"
-                accessibilityLabel={`还有 ${totalNeedsYou} 项需要你，点按直达下一条${nextAttentionTarget ? `：${nextAttentionTarget.label}` : ""}`}
-                onPress={() => { if (nextAttentionTarget) nextAttentionTarget.jump(); else scrollToTop(); }}
-                style={({ pressed }) => [
-                  styles.condensedAttentionBar,
-                  {
-                    backgroundColor: pressed ? p.accentPressed : p.accentContainer,
-                    borderColor: p.accentBorder,
-                    shadowColor: p.shadow,
-                    shadowOpacity: p.dark ? 0.24 : 0.1,
-                    elevation: p.dark ? 2 : 3,
-                  },
-                ]}
-              >
-                <PocketStatusMark status="blocked" palette={p} size={16} />
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText, flexShrink: 0 }}>待处理 {totalNeedsYou}</Text>
-                {nextAttentionTarget ? <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: p.ink }}>{nextAttentionTarget.label}</Text> : <View style={{ flex: 1 }} />}
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText, flexShrink: 0 }}>下一条</Text>
-                <MaterialCommunityIcons name="chevron-right" size={15} color={p.accentText} />
-              </Pressable>
+              <PocketGlassSurface variant="capsule" interactive active palette={p} borderRadius={radius.pill}>
+                <Pressable
+                  testID="experimental-queue-pill"
+                  accessibilityRole="button"
+                  accessibilityLabel={`还有 ${totalNeedsYou} 项需要你，点按直达下一条${nextAttentionTarget ? `：${nextAttentionTarget.label}` : ""}`}
+                  onPress={() => { if (nextAttentionTarget) nextAttentionTarget.jump(); else scrollToTop(); }}
+                  style={({ pressed }) => [styles.condensedAttentionBar, { opacity: pressed ? 0.78 : 1 }]}
+                >
+                  <PocketStatusMark status="blocked" palette={p} size={16} />
+                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText, flexShrink: 0 }}>待处理 {totalNeedsYou}</Text>
+                  {nextAttentionTarget ? <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: p.ink }}>{nextAttentionTarget.label}</Text> : <View style={{ flex: 1 }} />}
+                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText, flexShrink: 0 }}>下一条</Text>
+                  <MaterialCommunityIcons name="chevron-right" size={15} color={p.accentText} />
+                </Pressable>
+              </PocketGlassSurface>
             </View>
           ) : null}
         </View>

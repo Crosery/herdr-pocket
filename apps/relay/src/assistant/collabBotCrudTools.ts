@@ -128,7 +128,7 @@ export class CollabBotCrudScope {
       if ("name" in command && args.name !== command.name) return;
       const current = () => this.owner === owner && items().filter((i) => i.role === "user").at(-1) === request.item;
       const receipt = await runProjectChat({ runtime, host, current, reviewRequired: () => askFirst }, request);
-      if (receipt.outcome !== "unverified" || !authority?.verifiedOwner || authority.isExternal || authority.channel === "app") {
+      if (receipt.outcome !== "unverified" || !authority?.verifiedOwner || authority.isExternal) {
         return { out: JSON.stringify(receipt), step: receipt.operation?.runningTitle ?? "管理协作助理" };
       }
     }

@@ -12,11 +12,9 @@ import { useKeyboardState } from "../../lib/useKeyboardState";
 import { UpdatePrompt } from "../../components/UpdatePrompt";
 import { MobileWalkthroughOverlay } from "../../components/MobileWalkthroughOverlay";
 import { MobileAssistantOnboardingModal } from "../../components/MobileAssistantOnboardingModal";
-import { usePalette } from "../../theme/theme";
 
-/** The navigator still overlays the bar. Only the background extends under the home indicator. */
+/** Floating Liquid Glass tab bar overlay; transparent container lets scrolled content refract beneath the pill. */
 function V3TabBarWithBackdrop(props: BottomTabBarProps) {
-  const p = usePalette();
   const { keyboardOpen } = useKeyboardState();
   return (
     <View
@@ -26,7 +24,7 @@ function V3TabBarWithBackdrop(props: BottomTabBarProps) {
         left: 0,
         right: 0,
         bottom: 0,
-        backgroundColor: p.page,
+        backgroundColor: "transparent",
         display: keyboardOpen ? "none" : "flex",
       }}
     >

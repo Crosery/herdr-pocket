@@ -19,11 +19,14 @@ import {
   DIRECT_VPN_PONG_WAIT_MS,
   compareDirectMeshProviderPriority,
   computeSilentUpgradeBackoffMs,
+  isCgnatVpnDirectHost,
   isPermanentDirectUnsupportedError,
   type DirectEndpoint,
   type DirectMeshProvider,
   type DirectOffer,
   type DirectTransportRouteKind,
+  type PortalFrameTransport,
+  type RpcMethod,
 } from "@herdr-pocket/protocol";
 import { directRetryBackoffMs, remoteDirectRetryBackoffMs } from "./directRouting";
 import { isWanUdpDirectLinkKind } from "./directNativeP2p";
@@ -87,6 +90,67 @@ export function resolveMeshProviderFromOffer(
 export function offerHasNetBirdEndpoint(offer: DirectOffer | null | undefined): boolean {
   if (!Array.isArray(offer?.endpoints)) return false;
   return offer.endpoints.some((ep) => ep?.kind === "vpn" && ep.meshProvider === "netbird");
+}
+
+/**
+ * True when `offer` carries ANY overlay mesh VPN candidate (explicit NetBird/Tailscale endpoint OR
+ * unlabeled CGNAT `100.64.0.0/10` address from a cold-starting or legacy `hostd`).
+ * Ensures macOS/Windows NetBird hosts keep fast transient retry (`2s..60s`) and background upgrade
+ * tracking even before `netbird status --json` warms up.
+ */
+export function offerHasOverlayMeshEndpoint(offer: DirectOffer | null | undefined): boolean {
+  if (offerHasNetBirdEndpoint(offer)) return true;
+  if (Array.isArray(offer?.endpoints)) {
+    for (const ep of offer.endpoints) {
+      if (ep && (ep.kind === "vpn" || isCgnatVpnDirectHost(ep.host))) return true;
+    }
+  }
+  if (Array.isArray(offer?.addrs)) {
+    for (const addr of offer.addrs) {
+      if (typeof addr === "string" && isCgnatVpnDirectHost(addr)) return true;
+    }
+  }
+  return false;
+}
+
+/** Remote interactive RPCs that should trigger a non-blocking direct P2P wake when falling back to Relay. */
+export const REMOTE_INTERACTION_DIRECT_NUDGE_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
+  "spaces.list",
+  "agent.create",
+  "portal.open",
+  "agents.list",
+  "session.events",
+  "terminal.input",
+]);
+
+/** Returns true when a remote RPC falling back to Relay should politely nudge direct P2P discovery. */
+export function shouldNudgeDirectForRemoteRpc(opts: {
+  readonly isLocalTarget: boolean;
+  readonly method: RpcMethod;
+  readonly signalingMethod: boolean;
+  readonly relayUp: boolean;
+  readonly hasOpenDirect: boolean;
+}): boolean {
+  if (opts.isLocalTarget || opts.signalingMethod || !opts.relayUp || opts.hasOpenDirect) return false;
+  return REMOTE_INTERACTION_DIRECT_NUDGE_METHODS.has(opts.method);
+}
+
+/** Formats human-readable Portal transport badge accurately for NetBird vs Tailscale vs generic VPN P2P. */
+export function resolvePortalDirectTransportLabel(
+  linkKind: PortalFrameTransport,
+  meshProvider?: DirectMeshProvider | null,
+): string {
+  if (linkKind === "vpn-p2p") {
+    if (meshProvider === "netbird") return "NetBird P2P";
+    if (meshProvider === "tailscale") return "Tailscale P2P";
+    return "VPN P2P";
+  }
+  if (linkKind === "local") return "本机直连";
+  if (linkKind === "lan-p2p") return "局域网 P2P";
+  if (linkKind === "mapped-tcp-p2p") return "直连(路由器映射)";
+  if (linkKind === "native-udp-p2p") return "直连(UDP穿透)";
+  if (linkKind === "webrtc-p2p") return "WebRTC P2P";
+  return "中继转发";
 }
 
 /** Sorts VPN endpoints so NetBird P2P always races first inside the VPN tunnel lane. */

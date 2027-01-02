@@ -1,5 +1,6 @@
 import { PeerMessageRow } from "./PeerMessageRow";
 import { ChatDeliverableList } from "./ChatDeliverableList";
+import { useChatTimelineVirtualWindow, VirtualTimelineRowSlot } from "./chatTimelineVirtualizer";
 import { MobileAttachmentChipWeb } from "../mobile/MobileAttachmentChipWeb";
 import { subscribeSecondTick } from "../lib/energyClock";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
@@ -12,9 +13,11 @@ import {
   Copy,
   Cpu,
   Eraser,
+  ExternalLink,
   FileEdit,
   FileText,
   Film,
+  FolderOpen,
   Globe,
   Image as ImageIcon,
   Info,
@@ -39,7 +42,9 @@ import {
   type ProjectedStatusUpdateItem,
   type SubSession,
 } from "@herdr-pocket/protocol";
-import { copyToClipboard } from "../lib/bridge";
+import { copyToClipboard, detectPlatform } from "../lib/bridge";
+import { revealInFolderShortLabel } from "../lib/localFileActions";
+import { openFileExternally, resolveDisplayFullPath, revealFileInFolder } from "../lib/mediaFileActions";
 import { isActivityGroupTurnWorking, resolveActivityGroupActive, resolveActivityGroupInitialOpen, resolveNextActivityGroupOpen } from "../lib/activityGroupOpenState";
 import { createMediaProbe } from "../lib/chatImageBoundary";
 import {
@@ -265,19 +270,20 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
   if (status === "gone") {
     if (!fallbackPath) return null;
     const normalizedTarget = normalizeFileUriPath(target);
+    const fullPath = resolveDisplayFullPath({ path: normalizedTarget, agentCwd: cwd }) || normalizedTarget;
     const baseName = normalizedTarget.split(/[\\/]/).filter(Boolean).pop() || normalizedTarget;
     return onOpenFile ? (
       <button
         type="button"
         className="chat-img-fallback"
-        title={`打开路径 ${normalizedTarget}`}
+        title={`打开路径 ${fullPath}`}
         onClick={() => onOpenFile(normalizedTarget)}
       >
         <ImageIcon size={12} />
         <span className="mono truncate">{baseName}</span>
       </button>
     ) : (
-      <span className="chat-img-fallback" title={normalizedTarget}>
+      <span className="chat-img-fallback" title={fullPath}>
         <ImageIcon size={12} />
         <span className="mono truncate">{normalizedTarget}</span>
       </span>
@@ -452,6 +458,7 @@ export function InlineImageStrip({
   targets: string[]; directItems?: readonly InlineDirectImageItem[]; agentKey?: string; deviceId?: string;
   cwd?: string; onOpenFile?: (target: string) => void; inline?: boolean; fallbackPath?: boolean; cacheScope?: string | number;
 }) {
+  const toast = useToast();
   const [expanded, setExpanded] = useState(false);
   const [resolvedDirectMap, setResolvedDirectMap] = useState<Record<string, string>>({});
   const [invalidatedDirectMap, setInvalidatedDirectMap] = useState<Record<string, string>>({});
@@ -527,13 +534,18 @@ export function InlineImageStrip({
 
   const directLightboxItems = useMemo<LightboxItem[]>(() => {
     if (!hasDirect) return [];
-    return directSlice.items.map((item) => ({
-      id: item.id,
-      name: item.name,
-      sizeLabel: item.size ? formatDropBytes(item.size) || undefined : undefined,
-      imageSrc: effectiveDirectSrcOf(item),
-    }));
-  }, [directSlice.items, effectiveDirectSrcOf, hasDirect]);
+    return directSlice.items.map((item) => {
+      const mediaUrl = effectiveDirectSrcOf(item);
+      return {
+        id: item.id,
+        name: item.name,
+        sizeLabel: item.size ? formatDropBytes(item.size) || undefined : undefined,
+        imageSrc: mediaUrl,
+        onOpenExternal: mediaUrl ? () => void openFileExternally({ mediaUrl, fileName: item.name, notify: toast }) : undefined,
+        onRevealInFolder: mediaUrl ? () => void revealFileInFolder({ mediaUrl, fileName: item.name, notify: toast }) : undefined,
+      };
+    });
+  }, [directSlice.items, effectiveDirectSrcOf, hasDirect, toast]);
 
   const openDirectIndex = openDirectId
     ? directSlice.items.findIndex((item) => item.id === openDirectId)
@@ -716,11 +728,12 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard(props: Inli
   const localId = useLocalHostDeviceId();
   const isLocal = Boolean(props.deviceId && localId && props.deviceId === localId);
   const scope = useInlineVideoScope(props, isLocal);
-  return <InlineVideoSurface key={scope} {...props} posterCacheKey={scope} isLocal={isLocal} />;
+  return <InlineVideoSurface key={scope} {...props} localHostId={localId} posterCacheKey={scope} isLocal={isLocal} />;
 });
 
 function InlineVideoSurface({
   isLocal,
+  localHostId,
   posterCacheKey,
   target,
   name: nameProp,
@@ -732,7 +745,9 @@ function InlineVideoSurface({
   onOpenFile,
   uploading = false,
   uploadPct,
-}: InlineVideoProps & { isLocal: boolean; posterCacheKey: string }) {
+}: InlineVideoProps & { isLocal: boolean; localHostId: string | null; posterCacheKey: string }) {
+  const toast = useToast();
+  const revealShort = revealInFolderShortLabel(detectPlatform());
   const hasIO = typeof IntersectionObserver !== "undefined";
   const rawLocalUrl = useMemo(
     () => (previewUrl ? previewUrl : isLocal ? resolveLocalVideoUrl(target, cwd) : null),
@@ -885,6 +900,7 @@ function InlineVideoSurface({
     [capturedPoster, posterCacheKey],
   );
   const cleanDisplayTarget = normalizeFileUriPath(target);
+  const fullPath = resolveDisplayFullPath({ path: cleanDisplayTarget, agentCwd: cwd }) || cleanDisplayTarget;
   const displayName = nameProp || cleanDisplayTarget.split(/[\\/]/).filter(Boolean).pop() || cleanDisplayTarget;
   const extBadge = kindBadge(displayName) || "VIDEO";
   const effectiveSize = ticketSize ?? sizeBytes ?? 0;
@@ -895,6 +911,12 @@ function InlineVideoSurface({
   const clampedPct =
     typeof uploadPct === "number" && Number.isFinite(uploadPct) ? Math.max(0, Math.min(100, Math.round(uploadPct))) : null;
   const canOpenTab = Boolean(onOpenFile && !uploading && (target.includes("/") || target.includes("\\") || !previewUrl));
+  const handleOpenExternal = useCallback(() => {
+    void openFileExternally({ path: cleanDisplayTarget, agentCwd: cwd, deviceId, agentKey, localHostId, mediaUrl: src, fileName: displayName, notify: toast });
+  }, [agentKey, cleanDisplayTarget, cwd, deviceId, displayName, localHostId, src, toast]);
+  const handleRevealInFolder = useCallback(() => {
+    void revealFileInFolder({ path: cleanDisplayTarget, agentCwd: cwd, deviceId, agentKey, localHostId, mediaUrl: src, fileName: displayName, notify: toast });
+  }, [agentKey, cleanDisplayTarget, cwd, deviceId, displayName, localHostId, src, toast]);
 
   const lightboxItems = useMemo<LightboxItem[]>(
     () =>
@@ -903,17 +925,21 @@ function InlineVideoSurface({
             {
               id: `chat-vid:${target}`,
               name: displayName,
+              fullPath,
               sizeLabel: [durLabel, dimensions, sizeLabel].filter(Boolean).join(" · ") || undefined,
               icon: <Film size={14} />,
+              onOpenInTab: canOpenTab ? () => { setLightboxOpen(false); onOpenFile?.(target); } : undefined,
+              onOpenExternal: handleOpenExternal,
+              onRevealInFolder: handleRevealInFolder,
               content: (
                 <div className="chat-video-lightbox-stage">
-                  <PocketVideoPlayer src={src} title={displayName} autoPlay />
+                  <PocketVideoPlayer src={src} title={displayName} autoPlay onOpenExternal={handleOpenExternal} onRevealInFolder={handleRevealInFolder} revealLabel={revealShort} />
                 </div>
               ),
             },
           ]
         : [],
-    [dimensions, displayName, durLabel, sizeLabel, src, target],
+    [canOpenTab, dimensions, displayName, durLabel, fullPath, handleOpenExternal, handleRevealInFolder, onOpenFile, revealShort, sizeLabel, src, target],
   );
 
   if (status === "gone" || (!rawLocalUrl && !agentKey)) {
@@ -924,14 +950,15 @@ function InlineVideoSurface({
         return;
       }
       if (canOpenTab) onOpenFile?.(target);
+      else handleOpenExternal();
     };
     return (
       <>
-        {playableFallback || canOpenTab ? (
+        <span className="chat-video-fallback-wrap">
           <button
             type="button"
             className="chat-video-fallback"
-            title={playableFallback ? `预览视频 ${displayName}` : `打开视频 ${target}`}
+            title={playableFallback ? `预览视频 ${fullPath}` : `打开视频 ${fullPath}`}
             onClick={handleFallbackClick}
           >
             <span className="chat-video-icon" aria-hidden="true">
@@ -940,15 +967,13 @@ function InlineVideoSurface({
             <span className="chat-video-name truncate">{displayName}</span>
             {metaBadge ? <span className="chat-video-badge num">{metaBadge}</span> : null}
           </button>
-        ) : (
-          <span className="chat-video-fallback" title={target}>
-            <span className="chat-video-icon" aria-hidden="true">
-              <Film size={14} />
-            </span>
-            <span className="chat-video-name truncate">{displayName}</span>
-            {metaBadge ? <span className="chat-video-badge num">{metaBadge}</span> : null}
-          </span>
-        )}
+          <button type="button" className="chat-video-mini-btn is-surface" data-testid="chat-video-open-external-btn" aria-label={`外部打开 ${displayName}`} title={`外部打开（${fullPath}）`} onClick={handleOpenExternal}>
+            <ExternalLink size={12} />
+          </button>
+          <button type="button" className="chat-video-mini-btn is-surface" data-testid="chat-video-reveal-finder-btn" aria-label={`${revealShort} ${displayName}`} title={`${revealShort}（${fullPath}）`} onClick={handleRevealInFolder}>
+            <FolderOpen size={12} />
+          </button>
+        </span>
         {lightboxOpen && lightboxItems.length > 0 ? (
           <PocketLightbox
             items={lightboxItems}
@@ -1010,13 +1035,13 @@ function InlineVideoSurface({
         )}
         <div className="chat-video-scrim" aria-hidden="true" />
         {topPill ? <span className="chat-video-pill num">{topPill}</span> : null}
-        {src ? (
+        {src || canOpenTab ? (
           <button
             type="button"
             className="chat-video-play-hit"
             aria-label={`放大播放 ${displayName}`}
-            title={`点击播放 ${displayName}`}
-            onClick={() => setLightboxOpen(true)}
+            title={src ? `点击播放 ${fullPath}` : `打开视频 ${fullPath}`}
+            onClick={() => (src ? setLightboxOpen(true) : onOpenFile?.(target))}
           >
             <span className="chat-video-play-btn" aria-hidden="true">
               <Play size={18} fill="currentColor" />
@@ -1024,14 +1049,22 @@ function InlineVideoSurface({
           </button>
         ) : null}
         <div className="chat-video-overlay-foot">
-          <span className="chat-video-overlay-name truncate" title={target}>
+          <span className="chat-video-overlay-name truncate" title={fullPath}>
             {displayName}
           </span>
           {uploading && clampedPct !== null ? (
             <span className="chat-video-upload-pill num">{clampedPct}%</span>
           ) : (
-            <span className="chat-video-overlay-expand" aria-hidden="true">
-              <Maximize2 size={12} />
+            <span className="chat-video-mini-actions">
+              <button type="button" className="chat-video-mini-btn" data-testid="chat-video-open-external-btn" aria-label={`外部打开 ${displayName}`} title={`外部打开（${fullPath}）`} onClick={(e) => { e.stopPropagation(); handleOpenExternal(); }}>
+                <ExternalLink size={12} />
+              </button>
+              <button type="button" className="chat-video-mini-btn" data-testid="chat-video-reveal-finder-btn" aria-label={`${revealShort} ${displayName}`} title={`${revealShort}（${fullPath}）`} onClick={(e) => { e.stopPropagation(); handleRevealInFolder(); }}>
+                <FolderOpen size={12} />
+              </button>
+              <span className="chat-video-overlay-expand" aria-hidden="true">
+                <Maximize2 size={12} />
+              </span>
             </span>
           )}
         </div>
@@ -2055,6 +2088,7 @@ export const UserRowItem = memo(function UserRowItem({
   onSendPrompt?: (promptText: string) => void;
 }) {
   const [showInjected, setShowInjected] = useState(false);
+  const toast = useToast();
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
@@ -2536,6 +2570,7 @@ export const CommandResultCard = memo(function CommandResultCard({
   onDismissPanel?: () => void;
   onDismissCard?: () => void;
 }) {
+  const toast = useToast();
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
@@ -2751,178 +2786,119 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
   const scopePrefix = sessionScopeKey ?? agentKey ?? "";
 
   const toast = useToast();
+  const pinnedIndices = useMemo(() => {
+    const out: number[] = [];
+    if (activeQuestionCallId) {
+      for (let i = 0; i < projectedRows.length; i += 1) {
+        const r = projectedRows[i]!.row;
+        if (r.kind === "tool" && r.step.callId === activeQuestionCallId) out.push(i);
+      }
+    }
+    return out;
+  }, [activeQuestionCallId, projectedRows]);
+  const virt = useChatTimelineVirtualWindow({ entries: projectedRows, scopeKey: scopePrefix, isVisible, isTailSegment, pinnedIndices });
+
+  const renderProjectedRow = (idx: number) => {
+    const entry = projectedRows[idx]!;
+    const row = entry.row;
+    const isTail = !agentErrored && entry.isOriginTailPart && turn?.owner === entry.originRow;
+    const isSingleTail = idx === lastContentIdx;
+    const canAnimateTail = Boolean(isVisible && isTailSegment && isSingleTail);
+    const rowStreamKey = scopePrefix ? `${scopePrefix}:${row.id}` : row.id;
+    switch (row.kind) {
+      case "peer":
+        return <PeerMessageRow key={entry.key} row={row} origin={agentKey} renderBody={(text) => <RichMarkdown text={text} onOpenFile={onOpenFile} />} />;
+      case "user":
+        return (
+          <div key={entry.key} data-chat-pos={row.pos} data-turn-row-id={row.id} className="bubble-row user">
+            <UserRowItem row={row} agentKey={agentKey} deviceId={deviceId} cwd={cwd} isWorking={isWorking} onOpenFile={onOpenFile} onRewindToMessage={onRewindToMessage} />
+          </div>
+        );
+      case "assistant":
+        return (
+          <AssistantRowItem key={entry.key} row={row} projectedMeta={entry.projectedMeta} isLiveTail={isTail} turnActive={isTail}
+            animateFromStart={canAnimateTail && isTail && effectiveFreshIds.has(row.id)} isVisible={isVisible} streamKey={rowStreamKey}
+            agentKey={agentKey} deviceId={deviceId} cwd={cwd} onOpenFile={onOpenFile} turnDiff={turnDiffByAnchorRow.get(row.id)} />
+        );
+      case "tool":
+        return (
+          <ToolStepItem key={entry.key} step={row.step} sub={subsByCall.get(row.step.callId)} agentKey={agentKey} deviceId={deviceId} cwd={cwd}
+            activeQuestionCallId={activeQuestionCallId} turnActive={isTail} projectedQuestion={entry.projectedQuestion} projectedStatus={entry.projectedStatus}
+            onOpenSub={onOpenSub} onOpenSubAside={onOpenSubAside} onOpenFile={onOpenFile} standalone pos={row.pos} />
+        );
+      case "activity_group": {
+        const groupDiff = turnDiffByAnchorRow.get(row.id);
+        return (
+          <div key={entry.key}>
+            <ActivityGroupItem turnStartedAt={isTail ? turn?.startedAt : undefined} row={row} isWorking={isTail && isVisible} isLiveTail={isTail}
+              turnActive={isTail} isVisible={isVisible} scopeKey={scopePrefix} freshLiveIds={canAnimateTail && effectiveWorking ? effectiveFreshIds : undefined}
+              activeQuestionCallId={activeQuestionCallId} subsByCall={subsByCall} agentKey={agentKey} deviceId={deviceId} cwd={cwd}
+              onOpenSub={onOpenSub} onOpenSubAside={onOpenSubAside} onOpenFile={onOpenFile} />
+            {groupDiff?.hasChanges ? <div style={{ paddingLeft: 4, marginTop: 4 }}><TurnDiffBadgeWithDrawer summary={groupDiff} onOpenFile={onOpenFile} /></div> : null}
+          </div>
+        );
+      }
+      case "thinking":
+        return (
+          <ThinkingRowItem turnStartedAt={isTail ? turn?.startedAt : undefined} key={row.id} row={row} isLive={isTail} turnActive={isTail}
+            animateFromStart={canAnimateTail && isTail && effectiveFreshIds.has(row.id)} isVisible={isVisible} scopeKey={scopePrefix}
+            streamKey={rowStreamKey} agentKey={agentKey} onOpenFile={onOpenFile} />
+        );
+      case "system":
+        return (
+          <details key={row.id} data-chat-pos={row.pos} data-event-id={row.id} className="t3-inline-thought">
+            <summary><Info size={12} /><span>{row.summary}</span></summary>
+            <div className="t3-thought-detail">{row.text}</div>
+          </details>
+        );
+      case "command_result":
+        return (
+          <CommandResultCard key={row.id} command={row.command} text={row.text} isError={row.isError} panelState={row.panelState}
+            ts={row.ts} pos={row.pos} onSwitchToTerminal={onSwitchToTerminal} onDismissPanel={onDismissCommandPanel} />
+        );
+      case "compact_notice":
+        return <div key={row.id} data-chat-pos={row.pos} data-event-id={row.id} className="chat-compact-sep" title={fullTimeTitle(row.ts, row.pos)}><span>{row.summary}</span></div>;
+      case "session_reset":
+        return (
+          <div key={row.id} data-chat-pos={row.pos} data-event-id={row.id} className="chat-compact-sep" title={fullTimeTitle(row.ts, row.pos)}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}><Eraser size={12} /><span>{row.summary}</span></span>
+          </div>
+        );
+      case "model_switch":
+        return (
+          <div key={row.id} data-chat-pos={row.pos} data-event-id={row.id} className="chat-model-switch-sep" title={fullTimeTitle(row.ts, row.pos)}>
+            <span className="chat-model-switch-pill"><Cpu size={12} /><span className="truncate">{row.label}</span>{row.ts > 0 ? <span className="chat-model-switch-time">{clockStr(row.ts)}</span> : null}</span>
+          </div>
+        );
+      case "deliverable":
+        return <ChatDeliverableList key={entry.key} items={[row.item]} deviceId={deviceId} agentKey={agentKey} cwd={cwd} onOpenFile={onOpenFile ? (target) => onOpenFile(target) : undefined} onSendPrompt={onSendPrompt ? (text) => onSendPrompt(text) : undefined} />;
+      case "turn_end":
+        return null;
+    }
+  };
+
+  if (!virt.window.virtualized) {
+    return (
+      <RemoteLinkScope deviceId={deviceId} agentKey={agentKey} sessionScopeKey={scopePrefix} notify={toast} visible={isVisible}>
+        {projectedRows.map((_, idx) => renderProjectedRow(idx))}
+      </RemoteLinkScope>
+    );
+  }
+  const visibleIndices: number[] = [];
+  for (let i = virt.window.startIndex; i <= virt.window.endIndex; i += 1) visibleIndices.push(i);
+  const pinnedBefore = virt.window.extraPinnedIndices.filter((i) => i < virt.window.startIndex);
+  const pinnedAfter = virt.window.extraPinnedIndices.filter((i) => i > virt.window.endIndex);
   return (
-    <RemoteLinkScope deviceId={deviceId} agentKey={agentKey} sessionScopeKey={sessionScopeKey} notify={toast} visible={isVisible}>
-      {projectedRows.map((entry, idx) => {
-        const row = entry.row;
-        const isTail = !agentErrored && entry.isOriginTailPart && turn?.owner === entry.originRow;
-        const isSingleTail = idx === lastContentIdx;
-        const canAnimateTail = Boolean(isVisible && isTailSegment && isSingleTail);
-        const rowStreamKey = scopePrefix ? `${scopePrefix}:${row.id}` : row.id;
-        switch (row.kind) {
-          case "peer":
-            return (
-              <PeerMessageRow
-                key={entry.key}
-                row={row}
-                origin={agentKey}
-                renderBody={(text) => <RichMarkdown text={text} onOpenFile={onOpenFile} />}
-              />
-            );
-          case "user":
-            return (
-              <div key={entry.key} data-chat-pos={row.pos} data-turn-row-id={row.id} className="bubble-row user">
-                <UserRowItem row={row} agentKey={agentKey} deviceId={deviceId} cwd={cwd}
-                  isWorking={isWorking} onOpenFile={onOpenFile} onRewindToMessage={onRewindToMessage} />
-              </div>
-            );
-          case "assistant": {
-            return (
-              <AssistantRowItem
-                key={entry.key}
-                row={row}
-                projectedMeta={entry.projectedMeta}
-                isLiveTail={isTail}
-                turnActive={isTail}
-                animateFromStart={canAnimateTail && isTail && effectiveFreshIds.has(row.id)}
-                isVisible={isVisible}
-                streamKey={rowStreamKey}
-                agentKey={agentKey}
-                deviceId={deviceId}
-                cwd={cwd}
-                onOpenFile={onOpenFile}
-                turnDiff={turnDiffByAnchorRow.get(row.id)}
-              />
-            );
-          }
-          case "tool":
-            return (
-              <ToolStepItem
-                key={entry.key}
-                step={row.step}
-                sub={subsByCall.get(row.step.callId)}
-                agentKey={agentKey}
-                deviceId={deviceId}
-                cwd={cwd}
-                activeQuestionCallId={activeQuestionCallId}
-                turnActive={isTail}
-                projectedQuestion={entry.projectedQuestion}
-                projectedStatus={entry.projectedStatus}
-                onOpenSub={onOpenSub}
-                onOpenSubAside={onOpenSubAside}
-                onOpenFile={onOpenFile}
-                standalone
-                pos={row.pos}
-              />
-            );
-          case "activity_group": {
-            const groupDiff = turnDiffByAnchorRow.get(row.id);
-            return (
-              <div key={entry.key}>
-                <ActivityGroupItem
-                  turnStartedAt={isTail ? turn?.startedAt : undefined}
-                  row={row}
-                  isWorking={isTail && isVisible}
-                  isLiveTail={isTail}
-                  turnActive={isTail}
-                  isVisible={isVisible}
-                  scopeKey={scopePrefix}
-                  freshLiveIds={canAnimateTail && effectiveWorking ? effectiveFreshIds : undefined}
-                  activeQuestionCallId={activeQuestionCallId}
-                  subsByCall={subsByCall}
-                  agentKey={agentKey}
-                  deviceId={deviceId}
-                  cwd={cwd}
-                  onOpenSub={onOpenSub}
-                  onOpenSubAside={onOpenSubAside}
-                  onOpenFile={onOpenFile}
-                />
-                {groupDiff?.hasChanges ? <div style={{ paddingLeft: 4, marginTop: 4 }}><TurnDiffBadgeWithDrawer summary={groupDiff} onOpenFile={onOpenFile} /></div> : null}
-              </div>
-            );
-          }
-          case "thinking": {
-            return (
-              <ThinkingRowItem
-                turnStartedAt={isTail ? turn?.startedAt : undefined}
-                key={row.id}
-                row={row}
-                isLive={isTail}
-                turnActive={isTail}
-                animateFromStart={canAnimateTail && isTail && effectiveFreshIds.has(row.id)}
-                isVisible={isVisible}
-                scopeKey={scopePrefix}
-                streamKey={rowStreamKey}
-                agentKey={agentKey}
-                onOpenFile={onOpenFile}
-              />
-            );
-          }
-          case "system":
-            return (
-              <details key={row.id} data-chat-pos={row.pos} data-event-id={row.id} className="t3-inline-thought">
-                <summary>
-                  <Info size={12} />
-                  <span>{row.summary}</span>
-                </summary>
-                <div className="t3-thought-detail">{row.text}</div>
-              </details>
-            );
-          case "command_result":
-            return (
-              <CommandResultCard
-                key={row.id}
-                command={row.command}
-                text={row.text}
-                isError={row.isError}
-                panelState={row.panelState}
-                ts={row.ts}
-                pos={row.pos}
-                onSwitchToTerminal={onSwitchToTerminal}
-                onDismissPanel={onDismissCommandPanel}
-              />
-            );
-          case "compact_notice":
-            return (
-              <div key={row.id} data-chat-pos={row.pos} data-event-id={row.id} className="chat-compact-sep" title={fullTimeTitle(row.ts, row.pos)}>
-                <span>{row.summary}</span>
-              </div>
-            );
-          case "session_reset":
-            return (
-              <div key={row.id} data-chat-pos={row.pos} data-event-id={row.id} className="chat-compact-sep" title={fullTimeTitle(row.ts, row.pos)}>
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                  <Eraser size={12} />
-                  <span>{row.summary}</span>
-                </span>
-              </div>
-            );
-          case "model_switch":
-            return (
-              <div key={row.id} data-chat-pos={row.pos} data-event-id={row.id} className="chat-model-switch-sep" title={fullTimeTitle(row.ts, row.pos)}>
-                <span className="chat-model-switch-pill">
-                  <Cpu size={12} />
-                  <span className="truncate">{row.label}</span>
-                  {row.ts > 0 ? <span className="chat-model-switch-time">{clockStr(row.ts)}</span> : null}
-                </span>
-              </div>
-            );
-          case "deliverable":
-            return (
-              <ChatDeliverableList
-                key={entry.key}
-                items={[row.item]}
-                deviceId={deviceId}
-                agentKey={agentKey}
-                cwd={cwd}
-                onOpenFile={onOpenFile ? (target) => onOpenFile(target) : undefined}
-                onSendPrompt={onSendPrompt ? (text) => onSendPrompt(text) : undefined}
-              />
-            );
-          case "turn_end":
-            return null;
-        }
-      })}
+    <RemoteLinkScope deviceId={deviceId} agentKey={agentKey} sessionScopeKey={scopePrefix} notify={toast} visible={isVisible}>
+      <div ref={virt.containerRef} className="chat-virtual-window" data-testid="chat-timeline-virtual-window" data-virtual-total={projectedRows.length} data-virtual-start={virt.window.startIndex} data-virtual-end={virt.window.endIndex} style={{ display: "flex", flexDirection: "column", gap: "inherit", width: "100%" }}>
+        {pinnedBefore.map((idx) => renderProjectedRow(idx))}
+        {virt.window.topSpacerPx > 0 ? <div data-virtual-spacer="top" aria-hidden="true" style={{ height: virt.window.topSpacerPx, flex: "none" }} /> : null}
+        {visibleIndices.map((idx) => (
+          <VirtualTimelineRowSlot key={projectedRows[idx]!.key} rowKey={projectedRows[idx]!.key} index={idx} onMeasure={virt.measureRow}>{renderProjectedRow(idx)}</VirtualTimelineRowSlot>
+        ))}
+        {virt.window.bottomSpacerPx > 0 ? <div data-virtual-spacer="bottom" aria-hidden="true" style={{ height: virt.window.bottomSpacerPx, flex: "none" }} /> : null}
+        {pinnedAfter.map((idx) => renderProjectedRow(idx))}
+      </div>
     </RemoteLinkScope>
   );
 }, sameTimelineProps);

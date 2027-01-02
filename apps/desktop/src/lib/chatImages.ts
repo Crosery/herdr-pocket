@@ -2,10 +2,10 @@ import { joinImageBoundaryText } from "./chatImageBoundary";
 
 const INLINE_IMAGE_LIMIT = 24;
 const INLINE_VIDEO_LIMIT = 12;
-const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i;
-const MAYBE_IMAGE_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)(?:[^a-z0-9]|$)/i;
-export const VIDEO_EXT_RE = /\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg)$/i;
-const MAYBE_VIDEO_RE = /\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg)(?:[^a-z0-9]|$)/i;
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg|heic|heif|tiff?)$/i;
+const MAYBE_IMAGE_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg|heic|heif|tiff?)(?:[^a-z0-9]|$)/i;
+export const VIDEO_EXT_RE = /\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg|flv|wmv|3gp)$/i;
+const MAYBE_VIDEO_RE = /\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg|flv|wmv|3gp)(?:[^a-z0-9]|$)/i;
 
 export function hasPotentialImageExt(text: string): boolean {
   return text.indexOf(".") !== -1 && MAYBE_IMAGE_RE.test(text);
@@ -15,24 +15,24 @@ export function hasPotentialVideoExt(text: string): boolean {
   return text.indexOf(".") !== -1 && MAYBE_VIDEO_RE.test(text);
 }
 const ESCAPED_VIDEO_PATH_RE =
-  /(?:^|[\s"'`(<@])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)(?:\\ |[^\s"'`<>|(){}[\]])+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg))(?=[?#\s"'`<>|(){}[\]),.;:]|$)/gi;
-const MD_VIDEO_LINK_RE = /!?\[[^\]]*\]\(([^)\s]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg)(?:[?#][^)\s]*)?)\)/gi;
+  /(?:^|[\s"'`(<@])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)(?:\\ |[^\s"'`<>|(){}[\]])+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg|flv|wmv|3gp))(?=[?#\s"'`<>|(){}[\]),.;:]|$)/gi;
+const MD_VIDEO_LINK_RE = /!?\[[^\]]*\]\(([^)\s]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg|flv|wmv|3gp)(?:[?#][^)\s]*)?)\)/gi;
 const PATH_VIDEO_RE =
-  /(?:^|[\s"'`(<@，。！？；：、（）【】《》“”‘’])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg))(?![a-zA-Z0-9_-])|(?:^|[\s"'`(<@，。！？；：、（）【】《》“”‘’])([a-zA-Z0-9._-]+\/[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg))(?![a-zA-Z0-9_-])|(?<=[\u4e00-\u9fff])((?:file:\/\/|\/(?:Users|home|tmp|var|opt|etc|private|Volumes|content|mnt|srv|data|app|workspace|root)\/|~\/|[a-zA-Z]:\\)[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg))(?![a-zA-Z0-9_-])/gi;
+  /(?:^|[\s"'`(<@，。！？；：、（）【】《》“”‘’])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg|flv|wmv|3gp))(?![a-zA-Z0-9_-])|(?:^|[\s"'`(<@，。！？；：、（）【】《》“”‘’])([a-zA-Z0-9._-]+\/[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg|flv|wmv|3gp))(?![a-zA-Z0-9_-])|(?<=[\u4e00-\u9fff])((?:file:\/\/|\/(?:Users|home|tmp|var|opt|etc|private|Volumes|content|mnt|srv|data|app|workspace|root)\/|~\/|[a-zA-Z]:\\)[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg|flv|wmv|3gp))(?![a-zA-Z0-9_-])/gi;
 const QUOTED_VIDEO_RE =
-  /["']((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)[^"'\r\n<>|;`]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg))["']/gi;
+  /["']((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)[^"'\r\n<>|;`]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg|flv|wmv|3gp))["']/gi;
 const STANDALONE_SPACED_VIDEO_PATH_RE =
-  /^(?:file:\/\/)?(?:~\/|\/[^\s/]+\/|[A-Za-z]:\\)[^\r\n|;&<>`，。！？；：、]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg)$/i;
+  /^(?:file:\/\/)?(?:~\/|\/[^\s/]+\/|[A-Za-z]:\\)[^\r\n|;&<>`，。！？；：、]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg|flv|wmv|3gp)$/i;
 const VIDEO_PREFIX_TAG_RE = /^(?:\[(?:Video|视频|File|Attachment)\s*#?\d*\]\s*)+/i;
 const ESCAPED_PATH_RE =
-  /(?:^|[\s"'`(<@])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)(?:\\ |[^\s"'`<>|(){}[\]])+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?=[?#\s"'`<>|(){}[\]),.;:]|$)/gi;
+  /(?:^|[\s"'`(<@])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)(?:\\ |[^\s"'`<>|(){}[\]])+\.(?:png|jpe?g|gif|webp|bmp|avif|svg|heic|heif|tiff?))(?=[?#\s"'`<>|(){}[\]),.;:]|$)/gi;
 const MD_IMAGE_RE = /!\[[^\]]*\]\(([^)\s]+)\)/g;
 const PATH_IMAGE_RE =
-  /(?:^|[\s"'`(<@，。！？；：、（）【】《》“”‘’])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?![a-zA-Z0-9_-])|(?:^|[\s"'`(<@，。！？；：、（）【】《》“”‘’])([a-zA-Z0-9._-]+\/[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?![a-zA-Z0-9_-])|(?<=[\u4e00-\u9fff])((?:file:\/\/|\/(?:Users|home|tmp|var|opt|etc|private|Volumes|content|mnt|srv|data|app|workspace|root)\/|~\/|[a-zA-Z]:\\)[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?![a-zA-Z0-9_-])/gi;
+  /(?:^|[\s"'`(<@，。！？；：、（）【】《》“”‘’])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg|heic|heif|tiff?))(?![a-zA-Z0-9_-])|(?:^|[\s"'`(<@，。！？；：、（）【】《》“”‘’])([a-zA-Z0-9._-]+\/[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg|heic|heif|tiff?))(?![a-zA-Z0-9_-])|(?<=[\u4e00-\u9fff])((?:file:\/\/|\/(?:Users|home|tmp|var|opt|etc|private|Volumes|content|mnt|srv|data|app|workspace|root)\/|~\/|[a-zA-Z]:\\)[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg|heic|heif|tiff?))(?![a-zA-Z0-9_-])/gi;
 const QUOTED_IMAGE_RE =
-  /["']((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)[^"'\r\n<>|;`]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))["']/gi;
+  /["']((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)[^"'\r\n<>|;`]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg|heic|heif|tiff?))["']/gi;
 const STANDALONE_SPACED_PATH_RE =
-  /^(?:file:\/\/)?(?:~\/|\/[^\s/]+\/|[A-Za-z]:\\)[^\r\n|;&<>`，。！？；：、]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i;
+  /^(?:file:\/\/)?(?:~\/|\/[^\s/]+\/|[A-Za-z]:\\)[^\r\n|;&<>`，。！？；：、]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg|heic|heif|tiff?)$/i;
 const IMAGE_PREFIX_TAG_RE = /^(?:\[(?:Image|图片|File|Attachment)\s*#?\d*(?:,\s*\d+\s*[x×]\s*\d+)?\]\s*)+/i;
 export const ATTACHMENT_PLACEHOLDER_RE = /\[(图片|视频|文件) #(\d+)\]/g;
 const HAS_ATTACHMENT_PLACEHOLDER_RE = /\[(图片|视频|文件) #(\d+)\]/;

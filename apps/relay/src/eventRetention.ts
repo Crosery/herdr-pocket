@@ -27,7 +27,7 @@ export const NOISY_INFO_EVENT_KINDS: readonly string[] = [
   "hc.false_working",
   "perf.click",
   "perf.key",
-  "perf.frame",
+  "perf.fps",
   "perf.scroll",
   "device",
 ];

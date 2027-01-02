@@ -18,6 +18,7 @@ import { Mascot, type MascotMood } from "./Mascot";
 import { CuteIcon, type CuteIconName } from "./icons";
 import { IconTile } from "./IconTile";
 export { IconTile, type TileTone } from "./IconTile";
+import { PocketGlassSurface } from "./PocketGlassSurface";
 import { StatusIndicatorGlyph } from "./StatusIndicatorGlyph";
 
 /** Soft pink → lavender page background. */
@@ -591,53 +592,51 @@ export function PocketToast({
   return (
     <View pointerEvents="box-none" style={{ position: "absolute", left: space.lg, right: space.lg, bottom, alignItems: "center", zIndex: 50 }}>
       <Animated.View entering={FadeInDown.duration(150)} exiting={FadeOut.duration(120)} style={{ maxWidth: 340 }}>
-        <Pressable
-          accessibilityRole="alert"
-          accessibilityLiveRegion="polite"
-          onPress={onDismiss}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 9,
-            paddingLeft: 9,
-            paddingRight: action ? 9 : 15,
-            paddingVertical: 7,
-            borderRadius: radius.pill,
-            backgroundColor: p.surface,
-            borderWidth: 1,
-            borderColor: tone === "error" ? p.errorBorder : p.divider,
-            shadowColor: p.shadow,
-            shadowOpacity: p.dark ? 0.34 : 0.16,
-            shadowRadius: 14,
-            shadowOffset: { width: 0, height: 5 },
-            elevation: p.dark ? 0 : 4,
-          }}
+        <PocketGlassSurface
+          variant="capsule"
+          palette={p}
+          borderRadius={radius.pill}
+          style={tone === "error" ? { borderColor: p.errorBorder } : undefined}
         >
-          <View style={{ width: 24, height: 24, borderRadius: 12, flexShrink: 0, backgroundColor: badgeBg, alignItems: "center", justifyContent: "center" }}>
-            <CuteIcon name={badgeIcon} size={14} color={badgeColor} fill={badgeBg} />
-          </View>
-          <Text numberOfLines={3} style={{ flexShrink: 1, minWidth: 0, color: p.ink, fontSize: 13.5, lineHeight: 19, fontFamily: fonts.bodySemi }}>
-            {message}
-          </Text>
-          {action ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => {
-                action.onPress();
-                onDismiss();
-              }}
-              style={({ pressed }) => ({
-                flexShrink: 0,
-                paddingHorizontal: 10,
-                paddingVertical: 4,
-                borderRadius: radius.pill,
-                backgroundColor: pressed ? p.primaryPressed : p.accentContainer,
-              })}
-            >
-              <Text style={{ color: p.accentText, fontSize: 12.5, fontFamily: fonts.bodyBold }}>{action.label}</Text>
-            </Pressable>
-          ) : null}
-        </Pressable>
+          <Pressable
+            accessibilityRole="alert"
+            accessibilityLiveRegion="polite"
+            onPress={onDismiss}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 9,
+              paddingLeft: 9,
+              paddingRight: action ? 9 : 15,
+              paddingVertical: 7,
+            }}
+          >
+            <View style={{ width: 24, height: 24, borderRadius: 12, flexShrink: 0, backgroundColor: badgeBg, alignItems: "center", justifyContent: "center" }}>
+              <CuteIcon name={badgeIcon} size={14} color={badgeColor} fill={badgeBg} />
+            </View>
+            <Text numberOfLines={3} style={{ flexShrink: 1, minWidth: 0, color: p.ink, fontSize: 13.5, lineHeight: 19, fontFamily: fonts.bodySemi }}>
+              {message}
+            </Text>
+            {action ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  action.onPress();
+                  onDismiss();
+                }}
+                style={({ pressed }) => ({
+                  flexShrink: 0,
+                  paddingHorizontal: 10,
+                  paddingVertical: 4,
+                  borderRadius: radius.pill,
+                  backgroundColor: pressed ? p.primaryPressed : p.accentContainer,
+                })}
+              >
+                <Text style={{ color: p.accentText, fontSize: 12.5, fontFamily: fonts.bodyBold }}>{action.label}</Text>
+              </Pressable>
+            ) : null}
+          </Pressable>
+        </PocketGlassSurface>
       </Animated.View>
     </View>
   );
@@ -665,7 +664,9 @@ export function PocketStackHeader({ back, options, navigation }: NativeStackHead
     customLeft !== undefined ? (
       customLeft
     ) : canGoBack ? (
-      <IconTile icon="back" tone="plain" size={backSize} onPress={() => goBackFromStackHeader(navigation)} a11y="返回" />
+      <PocketGlassSurface variant="control" interactive palette={p} borderRadius={backSize / 2}>
+        <IconTile icon="back" tone="plain" size={backSize} onPress={() => goBackFromStackHeader(navigation)} a11y="返回" />
+      </PocketGlassSurface>
     ) : null;
 
   const titleText = typeof options.headerTitle === "string" ? options.headerTitle : (options.title ?? "");

@@ -72,6 +72,10 @@ export function registerOptimisticSpaceCreate(
   });
 }
 
+export function clearOptimisticSpaceCreate(hostId: string, spaceId: string): void {
+  optimisticCreates.delete(createKey(hostId, spaceId));
+}
+
 export function clearOptimisticSpaceState(): void {
   optimisticRenames.clear();
   optimisticCreates.clear();

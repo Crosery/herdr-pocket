@@ -9,6 +9,7 @@ import {
 import {
   effectiveCacheWriteRatePerM,
   normalizeModelPricingKey,
+  resolveModelBrand,
   type ModelPricingCatalogSnapshot,
   type ModelPricingEntry,
 } from "@herdr-pocket/protocol";
@@ -21,13 +22,15 @@ import {
 } from "../lib/quotaPoolHelpers";
 import { relTime } from "../lib/store";
 
-type PricingSortMode = "overall" | "coding" | "cache_discount" | "low_input";
+export type PricingSortMode = "overall" | "coding" | "cache_discount" | "low_input" | "latest";
+export type ModelCatalogFilterScope = "all" | "recent" | "local" | "used";
 
 const SORT_OPTIONS: readonly { id: PricingSortMode; label: string }[] = [
   { id: "overall", label: "综合" },
   { id: "coding", label: "编程" },
   { id: "cache_discount", label: "省钱" },
   { id: "low_input", label: "低价" },
+  { id: "latest", label: "最新发布" },
 ];
 
 const VENDOR_LABELS: Readonly<Record<string, string>> = {
@@ -53,6 +56,11 @@ export interface ModelPricingLeaderboardViewProps {
   syncing: boolean;
   lastError: string | null;
   activeModelIds: ReadonlySet<string>;
+  localAvailableModelIds?: ReadonlySet<string>;
+  defaultSortMode?: PricingSortMode;
+  filterScope?: ModelCatalogFilterScope;
+  vendorOverride?: string;
+  hideVendorSelect?: boolean;
   onSyncUpstream: () => void;
 }
 
@@ -71,12 +79,19 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
   syncing,
   lastError,
   activeModelIds,
+  localAvailableModelIds,
+  defaultSortMode = "overall",
+  filterScope = "all",
+  vendorOverride,
+  hideVendorSelect = false,
   onSyncUpstream,
 }: ModelPricingLeaderboardViewProps) {
   const [query, setQuery] = useState("");
   const [selectedVendor, setSelectedVendor] = useState("all");
-  const [sortMode, setSortMode] = useState<PricingSortMode>("overall");
+  const [sortMode, setSortMode] = useState<PricingSortMode>(defaultSortMode);
   const [showAll, setShowAll] = useState(false);
+
+  const effectiveVendor = vendorOverride ?? selectedVendor;
 
   const normalizedActiveSet = useMemo(() => {
     const out = new Set<string>();
@@ -86,6 +101,16 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
     }
     return out;
   }, [activeModelIds]);
+
+  const normalizedLocalSet = useMemo(() => {
+    const out = new Set<string>();
+    if (!localAvailableModelIds) return out;
+    for (const id of localAvailableModelIds) {
+      const k = normalizeModelPricingKey(id);
+      if (k) out.add(k);
+    }
+    return out;
+  }, [localAvailableModelIds]);
 
   const vendorOptions = useMemo<SelectOption[]>(() => {
     const counts = new Map<string, number>();
@@ -105,7 +130,11 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
   const filteredEntries = useMemo(() => {
     const needle = query.trim().toLowerCase();
     const list = catalog.entries.filter((entry) => {
-      if (selectedVendor !== "all" && entry.vendor !== selectedVendor) return false;
+      if (effectiveVendor !== "all" && entry.vendor !== effectiveVendor) return false;
+      const normKey = normalizeModelPricingKey(entry.id);
+      if (filterScope === "used" && !normalizedActiveSet.has(normKey)) return false;
+      if (filterScope === "local" && !normalizedLocalSet.has(normKey)) return false;
+      if (filterScope === "recent" && !entry.releaseDate && (entry.leaderboard?.rank ?? 999) > 12) return false;
       if (!needle) return true;
       return (
         entry.id.toLowerCase().includes(needle) ||
@@ -116,6 +145,15 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
     });
 
     const sorted = [...list].sort((a, b) => {
+      if (sortMode === "latest") {
+        const da = a.releaseDate ?? "";
+        const db = b.releaseDate ?? "";
+        if (da !== db) return db.localeCompare(da);
+        const ra = a.leaderboard?.rank ?? Number.MAX_SAFE_INTEGER;
+        const rb = b.leaderboard?.rank ?? Number.MAX_SAFE_INTEGER;
+        if (ra !== rb) return ra - rb;
+        return a.id.localeCompare(b.id);
+      }
       if (sortMode === "coding") {
         const ca = b.leaderboard?.codingIndex ?? -1;
         const cb = a.leaderboard?.codingIndex ?? -1;
@@ -140,7 +178,7 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
       return (b.leaderboard?.intelligenceIndex ?? -1) - (a.leaderboard?.intelligenceIndex ?? -1) || a.id.localeCompare(b.id);
     });
     return sorted;
-  }, [catalog.entries, query, selectedVendor, sortMode]);
+  }, [catalog.entries, effectiveVendor, filterScope, normalizedActiveSet, normalizedLocalSet, query, sortMode]);
 
   const visibleEntries = showAll ? filteredEntries : filteredEntries.slice(0, DEFAULT_VISIBLE_ROWS);
   const mdSrc = catalog.sources["models.dev"];
@@ -168,15 +206,17 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
           />
         </div>
 
-        <div className="mpl-vendor-wrap">
-          <PocketSelect
-            size="sm"
-            ariaLabel="按厂商筛选模型"
-            value={selectedVendor}
-            options={vendorOptions}
-            onValueChange={setSelectedVendor}
-          />
-        </div>
+        {!hideVendorSelect ? (
+          <div className="mpl-vendor-wrap">
+            <PocketSelect
+              size="sm"
+              ariaLabel="按厂商筛选模型"
+              value={effectiveVendor}
+              options={vendorOptions}
+              onValueChange={setSelectedVendor}
+            />
+          </div>
+        ) : null}
 
         <div className="mpl-sort-seg" role="tablist" aria-label="排序维度">
           {SORT_OPTIONS.map((opt) => (
@@ -185,6 +225,7 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
               type="button"
               role="tab"
               aria-selected={sortMode === opt.id}
+              data-testid={`pricing-sort-${opt.id}`}
               className={`mpl-sort-btn${sortMode === opt.id ? " is-active" : ""}`}
               onClick={() => setSortMode(opt.id)}
             >
@@ -239,7 +280,10 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
             </thead>
             <tbody>
               {visibleEntries.map((entry, idx) => {
-                const isUsed = normalizedActiveSet.has(entry.id.toLowerCase());
+                const normKey = normalizeModelPricingKey(entry.id);
+                const isUsed = normalizedActiveSet.has(normKey);
+                const isLocal = normalizedLocalSet.has(normKey);
+                const brandId = resolveModelBrand(entry.id, { provider: entry.vendor, label: entry.name }) ?? undefined;
                 const discountPct = computeCacheDiscountPct(entry.inputPerM, entry.cacheReadPerM);
                 const effCacheWrite =
                   entry.cacheWritePerM !== null
@@ -266,7 +310,11 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
                     </td>
                     <td className="mpl-cell-model">
                       <div className="mpl-model-main">
-                        <span className="mpl-model-ic" aria-hidden="true">
+                        <span
+                          className="mpl-model-ic sf-vendor-icon-chip"
+                          data-brand={brandId}
+                          aria-hidden="true"
+                        >
                           <ModelBrandIcon model={entry.id} provider={entry.vendor} label={entry.name} size={14} />
                         </span>
                         <div className="mpl-model-copy">
@@ -277,11 +325,22 @@ export const ModelPricingLeaderboardView = memo(function ModelPricingLeaderboard
                             {isUsed ? (
                               <span className="mpl-used-badge">在用</span>
                             ) : null}
+                            {isLocal ? (
+                              <span className="mpl-local-badge" data-testid="pricing-local-badge">
+                                本机可用
+                              </span>
+                            ) : null}
                           </div>
                           <div className="mpl-model-sub mono" title={`数据来源：${sourceDisplayLabel(entry.source)}`}>
                             <span className="truncate">{entry.id}</span>
                             <span className="mpl-meta-sep" aria-hidden="true">·</span>
                             <span className="mpl-meta-item">{formatContextWindowShort(entry.contextWindow)}</span>
+                            {entry.releaseDate ? (
+                              <>
+                                <span className="mpl-meta-sep" aria-hidden="true">·</span>
+                                <span className="mpl-meta-item">{entry.releaseDate}</span>
+                              </>
+                            ) : null}
                             {entry.reasoning ? (
                               <>
                                 <span className="mpl-meta-sep" aria-hidden="true">·</span>

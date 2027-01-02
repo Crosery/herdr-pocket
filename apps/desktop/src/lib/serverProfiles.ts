@@ -6,6 +6,9 @@
  * persisted strictly via Rust `0600` atomic `server-profiles.json`, and sign-out scrubs revoked tokens.
  */
 import {
+  HOST_MIGRATE_CLIENT_TIMEOUT_MS,
+  classifyHostMigrationSupport,
+  classifyMigrationFailure,
   isManagedOfficialServerUrl, normalizeMigrationTargetServerUrl,
   isWorkspaceMigrationSelection, isFullWorkspaceSelection, selectWorkspaceMigrationData,
   WORKSPACE_MIGRATION_BUNDLE_PATH, WORKSPACE_MIGRATION_IMPORT_PATH,
@@ -17,13 +20,32 @@ import { isMockServer } from "./mock";
 import {
   applyAuthenticatedPairResponse, createPairCode, getActiveToken, normalizeServer,
   registerServerProfileSignOutHook, registerServerProfileTransitionHook,
-  resolveAsyncWsConnectPlan, restRequest, rpcCall, type ServerPairTransitionMeta,
+  restRequest, type ServerPairTransitionMeta,
 } from "./relay";
+import {
+  MigrationRpcError,
+  formatMigrationErrorForUser,
+  invokeRemoteSourceHostRpc,
+  probeSourceRelayHealth,
+  verifyHostArrivedOnTarget,
+  type SourceMigrationCapabilities,
+} from "./serverMigrationUpgrade";
 import { createStore, liveStore, settingsStore } from "./store";
+
+export {
+  MigrationRpcError,
+  buildManualHostReconnectCommand,
+  formatMigrationErrorForUser,
+  invokeRemoteSourceHostRpc,
+  setRemoteSourceRpcInvokerForTest,
+  upgradeLegacySourceHostAndMigrate,
+  verifyHostArrivedOnTarget,
+  type SourceMigrationCapabilities,
+} from "./serverMigrationUpgrade";
 
 export type SavedServerMode = "official" | "lan" | "cloudflare" | "relay";
 export interface ServerProfileAccount { kind: "official" | "self_hosted_default"; label: string; provider?: "google" | "github"; }
-export interface SavedServerHostSnapshot { id: string; name: string; platform?: string; online: boolean; version?: string; lastSeenAt: number; }
+export interface SavedServerHostSnapshot { id: string; name: string; platform?: string; online: boolean; version?: string; capabilities?: Device["capabilities"]; lastSeenAt: number; }
 export interface ServerProfile {
   server: string; label: string; mode: SavedServerMode; account: ServerProfileAccount;
   deviceId: string; deviceName: string; token: string; lastConnectedAt: number; lastKnownHosts: SavedServerHostSnapshot[];
@@ -108,7 +130,7 @@ export function isSavedOfficialServerProfile(serverInput?: string | null): boole
 export function hostsFromDeviceMap(devices: Record<string, Device>): SavedServerHostSnapshot[] {
   return Object.values(devices)
     .filter((d) => d.kind === "host")
-    .map((d) => ({ id: d.id, name: d.name, platform: d.platform, online: d.online, version: d.version, lastSeenAt: d.lastSeenAt }))
+    .map((d) => ({ id: d.id, name: d.name, platform: d.platform, online: d.online, version: d.version, ...(d.capabilities ? { capabilities: d.capabilities } : {}), lastSeenAt: d.lastSeenAt }))
     .sort((a, b) => Number(b.online) - Number(a.online) || b.lastSeenAt - a.lastSeenAt);
 }
 
@@ -191,10 +213,22 @@ export async function fetchServerProfileHosts(serverInput: string, token: string
   const res = await restRequest<{ devices?: Device[] }>(server, "/v1/devices", { token, timeoutMs: 8_000 });
   const hosts = (Array.isArray(res.devices) ? res.devices : [])
     .filter((d) => d.kind === "host")
-    .map((d) => ({ id: d.id, name: d.name, platform: d.platform, online: d.online, version: d.version, lastSeenAt: d.lastSeenAt }))
+    .map((d) => ({ id: d.id, name: d.name, platform: d.platform, online: d.online, version: d.version, ...(d.capabilities ? { capabilities: d.capabilities } : {}), lastSeenAt: d.lastSeenAt }))
     .sort((a, b) => Number(b.online) - Number(a.online) || b.lastSeenAt - a.lastSeenAt);
   setPersisted((prev) => ({ ...prev, profiles: prev.profiles.map((p) => (p.server === server && p.token === token ? { ...p, lastKnownHosts: hosts } : p)) }));
   return hosts;
+}
+
+/** Pre-flight probe fetching source hosts (with versions/capabilities) and Relay `/v1/health` version in parallel. */
+export async function probeSourceMigrationCapabilities(
+  sourceServerInput: string,
+  sourceToken: string,
+): Promise<SourceMigrationCapabilities> {
+  const [hosts, health] = await Promise.all([
+    fetchServerProfileHosts(sourceServerInput, sourceToken),
+    probeSourceRelayHealth(sourceServerInput, sourceToken),
+  ]);
+  return { ...health, hosts };
 }
 
 export type RemoteHostMigrateInvoker = (sourceServer: string, sourceToken: string, hostId: string, params: HostMigrateServerParams) => Promise<HostMigrateServerResult>;
@@ -202,35 +236,21 @@ let customRemoteMigrateInvoker: RemoteHostMigrateInvoker | null = null;
 export function setRemoteHostMigrateInvokerForTest(fn: RemoteHostMigrateInvoker | null): void { customRemoteMigrateInvoker = fn; }
 
 export async function invokeRemoteHostMigrate(
-  sourceServerInput: string, sourceToken: string, hostId: string, params: HostMigrateServerParams, timeoutMs = 30_000,
+  sourceServerInput: string, sourceToken: string, hostId: string, params: HostMigrateServerParams, timeoutMs = HOST_MIGRATE_CLIENT_TIMEOUT_MS,
 ): Promise<HostMigrateServerResult> {
   const sourceServer = normalizeServer(sourceServerInput);
   if (customRemoteMigrateInvoker) return customRemoteMigrateInvoker(sourceServer, sourceToken, hostId, params);
-  if (normalizeServer(settingsStore.get().server ?? "") === sourceServer && liveStore.get().link === "online") {
-    return rpcCall(hostId, "host.migrateServer", params, timeoutMs);
-  }
-  const plan = await resolveAsyncWsConnectPlan(sourceServer, "/v1/ws", sourceToken, "ws");
-  if (plan.unauthorized) throw new Error("源服务器凭证已失效，请重新登录或配对源服务器");
-  const reqId = `mig-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  return new Promise<HostMigrateServerResult>((resolve, reject) => {
-    let settled = false, sent = false;
-    const ws = plan.protocols?.length ? new WebSocket(plan.url, plan.protocols) : new WebSocket(plan.url);
-    const done = (err?: Error, res?: HostMigrateServerResult) => { if (settled) return; settled = true; clearTimeout(timer); try { ws.close(); } catch { /* ignore */ } if (err) reject(err); else resolve(res!); };
-    const timer = setTimeout(() => done(new Error("源服务器迁移指令超时")), timeoutMs);
-    ws.onmessage = (ev) => {
-      try {
-        const f = JSON.parse(String(ev.data)) as { type?: string; id?: string; result?: HostMigrateServerResult; error?: { message?: string } };
-        if (f.type === "welcome" && !sent) { sent = true; ws.send(JSON.stringify({ type: "rpc", id: reqId, to: hostId, method: "host.migrateServer", params })); return; }
-        if (f.type === "error") { done(new Error(f.error?.message || "源服务器拒绝执行迁移指令")); return; }
-        if (f.type === "rpc_result" && f.id === reqId) f.error ? done(new Error(f.error.message || "远端主机迁移失败")) : f.result && done(undefined, f.result);
-      } catch { /* wait */ }
-    };
-    ws.onerror = () => done(new Error("无法连接源服务器下发迁移指令"));
-    ws.onclose = () => done(new Error("源服务器连接中断，迁移结果未确认"));
-  });
+  return invokeRemoteSourceHostRpc<HostMigrateServerResult>(
+    sourceServer,
+    sourceToken,
+    hostId,
+    "host.migrateServer",
+    params as unknown as Record<string, unknown>,
+    timeoutMs,
+  );
 }
 
-export type HostMigrationStatus = "idle" | "pairing" | "migrating" | "done" | "queued_offline" | "rolled_back" | "failed";
+export type HostMigrationStatus = "idle" | "pairing" | "migrating" | "upgrading" | "upgrade_required" | "done" | "queued_offline" | "rolled_back" | "failed";
 
 export function officialMigrationEndpoint(server: string): boolean {
   return isManagedOfficialServerUrl(server) || isSavedOfficialServerProfile(server);
@@ -251,8 +271,9 @@ async function transferWorkspace(
     ...(!all ? { method: "POST", body: JSON.stringify(selection) } : {}),
   }).catch((err: unknown) => {
     const status = (err as { httpStatus?: number } | null)?.httpStatus;
-    if (!all && (status === 404 || status === 405)) {
-      throw new Error("来源服务器不支持按选项导出，请升级来源服务器后重试。不会改为全量上传。");
+    if (status === 404 || status === 405) {
+      if (!all) throw new Error("来源服务器不支持按选项导出，请升级来源服务器后重试。不会改为全量上传。");
+      throw new Error("来源服务器版本较旧，暂不支持工作区数据导出，请升级来源服务器后重试，或改为仅迁入电脑。");
     }
     throw err;
   });
@@ -263,13 +284,25 @@ async function transferWorkspace(
   });
 }
 
+export interface OneClickServerMigrationResult {
+  migrated: number;
+  queuedOffline: number;
+  failed: number;
+  definiteFailed: number;
+  unverifiedTransport: number;
+  upgradeRequired: number;
+  workspace?: WorkspaceMigrationImportResult;
+  workspaceError?: string;
+}
+
 export async function runOneClickServerMigration(opts: {
   sourceServer: string; sourceToken: string; targetServer: string; targetToken: string; targetLabel?: string;
   hosts: SavedServerHostSnapshot[]; includeWorkspace: boolean; workspaceOptions?: WorkspaceMigrationImportOptions;
   onHostStatus?: (hostId: string, status: HostMigrationStatus, detail?: string) => void;
-}): Promise<{ migrated: number; queuedOffline: number; failed: number; workspace?: WorkspaceMigrationImportResult; workspaceError?: string }> {
+  confirmTargetArrivalIntervalMs?: number;
+}): Promise<OneClickServerMigrationResult> {
   const targetNorm = normalizeMigrationTargetServerUrl(opts.targetServer);
-  let migrated = 0, queuedOffline = 0, failed = 0;
+  let migrated = 0, queuedOffline = 0, failed = 0, definiteFailed = 0, unverifiedTransport = 0, upgradeRequired = 0;
   if (!targetNorm || targetNorm === normalizeServer(opts.sourceServer)) throw new Error("请选择其他可信的 HTTPS 目标服务器");
   let workspace: WorkspaceMigrationImportResult | undefined;
   if (opts.includeWorkspace) {
@@ -277,7 +310,7 @@ export async function runOneClickServerMigration(opts: {
       workspace = await transferWorkspace(opts.sourceServer, opts.sourceToken, targetNorm, opts.targetToken, opts.workspaceOptions);
     } catch (err) {
       // Older sources must not cause an implicit full export or a partial host cutover.
-      return { migrated, queuedOffline, failed, workspaceError: err instanceof Error ? err.message : String(err) };
+      return { migrated, queuedOffline, failed, definiteFailed, unverifiedTransport, upgradeRequired, workspaceError: err instanceof Error ? err.message : String(err) };
     }
   }
   for (const h of opts.hosts.filter((x) => !x.online)) {
@@ -286,6 +319,15 @@ export async function runOneClickServerMigration(opts: {
     queuedOffline += 1;
   }
   await Promise.all(opts.hosts.filter((x) => x.online).map(async (h) => {
+    // Pre-flight guard: NEVER mint unused target pair codes for hosts known to lack `host.migrateServer`.
+    if (classifyHostMigrationSupport(h) === "upgrade_required") {
+      const detail = formatMigrationErrorForUser(new MigrationRpcError("unsupported: unknown method host.migrateServer", "unsupported"), h.version);
+      opts.onHostStatus?.(h.id, "upgrade_required", detail);
+      failed += 1;
+      definiteFailed += 1;
+      upgradeRequired += 1;
+      return;
+    }
     try {
       opts.onHostStatus?.(h.id, "pairing", "正在目标服务器签发一次性配对码…");
       const pair = await createPairCode(targetNorm, opts.targetToken, "host");
@@ -295,10 +337,36 @@ export async function runOneClickServerMigration(opts: {
       opts.onHostStatus?.(h.id, "done", "电脑已切换到目标服务器");
       migrated += 1;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      opts.onHostStatus?.(h.id, /回滚/.test(msg) ? "rolled_back" : "failed", msg);
+      const code = err instanceof MigrationRpcError ? err.code : (err as { code?: string } | null)?.code;
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const kind = err instanceof MigrationRpcError ? err.failureKind : classifyMigrationFailure(code, rawMsg);
+      if (kind === "unverified_transport") {
+        const arrived = await verifyHostArrivedOnTarget(targetNorm, opts.targetToken, h, {
+          intervalMs: opts.confirmTargetArrivalIntervalMs,
+        });
+        if (arrived) {
+          removePendingOfflineHost(`${normalizeServer(opts.sourceServer)}\0${targetNorm}\0${h.id}`);
+          opts.onHostStatus?.(h.id, "done", "已核实电脑在目标服务器上线");
+          migrated += 1;
+          return;
+        }
+        opts.onHostStatus?.(h.id, "failed", formatMigrationErrorForUser(err, h.version));
+        failed += 1;
+        unverifiedTransport += 1;
+        return;
+      }
+      const userMsg = formatMigrationErrorForUser(err, h.version);
+      if (kind === "unsupported_host") {
+        opts.onHostStatus?.(h.id, "upgrade_required", userMsg);
+        upgradeRequired += 1;
+      } else if (kind === "rolled_back") {
+        opts.onHostStatus?.(h.id, "rolled_back", userMsg);
+      } else {
+        opts.onHostStatus?.(h.id, "failed", userMsg);
+      }
       failed += 1;
+      definiteFailed += 1;
     }
   }));
-  return { migrated, queuedOffline, failed, workspace };
+  return { migrated, queuedOffline, failed, definiteFailed, unverifiedTransport, upgradeRequired, workspace };
 }

@@ -8,6 +8,7 @@ import {
   type AccountSwitchErrorCode, type ManagedAccountProvider, type RegisteredAccountView,
   normalizeManagedAccountProvider, shouldSkipStandbyQuotaProbe,
 } from "./accountRegistry.ts";
+import type { AccountSwitchReceiptFields, AccountSwitchScope } from "./accountPoolSync.ts";
 import type { CompactActionCard } from "./actionCardCompact.ts";
 import { canonicalUnifloHarnessId } from "./harnessRegistry.ts";
 import { isQuotaOrRateLimitErrorText } from "./agentErrorCategory.ts";
@@ -34,7 +35,7 @@ export type AccountRecoveryErrorCode =
   | AccountSwitchErrorCode
   | "no_available_account" | "cooldown_active" | "login_failed" | "login_timeout";
 
-export type QuotaRecoveryScope = "quota_stuck_only" | "all_stale_provider";
+export type QuotaRecoveryScope = AccountSwitchScope | "all_stale_provider";
 
 export interface QuotaRecoveredAgentItem {
   agentKey: string; localId: string; harness: string; title?: string; sessionKey?: string;
@@ -54,7 +55,7 @@ export interface AccountsSwitchAndRecoverParams {
   scope?: QuotaRecoveryScope; agentKeys?: string[]; autoContinue?: boolean;
   continueText?: string; trigger?: "manual" | "assistant" | "auto";
 }
-export interface AccountsSwitchAndRecoverResult {
+export interface AccountsSwitchAndRecoverResult extends AccountSwitchReceiptFields {
   ok: boolean; provider: ManagedAccountProvider;
   previousAccountId?: string; previousAccountLabel?: string;
   activeAccountId?: string; activeAccountLabel?: string; activeRemainPct?: number;

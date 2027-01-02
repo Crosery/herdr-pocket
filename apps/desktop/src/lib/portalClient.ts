@@ -10,6 +10,7 @@ import { detectPlatform, isTauri } from "./bridge";
 import { localHostIdStore } from "./fonts";
 import { logger } from "./log";
 import { native } from "./native";
+import { resolvePortalDirectTransportLabel } from "./netbirdP2pEngine";
 import { getDirectEndpoint, getDirectLink, nudgeDirectForPortal, rpcCall, subscribeStream } from "./relay";
 import { liveStore } from "./store";
 import { fetchPortalHttpWithHeadersTimeout, hasPortalItemTargetSwitched, isNonHttpPortalDirectAddr, isNonHttpPortalDirectLink, parseLocalPortalCaptureMeta, shouldAllowPortalResubscribe, shouldRunPortalRpcFallbackPoll, type LocalPortalCaptureMeta } from "./portalStageResilience";
@@ -735,29 +736,15 @@ export function resolvePortalTransport(
   const link = getDirectLink(hostId);
   if (link?.open) {
     return {
-      kind: link.linkKind,
-      isDirect: true,
-      label: DIRECT_TRANSPORT_LABELS[link.linkKind] ?? "P2P 直连",
-      addr: link.displayAddr,
-      rttMs: link.getRttMs(),
+      kind: link.linkKind, isDirect: true,
+      label: resolvePortalDirectTransportLabel(link.linkKind, link.meshProvider),
+      addr: link.displayAddr, rttMs: link.getRttMs(),
     };
   }
   if (localHostId && hostId === localHostId && frame?.transport === "local") {
-    return {
-      kind: "local",
-      isDirect: true,
-      label: DIRECT_TRANSPORT_LABELS.local,
-      addr: "127.0.0.1",
-      rttMs: null,
-    };
+    return { kind: "local", isDirect: true, label: DIRECT_TRANSPORT_LABELS.local, addr: "127.0.0.1", rttMs: null };
   }
-  return {
-    kind: "relay",
-    isDirect: false,
-    label: DIRECT_TRANSPORT_LABELS.relay,
-    addr: null,
-    rttMs: null,
-  };
+  return { kind: "relay", isDirect: false, label: DIRECT_TRANSPORT_LABELS.relay, addr: null, rttMs: null };
 }
 
 let state: PortalState = initialState;

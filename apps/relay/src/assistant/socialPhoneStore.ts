@@ -716,8 +716,8 @@ export class SocialPhoneStore {
     const dbState = state === "done" ? null : state === "delivery_failed" ? "failed" : state;
     const tag = state === "done" ? null : statusTag?.trim().slice(0, 64) || (state === "delivery_failed" ? "发送失败" : state === "unverified" ? "发送结果待确认" : "生成失败");
     withSqliteBusyRetry(() => {
-      this.db.prepare("UPDATE social_phone_messages SET delivery_state = ?, delivery_error = ?, status_tag = COALESCE(?, status_tag) WHERE id = ? AND sender_kind = 'external'")
-        .run(dbState, error?.trim().slice(0, 240) || null, tag, messageId);
+      this.db.prepare("UPDATE social_phone_messages SET delivery_state = ?, delivery_error = ?, status_tag = CASE WHEN ? = 'done' THEN NULL ELSE COALESCE(?, status_tag) END WHERE id = ? AND sender_kind = 'external'")
+        .run(dbState, error?.trim().slice(0, 240) || null, state, tag, messageId);
     });
   }
 

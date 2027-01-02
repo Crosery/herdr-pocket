@@ -19,7 +19,9 @@ interface WorkspaceAccess {
   focusedLeafOfTab(tab: ShellTab): SplitLeafNode;
   revealAttentionAgent(agentKey: string): void;
   openFileTab(key: string, path: string, title: string, location: Pick<FileTab, "absPath" | "line" | "endLine">): void;
+  openPortalTab(hostId: string, agentKey: string, title: string, opts?: { activePortalId?: string; spaceKey?: string | null; focus?: boolean }): void;
   openWebTab(url: string, title?: string, opts?: { spaceKey?: string | null }): void;
+  closeTab(id: string): void;
   openAssistantInlineBrowser(target: AssistantInlineBrowserTarget): void;
 }
 

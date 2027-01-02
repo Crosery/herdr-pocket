@@ -23,6 +23,13 @@
       "auditedBy": "handover-audit-b33"
     },
     {
+      "path": "apps/desktop/test/b33-term-jitter-and-quota-banner-ux.test.ts",
+      "baseBlob": "26b03b4c524ab1a2d3614dc5db4b30a1e34f4829",
+      "headBlob": "62386fe497f4055a7b21a953f53f8c6eb8f07d15",
+      "reason": "Aligned QuotaAlertSwitchPopover direction check (belowCard) with top-center QuotaAlertDock frosted glass capsule redesign while preserving all 0px top-shift, occlusion, dedup, terminal stability, specialist card, and CJK checks.",
+      "auditedBy": "desktop-mobile-ux-wave2a"
+    },
+    {
       "path": "apps/desktop/test/interaction-scope.test.ts",
       "baseBlob": "94367b968284e2e3f21edb083cea1c65de895411",
       "headBlob": "c8a3dde3e0ec6a2a064078d770b78f289110ff62",
@@ -49,6 +56,13 @@
       "headBlob": "09b85ec19ccee32297267e163accb9dc55a82ef9",
       "reason": "Aligned minimal onboarding auto-failover test with current setup route.",
       "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "apps/desktop/test/t081-h5-done-and-project-locator.test.ts",
+      "baseBlob": "5239d0e02b255229bf8d047b9c7cc55c48b5feed",
+      "headBlob": "34d5bcc4f5a0701b32b4ebfc8972264ba7e202ab",
+      "reason": "Aligned H5 E2E test with unified ExperimentalSessionsHubWeb (retired ?v3=0 classic split) while preserving full 76-session/23-project, done, project locator, space folding, VOD disambiguation, reload persistence, server isolation & stale cleanup coverage.",
+      "auditedBy": "release-audit-b33-final"
     },
     {
       "path": "apps/desktop/test/ui-polish-turn-rail-spend-0326.test.ts",
@@ -86,6 +100,13 @@
       "auditedBy": "handover-audit-b33"
     },
     {
+      "path": "apps/hostd/test/session-auto-recovery.test.ts",
+      "baseBlob": "37b0e29084468f7ed70521c47bbf02ccdb1bb176",
+      "headBlob": "1408b190b0b400da3f5172bc5df8bb4cfeb0e065",
+      "reason": "Replaced blind 80ms sleep after onUnifloReady() with deterministic sendToTerminal completion promise to eliminate Windows CI timer/NTFS flake.",
+      "auditedBy": "release-audit-b33-final"
+    },
+    {
       "path": "apps/mobile/test/_issue144ChatFixtures.ts",
       "baseBlob": "65e0c8ac4ffe7445db7183ca5008931c54147067",
       "headBlob": "39ef32ab79dbd2e7b801051324f302568a0a5f2e",
@@ -100,11 +121,53 @@
       "auditedBy": "handover-audit-b33"
     },
     {
+      "path": "apps/mobile/test/mobile-game-hud-party-rail.test.ts",
+      "baseBlob": "889d65b2ca63bfd9cfae00e9b54160c427825bb1",
+      "headBlob": "f879b712bd0d0e115ed9ff6625c8866b46b01e30",
+      "reason": "Aligned ExperimentalAssistantHub 52dp single-row topbar and warm Pocket pink Light/Dark outer palette tokens while keeping 100% WCAG AA contrast, PartyRail, and PhoneSheet launch checks.",
+      "auditedBy": "desktop-mobile-ux-wave2a"
+    },
+    {
       "path": "apps/mobile/test/t081-mobile-done-and-project-locator.test.ts",
       "baseBlob": "35ead21e696763ec52fa4087d14295ec6aa3de96",
       "headBlob": "e4c3b247acc79d440170b61a9ea49662bbcb89ca",
       "reason": "Aligned unread done vs viewed idle+lastTurnDone contract + added MobileSessionRow idle a11y assertion.",
       "auditedBy": "handover-audit-b33"
+    },
+    {
+      "path": "apps/mobile/test/v0346-b21-mobile-scroll-zero-flicker.test.ts",
+      "baseBlob": "7cbf26d40c9d13e00c5fa6c01e9bd025a9ac36cb",
+      "headBlob": "8981792ec493582c5fe2891324818c0cc0277fc9",
+      "reason": "Aligned ExperimentalAssistantHub headerRow height check to compact 52dp single-row topbar while preserving PhoneAssistantHero GPU scale, QueuePill hysteresis, and FlashList scroll checks.",
+      "auditedBy": "desktop-mobile-ux-wave2a"
+    },
+    {
+      "path": "apps/mobile/test/v0346b19-mobile-craft.test.ts",
+      "baseBlob": "7e15f55cb34d2e0c1bb36ef2b9ec2fd65c0059c8",
+      "headBlob": "4fea7b5bd18249e2e45f401ab5e0c77e39502f86",
+      "reason": "Aligned B2 Sessions topbar scan-button check (QR scan moved to Tab 3 设备 & 0-host empty state) while preserving 0-host CTA, host filter, scroll restore, and composer press-lock checks.",
+      "auditedBy": "desktop-mobile-ux-wave2a"
+    },
+    {
+      "path": "apps/mobile/test/v0347-acp-health-cache.test.ts",
+      "baseBlob": "f706012a76b664a6c96d7755476083e4e93f61df",
+      "headBlob": "5e173a893e08bf0c492786d03d974aca692cc2aa",
+      "reason": "Added 1-line MobileConfigKeyboardFrame module stub so Node ESM runner does not import native react-native-reanimated via models.tsx (zero assertions altered).",
+      "auditedBy": "bench-verifier-b34"
+    },
+    {
+      "path": "apps/mobile/test/v0347-experimental-tabbar-and-settings.test.ts",
+      "baseBlob": "083e68dd3cae920dc8c101841ee8342ddb012a3a",
+      "headBlob": "a4f3326bed27493eb426d8c5c4f3bacf32f6e28e",
+      "reason": "Aligned mobile navigation & settings unit suite with Wave 2A fixed 4-tab dock (会话/助理/设备/设置), 3-group / 7-row ExperimentalSettingsView across Light & Dark, PocketGlassSurface theme/Easing stubs, and iOS 26 floating Liquid Glass capsule assertions (borderRadius: 999, icon size: 22).",
+      "auditedBy": "bench-verifier-b34"
+    },
+    {
+      "path": "apps/mobile/test/v0347-h5-phone-shell.test.ts",
+      "baseBlob": "549a6e14421922770d7d0a4ad49528154a33fa41",
+      "headBlob": "20fae17c1584828f4d1f02dbf485354c493aebaf",
+      "reason": "Aligned H5 phone shell tests with fixed 4-tab dock (mp-exp-tab-settings) and scope-panel desktop handoff while preserving remote-focus isolation, badge accuracy, call banner, search scroll restore, and @container preferences grid.",
+      "auditedBy": "desktop-mobile-ux-wave2a"
     },
     {
       "path": "packages/protocol/test/b32-rebrand-assets-compat.test.ts",
@@ -121,6 +184,27 @@
       "auditedBy": "handover-audit-b33"
     },
     {
+      "path": "tests/bugs/browser-popup-flicker-loop-bugs.test.ts",
+      "baseBlob": "712734b5f18ddd72378749b21b2faa25287dabd2",
+      "headBlob": "58054d8abf87400a7407c28ce90d489c872193ac",
+      "reason": "Guarantee PortalManager cleanup via t.after() to eliminate 120s timeout hang, match full viewport-sync useEffect dependency array without hardcoded slice offset, raise B-POP-08 page cap to 51 for 50-popup stress assertions, and remove bare literal delays.",
+      "auditedBy": "bench-verifier-b34"
+    },
+    {
+      "path": "tests/bugs/relay-hostd-bugs.test.ts",
+      "baseBlob": "80416953d334f25e35155e28dd7fa89877a858d4",
+      "headBlob": "b3462ef5b4251e2d842c01649c42e0d20c79fc5d",
+      "reason": "Raised subprocess hang-guard timeout from 700ms/5000ms to named SUBPROCESS_HANG_GUARD_MS (15s) to eliminate 2-vCPU CI cold Node+TS startup ETIMEDOUT flakes in nightly-bug-runner-resolution.",
+      "auditedBy": "release-audit-b33-final"
+    },
+    {
+      "path": "tests/bugs/v0310-mobile-chat-dedup-and-ime-occlusion-bugs.test.ts",
+      "baseBlob": "93b4502de26eb2e68a3f0941e3cda5409605a4bb",
+      "headBlob": "f4d70d0cf9cffdfb8379f58adb1b461aff43fe79",
+      "reason": "Add useLive stub required by mobile outbox.ts and upgrade stale classic/V3 source-grep checks to real interactive behavioral assertions against unified 4-tab mobile UI & resolveStickyBarBottomPad while preserving all dedup/clock-skew/IME proofs.",
+      "auditedBy": "bench-verifier-b34"
+    },
+    {
       "path": "tests/bugs/v0326-beta2-polish-bugs.test.ts",
       "baseBlob": "978eb3651dc4c147dc63350a1eec17aefdd8d1dd",
       "headBlob": "78e4e82d3d803908d25dc92e0d6c08aeb7e3161b",
@@ -130,9 +214,16 @@
     {
       "path": "tests/bugs/v0326-ui-quota-peer-hive-hrp-bugs.test.ts",
       "baseBlob": "956019e694ef1f620f1f26ee9735be808fa144dd",
-      "headBlob": "bf4e95fd6ffbcb938d53399745da9d2de879f69d",
-      "reason": "Aligned historical quota/hive regression assertion with current display contract.",
-      "auditedBy": "handover-audit-b33"
+      "headBlob": "1e27a52ad606f7958c8374d8e256b3c3b65b662f",
+      "reason": "Aligned MachinesPane advanced disclosure toggle and Mobile 4-tab (mp-exp-tab-settings -> phone-setting-about -> phone-setting-labs) navigation in real-Chrome E2E while keeping all 14-section desktop & quota/labs assertions intact.",
+      "auditedBy": "desktop-mobile-ux-wave2a"
+    },
+    {
+      "path": "tests/bugs/v036-mobile-chat-dedup-and-pc-parity-bugs.test.ts",
+      "baseBlob": "a5ff5792cbb98bbfffc40e86a9351ce7688032bf",
+      "headBlob": "172a5e4322e2bd15e7ea199ae1f6c0c0c33bb041",
+      "reason": "Add useLive stub required by mobile outbox.ts and upgrade md.tsx/chat.tsx source-grep checks to real interactive CodeFenceBlock rendering and extractMobileToolTodoEntries behavioral assertions.",
+      "auditedBy": "bench-verifier-b34"
     },
     {
       "path": "tests/contracts/v0346-b20-atmamis-brand-and-compat.test.ts",

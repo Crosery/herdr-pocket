@@ -31,6 +31,8 @@ export const NETBIRD_STATUS_CMD_TIMEOUT_MS = 1_500;
 export const NETBIRD_STATUS_CACHE_TTL_MS = 30_000;
 /** Negative cache TTL (ms) when `netbird` binary is absent or daemon is stopped. */
 export const NETBIRD_STATUS_NEGATIVE_TTL_MS = 60_000;
+/** Short retry TTL (ms) when a local CGNAT `100.64.0.0/10` interface exists but `netbird` daemon is still warming up. */
+export const NETBIRD_STATUS_CGNAT_WARMUP_RETRY_MS = 10_000;
 /** Upper stdout buffer cap (bytes) for `netbird status --json` on large multi-peer meshes. */
 export const NETBIRD_STATUS_MAX_BUFFER_BYTES = 512 * 1024;
 /** TCP keepalive idle probe interval (ms) enabled on direct server HTTP & WebSocket sockets. */
@@ -62,8 +64,34 @@ const POSIX_NETBIRD_FALLBACK_BINS = [
   "netbird",
   "/usr/local/bin/netbird",
   "/opt/homebrew/bin/netbird",
+  "/Applications/NetBird.app/Contents/MacOS/netbird",
   "/usr/bin/netbird",
 ] as const;
+
+const WINDOWS_NETBIRD_FALLBACK_BINS = [
+  "netbird",
+  "C:\\Program Files\\NetBird\\netbird.exe",
+  "C:\\Program Files (x86)\\NetBird\\netbird.exe",
+] as const;
+
+/** Resolves platform-appropriate NetBird CLI paths (including macOS `.app` bundle & Windows Program Files). */
+export function resolveDefaultNetBirdBins(platform: NodeJS.Platform = process.platform): readonly string[] {
+  return platform === "win32" ? WINDOWS_NETBIRD_FALLBACK_BINS : POSIX_NETBIRD_FALLBACK_BINS;
+}
+
+/** True when any non-internal OS interface currently holds a CGNAT `100.64.0.0/10` address. */
+export function hasActiveCgnatMeshInterface(nets: HostNetInterfaceMap = networkInterfaces()): boolean {
+  for (const entries of Object.values(nets)) {
+    if (!entries) continue;
+    for (const entry of entries) {
+      if (!entry || entry.internal) continue;
+      if ((entry.family === "IPv4" || entry.family === 4) && isCgnatVpnDirectHost(entry.address)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 export interface NetBirdStatusSnapshot {
   detected: boolean;
@@ -451,19 +479,21 @@ export class NetBirdStatusProbe {
   private readonly now: () => number;
   private readonly runCmd: NetBirdCommandRunner;
   private readonly bins: readonly string[];
+  private readonly hasCgnatIface: () => boolean;
   private snapshot: NetBirdStatusSnapshot | null = null;
   private expiresAt = 0;
   private inflight: Promise<NetBirdStatusSnapshot | null> | null = null;
   private disposed = false;
 
-  constructor(opts?: NetBirdStatusProbeOptions) {
+  constructor(opts?: NetBirdStatusProbeOptions & { hasCgnatIface?: () => boolean }) {
     this.enabled = opts?.enabled ?? !isAutoProbeDisabledByEnv();
     this.cacheTtlMs = Math.max(1_000, Math.floor(opts?.cacheTtlMs ?? NETBIRD_STATUS_CACHE_TTL_MS));
     this.negativeTtlMs = Math.max(1_000, Math.floor(opts?.negativeTtlMs ?? NETBIRD_STATUS_NEGATIVE_TTL_MS));
     this.timeoutMs = Math.max(100, Math.floor(opts?.timeoutMs ?? NETBIRD_STATUS_CMD_TIMEOUT_MS));
     this.now = opts?.now ?? (() => Date.now());
     this.runCmd = opts?.runCmd ?? defaultNetBirdCmdRunner;
-    this.bins = opts?.bins ?? (process.platform === "win32" ? ["netbird"] : POSIX_NETBIRD_FALLBACK_BINS);
+    this.bins = opts?.bins ?? resolveDefaultNetBirdBins();
+    this.hasCgnatIface = opts?.hasCgnatIface ?? (() => hasActiveCgnatMeshInterface());
   }
 
   /** Returns the cached NetBird snapshot immediately without ever blocking; triggers background refresh if stale. */
@@ -492,7 +522,10 @@ export class NetBirdStatusProbe {
       if (this.disposed) return null;
       const t = this.now();
       this.snapshot = parsed;
-      this.expiresAt = t + (parsed?.connected ? this.cacheTtlMs : this.negativeTtlMs);
+      const missTtl = !parsed?.connected && this.hasCgnatIface()
+        ? Math.min(this.negativeTtlMs, NETBIRD_STATUS_CGNAT_WARMUP_RETRY_MS)
+        : this.negativeTtlMs;
+      this.expiresAt = t + (parsed?.connected ? this.cacheTtlMs : missTtl);
       return parsed;
     })().finally(() => {
       if (this.inflight === job) this.inflight = null;

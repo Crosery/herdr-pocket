@@ -37,6 +37,10 @@ export interface QuickProjectRow {
 
 export const LAST_LAUNCHER_KEY = "hp-last-create-launcher";
 export const CREATE_SPACE_QUICK_ROWS_MAX = 5;
+/** Freshness window (ms) for background pre-warming peer hosts' `spaces.list` snapshots. */
+export const SPACE_CREATE_PREWARM_TTL_MS = 20_000;
+/** Maximum concurrent peer-host `spaces.list` pre-warm RPCs launched when opening Create Space. */
+export const SPACE_CREATE_PREWARM_CONCURRENCY = 4;
 
 /** Immediate baseline launcher so the Create Space submit button is 0ms-clickable even on a cold cache. */
 export const DEFAULT_SPACE_LAUNCHERS: readonly LaunchOption[] = [
@@ -44,6 +48,7 @@ export const DEFAULT_SPACE_LAUNCHERS: readonly LaunchOption[] = [
 ];
 
 const hostCache = new Map<string, SpaceCreateHostSnapshot>();
+const inflightPrewarm = new Map<string, Promise<SpaceCreateHostSnapshot | null>>();
 
 export function sortCreateLaunchers(launchers: readonly LaunchOption[]): LaunchOption[] {
   const list = launchers.length > 0 ? [...launchers] : [...DEFAULT_SPACE_LAUNCHERS];
@@ -245,6 +250,61 @@ export function getCachedHostCreateSnapshot(hostId: string): SpaceCreateHostSnap
 
 export function clearSpaceCreateCache(): void {
   hostCache.clear();
+  inflightPrewarm.clear();
+}
+
+/**
+ * Single-flight background SWR pre-warming for online peer hosts so switching computers inside
+ * "新建空间" renders that computer's spaces and recent folders in 0ms without blocking on RPC.
+ */
+export function prewarmOnlineHostCreateSnapshots(
+  hostIds: readonly string[],
+  fetchSpaces: (hostId: string) => Promise<{
+    spaces: SpaceInfo[];
+    launchers: LaunchOption[];
+    folders: string[];
+    canCreate?: boolean;
+    reason?: string;
+  }>,
+  opts?: {
+    readonly ttlMs?: number;
+    readonly now?: () => number;
+    readonly concurrency?: number;
+  },
+): Promise<number> {
+  const nowFn = opts?.now ?? (() => Date.now());
+  const ttlMs = Math.max(1_000, Math.floor(opts?.ttlMs ?? SPACE_CREATE_PREWARM_TTL_MS));
+  const width = Math.max(1, Math.floor(opts?.concurrency ?? SPACE_CREATE_PREWARM_CONCURRENCY));
+  const targets = [...new Set(hostIds.map((id) => id.trim()).filter(Boolean))].filter((id) => {
+    const cached = hostCache.get(id);
+    return !cached || nowFn() - cached.updatedAt >= ttlMs;
+  });
+  if (targets.length === 0) return Promise.resolve(0);
+
+  let cursor = 0;
+  let warmed = 0;
+  const runOne = (hostId: string): Promise<SpaceCreateHostSnapshot | null> => {
+    const existing = inflightPrewarm.get(hostId);
+    if (existing) return existing;
+    const job = fetchSpaces(hostId)
+      .then((res) => {
+        warmed += 1;
+        return writeHostCreateSnapshot(hostId, res, nowFn());
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (inflightPrewarm.get(hostId) === job) inflightPrewarm.delete(hostId);
+      });
+    inflightPrewarm.set(hostId, job);
+    return job;
+  };
+  const worker = async () => {
+    while (cursor < targets.length) {
+      const hostId = targets[cursor++]!;
+      await runOne(hostId);
+    }
+  };
+  return Promise.all(Array.from({ length: Math.min(width, targets.length) }, () => worker())).then(() => warmed);
 }
 
 export function buildProjectQuickRows(opts: {

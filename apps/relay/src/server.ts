@@ -173,6 +173,8 @@ import { SocialProvisioner } from "./assistant/socialProvision.ts";
 import { awaitBridgeReceipt } from "./assistant/bridgeReplySemantics.ts";
 import { pairedOwnerId } from "./assistant/phoneIdentity.ts";
 import { SocialPhoneService } from "./assistant/socialPhoneService.ts";
+import { setSqliteBusyRetryObserver } from "./assistant/socialPhoneStoreSchema.ts";
+import { RelayEventLoopMonitor, WsSnapshotTelemetryTracker, instrumentSqliteDatabase } from "./relayRuntimeMetrics.ts";
 import { wechatBindingIndex } from "./assistant/wechatBinding.ts";
 import { handleSocialPhonePublicAvatarRoute, handleSocialPhoneRoutes } from "./assistant/socialPhoneRoutes.ts";
 import { WechatBridgeManager } from "./assistant/wechatBridge.ts";
@@ -291,10 +293,9 @@ export interface RelayOptions {
   pushAlertGate?: PushAlertGateOptions; }
 
 interface Conn {
-  ws: WebSocket;
-  device: Device;
+  ws: WebSocket; device: Device;
   /** Consecutive unanswered heartbeat sweeps; reset to 0 on pong or any inbound frame. */
-  missedPongs: number;
+  missedPongs: number; connectedAtMs: number;
   /** Stream frames not sent because this socket was too far behind (since the last one sent). */
   dropped?: number;
   /** Portal frames shed under low-water backpressure (reset with hysteresis once socket drains). */
@@ -702,6 +703,7 @@ export class Relay {
   private dictation: TranscribeLimiter;
   private releases: ReleaseCache;
   private stun: RelayStunController;
+  private readonly eventLoopMonitor: RelayEventLoopMonitor; private readonly wsSnapshotTelemetry: WsSnapshotTelemetryTracker;
   private readonly streamTickets = new StreamTicketStore();
   private ownUiBundleSynced = false;
 
@@ -713,6 +715,10 @@ export class Relay {
     this.store = new Store(opts.dbPath);
     const journal = opts.log ?? ((m: string) => console.log(`[relay] ${m}`));
     this.events = new EventLog(this.store, { journal, deviceName: (id) => (id === "relay" ? "relay" : this.store.getDevice(id)?.name), relayVersion: VERSION, onTelemetryEvent: (ev) => { this.official?.telemetry.recordInternal(ev); } });
+    this.eventLoopMonitor = new RelayEventLoopMonitor({ onEvent: (ev) => this.events.record(ev) });
+    this.wsSnapshotTelemetry = new WsSnapshotTelemetryTracker({ onEvent: (ev) => this.events.record(ev) });
+    instrumentSqliteDatabase(this.store.database(), { onSlowQuery: ({ op, durationMs }) => this.events.record({ kind: "perf.sqlite", level: "warn", msg: `slow sqlite ${op} ${durationMs}ms`, data: { op, ms: durationMs, errorCode: "sqlite_slow_query" } }) });
+    setSqliteBusyRetryObserver(({ retries, waitedMs, exhausted }) => this.events.record({ kind: "perf.sqlite", level: exhausted ? "error" : "warn", msg: `sqlite busy retries=${retries} waited=${waitedMs}ms`, data: { retries, ms: waitedMs, exhausted, errorCode: exhausted ? "sqlite_busy_exhausted" : "sqlite_busy_retry" } }));
     // Plain lines ("paired ...", "live: ...") are events too: kind from their prefix, trouble from their words.
     this.log = (m) => this.events.record(plainEvent(m));
     this.stun = createRelayStunController({ stunPort: opts.stunPort, stunHost: opts.stunHost, stunPublicUrls: opts.stunPublicUrls, log: this.log });
@@ -910,7 +916,7 @@ export class Relay {
       askAssistant: (req) => this.socialPhone.handleBridgeInbound({
         channel: "feishu", connectorId: req.connectorId, roomId: req.chatId, externalThreadId: req.threadId, deliverReply: req.deliverReply,
         chatType: req.threadId ? "thread" : req.isGroup ? "group" : "dm", senderId: req.senderOpenId, senderName: req.origin?.sender,
-        senderRole: req.isOwner === true ? "owner" : "external", text: req.text, externalMessageId: req.messageId, isMentioned: req.mentionedBot ?? !req.isGroup,
+        senderRole: req.isOwner === true ? "owner" : "external", text: req.text, ...(req.inboundImages?.length ? { inboundImages: req.inboundImages } : {}), ...(req.traceId ? { traceId: req.traceId } : {}), externalMessageId: req.messageId, isMentioned: req.mentionedBot ?? !req.isGroup,
         origin: req.origin ?? { channel: "feishu", chatType: req.isGroup ? "group" : "dm", senderId: req.senderOpenId, threadId: req.threadId ?? req.chatId, ...(req.messageId ? { externalMessageId: req.messageId } : {}), connectorId: req.connectorId, channelLabel: req.channelLabel, direction: "inbound" },
       }),
       onStateChanged: () => { if (!this.closing) { this.syncSocialOutboundAdapters(); this.toViewers({ type: "assistant_config", rev: this.eff.view.rev, by: "feishu-bridge", what: "config" }); } },
@@ -929,36 +935,14 @@ export class Relay {
       onEvent: (level, msg, data) => { this.events.record({ kind: "assistant.feishu.scenario", level, msg, ...(data ? { data } : {}) }); },
     });
 
-    const patchConnectorMetadata = (
-      actor: string,
-      connectorId: string,
-      patch: { botName?: string; ownerPaired?: boolean; region?: FeishuRegion },
-    ) => {
+    const patchConnectorMetadata = (actor: string, connectorId: string, patch: { botName?: string; ownerPaired?: boolean; region?: FeishuRegion }) => {
       const cur = this.eff.view.connectors ?? [];
       if (!cur.some((c) => c.id === connectorId)) return;
-      const nextConnectors = cur.map((c) =>
-        c.id === connectorId
-          ? {
-              ...c,
-              ...(patch.botName ? { botName: patch.botName } : {}),
-              ...(patch.ownerPaired !== undefined ? { ownerPaired: patch.ownerPaired } : {}),
-              ...(patch.region ? { region: patch.region } : {}),
-            }
-          : c,
-      );
-      try {
-        this.config.apply({ rev: this.eff.view.rev, connectors: nextConnectors }, actor);
-        this.eff = this.config.effective();
-      } catch {
-        // Ignore concurrent rev conflict; next read still enriches live state from secret store.
-      }
+      const nextConnectors = cur.map((c) => c.id === connectorId ? { ...c, ...(patch.botName ? { botName: patch.botName } : {}), ...(patch.ownerPaired !== undefined ? { ownerPaired: patch.ownerPaired } : {}), ...(patch.region ? { region: patch.region } : {}) } : c);
+      try { this.config.apply({ rev: this.eff.view.rev, connectors: nextConnectors }, actor); this.eff = this.config.effective(); } catch {}
     };
-
     const notifyBridgeState = (by: string) => {
-      if (!this.closing) {
-        this.syncSocialOutboundAdapters();
-        this.toViewers({ type: "assistant_config", rev: this.eff.view.rev, by, what: "config" });
-      }
+      if (!this.closing) { this.syncSocialOutboundAdapters(); this.toViewers({ type: "assistant_config", rev: this.eff.view.rev, by, what: "config" }); }
     };
 
     const makeBridgeBase = (ch: "wechat" | "qq" | "dingtalk" | "wecom") => ({
@@ -985,6 +969,7 @@ export class Relay {
       getEnrichedConnectors: () => this.getSocialChannelSnapshots(), getFeishuScenario: () => this.feishuScenario,
       pairedOwnerId:(channel,id) => pairedOwnerId(channel,this.config.getConnectorSecret(id)),
       getBridges: () => ({ feishu: this.feishuBridge, wechat: this.wechatBridge, qq: this.qqBridge, dingtalk: this.dingtalkBridge, wecom: this.wecomBridge }),
+      onEvent: (ev) => this.events.record(ev),
       ...(opts.feishuBridgeFetch ? { fetchImpl: opts.feishuBridgeFetch } : {}),
       toViewers: (frame) => this.toViewers(frame),
     });
@@ -1025,17 +1010,18 @@ export class Relay {
     },
   ): OutboundChannelAdapter {
     return async (payload) => {
+      const mediaOpt = payload.media?.length ? { media: payload.media } : {};
       if (payload.phoneTarget && !payload.notice) {
         const receipt = await awaitBridgeReceipt(channel, 12_000, () => bridge.sendOutbound({
           ...payload.phoneTarget, text:payload.plainText, threadId:payload.threadId,
-          replyToMessageId:payload.replyToMessageId, chatType:payload.chatType,
+          replyToMessageId:payload.replyToMessageId, chatType:payload.chatType, ...mediaOpt,
         }));
         return receipt.unverified ? {ok:false,error:"delivery_unverified"} : receipt;
       }
       // Proactive notices target owners. Only explicit replies may select a destination.
-      if (!payload.notice && (payload.threadId || payload.replyToMessageId)) {
+      if (!payload.notice && (payload.threadId || payload.replyToMessageId || payload.media?.length)) {
         return bridge.sendOutbound({
-          text: payload.plainText, threadId: payload.threadId, replyToMessageId: payload.replyToMessageId, chatType: payload.chatType,
+          text: payload.plainText, threadId: payload.threadId, replyToMessageId: payload.replyToMessageId, chatType: payload.chatType, ...mediaOpt,
         });
       }
       const sent = await bridge.sendProactiveToOwners(payload.plainText);
@@ -1398,6 +1384,7 @@ export class Relay {
       });
     });
     await this.stun.start();
+    this.eventLoopMonitor.start();
     return boundPort;
   }
 
@@ -1416,6 +1403,7 @@ export class Relay {
     this.unregisterTeaTools = null;
     // Sockets report their close after the store is gone; they have nothing left to record.
     this.closing = true;
+    this.eventLoopMonitor.stop(); setSqliteBusyRetryObserver(null);
     this.stopTeaFederationPollLoop();
     for (const ctrl of this.teaFedActiveControllers) { try { ctrl.abort(); } catch { /* ignore */ } }
     this.teaFedActiveControllers.clear();
@@ -2854,7 +2842,10 @@ export class Relay {
     const authenticate = () => this.authenticate(req, new URL(req.url ?? path, "http://relay"));
     const authorized = () => sameViewer(auth, authenticate());
     const recheckViewer = () => { if (!authorized()) throw new ConfigError(401, "unauthorized", "设备权限已失效"); };
-    const setup = { config: this.config, store: this.store, assistant: this.assistant, runtime: this.assistantPluginRuntime, catalogService: this.pluginModelCatalog };
+    const setup = {
+      config: this.config, store: this.store, assistant: this.assistant, runtime: this.assistantPluginRuntime, catalogService: this.pluginModelCatalog,
+      onRejected: (info: { reason: string; unknownKeys?: string[] }) => this.events.record({ kind: "assistant.auth", level: "warn", msg: `direct chat auth rejected: ${info.reason}`, data: { reason: info.reason, ...(info.unknownKeys?.length ? { unknownKeys: info.unknownKeys } : {}) } }),
+    };
     if (req.method === "GET" && path === "/v1/assistant") { sendConditionalJson(req, res, 200, this.assistant.state()); return; }
     if (req.method === "POST" && path === "/v1/assistant/messages") {
       await handleAssistantMessagesHttp({
@@ -2867,7 +2858,7 @@ export class Relay {
     if (path === "/v1/assistant/queue") {
       await handleAssistantQueueHttp({
         req, res, auth, assistant: this.assistant, readJson, sendJson,
-        recheckViewer,
+        recheckViewer, onDirectItem: (body, item) => registerDirectChat(setup, req, auth, body, item),
         resolveSourceDevice: (raw) => resolveVerifiedAssistantSourceDevice(auth, raw, this.devices()),
       });
       return;
@@ -5964,7 +5955,7 @@ export class Relay {
 
   private onConnection(ws: WebSocket, device: Device): void {
     const deferGreeting = Boolean((ws as unknown as { _socket?: unknown })._socket);
-    const conn: Conn = { ws, device: { ...device }, missedPongs: 0, ...(deferGreeting ? { greetingQueue: [] } : {}) };
+    const conn: Conn = { ws, device: { ...device }, missedPongs: 0, connectedAtMs: Date.now(), ...(deferGreeting ? { greetingQueue: [] } : {}) };
     let announceOnline = true;
     const hostGraceHooks = () => ({
       hostConns: this.hostConns, streams: this.streams, isClosing: () => this.closing,
@@ -6064,7 +6055,7 @@ export class Relay {
         }
         this.store.touch(conn.device.id, conn.device.platform, conn.device.version);
         const telPlatform = normalizeTelemetryPlatform(conn.device.platform, { deviceName: conn.device.name });
-        if (telPlatform && conn.device.version) this.official.telemetry.recordInternal({ event: "ws.connect", durationMs: 0, platform: telPlatform, appVersion: conn.device.version.replace(/^v/i, "") });
+        if (telPlatform && conn.device.version) this.official.telemetry.recordInternal({ event: "ws.connect", durationMs: Math.max(1, Date.now() - conn.connectedAtMs), platform: telPlatform, appVersion: conn.device.version.replace(/^v/i, "") });
         const versionLabel = conn.device.appBuild ? `${conn.device.version ?? "?"} (${conn.device.appBuild})` : (conn.device.version ?? "?");
         this.events.record({
           kind: "device", level: "debug", msg: `hello "${conn.device.name}" ${versionLabel} ${conn.device.platform ?? ""}`.trim(),
@@ -6524,13 +6515,14 @@ export class Relay {
   }
 
   private send(conn: Conn, frame: ServerFrame, bypassCompress?: boolean): void {
-    if (conn.ws.readyState === WebSocket.OPEN) this.sendData(conn, JSON.stringify(frame), frame.type, undefined, bypassCompress);
+    if (conn.ws.readyState !== WebSocket.OPEN) return;
+    const text = JSON.stringify(frame);
+    if (frame.type === "snapshot") this.wsSnapshotTelemetry.observe({ frameType: "snapshot", payloadBytes: Buffer.byteLength(text), agentCount: frame.agents.length, recipientCount: 1 });
+    this.sendData(conn, text, frame.type, undefined, bypassCompress);
   }
 
   private broadcast(frame: ServerFrame, exceptId?: string, audience: "all" | "viewers" = "all", knownTenant?: TenantId | null): void {
-    // Encode only for a real recipient. For large audiences, share the bytes so
-    // neither the relay nor ws repeatedly measures the same string.
-    let data: string | Buffer | undefined;
+    let data: string | Buffer | undefined; let recipients = 0;
     for (const c of this.allConns(audience)) {
       if (c.device.id === exceptId || !this.tenantGuard.canReceiveBroadcast(c.device, frame, knownTenant)) continue;
       if (data === undefined) {
@@ -6538,7 +6530,11 @@ export class Relay {
         const devices = audience === "viewers" ? this.viewerConns.size : this.onlineDeviceCount();
         data = devices >= SHARED_FRAME_MIN_DEVICES && frame.type !== "stream_event" ? Buffer.from(text) : text;
       }
+      recipients += 1;
       this.sendData(c, data, frame.type);
+    }
+    if (frame.type === "agents" && data !== undefined) {
+      this.wsSnapshotTelemetry.observe({ frameType: "agents", payloadBytes: typeof data === "string" ? Buffer.byteLength(data) : data.byteLength, agentCount: frame.agents.length, recipientCount: recipients });
     }
   }
 

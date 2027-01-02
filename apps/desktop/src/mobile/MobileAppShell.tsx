@@ -2,7 +2,7 @@ import "../styles/mobile-parity.css";
 import { PHONE_PAPER_CSS } from "@herdr-pocket/protocol";
 import { PeerNavigator } from "../components/PeerMessageRow";
 import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronLeft, PhoneCall, Settings } from "lucide-react";
+import { ChevronLeft, PhoneCall } from "lucide-react";
 import { EmptyState, PocketButton, PocketIconButton, useToast } from "../components/PocketUI";
 import { matchLiveAgentForLinkedSpace } from "../lib/collabBotSpaceMatch";
 import * as projectBotClient from "../lib/projectBotClient";
@@ -33,6 +33,7 @@ import type { MobileAssistantSettingsDeepLink } from "./mobileNavigationTypes";
 import { isEligibleWebQuickSessionAgent, recordWebRecentAgentKey } from "./mobileQuickSessions";
 import "../styles/mobile-v3.css";
 import "./phoneLayout.css";
+import "./phoneGlass.css";
 
 const WorkbenchView = lazy(() => import("../views/WorkbenchView").then((m) => ({ default: m.WorkbenchView })));
 const MobileTasksPane = lazy(() => import("./MobileTasksPane").then((m) => ({ default: m.MobileTasksPane })));
@@ -192,7 +193,7 @@ export function MobileAppShell({
 
   const hideTabs =
     (tab === "agents" && selectedAgent !== null) ||
-    tab === "settings" || tab === "workbench" || tab === "tasks" || partnersOpen;
+    tab === "workbench" || tab === "tasks" || partnersOpen;
 
   const workbenchReturn = useRef<MobileTabId>("agents");
   const openWorkbench = (key: string) => {
@@ -257,6 +258,7 @@ export function MobileAppShell({
   return (
     <div
       className={`mp-shell is-v3${hasTopBanner ? " has-top-banner" : ""}${hideTabs ? " no-tabs" : ""}`}
+      data-liquid-glass="1"
       style={{ fontSize }}
     >
       <style>{PHONE_PAPER_CSS}</style>
@@ -286,15 +288,15 @@ export function MobileAppShell({
             <ExperimentalAssistantHubWeb
               onOpenAgent={(k, t) => openAgent(k, t)}
               onOpenWorkbench={openWorkbench}
+              onOpenTasks={() => onTab("tasks")}
+              openTasksCount={openTasksCount}
+              partners={teaHouseEnabled ? { unread: teaUnread, open: () => setPartnerOrigin("assistant") } : undefined}
               openMemoSignal={memoResumeSeq}
               onOpenAdvancedMemories={(ctx) => {
                 registerMemoGraphReturn(ctx?.assistantId || "main", ctx?.memoId);
                 openAssistantSettingsTab("memories");
               }}
             />
-            <PocketIconButton className="phone-home-settings" tooltip="设置" data-testid="phone-assistant-settings" onClick={openSettings}>
-              <Settings size={20} />
-            </PocketIconButton>
           </div>
         ) : null}
         {tab === "tasks" ? (

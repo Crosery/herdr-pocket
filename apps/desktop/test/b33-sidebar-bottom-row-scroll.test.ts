@@ -485,11 +485,13 @@ window.checkBlock = (kind) => {
   };
   const fitElement = spaces ? block : body;
   const fit = parseFloat(fitElement.style.getPropertyValue("--v3-" + kind + "-auto-max-h"));
+  const footer = document.querySelector(".v3-footer");
+  const bottomGap = footer ? Math.round(footer.getBoundingClientRect().top - body.getBoundingClientRect().bottom) : 0;
   const atTop = scroll(0);
   const atBottom = scroll(body.scrollHeight);
   const first = focus(rows[0]);
   const last = focus(rows.at(-1));
-  return {fit, atTop, atBottom, first, last};
+  return {fit, bottomGap, atTop, atBottom, first, last};
 };
 
 window.returnToWork = async () => {
@@ -568,7 +570,7 @@ describe("single-source-of-truth CSS tokens, ShellSidebar readability & WCAG 2.2
     const agentsBody = makeCssBlock(css, ".v3-block-agents .v3-block-body");
     assert.match(agentsBody, /--v3-reveal-pad-top:\s*4px;/);
     assert.match(agentsBody, /--v3-reveal-pad-bottom:\s*12px;/);
-    assert.match(agentsBody, /max-height:\s*var\(--v3-agents-auto-max-h,\s*none\)/);
+    assert.doesNotMatch(agentsBody, /--v3-agents-auto-max-h/);
     assert.match(agentsBody, /padding-top:\s*0;/);
     assert.match(agentsBody, /padding-bottom:\s*12px;/);
     assert.match(agentsBody, /scroll-padding-top:\s*32px;/);
@@ -606,7 +608,12 @@ describe("single-source-of-truth CSS tokens, ShellSidebar readability & WCAG 2.2
       }
       for (const kind of ["spaces", "agents"]) {
         const state = await page.evalJson(`checkBlock("${kind}")`);
-        assert.ok(state.fit > 0, `${kind} must apply auto-fit CSS from the rendered rows`);
+        if (kind === "spaces") {
+          assert.ok(state.fit > 0, "spaces must apply auto-fit CSS from the rendered rows");
+        } else {
+          assert.equal(state.fit, null, "agents body must fill full flex height without dead void cap");
+          assert.ok(Math.abs(state.bottomGap) <= 2, `agents body must meet footer with 0px dead void (got ${state.bottomGap}px)`);
+        }
         assert.deepEqual(state.atTop, ["0", "1"], kind);
         assert.deepEqual(state.atBottom, ["1", "0"], kind);
         assert.ok(state.first.focused && state.first.delta < 0, kind + " must reveal the first row");

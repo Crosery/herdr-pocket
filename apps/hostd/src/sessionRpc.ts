@@ -382,11 +382,13 @@ export async function readSessionChildrenWithFallback<S>(p: {
   revision: string;
   ttlMs: number;
   staleFallbackMs: number;
+  staleWhileRevalidateMs?: number;
+  swrWaitMs?: number;
   sessionKey: string;
   cache: {
     getOrLoad(
       key: string,
-      opts: { revision: string; ttlMs: number; tags?: readonly string[] },
+      opts: { revision: string; ttlMs: number; tags?: readonly string[]; staleWhileRevalidateMs?: number; swrWaitMs?: number },
       loader: () => Promise<{ sessions: S[] }>,
     ): Promise<{ sessions: S[] }>;
     getStale(key: string, maxStaleMs: number): { sessions: S[] } | undefined;
@@ -398,7 +400,13 @@ export async function readSessionChildrenWithFallback<S>(p: {
   try {
     const result = await p.cache.getOrLoad(
       p.cacheKey,
-      { revision: p.revision, ttlMs: p.ttlMs, tags: [p.sessionKey] },
+      {
+        revision: p.revision,
+        ttlMs: p.ttlMs,
+        tags: [p.sessionKey],
+        ...(p.staleWhileRevalidateMs !== undefined ? { staleWhileRevalidateMs: p.staleWhileRevalidateMs } : {}),
+        ...(p.swrWaitMs !== undefined ? { swrWaitMs: p.swrWaitMs } : {}),
+      },
       async () => ({ sessions: (await p.load()).filter(p.allow) }),
     );
     p.verifyOwner();

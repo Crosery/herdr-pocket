@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
-import { ChevronDown, ChevronRight, Monitor } from "lucide-react";
+import { ArrowUpRight, ChevronDown, ChevronRight, Monitor } from "lucide-react";
+import { resolveModelBrand } from "@herdr-pocket/protocol";
 import { ModelBrandIcon } from "../ModelBrandIcon";
 import { QuotaCardMenu, type QuotaCardMenuItem } from "./QuotaCardMenu";
 import { MAX_PCT, clampPct, type QuotaBadgeView, type QuotaBarView } from "./quotaPaneHelpers";
@@ -24,6 +25,7 @@ export interface QuotaProviderCardProps {
   needsAttention: boolean;
   onToggleSecondary: () => void;
   onTogglePool: () => void;
+  onOpenAccountsTab?: () => void;
   quickSwitchBar?: ReactNode;
   switcherTray?: ReactNode;
   renderSecondaryToggle?: (ctx: {
@@ -102,10 +104,12 @@ export function QuotaProviderCard({
   needsAttention,
   onToggleSecondary,
   onTogglePool,
+  onOpenAccountsTab,
   quickSwitchBar,
   switcherTray,
   renderSecondaryToggle,
 }: QuotaProviderCardProps) {
+  const brandId = resolveModelBrand(undefined, { provider: brandProvider, label: title }) ?? undefined;
   return (
     <section
       className={`sf-quota-card${alertSeverity ? ` alert-${alertSeverity}` : ""}${needsAttention ? " is-attention" : ""}`}
@@ -114,8 +118,8 @@ export function QuotaProviderCard({
     >
       <div className="sf-quota-card-head">
         <div className="sf-quota-card-brand">
-          <span className="sf-quota-card-ic" aria-hidden="true">
-            <ModelBrandIcon provider={brandProvider} label={title} size={15} />
+          <span className="sf-quota-card-ic sf-vendor-icon-chip" data-brand={brandId} aria-hidden="true">
+            <ModelBrandIcon provider={brandProvider} label={title} size={16} />
           </span>
           <div className="sf-quota-card-title-wrap">
             <div className="sf-quota-card-title-row">
@@ -181,6 +185,18 @@ export function QuotaProviderCard({
                 ) : (
                   <ChevronRight size={13} aria-hidden="true" />
                 )}
+              </button>
+            ) : null}
+
+            {hasPool && onOpenAccountsTab ? (
+              <button
+                type="button"
+                className="sf-quota-disclosure-link"
+                data-testid="quotas-card-open-accounts-btn"
+                onClick={onOpenAccountsTab}
+              >
+                <span>管理</span>
+                <ArrowUpRight size={11.5} aria-hidden="true" />
               </button>
             ) : null}
 

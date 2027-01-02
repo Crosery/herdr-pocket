@@ -685,6 +685,12 @@ describe("Session auto-recovery architecture & zero-manual-nag invariants", () =
 
       let unifloUp = false;
       const callOrder: string[] = [];
+      let resolveDeferredSend!: () => void;
+      const deferredSendDone = new Promise<void>((resolve) => {
+        resolveDeferredSend = resolve;
+      });
+      // Bounded safety ceiling so regression fails promptly without racing Windows timer/NTFS jitter.
+      const UNIFLO_RETRY_TIMEOUT_MS = 5_000;
       const postTerms = new Map<string, HcTerminal>([
         ["t_wait", { address: "t_wait", state: "live", keep: true, pid: 900, created_ms: 1000, cwd: dir }],
       ]);
@@ -698,6 +704,7 @@ describe("Session auto-recovery architecture & zero-manual-nag invariants", () =
         setKeep: async () => {},
         sendToTerminal: async (addr) => {
           callOrder.push(`send:${addr}`);
+          if (addr === "t_wait") resolveDeferredSend();
         },
         snapshotTerminalTail: async () => "dev@host ~ % ",
         respawnTerminal: async () => ({ space: "", tab: "", terminal: "t_x" }),
@@ -727,7 +734,20 @@ describe("Session auto-recovery architecture & zero-manual-nag invariants", () =
       // Now Uniflo comes up -> onUnifloReady() schedules automatic retry and recovers the deferred session!
       unifloUp = true;
       restorer.onUnifloReady();
-      await new Promise((r) => setTimeout(r, 80));
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          deferredSendDone,
+          new Promise<void>((_resolve, reject) => {
+            timeoutHandle = setTimeout(
+              () => reject(new Error("Timed out waiting for deferred session to auto-recover after onUnifloReady()")),
+              UNIFLO_RETRY_TIMEOUT_MS,
+            );
+          }),
+        ]);
+      } finally {
+        if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+      }
       assert.ok(callOrder.includes("send:t_wait"), "deferred session MUST auto-recover once Uniflo comes up");
       restorer.stop();
     } finally {

@@ -11,13 +11,14 @@ import { memo, useCallback, useEffect, useState } from "react";
 import {
   Check,
   Download,
+  ExternalLink,
   Eye,
   FileArchive,
   FileCode2,
   FileSpreadsheet,
   FileText,
   Film,
-  FolderSearch,
+  FolderOpen,
   Image as ImageIcon,
   Music,
 } from "lucide-react";
@@ -27,9 +28,12 @@ import {
   type ChatDeliverableItem,
   type ChatDeliverablePhotoItem,
 } from "@herdr-pocket/protocol";
-import { copyToClipboard } from "../lib/bridge";
+import { copyToClipboard, detectPlatform } from "../lib/bridge";
+import { revealInFolderShortLabel } from "../lib/localFileActions";
+import { openFileExternally, resolveDisplayFullPath, revealFileInFolder } from "../lib/mediaFileActions";
 import { rpcCall } from "../lib/relay";
 import { ChatMicroWidgetFrame, type WidgetPromptDispatchMeta } from "./ChatMicroWidgetFrame";
+import { useToast } from "./PocketUI";
 import "../styles/chat-deliverables.css";
 
 export function formatDeliverableBytes(bytes: number): string {
@@ -86,8 +90,10 @@ export const ChatDeliverableCard = memo(function ChatDeliverableCard({
   onRevealPath,
   onSendPrompt,
 }: ChatDeliverableCardProps) {
+  const toast = useToast();
   const [pathCopied, setPathCopied] = useState(false);
   const [relayPhotoSrc, setRelayPhotoSrc] = useState<string | null>(null);
+  const revealShort = revealInFolderShortLabel(detectPlatform());
 
   useEffect(() => {
     if (item.kind !== "photo" || directHttpBaseUrl || !deviceId || !agentKey) {
@@ -140,16 +146,53 @@ export const ChatDeliverableCard = memo(function ChatDeliverableCard({
     [directHttpBaseUrl, onDownloadFile, onOpenFile],
   );
 
+  const handleOpenExternal = useCallback(
+    (target: ChatDeliverableFileItem | ChatDeliverablePhotoItem) => {
+      const mediaUrl = directHttpBaseUrl ? buildDeliverableHttpUrl(directHttpBaseUrl, target) : null;
+      void openFileExternally({
+        path: target.path,
+        agentCwd: cwd,
+        deviceId,
+        agentKey,
+        mediaUrl,
+        fileName: target.fileName,
+        notify: toast,
+      });
+    },
+    [agentKey, cwd, deviceId, directHttpBaseUrl, toast],
+  );
+
   const handleReveal = useCallback(
     (target: ChatDeliverableFileItem | ChatDeliverablePhotoItem) => {
       if (onRevealPath) {
         onRevealPath(target);
         return;
       }
-      void copyToClipboard(target.path);
-      setPathCopied(true);
+      const mediaUrl = directHttpBaseUrl ? buildDeliverableHttpUrl(directHttpBaseUrl, target) : null;
+      void revealFileInFolder({
+        path: target.path,
+        agentCwd: cwd,
+        deviceId,
+        agentKey,
+        mediaUrl,
+        fileName: target.fileName,
+        notify: toast,
+      }).then((res) => {
+        if (res.mode === "copied_path") setPathCopied(true);
+      });
     },
-    [onRevealPath],
+    [agentKey, cwd, deviceId, directHttpBaseUrl, onRevealPath, toast],
+  );
+
+  const handleCopyFullPath = useCallback(
+    (rawPath: string) => {
+      const full = resolveDisplayFullPath({ path: rawPath, agentCwd: cwd }) || rawPath;
+      void copyToClipboard(full).then((ok) => {
+        if (ok) setPathCopied(true);
+        toast(ok ? "完整路径已复制" : "复制路径失败", !ok);
+      });
+    },
+    [cwd, toast],
   );
 
   if (item.kind === "card") {
@@ -201,11 +244,11 @@ export const ChatDeliverableCard = memo(function ChatDeliverableCard({
             <button
               type="button"
               className="chat-deliv-btn"
-              data-testid="chat-deliverable-download-btn"
-              onClick={() => handleDownload(item)}
+              data-testid="chat-deliverable-open-external-btn"
+              onClick={() => handleOpenExternal(item)}
             >
-              <Download size={13} aria-hidden="true" />
-              <span>下载</span>
+              <ExternalLink size={13} aria-hidden="true" />
+              <span>外部打开</span>
             </button>
             <button
               type="button"
@@ -213,8 +256,17 @@ export const ChatDeliverableCard = memo(function ChatDeliverableCard({
               data-testid="chat-deliverable-locate-btn"
               onClick={() => handleReveal(item)}
             >
-              {pathCopied ? <Check size={13} aria-hidden="true" /> : <FolderSearch size={13} aria-hidden="true" />}
-              <span>{pathCopied ? "已复制路径" : "定位路径"}</span>
+              {pathCopied ? <Check size={13} aria-hidden="true" /> : <FolderOpen size={13} aria-hidden="true" />}
+              <span>{pathCopied ? "已复制路径" : revealShort}</span>
+            </button>
+            <button
+              type="button"
+              className="chat-deliv-btn"
+              data-testid="chat-deliverable-download-btn"
+              onClick={() => handleDownload(item)}
+            >
+              <Download size={13} aria-hidden="true" />
+              <span>下载</span>
             </button>
           </div>
         </div>
@@ -236,9 +288,15 @@ export const ChatDeliverableCard = memo(function ChatDeliverableCard({
             </button>
           ) : null}
           {item.caption ? <div className="chat-deliv-caption">{item.caption}</div> : null}
-          <div className="chat-deliv-meta mono truncate" title={item.path}>
-            {item.path}
-          </div>
+          <button
+            type="button"
+            className="chat-deliv-meta mono truncate"
+            style={{ border: 0, background: "transparent", padding: 0, cursor: "pointer", textAlign: "left" }}
+            title={`点击复制完整路径：${resolveDisplayFullPath({ path: item.path, agentCwd: cwd }) || item.path}`}
+            onClick={() => handleCopyFullPath(item.path)}
+          >
+            {resolveDisplayFullPath({ path: item.path, agentCwd: cwd }) || item.path}
+          </button>
         </div>
       </section>
     );
@@ -287,11 +345,11 @@ export const ChatDeliverableCard = memo(function ChatDeliverableCard({
           <button
             type="button"
             className="chat-deliv-btn"
-            data-testid="chat-deliverable-download-btn"
-            onClick={() => handleDownload(item)}
+            data-testid="chat-deliverable-open-external-btn"
+            onClick={() => handleOpenExternal(item)}
           >
-            <Download size={13} aria-hidden="true" />
-            <span>下载</span>
+            <ExternalLink size={13} aria-hidden="true" />
+            <span>外部打开</span>
           </button>
           <button
             type="button"
@@ -299,16 +357,31 @@ export const ChatDeliverableCard = memo(function ChatDeliverableCard({
             data-testid="chat-deliverable-locate-btn"
             onClick={() => handleReveal(item)}
           >
-            {pathCopied ? <Check size={13} aria-hidden="true" /> : <FolderSearch size={13} aria-hidden="true" />}
-            <span>{pathCopied ? "已复制路径" : "定位路径"}</span>
+            {pathCopied ? <Check size={13} aria-hidden="true" /> : <FolderOpen size={13} aria-hidden="true" />}
+            <span>{pathCopied ? "已复制路径" : revealShort}</span>
+          </button>
+          <button
+            type="button"
+            className="chat-deliv-btn"
+            data-testid="chat-deliverable-download-btn"
+            onClick={() => handleDownload(item)}
+          >
+            <Download size={13} aria-hidden="true" />
+            <span>下载</span>
           </button>
         </div>
       </div>
 
       <div className="chat-deliv-path-row">
-        <span className="chat-deliv-path-text mono truncate" title={item.path}>
-          {item.path}
-        </span>
+        <button
+          type="button"
+          className="chat-deliv-path-text mono truncate"
+          style={{ border: 0, background: "transparent", padding: 0, cursor: "pointer", textAlign: "left", width: "100%" }}
+          title={`点击复制完整路径：${resolveDisplayFullPath({ path: item.path, agentCwd: cwd }) || item.path}`}
+          onClick={() => handleCopyFullPath(item.path)}
+        >
+          {resolveDisplayFullPath({ path: item.path, agentCwd: cwd }) || item.path}
+        </button>
       </div>
     </section>
   );

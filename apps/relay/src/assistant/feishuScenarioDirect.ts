@@ -2,7 +2,7 @@
  * Direct-reply & group-invite helpers extracted from `feishuScenario.ts` to keep
  * `feishuScenario.ts` cohesive and well below the 800-line file-size cap.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { FeishuChannelRegion, SocialPhoneMessageAttachment } from "@herdr-pocket/protocol";
 import type { FeishuConnectorSecret } from "./configContract.ts";
 import {
@@ -17,11 +17,13 @@ import {
   type FeishuBridgeInterceptContext,
   type FeishuBridgeManager,
 } from "./feishuBridge.ts";
+import { resolveFeishuInboundImages } from "./feishuMediaAndFormat.ts";
 import { FeishuProgressCardController } from "./feishuProgressCard.ts";
 import type { ArbiterCandidatePublicCard, ArbiterModelCapabilityDescriptor, FeishuSocialDelivery } from "./feishuScenarioTypes.ts";
 import type { DecodedFeishuSender } from "./feishuGroupContext.ts";
 import type { Llm } from "./llmTypes.ts";
 import type { SocialProvisioner } from "./socialProvision.ts";
+import type { ParsedFeishuInboundContent } from "./feishuRecallAndContent.ts";
 export { parseFeishuInboundContent, type ParsedFeishuInboundContent } from "./feishuRecallAndContent.ts";
 export { decodeFeishuRecalledEvent } from "./feishuRecallLedger.ts";
 
@@ -94,6 +96,38 @@ export function buildFeishuDirectReplyUuid(bindingId: string, messageId: string,
   return createHash("sha256").update(`feishu-direct:${bindingId}:${messageId}:${chunkIdx}`).digest("hex").slice(0, 32);
 }
 
+/** Downloads inbound Feishu images with strict bounds and updates `effectiveModelText` honestly. */
+export async function hydrateFeishuScenarioInboundImages(input: {
+  api: FeishuBridgeInterceptContext["api"];
+  messageId: string;
+  parsed: ParsedFeishuInboundContent;
+  bindingId: string;
+  chatId: string;
+  onEvent?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
+}): Promise<{ effectiveModelText: string; inboundImages: Array<{ mimeType: string; data: string }> }> {
+  const baseText = input.parsed.modelText || input.parsed.displayText;
+  const hasImageAttachment = input.parsed.attachments.some((a) => a.kind === "image" && a.fileKey);
+  if (!hasImageAttachment) return { effectiveModelText: baseText, inboundImages: [] };
+  const hydrated = await resolveFeishuInboundImages(input.api, input.messageId, input.parsed.attachments);
+  if (hydrated.failedCount > 0) {
+    input.onEvent?.("warn", "feishu inbound image download incomplete", {
+      bindingId: input.bindingId,
+      chatId: input.chatId,
+      messageId: input.messageId,
+      downloaded: hydrated.images.length,
+      failedCount: hydrated.failedCount,
+    });
+  }
+  if (hydrated.images.length === 0) {
+    return { effectiveModelText: baseText, inboundImages: [] };
+  }
+  const inboundImages = hydrated.images.map(({ mimeType, data }) => ({ mimeType, data }));
+  const cleanedText = input.parsed.text?.trim();
+  const note = `[已附带 ${inboundImages.length} 张飞书图片内容，请直接结合图片内容准确回答]`;
+  const effectiveModelText = cleanedText ? `${cleanedText}\n${note}` : note;
+  return { effectiveModelText, inboundImages };
+}
+
 /** Sends a direct Feishu DM or `@mention` reply with `"OnIt"` reaction, slow-task single-card progress, live pre-send guard, and verified receipts. */
 export async function sendFeishuDirectReply(input: {
   ask: (req: FeishuBridgeInboundRequest) => Promise<string>;
@@ -109,8 +143,11 @@ export async function sendFeishuDirectReply(input: {
   text: string;
   displayText?: string;
   attachments?: SocialPhoneMessageAttachment[];
+  inboundImages?: ReadonlyArray<{ mimeType: string; data: string }>;
+  traceId?: string;
   assistantName?: string;
   progressDelayMs?: number;
+  slowTextNoticeDelayMs?: number;
   preSendCheck?: (excludeBudgetToken?: string) => boolean;
   reserveSendBudget?: () => { reserved: boolean; token?: string };
   releaseSendBudget?: (token?: string) => void;
@@ -121,10 +158,11 @@ export async function sendFeishuDirectReply(input: {
 }): Promise<void> {
   const {
     ask, binding, ctx, senderOpenId, isOwner, chatId, threadId, messageId, isGroup,
-    mentionedBot, text, displayText, attachments, assistantName, progressDelayMs, preSendCheck,
+    mentionedBot, text, displayText, attachments, inboundImages, assistantName, progressDelayMs, slowTextNoticeDelayMs, preSendCheck,
     reserveSendBudget, releaseSendBudget, onBeforeSend, onAfterSent, onDeliveryUnverified, onEvent,
   } = input;
   if (preSendCheck && !preSendCheck()) return;
+  const traceId = input.traceId?.trim() || `tr_fs_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
   const channelLabel = binding.region === "lark" ? "Lark" : "飞书";
   let reactionId = "";
   let deliveredViaCallback = false;
@@ -138,6 +176,7 @@ export async function sendFeishuDirectReply(input: {
     assistantName: assistantName || binding.feishuName || "助理",
     isAllowed: () => !preSendCheck || preSendCheck(activeBudgetToken),
     ...(progressDelayMs !== undefined ? { progressDelayMs } : {}),
+    ...(slowTextNoticeDelayMs !== undefined ? { slowTextNoticeDelayMs } : {}),
   });
 
   const deliverChunks = async (
@@ -168,7 +207,7 @@ export async function sendFeishuDirectReply(input: {
       onAfterSent?.();
       release();
       onEvent?.("info", isGroup ? "feishu group mention replied" : "feishu dm replied", {
-        bindingId: binding.bindingId, connectorId: binding.connectorId, chatId, chunks: res.totalChunks,
+        traceId, bindingId: binding.bindingId, connectorId: binding.connectorId, chatId, chunks: res.totalChunks,
         ...(res.usedProgressCard ? { usedProgressCard: true } : {}),
       });
       return { ok: true, externalMessageId: res.externalMessageId };
@@ -176,7 +215,7 @@ export async function sendFeishuDirectReply(input: {
     if (!res.unverified) release();
     if (!res.suppressed) {
       onEvent?.("error", isGroup ? "feishu group mention delivery failed" : "feishu dm delivery failed", {
-        bindingId: binding.bindingId, connectorId: binding.connectorId, chatId,
+        traceId, bindingId: binding.bindingId, connectorId: binding.connectorId, chatId,
         error: res.error || "feishu_delivery_failed", ...(res.unverified ? { unverified: true } : {}),
       });
     }
@@ -197,18 +236,23 @@ export async function sendFeishuDirectReply(input: {
       ...(threadId ? { threadId } : {}), messageId, isGroup, text,
       ...(displayText !== undefined ? { displayText } : {}),
       ...(attachments?.length ? { attachments } : {}),
+      ...(inboundImages?.length ? { inboundImages } : {}),
+      traceId,
       deliverReply: deliverChunks,
     });
     if (!deliveredViaCallback && reply?.trim()) {
       await deliverChunks(reply);
     } else if (!deliveredViaCallback) {
+      onEvent?.("warn", isGroup ? "feishu group mention empty reply" : "feishu dm empty reply", {
+        traceId, bindingId: binding.bindingId, connectorId: binding.connectorId, chatId, messageId, reason: "empty_reply",
+      });
       await progress.finalizeSilent("empty");
     }
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
     await progress.finalizeFailure({ rawError: errMsg, sendTextFallback: true });
     onEvent?.("error", isGroup ? "feishu group mention failed" : "feishu dm failed", {
-      bindingId: binding.bindingId, connectorId: binding.connectorId, chatId, error: errMsg,
+      traceId, bindingId: binding.bindingId, connectorId: binding.connectorId, chatId, error: errMsg,
     });
   } finally {
     progress.cancel();

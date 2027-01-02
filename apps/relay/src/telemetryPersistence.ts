@@ -315,7 +315,14 @@ export function mapClientLogToPrivacyTelemetry(
   let event: TelemetryEventName | null = null;
   if (entry.kind === "sys.boot" || entry.kind === "sys.mobile_boot") event = "app.boot";
   else if (entry.kind === "app.error") event = "app.error";
+  else if (entry.kind === "app.boundary") event = "app.boundary";
   else if (entry.kind === "perf.rpc") event = "rpc.latency";
+  else if (entry.kind === "perf.fps") event = "perf.fps";
+  else if (entry.kind === "perf.freeze") event = "perf.freeze";
+  else if (entry.kind === "perf.click") event = "perf.click";
+  else if (entry.kind === "perf.tap") event = "perf.tap";
+  else if (entry.kind === "perf.host_lag") event = "perf.host_lag";
+  else if (entry.kind === "chat" || entry.kind === "chat.deliver") event = "chat.deliver";
   else if (entry.kind === "files.read") event = "file.read";
   else if (entry.kind === "files.list") event = "file.list";
   else if (entry.kind === "files.preview.ready" || entry.kind === "files.preview.error") event = "file.stream";
@@ -323,17 +330,35 @@ export function mapClientLogToPrivacyTelemetry(
   if (!event) return null;
 
   const data = entry.data ?? {};
-  const rawDuration =
-    typeof data.ms === "number"
-      ? data.ms
-      : typeof data.durationMs === "number"
-        ? data.durationMs
-        : typeof data.totalMs === "number"
-          ? data.totalMs
-          : 0;
-  const durationMs = Number.isFinite(rawDuration) && rawDuration >= 0 ? Math.min(3_600_000, Math.round(rawDuration)) : 0;
+  const durationKeys = [
+    "ms",
+    "durationMs",
+    "totalMs",
+    "blockMs",
+    "latencyMs",
+    "bootDurationMs",
+    "frameMaxMs",
+    "frameP95Ms",
+    "rpcP95Ms",
+    "rpcAvgMs",
+    "maxMs",
+    "p99Ms",
+  ] as const;
+  let rawDuration = 0;
+  for (const key of durationKeys) {
+    const val = data[key];
+    if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+      rawDuration = val;
+      break;
+    }
+  }
+  const durationMs = Math.min(3_600_000, Math.round(rawDuration));
   const errorCode =
-    sanitizeMetricErrorCode(data.errorCode ?? data.code ?? (entry.level === "error" || event === "app.error" ? "client_error" : undefined));
+    sanitizeMetricErrorCode(
+      data.errorCode ??
+        data.code ??
+        (event === "app.boundary" ? "app_boundary_error" : entry.level === "error" || event === "app.error" ? "client_error" : undefined),
+    );
   const check = validateTelemetryEvent(
     {
       event,
@@ -362,6 +387,24 @@ export function mapRelayEventToPrivacyTelemetry(
     event = "assistant.capability";
   } else if (entry.kind === "assistant.turn") {
     event = "assistant.turn";
+  } else if (entry.kind === "wake" || entry.kind === "assistant.wake") {
+    event = "assistant.wake";
+  } else if (entry.kind === "social.turn") {
+    event = "social.turn";
+  } else if (entry.kind === "social.delivery") {
+    event = "social.delivery";
+  } else if (entry.kind === "chat" || entry.kind === "chat.deliver") {
+    event = "chat.deliver";
+  } else if (entry.kind === "app.boundary") {
+    event = "app.boundary";
+  } else if (entry.kind === "perf.relay_lag") {
+    event = "perf.relay_lag";
+  } else if (entry.kind === "perf.sqlite") {
+    event = "perf.sqlite";
+  } else if (entry.kind === "perf.ws_snapshot") {
+    event = "perf.ws_snapshot";
+  } else if (entry.kind === "perf.host_lag") {
+    event = "perf.host_lag";
   } else if (entry.kind === "plugin.setup" && (entry.level === "warn" || entry.level === "error")) {
     event = "plugin.setup";
   }
@@ -375,13 +418,16 @@ export function mapRelayEventToPrivacyTelemetry(
         ? data.durationMs
         : typeof data.totalMs === "number"
           ? data.totalMs
-          : 0;
+          : typeof data.maxMs === "number"
+            ? data.maxMs
+            : 0;
   const durationMs = Number.isFinite(rawDuration) && rawDuration >= 0 ? Math.min(3_600_000, Math.round(rawDuration)) : 0;
   const rawStatus = typeof data.status === "number" ? data.status : typeof data.statusCode === "number" ? data.statusCode : undefined;
   const statusCode =
     typeof rawStatus === "number" && Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599
       ? rawStatus
       : undefined;
+  const bytesBucket = typeof data.bytesBucket === "string" ? data.bytesBucket : undefined;
   const isFailure = entry.level === "warn" || entry.level === "error" || data.outcome === "failed_step";
   const errorCode = isFailure
     ? sanitizeMetricErrorCode(
@@ -395,6 +441,7 @@ export function mapRelayEventToPrivacyTelemetry(
       platform,
       appVersion: ctx.appVersion,
       ...(statusCode !== undefined ? { statusCode } : {}),
+      ...(bytesBucket ? { bytesBucket } : {}),
       ...(errorCode ? { errorCode } : {}),
       ts: entry.ts,
     },

@@ -16,6 +16,9 @@ import { createHash } from "node:crypto";
 import { splitFeishuReplyChunks, type FeishuApiClient, type FeishuReplyMessageResult } from "./feishuBridge.ts";
 
 export const FEISHU_SLOW_PROGRESS_DEFAULT_DELAY_MS = 1_800;
+/** Bounded threshold in natural `"text"` mode before posting one concise progress notice so slow turns are not silent. */
+export const FEISHU_SLOW_TEXT_PROGRESS_DELAY_MS = 8_000;
+const PUBLIC_SAFE_SLOW_TEXT_NOTICE = "收到，正在帮你处理，稍等片刻…";
 
 /**
  * Default Feishu reply delivery mode:
@@ -74,18 +77,20 @@ export function buildFeishuReplyUuid(scope: string, bindingId: string, messageId
   return createHash("sha256").update(`feishu:${scope}:${bindingId}:${messageId}:${suffix}`).digest("hex").slice(0, 32);
 }
 
-/** Classifies a Feishu API error: explicit provider HTTP/API rejection is `failed`; transport interruption is `unverified`. */
+/** Classifies a Feishu API error: explicit provider HTTP/API rejection (excluding retryable 429) is `failed`; transport/rate-limit is `unverified`. */
 export function classifyFeishuApiFailure(err: unknown): { rejected: boolean; message: string } {
-  const rec = err && typeof err === "object" ? (err as { isRejection?: unknown; httpStatus?: unknown; feishuCode?: unknown; message?: unknown }) : null;
+  const rec = err && typeof err === "object" ? (err as { isRejection?: unknown; isRateLimited?: unknown; httpStatus?: unknown; feishuCode?: unknown; message?: unknown }) : null;
   const message = rec && typeof rec.message === "string" && rec.message.trim()
     ? rec.message.trim()
     : err instanceof Error && err.message.trim()
       ? err.message.trim()
       : String(err || "feishu_send_failed");
+  const isRateLimited = rec?.isRateLimited === true || rec?.httpStatus === 429 || rec?.feishuCode === 99991400;
   const rejected =
-    rec?.isRejection === true ||
-    (typeof rec?.httpStatus === "number" && rec.httpStatus >= 400 && rec.httpStatus < 500) ||
-    (typeof rec?.feishuCode === "number" && rec.feishuCode !== 0);
+    !isRateLimited &&
+    (rec?.isRejection === true ||
+      (typeof rec?.httpStatus === "number" && rec.httpStatus >= 400 && rec.httpStatus < 500) ||
+      (typeof rec?.feishuCode === "number" && rec.feishuCode !== 0));
   return { rejected, message };
 }
 
@@ -132,6 +137,7 @@ export class FeishuProgressCardController {
   private readonly isAllowed: () => boolean;
   private readonly replyMode: FeishuReplyDeliveryMode;
   private readonly progressDelayMs: number;
+  private readonly slowTextNoticeDelayMs: number;
   private readonly onStageApplied?: (stage: FeishuProgressStage, cardMessageId: string) => void;
 
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -142,6 +148,7 @@ export class FeishuProgressCardController {
   private cardMessageId = "";
   private cardThreadId?: string;
   private cardCreationFailed = false;
+  private slowTextNoticeSent = false;
 
   constructor(opts: {
     api: FeishuApiClient;
@@ -153,6 +160,7 @@ export class FeishuProgressCardController {
     isAllowed: () => boolean;
     replyMode?: FeishuReplyDeliveryMode;
     progressDelayMs?: number;
+    slowTextNoticeDelayMs?: number;
     onStageApplied?: (stage: FeishuProgressStage, cardMessageId: string) => void;
   }) {
     this.api = opts.api;
@@ -166,6 +174,7 @@ export class FeishuProgressCardController {
     // ONLY when explicitly requested via `replyMode: "card"` or a non-negative `progressDelayMs`.
     this.replyMode = opts.replyMode ?? (opts.progressDelayMs !== undefined && opts.progressDelayMs >= 0 ? "card" : FEISHU_DEFAULT_REPLY_MODE);
     this.progressDelayMs = opts.progressDelayMs ?? (this.replyMode === "card" ? FEISHU_SLOW_PROGRESS_DEFAULT_DELAY_MS : -1);
+    this.slowTextNoticeDelayMs = opts.slowTextNoticeDelayMs ?? (this.replyMode === "text" ? FEISHU_SLOW_TEXT_PROGRESS_DELAY_MS : -1);
     this.onStageApplied = opts.onStageApplied;
   }
 
@@ -177,14 +186,44 @@ export class FeishuProgressCardController {
     );
   }
 
-  /** Arms the slow-task progress timer ONLY in explicit `"card"` mode; default `"text"` mode never posts placeholder cards. */
+  /**
+   * Arms slow-turn progress feedback:
+   * - In `"card"` mode: posts a single in-place progress card after `progressDelayMs`.
+   * - In default `"text"` mode: NEVER posts interactive cards; posts at most one concise fenced
+   *   plain-text notice only if the turn exceeds `slowTextNoticeDelayMs` (default 8s).
+   */
   armSlowProgress(initialBody = "请稍候片刻…"): void {
-    if (this.replyMode !== "card" || this.closed || this.timer || this.progressDelayMs < 0 || !this.supportsInteractiveCards()) return;
+    if (this.closed || this.timer) return;
+    if (this.replyMode === "card") {
+      if (this.progressDelayMs < 0 || !this.supportsInteractiveCards()) return;
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        void this.updateStage("thinking", initialBody);
+      }, this.progressDelayMs);
+      this.timer.unref?.();
+      return;
+    }
+    if (this.slowTextNoticeDelayMs < 0 || this.slowTextNoticeSent || typeof this.api.replyTextMessage !== "function") return;
     this.timer = setTimeout(() => {
       this.timer = null;
-      void this.updateStage("thinking", initialBody);
-    }, this.progressDelayMs);
+      this.serial = this.serial.then(async () => {
+        if (this.closed || this.currentRank >= 3 || this.slowTextNoticeSent || !this.isAllowed()) return;
+        this.slowTextNoticeSent = true;
+        try {
+          await this.api.replyTextMessage(this.messageId, PUBLIC_SAFE_SLOW_TEXT_NOTICE, {
+            ...(this.pinThread ? { replyInThread: true } : {}),
+            uuid: buildFeishuReplyUuid("slow_notice", this.bindingId, this.messageId, "0"),
+          });
+        } catch {
+          // Best-effort progress notice only; final answer delivery remains unaffected.
+        }
+      });
+    }, this.slowTextNoticeDelayMs);
     this.timer.unref?.();
+  }
+
+  get sentSlowTextNotice(): boolean {
+    return this.slowTextNoticeSent;
   }
 
   /** Cancels any pending slow-progress timer without touching an already posted card. */

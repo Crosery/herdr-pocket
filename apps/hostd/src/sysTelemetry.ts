@@ -2,6 +2,8 @@ import { arch, cpus, freemem, loadavg, release, totalmem } from "node:os";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import type { LogLevel } from "@herdr-pocket/protocol";
 import { startHostEventLoopMonitor, type HostEventLoopSample } from "./eventLoopMonitor.ts";
+import type { PortalRuntimeStats } from "./portal/cdpIdleLifecycle.ts";
+import type { HostRpcPulseSummary } from "./rpcProbeIsolation.ts";
 
 export interface HostSystemProfile {
   os: string;
@@ -38,7 +40,7 @@ export function collectHostSystemProfile(): HostSystemProfile {
   };
 }
 
-export function collectHostResourcePulse(stats: { agentCount: number; activeStreams: number; directPeers: number }) {
+export function collectHostResourcePulse(stats: HostTelemetryStats) {
   const mem = process.memoryUsage();
   const loads = loadavg();
   return {
@@ -49,6 +51,8 @@ export function collectHostResourcePulse(stats: { agentCount: number; activeStre
     agentCount: stats.agentCount,
     activeStreams: stats.activeStreams,
     directPeers: stats.directPeers,
+    ...(stats.portal ? { ...stats.portal } : {}),
+    ...(stats.rpc ? { ...stats.rpc } : {}),
   };
 }
 
@@ -59,6 +63,8 @@ export interface HostTelemetryStats {
   agentCount: number;
   activeStreams: number;
   directPeers: number;
+  portal?: PortalRuntimeStats;
+  rpc?: HostRpcPulseSummary;
 }
 
 /**
@@ -84,6 +90,8 @@ export interface HostTelemetryOptions {
   monotonicNowMs?: () => number;
   /** Optional hook receiving each event-loop sample for adaptive backpressure control. */
   onEventLoopSample?: (sample: HostEventLoopSample) => void;
+  /** Optional pulse-only hook draining per-window RPC latency stats (never called by `readStats`). */
+  drainRpcPulse?: () => HostRpcPulseSummary;
 }
 
 export interface HostTelemetryController {
@@ -149,7 +157,8 @@ export function startHostTelemetry(
     lastTickAt = now;
 
     const stats = readStats();
-    const pulse = collectHostResourcePulse(stats);
+    const rpc = opts.drainRpcPulse?.();
+    const pulse = collectHostResourcePulse(rpc ? { ...stats, rpc } : stats);
     const active = shouldEnableEventLoopHistogram(stats);
 
     let elMeanMs = 0;

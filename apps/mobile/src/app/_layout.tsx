@@ -29,6 +29,8 @@ import { createMobilePageTracker } from "../lib/pageTelemetry";
 import { installMobileOwnerActivityReporter, reportMobileOwnerActivity } from "../lib/ownerActivityReporter";
 import { setMobilePerfContext, startMobilePerfTelemetry } from "../lib/perfTelemetry";
 import { warmCommitHaptics } from "../theme/pocketMotion";
+import { warmLiquidGlass } from "../components/PocketGlassSurface";
+import { LIQUID_GLASS_METRICS } from "../theme/glassTokens";
 import { fonts } from "../theme/tokens";
 import { useAlertSync } from "../lib/alerts";
 import { EmptyState, PageBackground, PocketStackHeader, PocketToast } from "../components/ui";
@@ -150,6 +152,7 @@ const RootServices = memo(function RootServices() {
   useHarnessIconSync();
   useEffect(() => {
     warmCommitHaptics();
+    void warmLiquidGlass();
     ensureMobileQueueWatcher();
     return installMobileOwnerActivityReporter();
   }, []);
@@ -204,12 +207,38 @@ function Navigator() {
         <Stack.Screen name="scan" options={{ title: "扫一扫", animation: "slide_from_bottom" }} />
         <Stack.Screen name="pair" options={{ title: "连接", animation: "fade" }} />
         <Stack.Screen name="join" options={{ title: "让它加入", animation: "fade" }} />
-        <Stack.Screen name="pair-new" options={{ title: "邀请设备", animation: "slide_from_bottom" }} />
+        <Stack.Screen
+          name="pair-new"
+          options={{
+            title: "邀请设备",
+            ...(Platform.OS === "ios"
+              ? {
+                  presentation: "formSheet" as const,
+                  sheetAllowedDetents: [0.68, 1.0],
+                  sheetGrabberVisible: true,
+                  sheetCornerRadius: LIQUID_GLASS_METRICS.sheetCornerRadius,
+                }
+              : { animation: "slide_from_bottom" as const }),
+          }}
+        />
         <Stack.Screen name="agent/[key]" options={{ title: "" }} />
         <Stack.Screen name="today" options={{ title: assistantDestinations.today.title, headerTitleAlign: "center" }} />
         <Stack.Screen name="partners" options={{ title: assistantDestinations.teahouse.title, headerTitleAlign: "center" }} />
         <Stack.Screen name="calendar" options={{ title: "日历", headerTitleAlign: "center" }} />
-        <Stack.Screen name="display-settings" options={{ title: "显示与排版" }} />
+        <Stack.Screen
+          name="display-settings"
+          options={{
+            title: "显示与排版",
+            ...(Platform.OS === "ios"
+              ? {
+                  presentation: "formSheet" as const,
+                  sheetAllowedDetents: [0.72, 1.0],
+                  sheetGrabberVisible: true,
+                  sheetCornerRadius: LIQUID_GLASS_METRICS.sheetCornerRadius,
+                }
+              : null),
+          }}
+        />
         <Stack.Screen name="assistant" options={{ headerShown: false, animation: "none" }} />
         <Stack.Screen name="tea/invite/[token]" options={{ headerShown: false, animation: "none" }} />
       </Stack>

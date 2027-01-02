@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ChevronLeft, ChevronRight, Copy, Download, Image as ImageIcon, RotateCw, X, ZoomIn, ZoomOut } from "lucide-react";
+import { ChevronLeft, ChevronRight, Copy, Download, ExternalLink, Eye, FolderOpen, Image as ImageIcon, RotateCw, X, ZoomIn, ZoomOut } from "lucide-react";
+import { copyToClipboard, detectPlatform } from "../lib/bridge";
+import { revealInFolderShortLabel } from "../lib/localFileActions";
 import { overlayStore, useToast } from "./PocketUI";
 import {
   canPan,
@@ -22,6 +24,8 @@ import {
 export interface LightboxItem {
   id: string;
   name: string;
+  /** Optional full file path displayed in the top bar (clickable to copy). */
+  fullPath?: string;
   /** Image URL: makes the item zoomable and pannable. */
   imageSrc?: string;
   /** Human-readable size, e.g. `736 KB`. */
@@ -30,6 +34,12 @@ export interface LightboxItem {
   icon?: ReactNode;
   /** Non-image preview (video, audio, PDF, text), rendered centred on the stage. */
   content?: ReactNode;
+  /** Optional handler for "外部打开" (OS default app). */
+  onOpenExternal?: () => void;
+  /** Optional handler for "在访达中显示" / platform folder reveal. */
+  onRevealInFolder?: () => void;
+  /** Optional handler to open the media in a full built-in viewer tab. */
+  onOpenInTab?: () => void;
 }
 
 const FOCUSABLE = 'button:not([disabled]), [href], iframe, video, audio, [tabindex]:not([tabindex="-1"])';
@@ -281,11 +291,69 @@ export function PocketLightbox({
           <span className="pk-lb-title-ic" aria-hidden="true">
             {imageSrc ? <ImageIcon size={14} /> : (current.icon ?? <ImageIcon size={14} />)}
           </span>
-          <span className="pk-lb-name truncate" title={current.name}>
+          <span className="pk-lb-name truncate" title={current.fullPath || current.name}>
             {current.name}
           </span>
+          {current.fullPath ? (
+            <button
+              type="button"
+              className="pk-lb-path mono truncate"
+              data-testid="lightbox-full-path"
+              title={`点击复制完整路径：${current.fullPath}`}
+              onClick={() => {
+                void copyToClipboard(current.fullPath!).then((ok) =>
+                  toast(ok ? "完整路径已复制" : "复制路径失败", !ok),
+                );
+              }}
+            >
+              {current.fullPath}
+            </button>
+          ) : null}
           {meta ? <span className="pk-lb-meta num">{meta}</span> : null}
         </div>
+        {current.onOpenInTab || current.onOpenExternal || current.onRevealInFolder ? (
+          <div className="pk-lb-top-actions">
+            {current.onOpenInTab ? (
+              <button
+                type="button"
+                className="pk-lb-pill-btn"
+                data-testid="lightbox-open-tab-btn"
+                title="在内置预览页打开"
+                onClick={() => {
+                  onClose();
+                  current.onOpenInTab?.();
+                }}
+              >
+                <Eye size={13} />
+                <span>内置打开</span>
+              </button>
+            ) : null}
+            {current.onOpenExternal ? (
+              <button
+                type="button"
+                className="pk-lb-pill-btn"
+                data-testid="lightbox-open-external-btn"
+                title="外部打开（系统默认应用）"
+                onClick={() => current.onOpenExternal?.()}
+              >
+                <ExternalLink size={13} />
+                <span>外部打开</span>
+              </button>
+            ) : null}
+            {current.onRevealInFolder ? (
+              <button
+                type="button"
+                className="pk-lb-pill-btn"
+                data-testid="lightbox-reveal-finder-btn"
+                title={current.fullPath ? `${revealInFolderShortLabel(detectPlatform())}（${current.fullPath}）` : revealInFolderShortLabel(detectPlatform())}
+                onClick={() => current.onRevealInFolder?.()}
+              >
+                <FolderOpen size={13} />
+                <span>{revealInFolderShortLabel(detectPlatform())}</span>
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         <button type="button" className="pk-lb-btn pk-lb-close" aria-label="关闭预览" title="关闭（Esc）" onClick={onClose}>
           <X size={16} />
         </button>

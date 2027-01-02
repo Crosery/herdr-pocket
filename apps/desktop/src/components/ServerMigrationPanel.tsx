@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowRightLeft, CheckCircle2, Cloud, Laptop, RefreshCw, Server, ShieldCheck, Trash2, Wifi } from "lucide-react";
+import { ArrowRightLeft, CheckCircle2, Cloud, Copy, Download, Laptop, RefreshCw, Server, ShieldCheck, Trash2, Wifi } from "lucide-react";
+import { classifyHostMigrationSupport, MIN_HOST_MIGRATION_VERSION, type HostMigrationSupport } from "@herdr-pocket/protocol";
 import {
+  buildManualHostReconnectCommand,
   fetchServerProfileHosts,
+  formatMigrationErrorForUser,
   officialMigrationEndpoint,
+  probeSourceMigrationCapabilities,
   queuePendingOfflineHost,
   removePendingOfflineHost,
   removeServerProfile,
@@ -10,25 +14,29 @@ import {
   serverProfilesStore,
   snapshotCurrentServerProfile,
   switchToServerProfile,
+  upgradeLegacySourceHostAndMigrate,
   type HostMigrationStatus,
   type PendingOfflineHostMigration,
   type SavedServerHostSnapshot,
 } from "../lib/serverProfiles";
+import { copyToClipboard } from "../lib/bridge";
 import { isMockServer } from "../lib/mock";
-import { getActiveToken, normalizeServer } from "../lib/relay";
+import { createPairCode, getActiveToken, normalizeServer } from "../lib/relay";
 import { liveStore, settingsStore } from "../lib/store";
 import { classifyServerMode } from "../shell/ShellSidebar";
 import { PocketBadge, PocketButton, PocketCheckbox, PocketIconButton, PocketSelect, useToast } from "./PocketUI";
 import { OfficialServerLoginCard } from "./OfficialServerLoginCard";
 
-const HOST_STATUS_LABEL: Record<HostMigrationStatus, { text: string; tone: "mint" | "sky" | "lav" | "warn" | "pink" | "neutral" }> = {
+const HOST_STATUS_LABEL: Record<HostMigrationStatus, { text: string; tone: "mint" | "sky" | "lav" | "warn" | "danger" | "neutral" }> = {
   idle: { text: "待迁入", tone: "neutral" },
   pairing: { text: "签发配对码", tone: "sky" },
   migrating: { text: "无感迁入中", tone: "lav" },
+  upgrading: { text: "升级电脑端中", tone: "sky" },
+  upgrade_required: { text: "需升级 hostd", tone: "warn" },
   done: { text: "已无感迁入", tone: "mint" },
   queued_offline: { text: "待上线补迁", tone: "warn" },
   rolled_back: { text: "已自动回滚", tone: "warn" },
-  failed: { text: "迁入失败", tone: "pink" },
+  failed: { text: "迁入失败", tone: "danger" },
 };
 
 function ServerModeIcon({ mode }: { mode: string }) {
@@ -82,8 +90,12 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
   const [includeSecrets, setIncludeSecrets] = useState(false);
   const [switchingServer, setSwitchingServer] = useState<string | null>(null);
   const [migrating, setMigrating] = useState(false);
+  const [upgradingHostId, setUpgradingHostId] = useState<string | null>(null);
+  const [copyingCmdHostId, setCopyingCmdHostId] = useState<string | null>(null);
   const [retryingOfflineId, setRetryingOfflineId] = useState<string | null>(null);
   const [hostStatus, setHostStatus] = useState<Record<string, { status: HostMigrationStatus; detail?: string }>>({});
+  const [sourceRelayVersion, setSourceRelayVersion] = useState<string | undefined>(undefined);
+  const [sourceWorkspaceSupport, setSourceWorkspaceSupport] = useState<HostMigrationSupport>("unknown");
   const [resultSummary, setResultSummary] = useState("");
   const [workspaceProblem, setWorkspaceProblem] = useState(false);
 
@@ -98,11 +110,13 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
   const providers = !targetOfficial && includeProviders;
   const allowSecrets = providers && !sourceOfficial;
   const probeGeneration = useRef(0);
-  const busy = Boolean(switchingServer || migrating || retryingOfflineId);
+  const busy = Boolean(switchingServer || migrating || retryingOfflineId || upgradingHostId);
 
   useEffect(() => {
     setIncludeSecrets(false);
     setHostStatus({});
+    setSourceRelayVersion(undefined);
+    setSourceWorkspaceSupport("unknown");
     setResultSummary("");
     setWorkspaceProblem(false);
     if (!activeSourceServer) { setSourceServer(""); setHosts([]); return; }
@@ -119,9 +133,12 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
     const generation = ++probeGeneration.current;
     setProbingSource(true);
     try {
-      const fresh = await fetchServerProfileHosts(activeSourceServer, activeSourceToken);
+      const probed = await probeSourceMigrationCapabilities(activeSourceServer, activeSourceToken);
       if (generation !== probeGeneration.current) return;
+      const fresh = probed.hosts;
       setHosts(fresh);
+      setSourceRelayVersion(probed.relayVersion);
+      setSourceWorkspaceSupport(probed.workspaceSupport);
       setSelectedHostIds((prev) => {
         const next: Record<string, boolean> = {};
         for (const h of fresh) next[h.id] = prev[h.id] ?? true;
@@ -173,7 +190,10 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
       const parts: string[] = [];
       if (res.migrated > 0) parts.push(`已无感迁入 ${res.migrated} 台在线电脑`);
       if (res.queuedOffline > 0) parts.push(`${res.queuedOffline} 台离线电脑已加入待迁入列表`);
-      if (res.failed > 0) parts.push(`${res.failed} 台未确认迁入，请刷新后核对`);
+      if (res.upgradeRequired > 0) parts.push(`${res.upgradeRequired} 台电脑端 hostd 需先升级`);
+      const otherFailed = Math.max(0, res.definiteFailed - res.upgradeRequired);
+      if (otherFailed > 0) parts.push(`${otherFailed} 台迁入失败`);
+      if (res.unverifiedTransport > 0) parts.push(`${res.unverifiedTransport} 台连接中断，请刷新核对`);
       if (res.workspace) {
         const c = res.workspace.counts;
         const groups = [c.memories, c.memos, c.tasks, c.collabBots, c.providers];
@@ -183,14 +203,82 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
         if (res.workspace.warnings.length) parts.push(res.workspace.warnings.join("；"));
       } else if (res.workspaceError) {
         setWorkspaceProblem(true);
-        parts.push(`工作区未确认迁入，电脑连接未更改：${res.workspaceError}`);
+        parts.push(`工作区未迁入，电脑连接未更改：${res.workspaceError}`);
       }
       const line = parts.join(" · ") || "迁入流程已完成";
       setResultSummary(line);
+      if (res.migrated > 0) void refreshSourceHosts(true);
     } catch (error) {
-      const message = error instanceof Error ? error.message : "迁入未完成，请核对后重试";
-      setResultSummary(message);
+      setResultSummary(formatMigrationErrorForUser(error));
     } finally { setMigrating(false); setIncludeSecrets(false); }
+  };
+
+  const handleUpgradeAndMigrateHost = async (host: SavedServerHostSnapshot) => {
+    const targetToken = getActiveToken(currentServer);
+    if (!activeSource || !currentServer || !targetToken || busy) return;
+    setUpgradingHostId(host.id);
+    try {
+      const outcome = await upgradeLegacySourceHostAndMigrate({
+        sourceServer: activeSource.server,
+        sourceToken: activeSource.token,
+        targetServer: currentServer,
+        targetToken,
+        targetLabel: classifyServerMode(currentServer).label,
+        host,
+        fetchHosts: fetchServerProfileHosts,
+        migrateSingleHost: async (upgraded) =>
+          runOneClickServerMigration({
+            sourceServer: activeSource.server,
+            sourceToken: activeSource.token,
+            targetServer: currentServer,
+            targetToken,
+            targetLabel: classifyServerMode(currentServer).label,
+            hosts: [upgraded],
+            includeWorkspace: false,
+            onHostStatus: (hostId, status, detail) => setHostStatus((prev) => ({ ...prev, [hostId]: { status, detail } })),
+          }),
+        onProgress: (phase, detail) => {
+          const mapped: HostMigrationStatus =
+            phase === "upgrading" || phase === "waiting_reconnect"
+              ? "upgrading"
+              : phase === "migrating"
+                ? "migrating"
+                : phase === "done"
+                  ? "done"
+                  : "failed";
+          setHostStatus((prev) => ({ ...prev, [host.id]: { status: mapped, detail } }));
+        },
+      });
+      if (outcome.ok) {
+        toast(`${host.name} 已升级并无感迁入当前服务器`);
+        setResultSummary(`${host.name} 已完成升级并无感迁入`);
+        void refreshSourceHosts(true);
+      } else {
+        toast(outcome.error, true);
+        setResultSummary(outcome.error);
+      }
+    } finally {
+      setUpgradingHostId(null);
+    }
+  };
+
+  const handleCopyManualReconnect = async (host: SavedServerHostSnapshot) => {
+    const targetToken = getActiveToken(currentServer);
+    if (!currentServer || !targetToken || copyingCmdHostId) return;
+    setCopyingCmdHostId(host.id);
+    try {
+      const pair = await createPairCode(currentServer, targetToken, "host");
+      const cmd = buildManualHostReconnectCommand(currentServer, pair);
+      const copied = await copyToClipboard(cmd);
+      toast(
+        copied ? `已复制 ${host.name} 的手动重连命令（一次性配对码）` : `请在 ${host.name} 终端运行：${cmd}`,
+        !copied,
+      );
+    } catch (err) {
+      toast(formatMigrationErrorForUser(err, host.version), true);
+    } finally {
+      setCopyingCmdHostId(null);
+    }
   };
 
   const handleRetryPendingOffline = async (item: PendingOfflineHostMigration) => {
@@ -283,14 +371,33 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
           </div>
           <div className="sf-mig-desc mono wrap-anywhere" data-testid="migration-direction">{activeSource.server} → {currentServer}</div>
           <div className="sf-mig-desc">复制所选数据，保留来源及目标较新的记录，不含会话记录或账号凭证。所选在线电脑会改连目标，离线电脑需上线后补迁。</div>
+          {sourceWorkspaceSupport === "upgrade_required" ? (
+            <div role="status" className="sf-mig-desc" data-testid="migration-legacy-relay-notice">
+              来源服务器版本较旧{sourceRelayVersion ? `（${sourceRelayVersion}）` : ""}，暂不支持工作区数据导出；请升级来源服务器后再迁数据，或取消数据勾选直接迁入电脑。
+            </div>
+          ) : null}
           {hosts.length > 0 ? (
             <div className="sf-mig-list" data-testid="migration-host-list">
               {hosts.map((h) => {
                 const st = hostStatus[h.id];
-                const badge = st ? HOST_STATUS_LABEL[st.status] : null;
+                const support = classifyHostMigrationSupport(h);
+                const preflightUpgradeNeeded = h.online && support === "upgrade_required" && !st;
+                const badge = st
+                  ? HOST_STATUS_LABEL[st.status]
+                  : preflightUpgradeNeeded
+                    ? HOST_STATUS_LABEL.upgrade_required
+                    : null;
+                const showRecoveryActions =
+                  h.online &&
+                  (preflightUpgradeNeeded || st?.status === "upgrade_required" || st?.status === "failed");
+                const detailText =
+                  st?.detail ??
+                  (preflightUpgradeNeeded
+                    ? `当前电脑端版本为 ${h.version}，需升级至 ${MIN_HOST_MIGRATION_VERSION}+ 才能无感换服。`
+                    : undefined);
                 return (
                   <div key={h.id} className="sf-mig-host-row" data-testid="migration-host-row" data-host-id={h.id}>
-                    <PocketCheckbox checked={selectedHostIds[h.id] !== false} onCheckedChange={(v) => setSelectedHostIds((prev) => ({ ...prev, [h.id]: v }))} disabled={migrating} ariaLabel={`选择迁入 ${h.name}`} />
+                    <PocketCheckbox checked={selectedHostIds[h.id] !== false} onCheckedChange={(v) => setSelectedHostIds((prev) => ({ ...prev, [h.id]: v }))} disabled={migrating || Boolean(upgradingHostId)} ariaLabel={`选择迁入 ${h.name}`} />
                     <Laptop size={14} aria-hidden />
                     <div className="sf-mig-row-main">
                       <div className="sf-mig-row-title">
@@ -298,7 +405,19 @@ export function ServerMigrationPanel({ accountShareSlot }: { accountShareSlot?: 
                         <PocketBadge tone={h.online ? "mint" : "neutral"}>{h.online ? "在线" : "离线 · 自动队列"}</PocketBadge>
                         {badge ? <span data-testid={`migration-host-status-${h.id}`}><PocketBadge tone={badge.tone}>{badge.text}</PocketBadge></span> : null}
                       </div>
-                      {st?.detail ? <div className="sf-mig-row-meta">{st.detail}</div> : null}
+                      {detailText ? <div className="sf-mig-row-meta wrap-anywhere" data-testid={`migration-host-detail-${h.id}`}>{detailText}</div> : null}
+                      {showRecoveryActions ? (
+                        <div className="sf-mig-row-actions" style={{ marginTop: 6, flexWrap: "wrap", gap: 6 }}>
+                          <PocketButton size="sm" variant="soft" disabled={busy || !currentOnline} data-testid={`upgrade-and-migrate-host-btn-${h.id}`} onClick={() => void handleUpgradeAndMigrateHost(h)}>
+                            <Download size={13} aria-hidden />
+                            <span>{upgradingHostId === h.id ? "正在升级并迁入…" : "一键升级并迁入"}</span>
+                          </PocketButton>
+                          <PocketButton size="sm" variant="ghost" disabled={Boolean(copyingCmdHostId) || !currentOnline} data-testid={`copy-manual-reconnect-btn-${h.id}`} onClick={() => void handleCopyManualReconnect(h)}>
+                            <Copy size={13} aria-hidden />
+                            <span>{copyingCmdHostId === h.id ? "签发中…" : "复制手动重连命令"}</span>
+                          </PocketButton>
+                        </div>
+                      ) : null}
                     </div>
                   </div>
                 );

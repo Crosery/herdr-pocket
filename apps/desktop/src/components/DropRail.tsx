@@ -2,6 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, FileText, Folder, Image as ImageIcon, Play, X } from "lucide-react";
 import { PocketLightbox, type LightboxItem } from "./PocketLightbox";
 import { PocketAudioPlayer, PocketVideoPlayer } from "./PocketMediaPlayer";
+import { useToast } from "./PocketUI";
+import { detectPlatform } from "../lib/bridge";
+import { revealInFolderShortLabel } from "../lib/localFileActions";
+import { openFileExternally, revealFileInFolder } from "../lib/mediaFileActions";
 import {
   KIND_TEXT_ZH,
   formatDropBytes,
@@ -45,7 +49,17 @@ function useOverflowControls(count: number) {
 }
 
 /** In-page preview for non-image attachments (video, audio, PDF, text) inside `PocketLightbox`. */
-function DropPreviewContent({ item }: { item: StagedAttachment }) {
+function DropPreviewContent({
+  item,
+  onOpenExternal,
+  onRevealInFolder,
+  revealLabel,
+}: {
+  item: StagedAttachment;
+  onOpenExternal?: () => void;
+  onRevealInFolder?: () => void;
+  revealLabel?: string;
+}) {
   const [textState, setTextState] = useState<{ status: "loading" | "ready" | "binary"; text: string }>({
     status: "loading",
     text: "",
@@ -74,12 +88,28 @@ function DropPreviewContent({ item }: { item: StagedAttachment }) {
   if (item.kind === "video" && item.previewUrl) {
     return (
       <div className="hp-drop-stage-video" style={{ width: "min(960px, 100%)", height: "min(72vh, 640px)", borderRadius: 12, overflow: "hidden" }}>
-        <PocketVideoPlayer src={item.previewUrl} title={item.name} autoPlay />
+        <PocketVideoPlayer
+          src={item.previewUrl}
+          title={item.name}
+          autoPlay
+          onOpenExternal={onOpenExternal}
+          onRevealInFolder={onRevealInFolder}
+          revealLabel={revealLabel}
+        />
       </div>
     );
   }
   if (item.kind === "audio" && item.previewUrl) {
-    return <PocketAudioPlayer src={item.previewUrl} title={item.name} autoPlay />;
+    return (
+      <PocketAudioPlayer
+        src={item.previewUrl}
+        title={item.name}
+        autoPlay
+        onOpenExternal={onOpenExternal}
+        onRevealInFolder={onRevealInFolder}
+        revealLabel={revealLabel}
+      />
+    );
   }
   if (item.kind === "pdf" && item.previewUrl) {
     return <iframe className="hp-drop-stage-frame" src={item.previewUrl} title={item.name} />;
@@ -109,15 +139,40 @@ export function previewsInLightbox(item: StagedAttachment, canOpenHostFile: bool
   return Boolean(item.file || item.previewUrl);
 }
 
-function toLightboxItem(item: StagedAttachment): LightboxItem {
+function toLightboxItem(
+  item: StagedAttachment,
+  notify: (msg: string, isErr?: boolean) => void,
+  revealLabel: string,
+): LightboxItem {
   const isImage = item.kind === "image" && Boolean(item.previewUrl);
+  const fullPath = item.openPath || item.hostRef || undefined;
+  const actionTarget = {
+    path: item.openPath || item.hostRef,
+    absPath: item.openPath,
+    mediaUrl: item.previewUrl,
+    fileName: item.name,
+    notify,
+  };
+  const onOpenExternal = fullPath || item.previewUrl ? () => void openFileExternally(actionTarget) : undefined;
+  const onRevealInFolder = fullPath || item.previewUrl ? () => void revealFileInFolder(actionTarget) : undefined;
   return {
     id: item.id,
     name: item.name,
+    fullPath,
     sizeLabel: formatDropBytes(item.size) || undefined,
     imageSrc: isImage ? item.previewUrl : undefined,
     icon: isImage ? undefined : <FileText size={14} />,
-    content: isImage ? undefined : <DropPreviewContent key={item.id} item={item} />,
+    onOpenExternal,
+    onRevealInFolder,
+    content: isImage ? undefined : (
+      <DropPreviewContent
+        key={item.id}
+        item={item}
+        onOpenExternal={onOpenExternal}
+        onRevealInFolder={onRevealInFolder}
+        revealLabel={revealLabel}
+      />
+    ),
   };
 }
 
@@ -143,6 +198,8 @@ export function DropRail({
   removeClassName?: string;
   testId?: string;
 }) {
+  const toast = useToast();
+  const revealShort = revealInFolderShortLabel(detectPlatform());
   const [openId, setOpenId] = useState<string | null>(null);
   const overflow = useOverflowControls(items.length);
   const canOpenHostFile = Boolean(onOpenFile);
@@ -150,7 +207,10 @@ export function DropRail({
     () => items.filter((i) => previewsInLightbox(i, canOpenHostFile)),
     [items, canOpenHostFile],
   );
-  const lightboxItems = useMemo(() => viewable.map(toLightboxItem), [viewable]);
+  const lightboxItems = useMemo(
+    () => viewable.map((item) => toLightboxItem(item, toast, revealShort)),
+    [revealShort, toast, viewable],
+  );
   const openIndex = openId ? viewable.findIndex((i) => i.id === openId) : -1;
 
   useEffect(() => {

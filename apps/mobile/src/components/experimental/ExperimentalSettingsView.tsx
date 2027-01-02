@@ -14,10 +14,13 @@ import { PocketSegmented } from "../pocket";
 import { SectionHeader } from "../ui";
 
 const ICONS: Record<PhoneSetting, ComponentProps<typeof MaterialCommunityIcons>["name"]> = {
-  hosts: "laptop", pair: "qrcode-scan", diagnostics: "pulse",
-  appearance: "palette-outline", alerts: "bell-outline", voice: "microphone-outline",
-  terminal: "console", chat: "message-text-outline", browser: "web", assistant: "account-group-outline",
-  labs: "flask-outline", support: "lifebuoy", about: "information-outline",
+  hosts: "laptop",
+  assistant: "account-group-outline",
+  appearance: "palette-outline",
+  alerts: "bell-outline",
+  quotas: "gauge",
+  plugins: "puzzle-outline",
+  about: "information-outline",
 };
 
 export function ExperimentalSettingsView({ mode, onMode, values, onOpen, onBack, embeddedTitles, onReplayAssistantOnboarding, bottomPad, viewportBottomInset }: {
@@ -90,7 +93,7 @@ export function ExperimentalSettingsView({ mode, onMode, values, onOpen, onBack,
             <View style={[styles.group, { backgroundColor: p.surface, borderColor: p.divider }]}>
               {group.rows.map((id, index) => (
                 <Pressable
-                  key={id} accessibilityRole={id === "support" ? "link" : "button"}
+                  key={id} accessibilityRole="button"
                   accessibilityLabel={SETTING_LABELS[id]} accessibilityValue={{ text: values[id] }}
                   testID={`phone-setting-${id}`}
                   onPress={() => onOpen(id)}
@@ -100,7 +103,7 @@ export function ExperimentalSettingsView({ mode, onMode, values, onOpen, onBack,
                   <View style={[styles.line, { borderColor: p.divider, borderTopWidth: index ? StyleSheet.hairlineWidth : 0 }]}>
                     <Text numberOfLines={1} style={[styles.label, { color: p.ink }]}>{SETTING_LABELS[id]}</Text>
                     {values[id] ? <Text numberOfLines={1} style={[styles.value, { color: p.muted }]}>{values[id]}</Text> : null}
-                    <MaterialCommunityIcons name={id === "support" ? "arrow-top-right" : "chevron-right"} size={18} color={p.faint} />
+                    <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
                   </View>
                 </Pressable>
               ))}

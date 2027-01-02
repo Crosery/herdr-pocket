@@ -12,6 +12,14 @@ import { registerHooks } from "node:module";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { ConvEvent } from "@herdr-pocket/protocol";
+import {
+  collectText,
+  createInteractiveReactHost,
+  createVirtualJsxRuntimeSource,
+  createVirtualReactHostSource,
+  findNodes,
+  installMobileTsxHooks,
+} from "../../apps/mobile/test/_tsxRenderHelper.mjs";
 
 const REPO_ROOT = new URL("../../", import.meta.url);
 const PROTOCOL_ENTRY = new URL("../../packages/protocol/src/index.ts", import.meta.url).href;
@@ -124,7 +132,10 @@ registerHooks({
             clearAgent(agentKey) { delete pending.byAgent[agentKey]; },
           };
           export const usePending = { getState: () => pending };
-          export function findAgent(key) { return { key, deviceId: "dev-1", harness: "claude", status: "idle" }; }
+          const host = { id: "dev-1", online: true };
+          const live = { devices: { [host.id]: host } };
+          export const useLive = { getState: () => live };
+          export function findAgent(key) { return { key, deviceId: host.id, harness: "claude", status: "idle" }; }
         `,
       };
     }
@@ -490,24 +501,67 @@ describe("B-360-PARITY-01: Mobile Chat UI <-> PC ChatTimeline alignment", () => 
     assert.equal(group.hasFollowingAssistant, true, "Tools group followed by assistant reply must set hasFollowingAssistant: true");
   });
 
-  test("Mobile components & H5 CSS wire PC-aligned code blocks, copy, long-message fold, message rewind, inline diffs, todos & non-overlapping PiP", () => {
+  test("Mobile components & H5 CSS wire PC-aligned code blocks, copy, long-message fold, message rewind, inline diffs, todos & non-overlapping PiP", async (t) => {
     const mdSrc = readRepo("apps/mobile/src/components/md.tsx");
     const chatSrc = readRepo("apps/mobile/src/components/chat.tsx");
     const keySrc = readRepo("apps/mobile/src/app/agent/[key].tsx");
     const parityCss = readRepo("apps/desktop/src/styles/mobile-parity.css");
 
-    // Rich fenced code blocks in md.tsx (language header + Copy + horizontal ScrollView + syntax highlight)
-    assert.match(mdSrc, /fence\s*:/, "md.tsx must override fence rule for PC-aligned code block card");
-    assert.match(mdSrc, /tokenizeCodeLine/, "md.tsx fenced code blocks must use codeHighlight syntax tokens");
-    assert.match(mdSrc, /Clipboard\.setStringAsync/, "md.tsx fenced code blocks must support 1-tap copy");
-    assert.match(mdSrc, /horizontal/, "md.tsx fenced code blocks must scroll horizontally instead of wrapping spaghetti");
+    // Keep the Markdown entry point accountable, then exercise the extracted fence renderer.
+    assert.match(mdSrc, /fence\s*:[\s\S]*?<CodeFenceBlock\b[^>]*content=\{node\.content[^>]*info=\{info\}/);
+    const host = createInteractiveReactHost();
+    const clipboard: string[] = [];
+    Object.assign(globalThis, { parityHost: host, parityClipboard: clipboard });
+    t.after(() => {
+      host.reset();
+      Reflect.deleteProperty(globalThis, "parityHost");
+      Reflect.deleteProperty(globalThis, "parityClipboard");
+    });
+    installMobileTsxHooks({
+      namespace: "chat-parity",
+      stubs: {
+        react: createVirtualReactHostSource("parityHost"),
+        "react/jsx-runtime": createVirtualJsxRuntimeSource(),
+        "react-native": `export const View="View", Text="Text", Pressable="Pressable", ScrollView="ScrollView", Platform={OS:"ios"};`,
+        "react-native-reanimated": "export const Easing = { bezier: () => t => t };",
+        "@expo/vector-icons": 'export const MaterialCommunityIcons = "Icon";',
+        "expo-clipboard": "export async function setStringAsync(text) { globalThis.parityClipboard.push(text); }",
+        "expo-haptics": "export async function selectionAsync() {}",
+        "../theme/theme": "export const usePalette = () => ({ dark: false });",
+      },
+    });
+    const { CodeFenceBlock } = await import("../../apps/mobile/src/components/MdCodeBlock.tsx");
+    const code = 'const answer = "done";\nreturn answer;';
+    const render = () => host.render(CodeFenceBlock, { content: code + "\n", info: "ts" });
+    const tree = render();
+    host.flushEffects();
+    assert.ok(collectText(tree).includes("ts"), "language header");
+    const scroll = findNodes(tree, (n) => n.tag === "ScrollView" && n.props.horizontal === true);
+    assert.equal(scroll.length, 1);
+    assert.equal(collectText(scroll), code, "syntax rendering must preserve the code exactly");
+    const color = (token: string) => findNodes(scroll, (n) => n.tag === "Text" && collectText([n]) === token)[0]?.props.style?.color;
+    assert.ok(color("const") && color('"done"') && color("const") !== color('"done"'), "keywords and strings have distinct highlights");
+    const buttons = findNodes(tree, (n) => n.tag === "Pressable" && collectText([n]) === "复制");
+    assert.equal(buttons.length, 1);
+    (buttons[0]!.props.onPress as () => void)();
+    assert.deepEqual(clipboard, [code]);
+    assert.ok(collectText(render()).includes("已复制"));
 
     // PC-aligned Chat UI controls in chat.tsx
     assert.match(chatSrc, /reconcileMobileSessionPage/, "chat.tsx must use reconcileMobileSessionPage on page sync");
     assert.match(chatSrc, /filterMobileTerminalQueuedItems/, "chat.tsx must use filterMobileTerminalQueuedItems");
     assert.match(chatSrc, /qc\.setQueryData/, "chat.tsx session_replace must sync React Query cache to prevent stale re-merge");
     assert.match(chatSrc, /extractMobileInlineEditDiff/, "ToolCard must render PC-aligned inline edit diffs");
-    assert.match(chatSrc, /extractMobileTodoEntries/, "ToolCard/ToolGroup must render PC-aligned TodoWrite checklist cards");
+    const { extractMobileToolTodoEntries } = await import("../../apps/mobile/src/lib/mobileChatToolHelpers.ts");
+    const todos = [{ content: "去重", status: "completed" }, { content: "回归", status: "in_progress" }];
+    for (const input of [{ todos }, JSON.stringify({ todos })]) {
+      assert.deepEqual(extractMobileToolTodoEntries("TodoWrite", input), [
+        { text: "去重", done: true, active: false },
+        { text: "回归", done: false, active: true },
+      ]);
+    }
+    assert.match(chatSrc, /extractMobileToolTodoEntries\(c\.name, c\.input\)[\s\S]*?<MobileTodoChecklistCard[^>]*items=\{todoItems\}/);
+    assert.match(chatSrc, /extractMobileToolTodoEntries\(t\.call\.name, t\.call\.input\)[\s\S]*?<MobileTodoChecklistCard[^>]*items=\{latestTodoItems\}/);
     assert.match(chatSrc, /打开文件/, "ToolCard must provide 1-tap 打开文件 button");
     assert.match(chatSrc, /展开全部/, "UserBubble must fold long user messages with 展开全部/收起");
     assert.match(chatSrc, /onRewindToMessage/, "UserBubble must support 1-tap rewind to message");

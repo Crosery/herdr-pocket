@@ -43,6 +43,7 @@ export const FOREGROUND_INTERACTIVE_RPCS: ReadonlySet<string> = new Set([
   "terminal.resize",
   "agent.send",
   "acp.cancel",
+  "acp.prompt",
   "acp.send",
   "portal.input",
   "files.read",

@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import type { Agent, BrowserSpaceOwnership, PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
 import { openExternalUrl } from "../lib/bridge";
+import { FluidSegThumb } from "./FluidSegThumb";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import {
   canSendPortalInputForItem,
@@ -46,7 +47,9 @@ import {
 import { PortalCuOwnershipBar, applyOptimisticCuOwnership, canPerformPortalCuAction, type PortalCuAction } from "./PortalCuOwnershipBar";
 import type { ContainedFrameRect } from "../lib/portalStageCoords";
 import { rpcCall } from "../lib/relay";
-import { relTime } from "../lib/store";
+import { isPendingRemotePortalId, remoteLinkPendingStore } from "../lib/remoteLinkPending";
+import { describeHostTransport } from "../lib/networkMeta";
+import { liveStore, relTime } from "../lib/store";
 import { detectPlatform } from "../lib/bridge";
 import { FileViewer, type FileViewerHeadState } from "../views/WorkbenchView";
 import {
@@ -93,6 +96,12 @@ export function PortalTabPane({
   const itemsByKey = portalStore.use((s) => s.itemsByKey);
   const framesByKey = portalStore.use((s) => s.framesByKey);
   const openedAtByKey = portalStore.use((s) => s.openedAtByKey);
+  const pendingLink = remoteLinkPendingStore.use((s) =>
+    activePortalId && isPendingRemotePortalId(activePortalId) ? s.byId[activePortalId] : undefined,
+  );
+  const hostDeviceName = liveStore.use((s) => s.devices[hostId]?.name ?? hostId);
+  const directMap = liveStore.use((s) => s.direct);
+  const directMeta = liveStore.use((s) => s.directMeta);
   const [controlMode, setControlMode] = useState<RemoteControlMode>("view");
   const [pointerLockActive, setPointerLockActive] = useState(false);
   const [zoom, setZoom] = useState(1);
@@ -266,6 +275,20 @@ export function PortalTabPane({
     [active],
   );
 
+  if (pendingLink) {
+    const transport = describeHostTransport(directMap[hostId], directMeta[hostId]);
+    return (
+      <div className="portal-tab-empty" data-testid="portal-tab-pending">
+        <RefreshCw size={22} className="pk-spin" />
+        <div>正在「{hostDeviceName}」打开远程网页…</div>
+        <div className="mono faint">{pendingLink.displayHost}</div>
+        <div className="faint">
+          {transport.via === "direct" ? `${transport.label} · 正在同步画面` : "通过中继连接来源电脑（后台自动探测直连）"}
+        </div>
+      </div>
+    );
+  }
+
   if (items.length === 0) {
     return (
       <div className="portal-tab-empty">
@@ -414,7 +437,8 @@ export function PortalTabPane({
                 </span>
               ) : null}
               {(fileHead?.canPreview || fileHead?.isMd) ? (
-                <div className="v3-mode-switch" role="group" aria-label="视图">
+                <div className="v3-mode-switch" data-fluid-thumb="1" role="group" aria-label="视图">
+                  <FluidSegThumb activeKey={fileHead.editing ? "edit" : fileHead.preview ? "preview" : "source"} activeSelector=".v3-mode-btn.on" insetPx={0} className="v3-seg-thumb" />
                   <button
                     type="button"
                     className={`v3-mode-btn v3-pane-mode-text${!fileHead.editing && fileHead.preview ? " on" : ""}`}

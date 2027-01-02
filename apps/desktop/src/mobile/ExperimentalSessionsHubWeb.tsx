@@ -10,7 +10,7 @@
  *   title-first rows, cross-host attribution on pending items, and 1.6× font-scale yield.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { ArrowUp, Check, ChevronDown, ChevronRight, Clock, Folder, Laptop, Monitor, Plus, Search, Settings, X } from "lucide-react";
+import { ArrowUp, ChevronDown, ChevronRight, Folder, LayoutGrid, Plus, Search, X } from "lucide-react";
 import type { Agent, Device } from "@herdr-pocket/protocol";
 import { VendorAvatar } from "../components/MascotAndVendor";
 import { EmptyState, PocketBadge, PocketButton, PocketIconButton, PocketInput, fs, useToast } from "../components/PocketUI";
@@ -20,18 +20,15 @@ import { reviewWebSchedule, useWebSessionInbox } from "./useWebSessionInbox";
 import {
   NEEDS_YOU_DEFAULT_ACTIONS,
   NEEDS_YOU_SOURCE_LABELS,
-  botCollaborationStore,
-  loadBotRooms,
   loadNeedsYouSnapshot,
-  setWebActiveBotRoomId,
 } from "../lib/botCollaborationClient";
-import { openPortalSurface } from "../lib/portalClient";
-import { loadProjectBotOverview, openProjectBotDrawer, projectBotStore } from "../lib/projectBotClient";
+import { loadProjectBotOverview, openProjectBotDrawer } from "../lib/projectBotClient";
 import { agentSpace, agentTitle, allAgents, liveStore, relTime, settingsStore, updateSettings } from "../lib/store";
+import { syncedUiStateStore } from "../lib/uiStateSync";
 import { canUseChatUi } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
 import { CreateAgentModal } from "../views/AgentsView";
-import { MobileQuickSessionStrip } from "./MobileQuickSessionStrip";
+import { ExperimentalSessionsScopePanel } from "./ExperimentalSessionsScopePanel";
 import { MobileProjectPickerModal } from "./MobileProjectPickerModal";
 import { MobileQuotaQuickSwitchSheetWeb, MobileQuotaStatusDotWeb } from "./MobileQuotaQuickSwitchWeb";
 import { MOBILE_SEARCH_PLACEHOLDER, MobileSmartSearchPanel } from "./MobileSmartSearchPanel";
@@ -89,10 +86,9 @@ export function ExperimentalSessionsHubWeb({
   const foldedGroups = settingsStore.use((s) => s.foldedGroups);
   const defaultAgentMode = settingsStore.use((s) => s.defaultAgentMode ?? "chat");
   const dark = settingsStore.use((s) => s.theme) === "dark";
-  const projectOverview = projectBotStore.use((s) => s.overview);
   const toast = useToast();
   const queueRef = useRef<HTMLDivElement>(null);
-  const rooms = botCollaborationStore.use((s) => s.rooms);
+  const [handoffSnapshot, setHandoffSnapshot] = useState<string | null>(null);
 
   const hubRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -107,6 +103,7 @@ export function ExperimentalSessionsHubWeb({
   const prevSearchingRef = useRef(false);
 
   const [groupBySpace, setGroupBySpace] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<null | "blocked" | "working" | "done">(null);
   const [scopeOpen, setScopeOpen] = useState(false);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [searching, setSearching] = useState(false);
@@ -118,7 +115,6 @@ export function ExperimentalSessionsHubWeb({
   useEffect(() => {
     void loadProjectBotOverview();
     void loadNeedsYouSnapshot();
-    void loadBotRooms();
   }, []);
 
   const hosts = useMemo(() => {
@@ -166,7 +162,14 @@ export function ExperimentalSessionsHubWeb({
       ? activeHost.name
       : "全部会话";
   const scopeAriaLabel = activeHost ? `${activeHost.name}，切换电脑` : "全部电脑，切换电脑";
-  const triage = useMemo(() => partitionWebSessions(scoped, devices), [scoped, devices]);
+  const triageAll = useMemo(() => partitionWebSessions(scoped, devices), [scoped, devices]);
+  const filteredScoped = useMemo(() => {
+    if (!statusFilter) return scoped;
+    if (statusFilter === "blocked") return triageAll.needsYou;
+    if (statusFilter === "working") return triageAll.working;
+    return triageAll.done;
+  }, [scoped, statusFilter, triageAll]);
+  const triage = useMemo(() => partitionWebSessions(filteredScoped, devices), [filteredScoped, devices]);
 
   const { extras: extraNeedsYou, count: totalNeedsYou } = useWebSessionInbox();
   const visibleExtraNeedsYou = useMemo(() => {
@@ -186,8 +189,23 @@ export function ExperimentalSessionsHubWeb({
     : visibleNeedsYouRows > 0
       ? Math.max(visibleNeedsYouRows, totalNeedsYou)
       : 0;
-  const botEntries = projectOverview?.projects ?? [];
   const multiHost = !hostFilter && hosts.length > 1;
+  const resolveHandoffTarget = useCallback((key: string | null) => {
+    if (!key) return null;
+    const match = allAgents(liveStore.get().agents).find((a) => a.key === key);
+    return match && !match.exitedToShell ? match : null;
+  }, []);
+  const toggleScopePanel = useCallback(() => {
+    setScopeOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        const focus = syncedUiStateStore.get().pendingRemoteFocus;
+        const candidate = focus?.workbenchMode === "work" ? focus.selectedAgentKey ?? null : null;
+        setHandoffSnapshot(resolveHandoffTarget(candidate)?.key ?? null);
+      }
+      return next;
+    });
+  }, [resolveHandoffTarget]);
 
   const spaceGroups = useMemo(() => {
     if (!groupBySpace) return [];
@@ -370,7 +388,7 @@ export function ExperimentalSessionsHubWeb({
 
   return (
     <div ref={hubRef} className="mp-exp-hub" data-testid="experimental-sessions-hub-web">
-      <div className="mp-exp-topbar">
+      <div className="mp-exp-topbar" data-glass-bar="1">
         <button
           ref={scopeTriggerRef}
           type="button"
@@ -379,13 +397,14 @@ export function ExperimentalSessionsHubWeb({
           aria-expanded={scopeOpen}
           aria-controls="mp-exp-scope-panel"
           aria-label={scopeAriaLabel}
-          onClick={() => setScopeOpen((v) => !v)}
+          onClick={toggleScopePanel}
         >
           <span className={`mp-exp-online-dot${scopeOnline ? " is-online" : ""}`} aria-hidden="true" />
           <span className="mp-exp-scope-title truncate">{scopeTitle}</span>
           <ChevronDown size={16} className="mp-exp-scope-chevron" aria-hidden="true" />
         </button>
         <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+          <MobileQuotaStatusDotWeb alertOnly testId="experimental-web-sessions-quota-dot" onOpen={() => setQuotasOpen(true)} />
           {/* Restoring focus on cancel must not put a tooltip over the queue action. */}
           <PocketIconButton
             ref={searchToggleRef}
@@ -402,14 +421,7 @@ export function ExperimentalSessionsHubWeb({
               }
             }}
           >
-            <Search size={16} />
-          </PocketIconButton>
-          <PocketIconButton
-            aria-label={groupBySpace ? "按最近分组" : "按空间分组"}
-            active={groupBySpace}
-            onClick={() => { setScopeOpen(false); setGroupBySpace((v) => !v); }}
-          >
-            {groupBySpace ? <Folder size={16} /> : <Clock size={16} />}
+            <Search size={17} />
           </PocketIconButton>
           <button
             type="button"
@@ -420,164 +432,97 @@ export function ExperimentalSessionsHubWeb({
           >
             <Plus size={16} />
           </button>
-          <MobileQuotaStatusDotWeb testId="experimental-web-sessions-quota-dot" onOpen={() => setQuotasOpen(true)} />
-          {onOpenSettings ? (
-            <PocketIconButton tooltip="设置" data-testid="phone-sessions-settings" onClick={onOpenSettings}>
-              <Settings size={19} />
-            </PocketIconButton>
-          ) : null}
         </div>
       </div>
 
-      {/* Real collapsible Scope & Collaboration panel (0px + non-focusable when collapsed; real DOM + keyboard roving when expanded) */}
-      <div
-        ref={scopePanelRef}
-        id="mp-exp-scope-panel"
-        role="region"
-        aria-label="切换电脑与协作入口"
-        data-testid="mp-exp-scope-panel"
-        className={`mp-exp-scope-panel${scopeOpen ? " is-open" : ""}`}
-        hidden={!scopeOpen}
-        inert={!scopeOpen}
-        onKeyDown={handleScopePanelKeyDown}
-      >
-        <div className="mp-exp-scope-card">
-          <div className="mp-exp-scope-head">
-            <span className="mp-exp-scope-sec-label">选择电脑范围</span>
-            <PocketButton
-              size="sm"
-              variant="ghost"
-              data-testid="mp-exp-scope-close-btn"
-              onClick={() => closeScopePanel(true)}
-            >
-              收起
-            </PocketButton>
-          </div>
-          <div className="mp-exp-scope-list" role="group" aria-label="电脑范围">
+      {!searching && (scoped.length > 0 || projectDirectory.length > 0 || statusFilter !== null) ? (
+        <div className="mp-exp-filter-strip" data-testid="mp-exp-filter-strip" role="region" aria-label="快捷筛选">
+          {projectDirectory.length > 0 ? (
             <button
               type="button"
-              className={`mp-exp-scope-opt${!hostFilter ? " is-active" : ""}`}
-              data-testid="mp-exp-scope-all"
-              onClick={() => { updateSettings({ hostFilter: null }); closeScopePanel(true); }}
+              className={`mp-exp-filter-pill${activeProject ? " is-active" : ""}`}
+              data-testid="mp-exp-project-picker-pill"
+              onClick={() => { setScopeOpen(false); setProjectPickerOpen(true); }}
             >
-              <span className={`mp-exp-online-dot${onlineHostsCount > 0 ? " is-online" : ""}`} aria-hidden="true" />
-              <span className="grow truncate" style={{ fontWeight: 700 }}>全部电脑</span>
-              <span className="num faint" style={{ fontSize: fs(12) }}>{all.length}</span>
-              {!hostFilter ? <Check size={14} className="mp-exp-scope-check" aria-hidden="true" /> : null}
+              <Folder size={12} aria-hidden />
+              <span className="truncate" style={{ maxWidth: 112 }}>
+                {activeProjectLabel ? activeProjectLabel : `项目 (${projectDirectory.length})`}
+              </span>
+              <ChevronDown size={12} aria-hidden />
             </button>
-            {hosts.map((h) => {
-              const active = hostFilter === h.id;
-              return (
-                <div key={h.id} className={`mp-exp-scope-host-row${active ? " is-active" : ""}`}>
-                  <button
-                    type="button"
-                    className="mp-exp-scope-opt-main"
-                    data-testid={`mp-exp-scope-host-${h.id}`}
-                    onClick={() => { updateSettings({ hostFilter: active ? null : h.id }); closeScopePanel(true); }}
-                  >
-                    <span className={`mp-exp-online-dot${h.online ? " is-online" : ""}`} aria-hidden="true" />
-                    <Laptop size={14} className="faint" aria-hidden="true" />
-                    <span className="grow truncate" style={{ fontWeight: 700 }}>{h.name}</span>
-                    <span className="num faint" style={{ fontSize: fs(12) }}>{hostCounts[h.id] ?? 0}</span>
-                    {active ? <Check size={14} className="mp-exp-scope-check" aria-hidden="true" /> : null}
-                  </button>
-                  {h.online ? (
-                    <PocketIconButton
-                      size="sm"
-                      tooltip={`打开 ${h.name} 远程桌面`}
-                      onClick={() => {
-                        closeScopePanel(false);
-                        void openPortalSurface(h.id, { kind: "window", title: h.name }).catch(() => {});
-                      }}
-                    >
-                      <Monitor size={14} />
-                    </PocketIconButton>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
-          {hosts.length > 0 ? (
-            <div className="mp-exp-scope-footer">
-              <PocketButton
-                size="sm"
-                variant="ghost"
-                data-testid="mp-exp-scope-manage-devices"
-                onClick={() => { closeScopePanel(false); onOpenDevices(); }}
-              >
-                管理设备与组件更新
-              </PocketButton>
-            </div>
           ) : null}
-
-          {scopeOpen ? (
-            <MobileQuickSessionStrip agents={all} devices={devices}
-              onSelectAgent={(key, mode) => { closeScopePanel(false); onSelectAgent(key, mode); }} />
+          <button
+            type="button"
+            className={`mp-exp-filter-pill${!statusFilter ? " is-active" : ""}`}
+            data-testid="mp-exp-filter-all"
+            onClick={() => setStatusFilter(null)}
+          >
+            全部 {scoped.length}
+          </button>
+          {triageAll.needsYou.length > 0 || statusFilter === "blocked" ? (
+            <button
+              type="button"
+              className={`mp-exp-filter-pill${statusFilter === "blocked" ? " is-active" : ""}`}
+              data-testid="mp-exp-filter-blocked"
+              onClick={() => setStatusFilter((cur) => (cur === "blocked" ? null : "blocked"))}
+            >
+              需要你 {triageAll.needsYou.length}
+            </button>
           ) : null}
-          {projectDirectory.length > 0 ? (
-            <div className="mp-exp-scope-collab">
-              <div className="mp-exp-scope-sec-label">按项目定位</div>
-              <button
-                type="button"
-                className={`mp-exp-scope-opt${activeSpace ? " is-active" : ""}`}
-                data-testid="mp-exp-scope-open-projects"
-                onClick={() => {
-                  closeScopePanel(false);
-                  setProjectPickerOpen(true);
-                }}
-              >
-                <Folder size={14} className="faint" aria-hidden="true" />
-                <span className="grow truncate" style={{ fontWeight: 700 }}>
-                  {activeProjectLabel ? `当前项目：${activeProjectLabel}` : `打开项目目录（${projectDirectory.length} 个项目）`}
-                </span>
-                <ChevronRight size={14} className="faint" aria-hidden="true" />
-              </button>
-            </div>
+          {triageAll.working.length > 0 || statusFilter === "working" ? (
+            <button
+              type="button"
+              className={`mp-exp-filter-pill${statusFilter === "working" ? " is-active" : ""}`}
+              data-testid="mp-exp-filter-working"
+              onClick={() => setStatusFilter((cur) => (cur === "working" ? null : "working"))}
+            >
+              运行中 {triageAll.working.length}
+            </button>
           ) : null}
-
-          {botEntries.length > 0 || rooms.length > 0 ? (
-            <div className="mp-exp-scope-collab">
-              <div className="mp-exp-scope-sec-label">协作助理与房间</div>
-              <div className="mp-exp-bot-strip is-in-panel" data-testid="mp-exp-bot-strip" aria-label="协作助理与房间">
-                {botEntries.map((entry) => (
-                  <button
-                    key={entry.bot.projectId}
-                    type="button"
-                    className="mp-exp-bot-chip"
-                    data-testid={`mp-exp-scope-bot-${entry.bot.projectId}`}
-                    onClick={() => {
-                      closeScopePanel(false);
-                      openProjectBotDrawer(entry.bot.projectId);
-                    }}
-                  >
-                    <span className="mp-exp-bot-dot" aria-hidden="true" />
-                    <span className="truncate">{entry.bot.name}</span>
-                    {(entry.counts.needs_you ?? 0) > 0 ? (
-                      <span className="mp-exp-bot-badge num">需要你 {entry.counts.needs_you}</span>
-                    ) : null}
-                  </button>
-                ))}
-                {rooms.map((room) => (
-                  <button
-                    key={room.roomId}
-                    type="button"
-                    className="mp-exp-bot-chip"
-                    data-testid={`mp-exp-scope-room-${room.roomId}`}
-                    onClick={() => {
-                      closeScopePanel(false);
-                      setWebActiveBotRoomId(room.roomId);
-                      onOpenAssistant?.();
-                    }}
-                  >
-                    <span className="mp-exp-bot-dot" aria-hidden="true" />
-                    <span className="truncate">{room.name}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
+          {triageAll.done.length > 0 || statusFilter === "done" ? (
+            <button
+              type="button"
+              className={`mp-exp-filter-pill${statusFilter === "done" ? " is-active" : ""}`}
+              data-testid="mp-exp-filter-done"
+              onClick={() => setStatusFilter((cur) => (cur === "done" ? null : "done"))}
+            >
+              已完成 {triageAll.done.length}
+            </button>
           ) : null}
+          <button
+            type="button"
+            className={`mp-exp-filter-pill${groupBySpace ? " is-active" : ""}`}
+            aria-label={groupBySpace ? "按最近分组" : "按空间分组"}
+            aria-pressed={groupBySpace}
+            data-testid="mp-exp-grouping-pill"
+            onClick={() => setGroupBySpace((v) => !v)}
+          >
+            <LayoutGrid size={12} aria-hidden />
+            <span>{groupBySpace ? "按空间" : "按状态"}</span>
+          </button>
         </div>
-      </div>
+      ) : null}
+
+      <ExperimentalSessionsScopePanel
+        panelRef={scopePanelRef}
+        open={scopeOpen}
+        hosts={hosts}
+        hostFilter={hostFilter}
+        onlineHostsCount={onlineHostsCount}
+        totalCount={all.length}
+        hostCounts={hostCounts}
+        projectCount={projectDirectory.length}
+        handoffSnapshot={handoffSnapshot}
+        onKeyDown={handleScopePanelKeyDown}
+        onClose={closeScopePanel}
+        onOpenProjects={() => { closeScopePanel(false); setProjectPickerOpen(true); }}
+        onOpenHandoff={() => {
+          const target = resolveHandoffTarget(handoffSnapshot);
+          closeScopePanel(false);
+          if (target) openAgent(target);
+        }}
+        onOpenDevices={onOpenDevices}
+      />
 
       {searching ? (
         <div className="row" style={{ gap: 6, padding: "0 14px 6px", flexShrink: 0 }}>

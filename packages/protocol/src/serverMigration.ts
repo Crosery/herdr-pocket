@@ -29,6 +29,12 @@ export const WORKSPACE_MIGRATION_IMPORT_PATH = "/v1/workspace/migration-import" 
 export const HOST_MIGRATE_DEFAULT_VERIFY_TIMEOUT_MS = 10_000;
 export const HOST_MIGRATE_MIN_VERIFY_TIMEOUT_MS = 1_500;
 export const HOST_MIGRATE_MAX_VERIFY_TIMEOUT_MS = 30_000;
+/** Client-side RPC timeout covering Relay's 45s `host.migrateServer` window plus transport headroom. */
+export const HOST_MIGRATE_CLIENT_TIMEOUT_MS = 50_000;
+/** Minimum `hostd` release implementing `host.migrateServer` atomic server cutover. */
+export const MIN_HOST_MIGRATION_VERSION = "0.3.46-beta.33" as const;
+/** Minimum Relay release implementing `/v1/workspace/migration-bundle` export & import routes. */
+export const MIN_RELAY_WORKSPACE_MIGRATION_VERSION = "0.3.46-beta.33" as const;
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
@@ -265,4 +271,114 @@ export function isManagedOfficialServerUrl(raw?: string | null, officialUrlOverr
     if (!host || !host.includes(".") || /\.(?:example|invalid|test|local|lan)$/i.test(host) || /(?:^|\.)example\.(?:com|org|net)$/i.test(host)) return false;
     return host === "atmamis.com" || host.endsWith(".atmamis.com") || host.startsWith("atmamis.");
   } catch { return false; }
+}
+
+export type HostMigrationSupport = "supported" | "upgrade_required" | "unknown";
+
+export type MigrationFailureKind =
+  | "unsupported_host"
+  | "rolled_back"
+  | "unverified_transport"
+  | "definite_failed";
+
+export interface HostMigrationSupportInput {
+  version?: string | null;
+  capabilities?: { serverMigration?: boolean } | null;
+}
+
+interface ParsedMigrationVersion {
+  major: number;
+  minor: number;
+  patch: number;
+  preTag: string | null;
+  preNum: number;
+}
+
+const MIGRATION_SEMVER_RE =
+  /^v?(\d+)\.(\d+)\.(\d+)(?:-([a-zA-Z][a-zA-Z0-9]*)\.(\d+))?(?:-(?:\d+-g[0-9a-f]+|dirty))*(?:\+.*)?$/i;
+
+function parseMigrationVersion(raw: string | null | undefined): ParsedMigrationVersion | null {
+  if (typeof raw !== "string") return null;
+  const m = MIGRATION_SEMVER_RE.exec(raw.trim());
+  if (!m) return null;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return null;
+  if (major === 0 && minor === 0 && patch === 0) return null;
+  return {
+    major,
+    minor,
+    patch,
+    preTag: m[4] ? m[4].toLowerCase() : null,
+    preNum: m[5] ? Number(m[5]) : 0,
+  };
+}
+
+/**
+ * Compares two release version strings (including `-beta.N` and `git describe` suffixes like
+ * `0.3.46-beta.32-1-g913ec558`). Returns `-1 | 0 | 1`, or `null` if either version is unparseable.
+ */
+export function compareMigrationVersions(a: string | null | undefined, b: string | null | undefined): -1 | 0 | 1 | null {
+  const pa = parseMigrationVersion(a);
+  const pb = parseMigrationVersion(b);
+  if (!pa || !pb) return null;
+  for (const [va, vb] of [[pa.major, pb.major], [pa.minor, pb.minor], [pa.patch, pb.patch]] as const) {
+    if (va !== vb) return va < vb ? -1 : 1;
+  }
+  if (pa.preTag === null && pb.preTag === null) return 0;
+  if (pa.preTag === null) return 1; // Stable release > prerelease of same version.
+  if (pb.preTag === null) return -1;
+  if (pa.preTag !== pb.preTag) return pa.preTag < pb.preTag ? -1 : 1;
+  if (pa.preNum !== pb.preNum) return pa.preNum < pb.preNum ? -1 : 1;
+  return 0;
+}
+
+/**
+ * Classifies whether a connected host supports atomic `host.migrateServer`.
+ * Prefers explicit `capabilities.serverMigration === true`, then falls back to strict version comparison.
+ */
+export function classifyHostMigrationSupport(host: HostMigrationSupportInput | null | undefined): HostMigrationSupport {
+  if (!host) return "unknown";
+  if (host.capabilities?.serverMigration === true) return "supported";
+  const cmp = compareMigrationVersions(host.version, MIN_HOST_MIGRATION_VERSION);
+  if (cmp === null) return "unknown";
+  return cmp >= 0 ? "supported" : "upgrade_required";
+}
+
+/** Classifies whether a source Relay supports `/v1/workspace/migration-bundle` export. */
+export function classifyRelayWorkspaceMigrationSupport(version: string | null | undefined): HostMigrationSupport {
+  const cmp = compareMigrationVersions(version, MIN_RELAY_WORKSPACE_MIGRATION_VERSION);
+  if (cmp === null) return "unknown";
+  return cmp >= 0 ? "supported" : "upgrade_required";
+}
+
+/**
+ * Classifies a `host.migrateServer` failure into an actionable semantic bucket so UIs separate
+ * definite protocol rejections (`unsupported_host`, `definite_failed`, `rolled_back`) from
+ * transport drops where cutover may have succeeded (`unverified_transport`).
+ */
+export function classifyMigrationFailure(code?: string | null, message?: string | null): MigrationFailureKind {
+  const cleanCode = (code ?? "").trim().toLowerCase();
+  const cleanMsg = (message ?? "").trim();
+  if (
+    cleanCode === "unsupported" ||
+    /unknown\s+method\s+host\.migrateServer/i.test(cleanMsg) ||
+    /unsupported:\s*unknown\s+method/i.test(cleanMsg) ||
+    /暂不支持远程(?:换服|迁移)|需先升级\s*hostd/i.test(cleanMsg)
+  ) {
+    return "unsupported_host";
+  }
+  if (cleanCode === "rolled_back" || /回滚|rolled[_\s-]?back/i.test(cleanMsg)) {
+    return "rolled_back";
+  }
+  if (
+    cleanCode === "timeout" ||
+    cleanCode === "transport_closed" ||
+    cleanCode === "network_error" ||
+    /连接中断|迁移指令超时|迁移结果未确认|无法连接源服务器|timed?\s*out|econnreset|socket/i.test(cleanMsg)
+  ) {
+    return "unverified_transport";
+  }
+  return "definite_failed";
 }

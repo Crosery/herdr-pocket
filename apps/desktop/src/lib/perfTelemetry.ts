@@ -1,8 +1,15 @@
 import { workspace } from "./workspaceAccess";
 import { recordLastClickLabel, startDesktopFreezeWatchdogClient } from "./freezeWatchdogClient";
 import { formatOptionalMs } from "./globalErrorDedup"; import { logger } from "./log";
+import {
+  startContinuousRafLongFrameDetector,
+  summarizeNormalRpcWindow,
+  type ContinuousLongFrameSnapshot,
+  type ContinuousRafLongFrameDetector,
+} from "./perfTelemetrySamplers";
 import { getAgentByKeyIndex, liveStore } from "./store";
 export { makeLagTracker, setActivePreviewContext, setActiveUploadContext, adjustInFlightRpcCount } from "./freezeWatchdogClient";
+export { startContinuousRafLongFrameDetector, summarizeNormalRpcWindow } from "./perfTelemetrySamplers";
 
 export interface FrameStats {
   frames: number;
@@ -266,29 +273,7 @@ function summarizeClickWindow(): Record<string, unknown> {
 function summarizeRpcWindow(): Record<string, unknown> {
   const batch = rpcSamples;
   rpcSamples = [];
-  if (batch.length === 0) {
-    return { rpcCount: 0, rpcErrors: 0 };
-  }
-  const sortedMs = batch.map((s) => s.ms).sort((a, b) => a - b);
-  let totalMs = 0;
-  let directCount = 0;
-  let errorCount = 0;
-  let slowest = batch[0]!;
-  for (const s of batch) {
-    totalMs += s.ms;
-    if (s.direct) directCount += 1;
-    if (!s.ok) errorCount += 1;
-    if (s.ms > slowest.ms) slowest = s;
-  }
-  return {
-    rpcCount: batch.length,
-    rpcDirectRatio: Math.round((directCount / batch.length) * 100) / 100,
-    rpcAvgMs: round1(totalMs / batch.length),
-    rpcP95Ms: round1(quantile(sortedMs, 0.95)),
-    rpcMaxMs: Math.round(slowest.ms),
-    slowestRpc: slowest.method,
-    rpcErrors: errorCount,
-  };
+  return summarizeNormalRpcWindow(batch);
 }
 
 export function collectShellContext() {
@@ -431,6 +416,7 @@ export function buildPerfFpsPayload(opts: {
   longTaskSupported: boolean;
   longTasks: number;
   longTaskMaxMs: number;
+  continuousLongFrames?: ContinuousLongFrameSnapshot | null;
   extra?: ReturnType<typeof collectShellContext>["layout"];
 }): Record<string, unknown> {
   return {
@@ -438,6 +424,7 @@ export function buildPerfFpsPayload(opts: {
     longTaskSupported: opts.longTaskSupported,
     longTasks: opts.longTaskSupported ? opts.longTasks : null,
     longTaskMaxMs: opts.longTaskSupported ? opts.longTaskMaxMs : null,
+    ...(opts.continuousLongFrames ?? {}),
     ...(opts.extra ?? {}),
   };
 }
@@ -482,6 +469,13 @@ export function startDesktopPerfTelemetry(): () => void {
   window.addEventListener("keydown", markActivity, { capture: true, passive: true });
   window.addEventListener("wheel", markActivity, { capture: true, passive: true });
 
+  let continuousDetector: ContinuousRafLongFrameDetector | null = null;
+  if (!longTaskSupported) {
+    continuousDetector = startContinuousRafLongFrameDetector({
+      isActive: () => isDocumentActiveForRafSampling() && Date.now() - lastUserInputAt <= IDLE_RAF_CUTOFF_MS,
+    });
+  }
+
   let activeWindowCancel: (() => void) | null = null;
   const stopActiveSampleOnBackground = () => {
     if (!isDocumentActiveForRafSampling() && activeWindowCancel) {
@@ -509,6 +503,7 @@ export function startDesktopPerfTelemetry(): () => void {
       const ltMax = longTaskMaxMs;
       longTasks = 0;
       longTaskMaxMs = 0;
+      const continuousLongFrames = continuousDetector ? continuousDetector.drain() : null;
       // Keep the original 24 FPS fields. Agent and viewport context travel with RPCs.
       const { layout, ...context } = collectShellContext();
       const payload = buildPerfFpsPayload({
@@ -516,6 +511,7 @@ export function startDesktopPerfTelemetry(): () => void {
         longTaskSupported,
         longTasks: ltCount,
         longTaskMaxMs: ltMax,
+        continuousLongFrames,
         extra: layout,
       });
       if (isLowFpsStats(stats)) {
@@ -561,6 +557,7 @@ export function startDesktopPerfTelemetry(): () => void {
     window.clearTimeout(startupTimer); window.clearInterval(intervalTimer);
     activeWindowCancel?.(); activeWindowCancel = null;
     splitSamplerCancel?.(); splitSamplerCancel = null;
+    continuousDetector?.stop(); continuousDetector = null;
     longTaskObserver?.disconnect(); longTaskObserver = null;
   };
 }

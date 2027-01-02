@@ -16,6 +16,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub use crate::direct_udp::{open_p2p_udp_tunnel, open_p2p_udp_tunnel_blocking, OpenP2pUdpTunnelRequest};
+use crate::direct_net_mesh::{enumerate_cgnat_vpn_nics, is_vpn_mesh_target, select_cgnat_vpn_nic_for_target, TCP_TUNNEL_RACE_WITH_VPN_MS, TCP_VPN_PROBE_TIMEOUT_MS};
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 const STUN_BINDING_REQ: u16 = 0x0001;
@@ -497,8 +498,8 @@ fn ensure_tunnel_listener(ip: IpAddr, port: u16, prewarmed: TcpStream, bind_nic:
     Ok(local_port)
 }
 
-fn probe_direct_http_host(sa: &SocketAddr, expected_host_id: Option<&str>, nic: Option<&PhysicalNic>) -> Result<(), String> {
-    let mut probe = connect_tcp_with_nic(sa, Duration::from_millis(TCP_PROBE_TIMEOUT_MS), nic)?;
+fn probe_direct_http_host(sa: &SocketAddr, expected_host_id: Option<&str>, nic: Option<&PhysicalNic>, connect_timeout_ms: u64) -> Result<(), String> {
+    let mut probe = connect_tcp_with_nic(sa, Duration::from_millis(connect_timeout_ms), nic)?;
     let _ = probe.set_read_timeout(Some(Duration::from_millis(TCP_IO_TIMEOUT_MS)));
     let _ = probe.set_write_timeout(Some(Duration::from_millis(TCP_IO_TIMEOUT_MS)));
     probe.write_all(b"GET /v1/direct-ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").map_err(|e| format!("{sa} probe write: {e}"))?;
@@ -541,28 +542,43 @@ pub fn open_direct_tunnel_endpoints_blocking(endpoints: Vec<DirectEndpointInput>
     if targets.is_empty() { return Err("no valid direct IP candidates".into()); }
     let (nics, has_tun) = enumerate_physical_nics();
     let phys_nic = if has_tun { nics.into_iter().next() } else { None };
+    let (vpn_nics, has_fake_ip_tun) = enumerate_cgnat_vpn_nics();
+    let has_vpn_target = targets.iter().any(|(ip, _, kind)| is_vpn_mesh_target(*ip, kind.as_deref()));
     let (tx, rx) = mpsc::channel::<Result<(IpAddr, u16, Option<String>, Option<PhysicalNic>, TcpStream), String>>();
     let cancel = Arc::new(AtomicBool::new(false));
     let total = targets.len();
     let mut launched = 0usize;
     let spawn_candidate = |ip: IpAddr, port: u16, kind: Option<String>, tx_i: mpsc::Sender<Result<(IpAddr, u16, Option<String>, Option<PhysicalNic>, TcpStream), String>>| {
         let (want, cancel_i) = (expected_host_id.clone(), Arc::clone(&cancel));
+        let is_vpn = is_vpn_mesh_target(ip, kind.as_deref());
+        let probe_ms = if is_vpn { TCP_VPN_PROBE_TIMEOUT_MS } else { TCP_PROBE_TIMEOUT_MS };
         let use_nic = match ip {
             IpAddr::V4(v4) if !v4.is_loopback() && !is_cgnat_v4(v4) && kind.as_deref() != Some("vpn") && (kind.as_deref() == Some("mapped_public") || kind.as_deref() == Some("public") || !is_rfc1918_v4(v4)) => phys_nic.clone(),
             IpAddr::V6(v6) if !v6.is_loopback() && kind.as_deref() != Some("vpn") && is_global_unicast_v6(v6) => phys_nic.clone(),
             _ => None,
         };
+        let vpn_fallback_nic = match ip { IpAddr::V4(v4) if has_fake_ip_tun && is_cgnat_v4(v4) => select_cgnat_vpn_nic_for_target(v4, &vpn_nics), _ => None };
         std::thread::spawn(move || {
             if cancel_i.load(Ordering::Acquire) { return; }
             let sa = SocketAddr::new(ip, port);
-            let res = probe_direct_http_host(&sa, want.as_deref(), use_nic.as_ref()).and_then(|()| {
-                if cancel_i.load(Ordering::Acquire) { return Err(format!("{sa}: cancelled")); }
-                connect_tcp_with_nic(&sa, Duration::from_millis(TCP_PREWARM_CONNECT_TIMEOUT_MS), use_nic.as_ref()).map(|s| (ip, port, kind, use_nic, s))
-            });
+            let try_one = |nic_opt: Option<PhysicalNic>| {
+                probe_direct_http_host(&sa, want.as_deref(), nic_opt.as_ref(), probe_ms).and_then(|()| {
+                    if cancel_i.load(Ordering::Acquire) { return Err(format!("{sa}: cancelled")); }
+                    connect_tcp_with_nic(&sa, Duration::from_millis(TCP_PREWARM_CONNECT_TIMEOUT_MS), nic_opt.as_ref()).map(|s| (ip, port, kind.clone(), nic_opt, s))
+                })
+            };
+            let res = match try_one(use_nic) {
+                Ok(v) => Ok(v),
+                Err(first_err) => match vpn_fallback_nic {
+                    Some(vnic) if !cancel_i.load(Ordering::Acquire) => try_one(Some(vnic)),
+                    _ => Err(first_err),
+                },
+            };
             if !cancel_i.load(Ordering::Acquire) { let _ = tx_i.send(res); }
         });
     };
-    let (deadline, mut last_err, mut completed) = (Instant::now() + Duration::from_millis(TCP_TUNNEL_RACE_MS), String::from("direct HTTP probe timed out"), 0usize);
+    let race_ms = if has_vpn_target { TCP_TUNNEL_RACE_WITH_VPN_MS } else { TCP_TUNNEL_RACE_MS };
+    let (deadline, mut last_err, mut completed) = (Instant::now() + Duration::from_millis(race_ms), String::from("direct HTTP probe timed out"), 0usize);
     let stagger = Duration::from_millis(HEDGED_DIAL_STAGGER_MS);
     let first_batch = total.min(HAPPY_EYEBALLS_FIRST_BATCH);
     while launched < first_batch {

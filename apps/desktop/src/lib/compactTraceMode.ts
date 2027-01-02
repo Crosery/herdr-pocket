@@ -392,6 +392,25 @@ export function classifyToolStepAction(step: ToolStep): { iconKind: TraceActionI
   const summary = (step.summary ?? "").trim();
   const signal = `${name} ${summary}`;
 
+  // Capability denial & app-capability management steps must NEVER fall into file-read verbs.
+  if (name === "capability_denied" || /^拒绝未授权能力/.test(summary)) {
+    return { iconKind: "cancel", verb: "权限受限" };
+  }
+  if (
+    name === "app_capability" ||
+    /^(?:app_capabilities_(?:list|invoke)|collab_bot_(?:list|create|update|delete))$/i.test(name)
+  ) {
+    if (/协作助理|collab_bot_/i.test(signal)) {
+      const isMutation = /创建|删除|调整|修改|停用|启用|collab_bot_(?:create|update|delete)/i.test(signal);
+      return { iconKind: "social", verb: isMutation ? "管理助理" : "查询助理" };
+    }
+    if (/主助理设置|软件与主助理设置|软件设置/i.test(signal)) {
+      return { iconKind: "inspect", verb: /修改|更新|切换/.test(summary) ? "修改设置" : "读取设置" };
+    }
+    if (/插件与技能/.test(summary)) return { iconKind: "inspect", verb: "查看能力" };
+    return { iconKind: "tool", verb: "软件能力" };
+  }
+
   // Classify "行动链执行" strictly by structured tool name so shell/search command arguments
   // (e.g. `grep -rl "run_action_chain"`) are NEVER misclassified as action-chain execution.
   if (ACTION_CHAIN_TOOL_NAME_RE.test(name)) {

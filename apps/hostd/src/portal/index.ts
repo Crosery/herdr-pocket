@@ -1407,7 +1407,7 @@ export class PortalManager {
         url = res.url || url;
         title = res.title || title;
         const sess = this.browser.get(portalId);
-        initialFrame = sess?.getLatestFrame() ?? (await sess?.captureOnce().catch(() => null)) ?? null;
+        initialFrame = sess?.getLatestFrame() ?? null;
         if (initialFrame) {
           width = initialFrame.width;
           height = initialFrame.height;
@@ -1497,11 +1497,9 @@ export class PortalManager {
     this.pruneItems();
     this.emitEvent("opened", item);
     this.attachBrowserWatchersForPortal(portalId);
-    if (initialFrame) {
-      this.emitPortalFrame(item, initialFrame);
-    } else if (item.egoSpace?.pagePreview) {
-      this.scheduleEgoPagePrewarm(item);
-    }
+    if (initialFrame) this.emitPortalFrame(item, initialFrame);
+    else if (kind === "browser" && !streamError) this.pageAudio.scheduleFastInitialCapture(this.browser.get(portalId), () => this.items.has(portalId), (f) => this.emitPortalFrame(item, f));
+    else if (item.egoSpace?.pagePreview) this.scheduleEgoPagePrewarm(item);
     return { item, ...(ticket ? { ticket } : {}) };
   }
 

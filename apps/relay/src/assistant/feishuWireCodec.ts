@@ -47,17 +47,22 @@ export interface FeishuReplyMessageResult {
   threadId?: string;
 }
 
-/** Structured Feishu OpenAPI error separating explicit HTTP/API rejection from transport failure. */
+/** Feishu OpenAPI rate-limit business error code (retryable, never permanent capability rejection). */
+export const FEISHU_RATE_LIMIT_CODE = 99991400;
+
+/** Structured Feishu OpenAPI error separating explicit HTTP/API rejection from retryable rate-limit or transport failure. */
 export class FeishuApiError extends Error {
   readonly httpStatus: number;
   readonly feishuCode?: number;
+  readonly isRateLimited: boolean;
   readonly isRejection: boolean;
   constructor(message: string, httpStatus: number, feishuCode?: number) {
     super(message);
     this.name = "FeishuApiError";
     this.httpStatus = httpStatus;
     this.feishuCode = feishuCode;
-    this.isRejection = (httpStatus >= 400 && httpStatus < 500) || (feishuCode !== undefined && feishuCode !== 0);
+    this.isRateLimited = httpStatus === 429 || feishuCode === FEISHU_RATE_LIMIT_CODE;
+    this.isRejection = !this.isRateLimited && ((httpStatus >= 400 && httpStatus < 500) || (feishuCode !== undefined && feishuCode !== 0));
   }
 }
 

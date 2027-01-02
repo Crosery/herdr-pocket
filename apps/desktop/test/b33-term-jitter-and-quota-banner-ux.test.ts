@@ -1104,13 +1104,13 @@ Object.assign(window, {
           if (!pop || !card) return { open: false };
           return {
             open: true,
-            aboveCard: pop.bottom <= card.top + 1,
-            inViewport: pop.top >= 0 && pop.left >= 0 && pop.right <= window.innerWidth,
+            belowCard: pop.top >= card.bottom - 1,
+            inViewport: pop.top >= 0 && pop.left >= 0 && pop.right <= window.innerWidth && pop.bottom <= window.innerHeight,
           };
         })()`,
         returnByValue: true,
       });
-      assert.deepEqual(popCheck.result.value, { open: true, aboveCard: true, inViewport: true });
+      assert.deepEqual(popCheck.result.value, { open: true, belowCard: true, inViewport: true });
 
       const closeDeadline = Date.now() + 4_000;
       let dockGone = false;

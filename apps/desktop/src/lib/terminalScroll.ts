@@ -1,4 +1,5 @@
 import type { Terminal as XTerm } from "@xterm/xterm";
+import { installXtermMouseDimensionsGuard } from "./terminalMouseGuard";
 
 interface XTermRenderDimensionsLike {
   css?: {
@@ -109,6 +110,7 @@ export function safeRefreshXterm(
   start = 0,
   end?: number,
 ): boolean {
+  installXtermMouseDimensionsGuard(term as Parameters<typeof installXtermMouseDimensionsGuard>[0]);
   if (!term || typeof term.refresh !== "function" || !hasXtermRendererDims(term)) return false;
   const lastRow = end !== undefined ? end : Math.max(0, (term.rows ?? 1) - 1);
   try {

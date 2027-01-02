@@ -1,5 +1,5 @@
 /** Session-independent preferences; model, memory and team tools stay one level deeper. */
-import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
 import * as Native from "react-native";
 import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
@@ -59,7 +59,7 @@ const THEME_LABEL: Record<ThemeMode, string> = { system: "跟随系统", light: 
 const SCALE_LABEL: Record<number, string> = { 0.85: "小", 1: "标准", 1.15: "大", 1.3: "特大" };
 const CHAT_MODE_LABEL = { compact: "精简", standard: "标准", expanded: "全展示" } as const;
 const LINK_TEXT = { idle: "未连接", connecting: "连接中…", online: "已连接", offline: "重连中", unauthorized: "授权失效" } as const;
-type OpenSheet = Exclude<PhoneSetting, "chat" | "support"> | null;
+type OpenSheet = Exclude<PhoneSetting, "quotas"> | null;
 
 function InlineHostRestore({ host }: { host: Device }) {
   const online = useLive((s) => s.link === "online");
@@ -134,12 +134,12 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
         platform: Native.Platform.OS === "ios" ? "ios" : Native.Platform.OS === "android" ? "android" : "web",
         windowHeight,
         safeBottomInset: insets.bottom,
-        tabBarMode: "none",
+        tabBarMode: onBack ? "none" : "floating",
         keyboardOpen: false,
         keyboardHeight: 0,
         keyboardConsumedByAncestor: false,
       }),
-    [insets.bottom, windowHeight],
+    [insets.bottom, onBack, windowHeight],
   );
   const [supportError, setSupportError] = useState(false);
   const termView = useSettings(s => s.termViewMode);
@@ -183,6 +183,19 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
   const updateBusy = updateState.phase === "checking" || updateState.phase === "downloading";
 
   const [openSheet, setOpenSheet] = useState<OpenSheet>(null);
+  const [quotasOpen, setQuotasOpen] = useState(false);
+  const [QuotasHost, setQuotasHost] = useState<{
+    MobileQuotasModal: ComponentType<{ visible: boolean; onDismiss: () => void; state: unknown }>;
+    useMobileMultiHostQuotas: (active?: boolean) => unknown;
+  } | null>(null);
+  useEffect(() => {
+    if (!quotasOpen || QuotasHost) return;
+    let alive = true;
+    void import("../MobileQuotasModal").then((m) => {
+      if (alive) setQuotasHost({ MobileQuotasModal: m.MobileQuotasModal as never, useMobileMultiHostQuotas: m.useMobileMultiHostQuotas });
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [QuotasHost, quotasOpen]);
   const [selectedHost, setSelectedHost] = useState<Device | null>(null);
   const [metricsHost, setMetricsHost] = useState<Device | null>(null);
   const [toolsHost, setToolsHost] = useState<Device | null>(null);
@@ -253,24 +266,16 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
         viewportBottomInset={navClearance.scrollViewportBottomMargin}
         embeddedTitles={onBack ? undefined : EXPERIMENTAL_SETTINGS_SECTIONS.map(group => group.title)}
         values={{
-          hosts: disclosure.hostsValueLabel,
-          pair: "扫码或邀请",
-          diagnostics: demo ? "演示模式" : LINK_TEXT[link],
-          appearance: THEME_LABEL[themeMode],
-          alerts: disclosure.alertsValueLabel,
-          voice: disclosure.voiceValueLabel,
-          terminal: termView === "read" ? "阅读" : termView === "fit" ? "适应宽度" : "自动",
-          chat: `${CHAT_MODE_LABEL[chatDisplayMode]} · ${SCALE_LABEL[textScale] ?? Math.round(textScale * 100) + "%"}字号`,
-          browser: confirmLinks ? "打开前确认" : "直接打开",
+          hosts: demo ? "演示模式" : `${disclosure.hostsValueLabel} · ${LINK_TEXT[link]}`,
           assistant: assistantName,
-          labs: [liveAvatarDiyEnabled && "动态形象工坊", teaHouseEnabled && "伙伴"].filter(Boolean).join("、") || "未开启",
-          support: "问题反馈",
+          appearance: `${THEME_LABEL[themeMode]} · ${SCALE_LABEL[textScale] ?? Math.round(textScale * 100) + "%"}`,
+          alerts: `${disclosure.alertsValueLabel} · ${disclosure.voiceValueLabel}`,
+          quotas: "实时额度与快切",
+          plugins: pendingRepairCta?.label ?? (enabledPluginCount ? `已开启 ${enabledPluginCount} 项` : "扩展与浏览器"),
           about: release ? "有新版本" : `v${currentVersion()}`,
         }}
-        onOpen={id => {
-          if (id === "chat") router.push("/display-settings" as Href);
-          else if (id === "voice" && !voiceprintSupported && !demo) router.push("/assistant-config/voice");
-          else if (id === "support") void Native.Linking.openURL(`https://github.com/${RELEASE_REPO}/issues`).catch(() => setSupportError(true));
+        onOpen={(id) => {
+          if (id === "quotas") setQuotasOpen(true);
           else setOpenSheet(id);
         }}
         onReplayAssistantOnboarding={() => useLive.setState({ assistantOnboardingOpen: true })}
@@ -278,54 +283,47 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
       <PocketDialog visible={supportError} title="无法打开浏览器" body="请检查是否已设置默认浏览器。"
         onDismiss={() => setSupportError(false)} actions={[{ label: "知道了", onPress: () => setSupportError(false) }]} />
 
-      <PocketSheet visible={openSheet === "pair"} onDismiss={() => setOpenSheet(null)} title="配对设备">
-        <Row icon="qrcode-scan" title="扫码连接电脑" onPress={() => { setOpenSheet(null); router.push("/scan"); }} />
-        <Row icon="qrcode" title="邀请设备" onPress={() => { setOpenSheet(null); router.push("/pair-new"); }} />
-      </PocketSheet>
-      <PocketSheet visible={openSheet === "terminal"} onDismiss={() => setOpenSheet(null)} title="终端">
-        <Text style={{ color: p.muted }}>显示方式</Text>
-        <PocketSegmented
-          value={termView ?? "auto"}
-          onChange={value => set({ termViewMode: value === "auto" ? null : value })}
-          segments={[{ value: "auto", label: "自动" }, { value: "fit", label: "适应宽度" }, { value: "read", label: "阅读" }]}
-        />
-        <Row icon="console" title="显示独立终端" right={<Toggle label="显示独立终端" value={showShells} onChange={v => set({ showShells: v })} />} />
-      </PocketSheet>
-      <PocketSheet visible={openSheet === "browser"} onDismiss={() => setOpenSheet(null)} title="浏览器" sub="会话消息和代码中的网页链接使用系统浏览器打开">
-        <Row icon="web" title="打开前确认" right={<Toggle label="打开前确认" value={confirmLinks} onChange={v => set({ confirmBrowserLinks: v })} />} />
-      </PocketSheet>
-
-      <PocketSheet visible={openSheet === "hosts"} onDismiss={() => { setOpenSheet(null); setSelectedHost(null); }} title={selectedHost ? selectedHost.name : "已配对电脑"} sub={selectedHost ? (selectedHost.online ? "在线主机" : "离线主机") : `${hostsSummary} 台在线`}>
+      <PocketSheet visible={openSheet === "hosts"} onDismiss={() => { setOpenSheet(null); setSelectedHost(null); }} title={selectedHost ? selectedHost.name : "电脑与服务器"} sub={selectedHost ? (selectedHost.online ? "在线主机" : "离线主机") : `${serverMode.label} · ${hostsSummary} 台在线`}>
         {openSheet === "hosts" ? (
-          <ExperimentalHostsSheetBody
-            selectedHost={selectedHost}
-            onSelectHost={setSelectedHost}
-            onClose={() => setOpenSheet(null)}
-            onOpenMetrics={(h) => { setOpenSheet(null); setMetricsHost(h); }}
-            onOpenRemote={(h) => { setOpenSheet(null); setRemoteHost(h); }}
-            onOpenTools={(h) => { setOpenSheet(null); setToolsHost(h); }}
-            onRequestRePair={() => { setOpenSheet(null); setConfirmRePair(true); }}
-          />
+          <View style={{ gap: space.md }}>
+            <ExperimentalHostsSheetBody
+              selectedHost={selectedHost}
+              onSelectHost={setSelectedHost}
+              onClose={() => setOpenSheet(null)}
+              onOpenMetrics={(h) => { setOpenSheet(null); setMetricsHost(h); }}
+              onOpenRemote={(h) => { setOpenSheet(null); setRemoteHost(h); }}
+              onOpenTools={(h) => { setOpenSheet(null); setToolsHost(h); }}
+              onRequestRePair={() => { setOpenSheet(null); setConfirmRePair(true); }}
+            />
+            {!selectedHost ? <ExperimentalDiagnosticsSheetBody onRequestRePair={() => { setOpenSheet(null); setConfirmRePair(true); }} /> : null}
+          </View>
         ) : null}
       </PocketSheet>
 
-      <PocketSheet visible={openSheet === "appearance"} onDismiss={() => setOpenSheet(null)} title="外观与主题">
+      <PocketSheet visible={openSheet === "appearance"} onDismiss={() => setOpenSheet(null)} title="外观与排版">
         <View style={{ gap: space.md }}>
           <PocketSegmented value={themeMode} onChange={(v) => set({ themeMode: v })} segments={[{ value: "system", label: "跟随系统" }, { value: "light", label: "浅色" }, { value: "dark", label: "深色" }]} />
+          <Row icon="format-size" title="对话显示与字号" sub={`${CHAT_MODE_LABEL[chatDisplayMode]} · ${SCALE_LABEL[textScale] ?? Math.round(textScale * 100) + "%"}`} onPress={() => { setOpenSheet(null); router.push("/display-settings" as Href); }} />
+          <View style={{ gap: 6 }}>
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.muted }}>终端显示</Text>
+            <PocketSegmented
+              value={termView ?? "auto"}
+              onChange={(value) => set({ termViewMode: value === "auto" ? null : value })}
+              segments={[{ value: "auto", label: "自动" }, { value: "fit", label: "适应宽度" }, { value: "read", label: "阅读" }]}
+            />
+            <Row icon="console" title="显示独立终端" right={<Toggle label="显示独立终端" value={showShells} onChange={(v) => set({ showShells: v })} />} />
+          </View>
           <View style={{ gap: 6 }}>
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.muted }}>配色主题</Text>
             <View style={{ flexDirection: "row", gap: space.sm }}>
-              {PHONE_PRESETS.map(preset => (
+              {PHONE_PRESETS.map((preset) => (
                 <PocketButton key={preset.id} grow variant={activeThemeId === preset.id ? "primary" : "soft"} onPress={() => setActiveTheme(preset.id)}>
                   {preset.name}
                 </PocketButton>
               ))}
             </View>
-            <Row icon="palette-outline" title="更多主题" onPress={() => {
-              setOpenSheet(null);
-              router.push("/assistant-config/plugins?tab=themes" as Href);
-            }} />
-            {allThemes.filter(({ pack }) => !PHONE_PRESETS.some(preset => preset.id === pack.id)).map(({ pack }) => (
+            <Row icon="palette-outline" title="更多主题" onPress={() => { setOpenSheet(null); router.push("/assistant-config/plugins?tab=themes" as Href); }} />
+            {allThemes.filter(({ pack }) => !PHONE_PRESETS.some((preset) => preset.id === pack.id)).map(({ pack }) => (
               <Pressable key={pack.id} onPress={() => setActiveTheme(pack.id)} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: 11, borderRadius: radius.md, backgroundColor: pack.id === activeThemeId ? p.accentContainer : p.surface2, borderWidth: 1, borderColor: pack.id === activeThemeId ? p.primary : p.divider }}>
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{pack.nameZh}</Text>
                 {pack.id === activeThemeId ? <MaterialCommunityIcons name="check" size={17} color={p.primary} /> : null}
@@ -353,7 +351,7 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
         </View>
       </PocketSheet>
 
-      <PocketSheet visible={openSheet === "alerts"} onDismiss={() => setOpenSheet(null)} title="通知与提醒">
+      <PocketSheet visible={openSheet === "alerts"} onDismiss={() => setOpenSheet(null)} title="提醒与语音">
         <View style={{ gap: 2 }}>
           <Row icon="bell-outline" title={alertsInBackground ? "后台提醒" : "应用提醒"} sub={alertsOn ? (alerts.connected ? "已开启并连接" : "正在连接提醒服务") : "关闭后隐藏所有子提醒项"} right={<Toggle label="通知总开关" value={alertsOn} disabled={!alertsSupported} onChange={async (v) => { set({ alertsOn: v }); if (v) await askNotificationPermission(); }} />} />
           {disclosure.showAlertSystemSettingsCta ? (
@@ -371,24 +369,28 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
               {disclosure.showAlertTestAction ? (<><RowDivider /><Row icon="bell-ring-outline" title="发送测试提醒" onPress={() => PocketNative?.testNotice("测试提醒", "通知通道正常")} /></>) : null}
             </>
           ) : null}
-        </View>
-      </PocketSheet>
-
-      <PocketSheet visible={openSheet === "voice"} onDismiss={() => setOpenSheet(null)} title="语音与听写">
-        <View style={{ gap: 2 }}>
+          <RowDivider />
           <Row icon="waveform" title="语音增强与降噪" sub={voiceMasterOn ? "开启后可调整声纹过滤与语音服务" : "关闭以保持原始麦克风输入"} right={<Toggle label="语音增强开关" value={voiceMasterOn} disabled={!voiceprintSupported && !demo} onChange={(v) => { set({ voiceDenoise: v, voiceFilter: v ? voiceFilter : false }); syncNativeVoice(); }} />} />
           {disclosure.showVoiceSubControls ? (
             <>
               <RowDivider />
               <Row icon="shield-account-outline" title="声纹过滤（只认我的声音）" sub={voiceprint ? "已录入声纹" : "未录入"} onPress={() => { setOpenSheet(null); router.push("/voiceprint"); }} />
-              <RowDivider />
-              <Row icon="account-voice" title="语音通话模型" sub="管理实时语音服务与音色" onPress={() => { setOpenSheet(null); router.push("/assistant-config/voice"); }} />
             </>
           ) : null}
+          <RowDivider />
+          <Row icon="account-voice" title="语音通话模型" sub="管理实时语音服务与音色" onPress={() => { setOpenSheet(null); router.push("/assistant-config/voice"); }} />
         </View>
       </PocketSheet>
 
-      <PocketSheet visible={openSheet === "assistant"} onDismiss={() => setOpenSheet(null)} title="助理设置" maxHeight="94%">
+      <PocketSheet visible={openSheet === "plugins"} onDismiss={() => setOpenSheet(null)} title="扩展能力与浏览器">
+        <View style={{ gap: 2 }}>
+          <Row icon="puzzle-outline" title="扩展市场与插件" sub={pendingRepairCta?.label ?? (enabledPluginCount ? `已开启 ${enabledPluginCount} 项` : "管理插件与主题")} onPress={() => { setOpenSheet(null); router.push("/assistant-config/plugins" as Href); }} />
+          <RowDivider />
+          <Row icon="web" title="打开外部链接前确认" sub="会话消息和代码中的网页链接使用系统浏览器打开" right={<Toggle label="打开前确认" value={confirmLinks} onChange={(v) => set({ confirmBrowserLinks: v })} />} />
+        </View>
+      </PocketSheet>
+
+      <PocketSheet visible={openSheet === "assistant"} onDismiss={() => setOpenSheet(null)} title="助理与模型" maxHeight="94%">
         <PhoneProfileSections name={assistantName} open={(page, id) => {
           setOpenSheet(null);
           if (page === "portrait") setCompanionOpen(true);
@@ -401,18 +403,18 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
             <Capability title="桌面操控（OpenCU）" hint="管理可用主机"
               onPress={() => { setOpenSheet(null); router.push("/assistant-config/plugins" as Href); }}>
               {statusChip(openCuEnabled ? "已就绪" : "未开启", openCuEnabled, "experimental-cap-status-opencu")}
-              <Toggle label="桌面操控（OpenCU）" value={openCuEnabled} onChange={v => setPocketPluginEnabled("computer-use", v)} />
+              <Toggle label="桌面操控（OpenCU）" value={openCuEnabled} onChange={(v) => setPocketPluginEnabled("computer-use", v)} />
             </Capability>
             <Capability title="AI 浏览器">
               {statusChip(aiBrowserEnabled ? "已开启" : "未开启", aiBrowserEnabled, "experimental-cap-status-aibrowser")}
-              <Toggle label="AI 浏览器" value={aiBrowserEnabled} onChange={v => {
+              <Toggle label="AI 浏览器" value={aiBrowserEnabled} onChange={(v) => {
                 setPocketPluginEnabled("ai-browser", v);
                 void updateAssistantPlugins({ plugins: { ...assistantPlugins, browser: v } }).catch(() => undefined);
               }} />
             </Capability>
             <Capability title="动手前先问我">
               <Toggle label="动手前先问我" value={askFirst === "always"} disabled={askFirst === null}
-                onChange={v => void setAssistantConfirm(v ? "always" : "never")} />
+                onChange={(v) => void setAssistantConfirm(v ? "always" : "never")} />
             </Capability>
             <Capability title="扩展能力"
               onPress={() => { setOpenSheet(null); router.push("/assistant-config/plugins" as Href); }}>
@@ -424,21 +426,7 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
         </PhoneProfileSections>
       </PocketSheet>
 
-      <PocketSheet visible={openSheet === "labs"} onDismiss={() => setOpenSheet(null)} title="实验选项">
-        <View style={{ gap: 2 }}>
-          <Row icon="face-woman-shimmer-outline" title="动态形象工坊" right={<Toggle label="动态形象工坊" value={liveAvatarDiyEnabled} onChange={(v) => { set({ liveAvatarDiyEnabled: v }); void pushGlobalAppearanceSettings({ liveAvatarDiyEnabled: v }); }} />} />
-          <RowDivider />
-          <Row icon="account-multiple-outline" title="伙伴" right={<Toggle label="伙伴" value={teaHouseEnabled} onChange={(v) => void setTeaHouseEnabled(v)} />} />
-        </View>
-      </PocketSheet>
-
-      <PocketSheet visible={openSheet === "diagnostics"} onDismiss={() => setOpenSheet(null)} title="连接诊断" sub={`${serverMode.label} · ${LINK_TEXT[link]}`}>
-        {openSheet === "diagnostics" ? (
-          <ExperimentalDiagnosticsSheetBody onRequestRePair={() => { setOpenSheet(null); setConfirmRePair(true); }} />
-        ) : null}
-      </PocketSheet>
-
-      <PocketSheet visible={openSheet === "about"} onDismiss={() => setOpenSheet(null)} title="关于与更新" sub={`Atmamis v${currentVersion()} · 协议 v${PROTOCOL_VERSION}`}>
+      <PocketSheet visible={openSheet === "about"} onDismiss={() => setOpenSheet(null)} title="关于与诊断" sub={`Atmamis v${currentVersion()} · 协议 v${PROTOCOL_VERSION}`}>
         <View style={{ gap: 2 }}>
           {updatesSupported ? (
             <>
@@ -493,12 +481,19 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
             <Row icon="information-outline" title="当前版本" sub={`v${currentVersion()}${isPrereleaseVersion(currentVersion()) ? "（Beta）" : "（正式版）"}`} />
           )}
           <RowDivider />
+          <Row icon="face-woman-shimmer-outline" title="动态形象工坊" right={<Toggle label="动态形象工坊" value={liveAvatarDiyEnabled} onChange={(v) => { set({ liveAvatarDiyEnabled: v }); void pushGlobalAppearanceSettings({ liveAvatarDiyEnabled: v }); }} />} />
+          <RowDivider />
+          <Row icon="account-multiple-outline" title="伙伴" right={<Toggle label="伙伴" value={teaHouseEnabled} onChange={(v) => void setTeaHouseEnabled(v)} />} />
+          <RowDivider />
+          <Row icon="lifebuoy" title="问题反馈" onPress={() => void Native.Linking.openURL(`https://github.com/${RELEASE_REPO}/issues`).catch(() => setSupportError(true))} />
+          <RowDivider />
           <Row icon="compass-outline" title="重温新手引导" onPress={() => {
             setOpenSheet(null);
             useLive.setState({ tutorialReplayOpen: true });
           }} />
         </View>
       </PocketSheet>
+      {quotasOpen && QuotasHost ? <LazySettingsQuotasHost host={QuotasHost} visible onDismiss={() => setQuotasOpen(false)} /> : null}
 
       {skinSheetOpen && StatusIndicatorGlyphMod.StatusIndicatorSkinPickerSheet ? <StatusIndicatorGlyphMod.StatusIndicatorSkinPickerSheet visible onDismiss={() => setSkinSheetOpen(false)} onSelectSkin={(next) => { void pushGlobalAppearanceSettings({ statusIndicatorSkin: next }); }} /> : null}
       {companionOpen ? <CompanionPickerSheet visible mood="idle" onDismiss={() => setCompanionOpen(false)} /> : null}
@@ -570,6 +565,24 @@ function ExperimentalHostsSheetBody({
       {hosts.map((h) => <Row key={h.id} icon="laptop" title={h.name} sub={`${h.online ? "在线" : "离线"}${direct[h.id] ? " · 直连" : ""}`} onPress={() => onSelectHost(h)} />)}
     </View>
   );
+}
+
+/** Mounted only while the Quotas modal is open from Settings. */
+function LazySettingsQuotasHost({
+  host,
+  visible,
+  onDismiss,
+}: {
+  host: {
+    MobileQuotasModal: ComponentType<{ visible: boolean; onDismiss: () => void; state: unknown }>;
+    useMobileMultiHostQuotas: (active?: boolean) => unknown;
+  };
+  visible: boolean;
+  onDismiss: () => void;
+}) {
+  const state = host.useMobileMultiHostQuotas(visible);
+  const Modal = host.MobileQuotasModal;
+  return <Modal visible={visible} onDismiss={onDismiss} state={state} />;
 }
 
 /** Mounted only while the Diagnostics sheet is open so `rttMs`/`direct` ticks never re-render the Settings root. */

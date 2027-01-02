@@ -388,7 +388,7 @@ describe("Native-Harmonized Mobile Outer Hub Chrome, Party Rail, Hero, Inline No
     }
   });
 
-  test("3. Real compiled <ExperimentalAssistantHub /> preserves HERO_LAYOUT_HEIGHT_DP, mounts clean telemetry + party rail, and launches PhoneSheet with initialTab + initialAssistantId", async () => {
+  test("3. Real compiled <ExperimentalAssistantHub /> renders clean single-row 52dp topbar (0 telemetry/party-rail bloat) and launches PhoneSheet with initialTab + initialAssistantId", async () => {
     useLive.setState({
       devices: { h1: { id: "h1", name: "Studio", kind: "host", online: true, createdAt: 1, lastSeenAt: 1 } },
       agents: { h1: [] },
@@ -419,20 +419,21 @@ describe("Native-Harmonized Mobile Outer Hub Chrome, Party Rail, Hero, Inline No
       host.flushEffects();
       const headerRows = findNodes(
         tree,
-        (n) => n.tag === "View" && flattenStyle(n.props.style).height === HERO_LAYOUT_HEIGHT_DP && flattenStyle(n.props.style).flexDirection === "row",
+        (n) => n.tag === "View" && flattenStyle(n.props.style).minHeight === 52 && flattenStyle(n.props.style).flexDirection === "row",
       );
-      assert.equal(headerRows.length, 1, `dark=${dark}: headerRow must stay locked at ${HERO_LAYOUT_HEIGHT_DP}dp`);
-      assert.equal(findNodes(tree, (n) => n.props.testID === "mobile-hud-telemetry-strip").length, 1);
-      assert.equal(findNodes(tree, (n) => n.props.testID === "mobile-party-hud-bar").length, 1);
+      assert.equal(headerRows.length, 1, `dark=${dark}: clean single-row topbar must have minHeight=52dp`);
+      assert.equal(findNodes(tree, (n) => n.props.testID === "experimental-team-btn").length, 1);
+      assert.equal(findNodes(tree, (n) => n.props.testID === "mobile-hud-telemetry-strip").length, 0);
+      assert.equal(findNodes(tree, (n) => n.props.testID === "mobile-party-hud-bar").length, 0);
       const hubText = collectText(tree);
-      assert.ok(hubText.includes("1 台在线"), `dark=${dark}: hub telemetry must render clean native Chinese host count`);
+      assert.ok(hubText.includes("小羊"), `dark=${dark}: hub header must display assistant name`);
       assertCleanCopy(`ExperimentalAssistantHub dark=${dark}`, hubText);
 
       const phoneEntryBtn = findNodes(tree, (n) => n.props.testID === "mobile-single-phone-entry-btn")[0]!;
       (phoneEntryBtn.props.onPress as () => void)();
       host.render(RenderHub, hubProps);
       host.flushEffects();
-      await new Promise((r) => setTimeout(r, 10));
+      await new Promise<void>((r) => setImmediate(r));
       host.render(RenderHub, hubProps);
       assert.ok(
         phoneLaunchLog.some((e) => e.visible === true && e.initialTab === "messages" && e.initialAssistantId === "main"),
@@ -488,17 +489,17 @@ describe("Native-Harmonized Mobile Outer Hub Chrome, Party Rail, Hero, Inline No
     const lightPal = chromeMod.resolveRadioHudPalette(false);
     const darkPal = chromeMod.resolveRadioHudPalette(true);
 
-    // Harmonized native surfaces (no jarring sage-titanium / deep-petrol / neon acid-lime / comic black / pink)
-    assert.equal(lightPal.surface, "#F7F8FA");
+    // Harmonized Pocket pink Light/Dark surfaces (no jarring blue/sage/neon clash)
+    assert.equal(lightPal.surface, "#FFF9FB");
     assert.equal(lightPal.plate, "#FFFFFF");
-    assert.equal(lightPal.border, "#E2E8F0");
-    assert.equal(lightPal.ink, "#0F172A");
-    assert.equal(darkPal.surface, "#141820");
-    assert.equal(darkPal.plate, "#171B24");
-    assert.equal(darkPal.recessed, "#0F1117");
-    assert.equal(darkPal.border, "#272E3D");
-    assert.equal(darkPal.ink, "#F1F5F9");
-    assert.equal(darkPal.mutedInk, "#94A3B8");
+    assert.equal(lightPal.border, "#F1DFE6");
+    assert.equal(lightPal.ink, "#261922");
+    assert.equal(darkPal.surface, "#181216");
+    assert.equal(darkPal.plate, "#20181E");
+    assert.equal(darkPal.recessed, "#120D11");
+    assert.equal(darkPal.border, "#342731");
+    assert.equal(darkPal.ink, "#FAF2F6");
+    assert.equal(darkPal.mutedInk, "#BEA8B5");
 
     const forbiddenGameOrClashHex = new Set(["#E2E9E4", "#172D31", "#D7FA4B", "#102629", "#FF7028", "#FF7EA8", "#C9B6F7"]);
     for (const pal of [lightPal, darkPal]) {
@@ -552,8 +553,8 @@ describe("Native-Harmonized Mobile Outer Hub Chrome, Party Rail, Hero, Inline No
 
     const lightHud = partyRailMod.resolveMobileHudTokens({ dark: false });
     const darkHud = partyRailMod.resolveMobileHudTokens({ dark: true });
-    assert.equal(lightHud.cardBg, "#F7F8FA");
-    assert.equal(darkHud.cardBg, "#141820");
+    assert.equal(lightHud.cardBg, "#FFF9FB");
+    assert.equal(darkHud.cardBg, "#181216");
 
     const RenderHardFrame = chromeMod.TacticalHardFrame as unknown as (props: Record<string, unknown>) => unknown;
     const RenderStamp = chromeMod.TelemetryStamp as unknown as (props: Record<string, unknown>) => unknown;

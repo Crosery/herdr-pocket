@@ -1,4 +1,5 @@
 import { MessageSquare, Terminal } from "lucide-react";
+import { FluidSegThumb } from "./FluidSegThumb";
 import "../styles/onboarding-unified.css";
 
 export type ChatTerminalMode = "chat" | "term";
@@ -10,12 +11,15 @@ export interface ChatTerminalModeSwitchProps {
   shortcutLabel?: string;
   termAttention?: boolean;
   termTitle?: string;
+  chatLabel?: string;
+  termLabel?: string;
   testId?: string;
 }
 
 /**
- * Compact `对话 | 终端` segmented pill with unmistakable active state
- * and shortcut tooltip, replacing ambiguous single opposite-only icons.
+ * Compact `对话 | 终端` neutral sliding-thumb segmented pill with GPU-composited
+ * spring thumb glide, unmistakable active legibility, and shortcut tooltip.
+ * Kept hook-free at the top level so direct-call unit tests stay compatible.
  */
 export function ChatTerminalModeSwitch({
   mode,
@@ -24,6 +28,8 @@ export function ChatTerminalModeSwitch({
   shortcutLabel = "⌘E",
   termAttention = false,
   termTitle,
+  chatLabel = "对话",
+  termLabel = "终端",
   testId = "chat-term-mode-switch",
 }: ChatTerminalModeSwitchProps) {
   const tip = `切换对话 / 终端（${shortcutLabel}）`;
@@ -37,6 +43,13 @@ export function ChatTerminalModeSwitch({
       data-testid={testId}
       data-mode={mode}
     >
+      <FluidSegThumb
+        activeKey={mode}
+        activeSelector=".ctms-btn.is-active"
+        insetPx={1}
+        className="ctms-thumb"
+        testId={`${testId}-thumb`}
+      />
       <button
         type="button"
         role="tab"
@@ -52,7 +65,7 @@ export function ChatTerminalModeSwitch({
         }}
       >
         <MessageSquare size={12} aria-hidden="true" />
-        <span>对话</span>
+        <span>{chatLabel}</span>
       </button>
       <button
         type="button"
@@ -72,7 +85,7 @@ export function ChatTerminalModeSwitch({
         }}
       >
         <Terminal size={12} aria-hidden="true" />
-        <span>终端</span>
+        <span>{termLabel}</span>
         {termAttention && mode !== "term" ? <span className="term-attn-dot" aria-hidden /> : null}
       </button>
     </div>

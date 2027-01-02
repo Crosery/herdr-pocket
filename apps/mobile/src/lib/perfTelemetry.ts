@@ -14,6 +14,8 @@ const STARTUP_DELAY_MS = 3500;
 const INTERVAL_MS = 30_000;
 const WINDOW_MS = 4000;
 const SLEEP_JUMP_GUARD_MS = 3_000;
+/** Monotonic timestamp captured at JS bundle evaluation so `sys.mobile_boot` reports real startup duration. */
+const MOBILE_BUNDLE_INIT_MONO_MS = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 /** Grace window (ms) after iOS/Android returns to foreground so app-switch suspension never logs fake freezes. */
 export const MOBILE_RESUME_FREEZE_GRACE_MS = 1_500;
 
@@ -202,8 +204,8 @@ function summarize(deltas: readonly number[]) {
 
 let started = false;
 
-/** Reports mobile boot specs + periodic foreground RAF FPS metrics to Relay logs. */
-export function startMobilePerfTelemetry(): () => void {
+/** Reports mobile boot specs + real startup duration + periodic foreground RAF FPS metrics to Relay logs. */
+export function startMobilePerfTelemetry(opts?: { bootStartedAtMs?: number; nowMs?: () => number }): () => void {
   if (started) return () => {};
   started = true;
 
@@ -212,12 +214,16 @@ export function startMobilePerfTelemetry(): () => void {
     platformOs: getPlatformOs(),
     osVersion: getPlatformVersion(),
   });
+  const nowMono = opts?.nowMs ? opts.nowMs() : (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+  const bootOrigin = typeof opts?.bootStartedAtMs === "number" && Number.isFinite(opts.bootStartedAtMs) ? opts.bootStartedAtMs : MOBILE_BUNDLE_INIT_MONO_MS;
+  const bootDurationMs = Math.max(0, Math.round(nowMono - bootOrigin));
   applog("info", "sys.mobile_boot", "mobile device profile", {
     os: bootMeta.os,
     platform: bootMeta.platform,
     osVersion: bootMeta.osVersion,
     appVersion: bootMeta.appVersion,
     ...(bootMeta.appBuild ? { appBuild: bootMeta.appBuild } : {}),
+    bootDurationMs,
     viewport: `${Math.round(win.width)}x${Math.round(win.height)}`,
     dpr: getPixelRatio()?.get?.() ?? 1,
   });

@@ -28,14 +28,14 @@ import {
   readAntigravityOAuthSummary,
 } from "./accountVaultAgy.ts";
 import { MAX_AUTH_FILE_BYTES, readSmallJsonFile, readNonEmptySmallFile } from "./usageLocalAuth.ts";
-import { QuotaProjectionMemo } from "./hotReadCache.ts";
+import { QuotaProjectionMemo } from "./hotReadCache.ts"; import { sharedHeavyProbeGate } from "./rpcProbeIsolation.ts";
 import {
   EXPLICIT_QUOTA_REFRESH_WAIT_MS, FORCE_REFRESH_COALESCE_MS, HTTP_STATUS_TOO_MANY_REQUESTS, QuotaSourceCircuitBreaker,
   awaitBoundedQuotaProbes, parseQuotaRetryAfterMs, primaryQuotaSourceForProvider,
   type HostQuotaSyncNotification,
 } from "./usagePerformanceHelpers.ts";
 
-const execFileAsync = promisify(execFile);
+const rawExecFileAsync = promisify(execFile); const execFileAsync = ((file: string, args: readonly string[], options?: Parameters<typeof rawExecFileAsync>[2]) => sharedHeavyProbeGate.run(() => rawExecFileAsync(file, args, options as never), "background")) as typeof rawExecFileAsync;
 
 /** Freshness window for Uniflo 24h/7d aggregated usage windows. */
 const WINDOW_CACHE_MS = 15_000;

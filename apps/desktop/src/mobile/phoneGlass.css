@@ -1,0 +1,207 @@
+/*
+ * Apple iOS 26 HIG Liquid Glass material & floating chrome layer for H5 / HarmonyOS mobile views.
+ * - Scoped strictly to `.mp-shell.is-v3[data-liquid-glass="1"]` so Desktop panes stay untouched.
+ * - Applies `backdrop-filter` ONLY to compact floating chrome (tab capsule, circular header controls,
+ *   switcher pills, floating attention capsule, composer shell) — never full-viewport modal scrims.
+ * - Derives all colors from active Pocket theme tokens (Blush-Pink & Paper, Light & Dark parity)
+ *   with automatic `@supports` and `@media (prefers-reduced-transparency: reduce)` solid fallbacks.
+ */
+
+.mp-shell.is-v3[data-liquid-glass="1"] {
+  --mp-glass-bg: color-mix(in srgb, var(--surface) 76%, transparent);
+  --mp-glass-control-bg: color-mix(in srgb, var(--surface) 78%, transparent);
+  --mp-glass-active-bg: color-mix(in srgb, var(--accent-soft) 84%, transparent);
+  --mp-glass-composer-bg: color-mix(in srgb, var(--surface) 88%, transparent);
+  --mp-glass-border: color-mix(in srgb, var(--line-pink, var(--divider)) 58%, rgba(255, 255, 255, 0.72));
+  --mp-glass-active-border: color-mix(in srgb, var(--line-pink, var(--divider)) 72%, rgba(255, 255, 255, 0.65));
+  --mp-glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.68), inset 0 -0.5px 0 rgba(15, 23, 42, 0.06);
+  --mp-glass-active-specular: inset 0 1px 0 rgba(255, 255, 255, 0.52);
+  --mp-glass-shadow: 0 10px 28px rgba(74, 59, 92, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06);
+  --mp-glass-control-shadow: 0 4px 12px rgba(74, 59, 92, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+:root[data-theme="dark"] .mp-shell.is-v3[data-liquid-glass="1"] {
+  --mp-glass-bg: color-mix(in srgb, var(--surface) 74%, transparent);
+  --mp-glass-control-bg: color-mix(in srgb, var(--surface) 76%, transparent);
+  --mp-glass-active-bg: color-mix(in srgb, var(--accent-soft) 86%, transparent);
+  --mp-glass-composer-bg: color-mix(in srgb, var(--surface) 88%, transparent);
+  --mp-glass-border: rgba(255, 255, 255, 0.14);
+  --mp-glass-active-border: color-mix(in srgb, var(--line-pink, rgba(255, 255, 255, 0.22)) 68%, rgba(255, 255, 255, 0.18));
+  --mp-glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.16), inset 0 -0.5px 0 rgba(0, 0, 0, 0.36);
+  --mp-glass-active-specular: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  --mp-glass-shadow: 0 12px 32px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.24);
+  --mp-glass-control-shadow: 0 4px 12px rgba(0, 0, 0, 0.32), 0 1px 2px rgba(0, 0, 0, 0.20);
+}
+
+/* Floating Liquid Glass 4-tab dock (stays in flex flow while presenting a detached floating pill). */
+.mp-shell.is-v3[data-liquid-glass="1"] .phone-dock {
+  box-sizing: border-box;
+  background: transparent;
+  border-top: 0;
+  padding: 6px 16px max(12px, var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+}
+
+.mp-shell.is-v3[data-liquid-glass="1"] .phone-dock .phone-strip {
+  box-sizing: border-box;
+  width: min(100%, 420px);
+  height: 60px;
+  padding: 4px;
+  gap: 2px;
+  border-radius: 999px;
+  background: var(--mp-glass-bg);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid var(--mp-glass-border);
+  box-shadow: var(--mp-glass-specular), var(--mp-glass-shadow);
+}
+
+.mp-shell.is-v3[data-liquid-glass="1"] .phone-dock .phone-slot {
+  height: 100%;
+  border-radius: 999px;
+  gap: 2px;
+  font-size: 10.5px;
+  transition: background-color 160ms ease, color 160ms ease, transform 90ms ease;
+}
+
+.mp-shell.is-v3[data-liquid-glass="1"] .phone-dock .phone-slot.is-active {
+  background: var(--mp-glass-active-bg);
+  border: 1px solid var(--mp-glass-active-border);
+  box-shadow: var(--mp-glass-active-specular);
+}
+
+.mp-shell.is-v3[data-liquid-glass="1"] .phone-dock .phone-slot:active {
+  transform: scale(0.96);
+}
+
+/* Floating glass header bars & circular glass controls (strictly <= 64px single-row height). */
+.mp-shell.is-v3[data-liquid-glass="1"] .mp-exp-asst-header[data-glass-bar="1"],
+.mp-shell.is-v3[data-liquid-glass="1"] .mp-exp-topbar[data-glass-bar="1"] {
+  background: transparent;
+  border-bottom-color: transparent;
+}
+
+.mp-shell.is-v3[data-liquid-glass="1"] .mp-exp-asst-switcher {
+  background: var(--mp-glass-control-bg);
+  backdrop-filter: blur(18px) saturate(165%);
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  border: 1px solid var(--mp-glass-border);
+  box-shadow: var(--mp-glass-specular), var(--mp-glass-control-shadow);
+  padding: 3px 10px 3px 4px;
+  min-height: 40px;
+  flex: 1 1 auto;
+  max-width: min(56vw, 232px);
+}
+
+.mp-shell.is-v3[data-liquid-glass="1"] .mp-exp-scope-trigger {
+  background: var(--mp-glass-control-bg);
+  backdrop-filter: blur(18px) saturate(165%);
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  border: 1px solid var(--mp-glass-border);
+  box-shadow: var(--mp-glass-specular), var(--mp-glass-control-shadow);
+  border-radius: 999px;
+  padding: 4px 12px 4px 10px;
+  min-height: 40px;
+  flex: 0 1 auto;
+  max-width: calc(100% - 92px);
+}
+
+.mp-shell.is-v3[data-liquid-glass="1"] :is(
+  .mp-exp-asst-actions .pk-icon-btn,
+  .mp-exp-topbar .pk-icon-btn,
+  .mp-detail-top .pk-icon-btn
+) {
+  width: 38px;
+  height: 38px;
+  min-width: 38px;
+  min-height: 38px;
+  border-radius: 999px;
+  background: var(--mp-glass-control-bg);
+  backdrop-filter: blur(18px) saturate(165%);
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  border: 1px solid var(--mp-glass-border);
+  box-shadow: var(--mp-glass-specular), var(--mp-glass-control-shadow);
+}
+
+.mp-shell.is-v3[data-liquid-glass="1"] .mp-topbar-new-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 999px;
+  box-shadow: var(--mp-glass-control-shadow);
+}
+
+/* Concentric floating composer pill & attention capsule. */
+.mp-shell.is-v3[data-liquid-glass="1"] .composer-card {
+  border-radius: 26px;
+  background: var(--mp-glass-composer-bg);
+  backdrop-filter: blur(20px) saturate(165%);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  border: 1px solid var(--mp-glass-border);
+  box-shadow: var(--mp-glass-specular), var(--mp-glass-control-shadow);
+}
+
+.mp-shell.is-v3[data-liquid-glass="1"] .mp-exp-queue-pill {
+  background: var(--mp-glass-active-bg);
+  color: var(--accent-text);
+  backdrop-filter: blur(18px) saturate(165%);
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  border: 1px solid var(--mp-glass-active-border);
+  box-shadow: var(--mp-glass-specular), var(--mp-glass-control-shadow);
+}
+
+/* Concentric continuous bottom-sheet corners (no full-viewport scrim blur for WebKit perf). */
+@media (max-width: 600px) {
+  .pk-dialog.phone-sheet {
+    border-radius: 28px 28px 0 0;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.42), 0 -10px 32px rgba(15, 23, 42, 0.16);
+  }
+}
+
+/* Graceful fallback when CSS backdrop-filter is unsupported. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .mp-shell.is-v3[data-liquid-glass="1"] :is(
+    .phone-dock .phone-strip,
+    .mp-exp-asst-switcher,
+    .mp-exp-scope-trigger,
+    .mp-exp-asst-actions .pk-icon-btn,
+    .mp-exp-topbar .pk-icon-btn,
+    .mp-detail-top .pk-icon-btn,
+    .composer-card
+  ) {
+    background: var(--surface);
+    border-color: var(--divider);
+  }
+}
+
+/* OS Reduce Transparency accessibility fallback: opaque high-contrast surfaces & zero blur. */
+@media (prefers-reduced-transparency: reduce) {
+  .mp-shell.is-v3[data-liquid-glass="1"] :is(
+    .phone-dock .phone-strip,
+    .mp-exp-asst-switcher,
+    .mp-exp-scope-trigger,
+    .mp-exp-asst-actions .pk-icon-btn,
+    .mp-exp-topbar .pk-icon-btn,
+    .mp-detail-top .pk-icon-btn,
+    .composer-card,
+    .mp-exp-queue-pill
+  ) {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: var(--surface);
+    border-color: var(--divider);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .mp-shell.is-v3[data-liquid-glass="1"] .phone-dock .phone-slot.is-active,
+  .mp-shell.is-v3[data-liquid-glass="1"] .mp-exp-queue-pill {
+    background: var(--accent-soft);
+    border-color: var(--line-pink, var(--divider));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mp-shell.is-v3[data-liquid-glass="1"] .phone-dock .phone-slot,
+  .mp-shell.is-v3[data-liquid-glass="1"] .phone-dock .phone-slot:active {
+    transition: none;
+    transform: none;
+  }
+}

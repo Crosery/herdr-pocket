@@ -24,6 +24,7 @@ import { CollabBotConfigPanel } from "./CollabBotConfigPanel";
 import { CollabBotRoster } from "./CollabBotRoster";
 import { openBotDirectSideSurface } from "../lib/botLifecycle";
 import { CollabGroupStage, isGroup } from "./CollabGroupStage";
+import { FluidSegThumb } from "./FluidSegThumb";
 import { PocketBadge, PocketButton, PocketInput, PocketModal, PocketSelect, PocketSwitch, PocketTextarea, fs, useToast, type SelectOption } from "./PocketUI";
 import "../styles/bot-collaboration.css";
 
@@ -240,7 +241,8 @@ const BotActivityPanelBody = memo(function BotActivityPanelBody() {
         {panel && panel !== "new" && panel.id === focusedBot?.projectId && <CollabBotConfigPanel key={focusedBot.projectId}
           botId={focusedBot.projectId} onClose={() => setPanel(undefined)} onRemoved={() => setSettingsOpen(false)} />}
         <div className="bot-activity-tabs">
-          <div className="v3-mode-switch" role="tablist" aria-label="协作视图切换">
+          <div className="v3-mode-switch" data-fluid-thumb="1" role="tablist" aria-label="协作视图切换">
+            <FluidSegThumb activeKey={tab} activeSelector=".v3-mode-btn.on" insetPx={0} className="v3-seg-thumb" />
             <button type="button" role="tab" aria-selected={tab === "overview"} data-testid="bot-panel-tab-overview" className={`v3-mode-btn v3-pane-mode-text${tab === "overview" ? " on" : ""}`} onClick={() => setBotActivityPanelTab("overview")}><span>助理动态</span></button>
             <button type="button" role="tab" aria-selected={tab === "rooms"} data-testid="bot-panel-tab-rooms" className={`v3-mode-btn v3-pane-mode-text${tab === "rooms" ? " on" : ""}`} onClick={() => setBotActivityPanelTab("rooms")}><span>协作房间 ({roomsCount})</span></button>
           </div>

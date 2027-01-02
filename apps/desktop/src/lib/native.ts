@@ -1387,19 +1387,11 @@ export const native = {
         })
       : null,
   localRevealInFolder: (params: { path: string; cwd?: string }): Promise<void> =>
-    inTauri()
-      ? invoke<void>("local_reveal_in_folder", {
-          cwd: params.cwd?.trim() || null,
-          path: params.path,
-        })
-      : Promise.reject(new Error("仅桌面端支持本地文件操作")),
+    inTauri() ? invoke<void>("local_reveal_in_folder", { cwd: params.cwd?.trim() || null, path: params.path }) : Promise.reject(new Error("仅桌面端支持本地文件操作")),
   localOpenFile: (params: { path: string; cwd?: string }): Promise<void> =>
-    inTauri()
-      ? invoke<void>("local_open_file", {
-          cwd: params.cwd?.trim() || null,
-          path: params.path,
-        })
-      : Promise.reject(new Error("仅桌面端支持本地文件操作")),
+    inTauri() ? invoke<void>("local_open_file", { cwd: params.cwd?.trim() || null, path: params.path }) : Promise.reject(new Error("仅桌面端支持本地文件操作")),
+  localMaterializeAndOpen: (params: { fileName: string; bytesBase64: string; revealOnly?: boolean }): Promise<string> =>
+    inTauri() ? invoke<string>("local_materialize_and_open", { fileName: params.fileName, bytesBase64: params.bytesBase64, revealOnly: params.revealOnly ?? false }) : Promise.reject(new Error("仅桌面端支持缓存打开本地文件")),
   /** Zero-copy local asset URL backed by Tauri's `pocket-local` custom URI scheme (Range streaming, main webview only). */
   localFileStreamUrl: (path: string, cwd?: string, opts?: { thumbMaxPx?: number }): string | null => {
     const clean = normalizeFileUriPath(path);

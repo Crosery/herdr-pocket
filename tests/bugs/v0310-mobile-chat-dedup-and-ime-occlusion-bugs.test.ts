@@ -16,6 +16,17 @@ import { registerHooks } from "node:module";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { ConvEvent } from "@herdr-pocket/protocol";
+import {
+  createInteractiveReactHost,
+  createVirtualJsxRuntimeSource,
+  createVirtualReactHostSource,
+  createVirtualZustandSource,
+  createVirtualZustandMiddlewareSource,
+  findNodes,
+  flattenStyle,
+  installMobileTsxHooks,
+  type RenderedNode,
+} from "../../apps/mobile/test/_tsxRenderHelper.mjs";
 
 const REPO_ROOT = new URL("../../", import.meta.url);
 const PROTOCOL_ENTRY = new URL("../../packages/protocol/src/index.ts", import.meta.url).href;
@@ -138,7 +149,10 @@ registerHooks({
             clearAgent(agentKey) { delete pending.byAgent[agentKey]; },
           };
           export const usePending = { getState: () => pending };
-          export function findAgent(key) { return { key, deviceId: "dev-1", harness: "antigravity", status: "idle" }; }
+          const host = { id: "dev-1", online: true };
+          const live = { devices: { [host.id]: host } };
+          export const useLive = { getState: () => live };
+          export function findAgent(key) { return { key, deviceId: host.id, harness: "antigravity", status: "idle" }; }
         `,
       };
     }
@@ -161,6 +175,213 @@ const keyboardMetrics = (await import(
 const mobileKeyboardLayout = (await import(
   new URL("../../apps/mobile/src/lib/mobileKeyboardLayout.ts", import.meta.url).href
 )) as Record<string, any>;
+
+// Exercise the actual phone routes (including stale persisted mobileUiV3 values).
+// Native primitives are leaves; host filtering, search, header, routing and layout stay real.
+const phone = createInteractiveReactHost();
+const devices = ["desk", "laptop"].map((id) => ({ id, kind: "host", name: id, online: true }));
+const agents = devices.map(({ id }) => ({
+  deviceId: id,
+  key: id + "/worker",
+  localId: "worker",
+  title: id + " worker",
+  source: "hc",
+  harness: "claude",
+  model: "anthropic/claude-sonnet-5",
+  thinkingLevel: "high",
+  isShell: false,
+  status: "idle",
+  updatedAt: 1,
+}));
+const live = {
+  devices: Object.fromEntries(devices.map((d) => [d.id, d])),
+  agents: Object.fromEntries(agents.map((a) => [a.deviceId, [a]])),
+  link: "online",
+  hasSnapshot: true,
+};
+const settings = {
+  hydrated: true,
+  server: "fixture",
+  textScale: 1,
+  defaultAgentMode: "chat",
+  hostFilter: null as string | null,
+  set(patch: object) {
+    Object.assign(settings, patch);
+  },
+};
+const navigation: string[] = [];
+const input = { focuses: 0, usage: [] as string[] };
+const insets = { top: 0, left: 0, right: 0, bottom: 0 };
+Object.assign(globalThis, { chatPhone: phone, chatFixture: { live, settings, navigation, insets, input, agent: agents[0] } });
+const leaves = (...names: string[]) => names.map((name) => `export const ${name}="${name}";`).join("\n");
+const storeStub = `
+  const {live, settings} = globalThis.chatFixture;
+  export const useLive = Object.assign(fn => fn(live), { getState: () => live });
+  export const useSettings = Object.assign(fn => fn(settings), { getState: () => settings });
+  export const safeAsyncStorage = {};
+  export const usePending = fn => fn({byAgent:{}});
+  export const allAgents = agents => Object.values(agents).flat();
+`;
+const mobileRouterStub = `export const mobileRouter = { push: route => globalThis.chatFixture.navigation.push(route.params.key) };`;
+const keyboardStub =
+  "export const useKeyboardState = () => ({keyboardOpen:false,keyboardHeight:0}); export function bumpKeyboardShowSeq() { globalThis.chatFixture.input.focuses++; }";
+const motionStub = `
+  export const useReducedMotionFlag = () => true, resolveMotionDuration = () => 0, POCKET_MOTION_MS = {};
+  export function triggerCommitHaptic() {}
+`;
+const themeStub = 'import { makePalette } from "../src/theme/tokens.ts"; export const usePalette = () => makePalette(false);';
+const relayStub = `
+  export function call(device, method, params) {
+    if (method !== "agent.usage") throw Error("Unexpected RPC: " + method);
+    globalThis.chatFixture.input.usage.push(params.agent);
+    return Promise.resolve({ models: [] });
+  }
+  export function pingNow() {} export function subscribe() {}
+`;
+const pocketStub =
+  leaves(
+    "PocketSearch",
+    "PocketDialog",
+    "PocketSegmented",
+    "PocketActionSheet",
+    "PocketButton",
+    "PocketCheck",
+    "PocketChip",
+    "PocketProgress",
+    "PocketSpinner",
+    "RowAction",
+  ) + "export const PocketSheet = ({visible, children}) => visible ? children : null;";
+installMobileTsxHooks({
+  namespace: "chat-phone",
+  stubs: {
+    react: createVirtualReactHostSource("chatPhone"),
+    "react/jsx-runtime": createVirtualJsxRuntimeSource(),
+    "react-native":
+      leaves("View", "Text", "Pressable", "ScrollView", "TextInput", "RefreshControl", "ActivityIndicator") +
+      `
+      export const Platform = {OS:"android"}, StyleSheet = {create: s=>s, flatten: s => Array.isArray(s) ? Object.assign({}, ...s.filter(Boolean)) : (s || {}), hairlineWidth:1};
+      export const useWindowDimensions = () => ({width:390,height:844});
+      export const Dimensions = {get:useWindowDimensions}, Modal="Modal", Image="Image", AppState={currentState:"active"};
+      export const Animated = {Value: class {}, View:"View"}, PanResponder = {create: () => ({panHandlers:{}})};
+      export const Keyboard = {isVisible: () => true, dismiss: () => globalThis.chatFixture.navigation.push("dismiss")};
+    `,
+    "react-native-paper": leaves("Text"),
+    "react-native-reanimated": "export const Easing = {bezier: () => t => t};",
+    "@expo/vector-icons": leaves("MaterialCommunityIcons"),
+    "react-native-safe-area-context": "export const useSafeAreaInsets = () => globalThis.chatFixture.insets;",
+    "expo-router": `
+      export const Stack = {Screen:"Screen"}, useNavigation = () => ({}), useIsFocused = () => true;
+      export const useLocalSearchParams = () => ({key:globalThis.chatFixture.agent.key});
+    `,
+    "expo-router/react-navigation": "export const useHeaderHeight = () => 0;",
+    "@tanstack/react-query":
+      "export const useQuery = () => ({}), useQueryClient = () => ({ getQueryData() {}, getQueriesData: () => [] });",
+    zustand: createVirtualZustandSource(),
+    "zustand/middleware": createVirtualZustandMiddlewareSource(),
+    "@react-native-async-storage/async-storage": "export default {getItem: async () => null, setItem: async () => {}};",
+    "expo-clipboard": "export async function setStringAsync() {}",
+    "expo-haptics": "export async function selectionAsync() {}",
+    "./store": storeStub,
+    "./relay": relayStub,
+    "../lib/store": storeStub,
+    "../../lib/store": storeStub,
+    "./routerReadiness": mobileRouterStub,
+    "../lib/routerReadiness": mobileRouterStub,
+    "../../lib/routerReadiness": mobileRouterStub,
+    "../lib/useKeyboardState": keyboardStub,
+    "../../lib/useKeyboardState": keyboardStub,
+    "../theme/theme": themeStub,
+    "../../theme/theme": themeStub,
+    "../theme/pocketMotion": motionStub,
+    "../../theme/pocketMotion": motionStub,
+    "../lib/relay": relayStub,
+    "../../lib/relay": relayStub,
+    "../../lib/uiStateSync": `
+      export function recordMobileAgentViewMode() {} export function recordMobileFocusPosition() {}
+      export function useSyncedUiState() {} export const resolveMobileAgentSurfaceMode = (key, allowed, mode) => allowed ? mode : "terminal";
+    `,
+    "../../lib/mobilePhoneSessionActivity": "export function recordPhoneSessionView() {} export function recordPhoneProjectVisit() {}",
+    "../../lib/mobileBotCollaborationClient": `
+      export const NEEDS_YOU_DEFAULT_ACTIONS={}, NEEDS_YOU_SOURCE_LABELS={}, computeNeedsYouBadgeCount=()=>0;
+      export function loadMobileBotRooms() {} export function loadMobileNeedsYou() {}
+    `,
+    "../../lib/mobileProjectBotClient": "export function loadMobileProjectBotOverview() {}",
+    "../../lib/mobileTapHook": "export function notifyMobileTap() {}",
+    "../../lib/assistant": "export const useAssistant = fn => fn({unread:0});",
+    "../lib/harness": "export const harnessLook = harness => ({label:harness});",
+    "../lib/session":
+      leaves("AGENT_SET_MODEL_RPC_TIMEOUT_MS", "isMobileModelSwitchTimeoutError", "reconcileMobileModelSwitchAfterTimeout") +
+      "export function signOut() {}",
+    "../lib/assistant": leaves("loadAssistant", "sendToAssistant", "useAssistant"),
+    "../lib/attach": leaves(
+      "addAttachments",
+      "canPickFiles",
+      "canPickImages",
+      "isImageAttachment",
+      "pickFiles",
+      "pickImages",
+      "releaseStagedAttachments",
+    ),
+    "../lib/extensions":
+      "export const useExtensions=Object.assign(fn=>fn({installedPlugins:[]}),{getState:()=>({})}), getMobilePluginSlashCommands=()=>[];",
+    "../lib/mobileSessionEventsCache":
+      "export function scheduleAfterMobileInteractions() {} export function getCachedMobileSessionEvents() {} export function prefetchMobileSessionEvents() {}",
+    "./useSessionInbox": `
+      export const useInboxSnapshot = () => ({agentsByHost:globalThis.chatFixture.live.agents, devices:globalThis.chatFixture.live.devices});
+      export const useSessionInbox = () => ({extras:[]}), useSessionInboxCount = () => 0;
+      export function reviewSchedule() {}
+    `,
+    "./useSessionListPosition": "export const useSessionListPosition = () => ({});",
+    "./ExperimentalSessionRow": leaves("ExperimentalSessionRow", "sameExperimentalSessionRowProps"),
+    "./ExperimentalMoreSheet": leaves("ExperimentalMoreSheet"),
+    "../icons": leaves("CuteIcon"),
+    "../rows": leaves("Row", "RowDivider", "Toggle"),
+    "../pocket": pocketStub,
+    "./pocket": pocketStub,
+    "../ui": leaves("PageBackground", "HarnessAvatar", "PocketToast", "SectionHeader"),
+    "./ui": leaves("Card", "HarnessAvatar", "StatusPill", "EmptyState", "PocketToast", "SendPill"),
+    "./StatusIndicatorGlyph": leaves("StatusIndicatorGlyph"),
+    "./MobileSessionRow": leaves("MobileQuietSessionEmpty", "MobileStatusCornerBadge"),
+    "../MobileSessionRow": leaves("MobileQuietSessionEmpty", "MobileStatusCornerBadge", "PocketStatusMark"),
+    "../CreateAgentSheet": leaves("CreateAgentSheet"),
+    "../HostMetricsSheet": leaves("HostMetricsSheet"),
+    "../HostToolsSheet": leaves("HostToolsSheet"),
+    "../MobileHeaderQuotaButton": leaves("MobileHeaderQuotaButton"),
+    "../MobilePortalModal": leaves("MobilePortalModal"),
+    "../MobileProjectPickerSheet": leaves("MobileActiveProjectChip", "MobileProjectPickerSheet"),
+    "./ModelBrandIcon": leaves("ModelBrandIcon"),
+    "./MobileQuotaQuickSwitchBar": leaves("MobileDetailQuotaErrorActions"),
+    "./MobileAgentErrorBanner": leaves("MobileSwarmWarningBanner", "describeMobileAgentErrorTitle"),
+    "./MobileLightboxModal": leaves("MobileLightboxModal"),
+    "./MobileComposerAttachments": leaves("MobileAttachPickerSheet", "MobileAttachmentPreviewStrip", "MobileQueuedAttachmentsSummary"),
+    "./MobileModelPickerSheet": leaves("MobileModelPickerSheet"),
+    "./MobileTerminalModelButton": leaves("MobileTerminalModelButton"),
+    "./MobileTerminalQuickBar": leaves("MobileTerminalQuickBar"),
+    "./PocketKeyboardAvoidingView": leaves("PocketKeyboardAvoidingView"),
+    "./TermKeyboard": leaves("TermKeyboard"),
+    "../../components/chat": leaves("ChatView"),
+    "../../components/detail": leaves("Composer", "TerminalView", "InfoView"),
+    "../../components/MobileFileViewer": leaves("MobileFileBrowser", "MobileFileViewerModal"),
+    "../../components/MobilePortalModal": leaves("MobilePortalModal") + "export const useAgentPortals = () => ({items:[]});",
+    "../../components/PocketKeyboardAvoidingView": leaves("PocketKeyboardAvoidingView"),
+    "../../components/subagents": leaves("Breadcrumb", "SubagentList"),
+    "../../components/ui": leaves("EmptyState", "HarnessAvatar", "PageBackground", "PocketToast", "SendPill"),
+    "../../components/MobileSessionRow": leaves("MobileQuietSessionEmpty"),
+    "../../components/pocket": leaves("PocketButton", "PocketSegmented", "PocketSpinner"),
+  },
+});
+
+function one(tree: RenderedNode[], id: string) {
+  const found = findNodes(tree, (n) => n.props.testID === id);
+  assert.equal(found.length, 1, id);
+  return found[0]!.props;
+}
+
+function press(props: RenderedNode["props"]) {
+  assert.notEqual(props.disabled, true);
+  assert.equal(typeof props.onPress, "function");
+  (props.onPress as () => void)();
+}
 
 function readRepo(rel: string): string {
   return readFileSync(fileURLToPath(new URL(rel, REPO_ROOT)), "utf8");
@@ -852,7 +1073,7 @@ describe("V0310-MOB-IME-02: iOS interactive drag-cancel hiding recovery & Androi
 // ---------------------------------------------------------------------------
 
 describe("V0310-MOB-WIRING-01: Classic & V3 Mobile ChatUI dedup and IME wiring audit", () => {
-  test("all Classic and V3 Mobile screens & libs wire dedup, baseline-fence ordering, measureInWindow IME avoidance, and auto-scroll", () => {
+  test("all Classic and V3 Mobile screens & libs wire dedup, baseline-fence ordering, measureInWindow IME avoidance, and auto-scroll", async () => {
     const outboxSrc = readRepo("apps/mobile/src/lib/outbox.ts");
     const chatFoldSrc = readRepo("apps/mobile/src/lib/chatFold.ts");
     const chatSrc = readRepo("apps/mobile/src/components/chat.tsx");
@@ -862,13 +1083,17 @@ describe("V0310-MOB-WIRING-01: Classic & V3 Mobile ChatUI dedup and IME wiring a
     const detailSrc = readRepo("apps/mobile/src/components/detail.tsx");
     const indexSrc = readRepo("apps/mobile/src/app/(tabs)/index.tsx");
     const v3HubSrc = readRepo("apps/mobile/src/components/AgentsHubV3.tsx");
-    const classicAgentsSrc = readRepo("apps/mobile/src/components/agents.tsx");
 
     // Dedup & causal ordering wiring
     assert.match(outboxSrc, /reconcileMobilePendingSends/, "outbox.ts must delegate to reconcileMobilePendingSends");
     assert.match(outboxSrc, /e\.kind === "assistant_message"[\s\S]*?e\.kind === "tool_call"/, "snapshotBaselineEventIds must include assistant/reasoning/tool_call/turn_end");
     assert.match(chatFoldSrc, /interleaveMobilePendingSends/, "chatFold.ts must delegate to interleaveMobilePendingSends");
-    assert.match(chatFoldSrc, /item\.type === "thinking"\s*\?\s*item\.ts/, "groupTools must preserve thinking timestamps");
+    // A trailing reasoning step must win over the earlier tool timestamp.
+    const start = { id: "call", call_id: "tool", kind: "tool_call", name: "read_file", input: {}, ts: 1 };
+    const last = { id: "thought", kind: "reasoning", text: "读取完毕", ts: start.ts + 1 };
+    const mixed = mobileChatFold.foldEvents([start, last], "compact").find((r: any) => r.type === "tools");
+    assert.deepEqual(mixed.entries.map((e: any) => e.kind), ["tool", "thinking"]);
+    assert.equal(mixed.ts, last.ts, "groupTools must preserve the latest thinking timestamp");
     assert.match(chatSrc, /recordMobileSessionEvents\(agent\.key,\s*events\)/, "chat.tsx must record full combined events for baseline snapshots");
     assert.match(chatSrc, /memberIds:/, "chat.tsx must pass tools memberIds into followSends");
 
@@ -880,7 +1105,14 @@ describe("V0310-MOB-WIRING-01: Classic & V3 Mobile ChatUI dedup and IME wiring a
     assert.match(kavSrc, /measureInWindow/, "PocketKeyboardAvoidingView must measure window-space frame");
     assert.match(kavSrc, /bottomInset:\s*Platform\.OS === ["']android["'] \? insets\.bottom : 0/, "PocketKeyboardAvoidingView must pass Android bottomInset for edge-to-edge lift");
     assert.match(agentKeySrc, /Math\.max\(headerHeight,\s*insets\.top \+ 52\)/, "agent/[key].tsx must account for PocketStackHeader minHeight (insets.top + 52)");
-    assert.match(agentKeySrc, /paddingBottom:\s*\(keyboardOpen \? 0 : insets\.bottom\) \+ space\.sm/, "SubDetail must collapse insets.bottom when keyboardOpen");
+    const { resolveStickyBarBottomPad } = await import("../../apps/mobile/src/lib/mobileNavClearance.ts");
+    assert.match(
+      agentKeySrc,
+      /paddingBottom:\s*resolveStickyBarBottomPad\(insets\.bottom,\s*keyboardOpen,\s*space\.sm\)/,
+      "SubDetail must compute sticky bar bottom padding via resolveStickyBarBottomPad",
+    );
+    assert.equal(resolveStickyBarBottomPad(34, true, 8), 8, "SubDetail must collapse insets.bottom when keyboardOpen");
+    assert.equal(resolveStickyBarBottomPad(34, false, 8), 42, "SubDetail must preserve insets.bottom when keyboard closed");
     assert.match(detailSrc, /onFocus=\{bumpKeyboardShowSeq\}/, "Composer TextInput must call bumpKeyboardShowSeq onFocus");
     assert.match(detailSrc, /androidAlreadyResized/, "Composer must avoid double-subtracting keyboardHeight on Android adjustResize");
     assert.match(indexSrc, /onFocus=\{bumpKeyboardShowSeq\}/, "Assistant Composer (Classic + V3) must call bumpKeyboardShowSeq onFocus");
@@ -888,7 +1120,12 @@ describe("V0310-MOB-WIRING-01: Classic & V3 Mobile ChatUI dedup and IME wiring a
     assert.match(chatSrc, /useKeyboardState/, "ChatView must observe keyboardOpen for auto-scroll");
     assert.match(chatSrc, /keyboardDismissMode=\{Platform\.OS === ["']ios["'] \? ["']interactive["'] : ["']on-drag["']\}/, "ChatView FlashList/ScrollView must support Android on-drag and iOS interactive dismiss");
     assert.match(v3HubSrc, /Keyboard\.dismiss\(\)/, "AgentsHubV3 must dismiss search keyboard before navigating to Agent detail");
-    assert.match(classicAgentsSrc, /Keyboard\.dismiss\(\)/, "Classic openAgent must dismiss search keyboard before navigating to Agent detail");
+    const { openAgent } = await import("../../apps/mobile/src/components/agents.tsx");
+    const { releaseAgentOpenGuard } = await import("../../apps/mobile/src/lib/mobileNavGuard.ts");
+    navigation.length = 0;
+    openAgent(agents[0]!.key);
+    assert.deepEqual(navigation, ["dismiss", agents[0]!.key], "dismiss the visible IME before pushing the detail route");
+    releaseAgentOpenGuard();
   });
 });
 
@@ -897,7 +1134,7 @@ describe("V0310-MOB-WIRING-01: Classic & V3 Mobile ChatUI dedup and IME wiring a
 // ---------------------------------------------------------------------------
 
 describe("V0310-MOB-AGENTS-01: Remove redundant horizontal host filter pill strip in Agents list", () => {
-  test("agents.tsx and AgentsHubV3.tsx contain ZERO horizontal host filter chip bar in screen body", () => {
+  test("agents.tsx and AgentsHubV3.tsx contain ZERO horizontal host filter chip bar in screen body", async () => {
     const agentsScreenSrc = readRepo("apps/mobile/src/app/(tabs)/agents.tsx");
     const v3HubSrc = readRepo("apps/mobile/src/components/AgentsHubV3.tsx");
 
@@ -911,7 +1148,46 @@ describe("V0310-MOB-AGENTS-01: Remove redundant horizontal host filter pill stri
       /\{hosts\.length\s*>\s*1\s*\?\s*\(\s*<ScrollView\s+horizontal/,
       "agents.tsx must NOT render the old multi-host horizontal ScrollView filter strip",
     );
-    assert.match(agentsScreenSrc, /hostFilter,/, "agents.tsx Sidebar host switcher must stay intact");
+    // The route delegates to the unified sessions hub; verify host switching and search keyboard dismiss behaviorally.
+    const { default: Sessions } = await import("../../apps/mobile/src/app/(tabs)/agents.tsx");
+    const show = () => phone.render(Sessions);
+    const { collectText } = await import("../../apps/mobile/test/_tsxRenderHelper.mjs");
+    function visibleKeys() {
+      const tree = show();
+      const horizontalStrips = findNodes(tree, (n) => n.props.horizontal === true);
+      for (const strip of horizontalStrips) {
+        const text = collectText([strip]);
+        assert.doesNotMatch(text, /全部电脑/, "no duplicate horizontal host strip with 全部电脑");
+        for (const dev of devices) {
+          assert.equal(text.includes(dev.name), false, `no duplicate horizontal host pill for ${dev.name}`);
+        }
+      }
+      return findNodes(tree, (n) => n.tag === "ExperimentalSessionRow")
+        .map((n) => (n.props.agent as { key: string }).key)
+        .sort();
+    }
+    phone.reset();
+    const all = agents.map((a) => a.key).sort();
+    assert.deepEqual(visibleKeys(), all);
+    for (const agent of agents) {
+      press(one(show(), "experimental-scope-trigger"));
+      press(one(show(), "experimental-scope-host-" + agent.deviceId));
+      assert.equal(settings.hostFilter, agent.deviceId);
+      assert.deepEqual(visibleKeys(), [agent.key]);
+    }
+    press(one(show(), "experimental-scope-trigger"));
+    press(one(show(), "experimental-scope-all"));
+    assert.equal(settings.hostFilter, null);
+    assert.deepEqual(visibleKeys(), all);
+    navigation.length = 0;
+    press(one(show(), "experimental-search-btn"));
+    const search = findNodes(show(), (n) => n.tag === "PocketSearch")[0]!;
+    (search.props.onChangeText as (query: string) => void)(agents[0]!.title);
+    const hits = findNodes(show(), (n) => String(n.props.accessibilityLabel).startsWith(agents[0]!.title + "，"));
+    assert.equal(hits.length, 1);
+    press(hits[0]!.props);
+    assert.deepEqual(navigation, ["dismiss", agents[0]!.key]);
+    phone.reset();
     assert.doesNotMatch(
       v3HubSrc,
       /<ScrollView\s+horizontal[\s\S]{0,600}全部电脑/,
@@ -921,11 +1197,16 @@ describe("V0310-MOB-AGENTS-01: Remove redundant horizontal host filter pill stri
 });
 
 // ---------------------------------------------------------------------------
-// 8. P0-B: Classic bottom composer toolbar ZERO overlap across 320-430pt
+// 8. P0-B: Bottom composer toolbar ZERO overlap across 320-430pt
 // ---------------------------------------------------------------------------
 
 describe("V0310-MOB-TOOLBAR-01: Bottom composer toolbar guarantees zero pill overlap at 320-430pt", () => {
-  test("computeComposerToolbarLayout proves zero overlap & readable pill widths at 320, 360, 375, 390, 393, 430pt", () => {
+  test("computeComposerToolbarLayout proves zero overlap & readable pill widths at 320, 360, 375, 390, 393, 430pt", async () => {
+    const { computeMobilePriorityComposerFit, MOBILE_PRIMARY_HIT_TARGET_DP } = await import(
+      "../../apps/mobile/src/lib/mobileBottomBoundary.ts"
+    );
+    const { MobileV3ComposerMetaRow } = await import("../../apps/mobile/src/components/MobileV3ComposerBar.tsx");
+    const { space } = await import("../../apps/mobile/src/theme/tokens.ts");
     const widths = [320, 360, 375, 390, 393, 430];
     const scales = [0.85, 1, 1.15, 1.3];
     const modes: Array<"send" | "stop" | "stop_and_send"> = ["send", "stop", "stop_and_send"];
@@ -956,20 +1237,51 @@ describe("V0310-MOB-TOOLBAR-01: Bottom composer toolbar guarantees zero pill ove
               `chip ${i - 1} right (${layout.chips[i - 1]!.right}) overlapped chip ${i} left (${layout.chips[i]!.left})`,
             );
           }
+          const availableRowWidth = windowWidth - 2 * space.lg;
+          const fit = computeMobilePriorityComposerFit({
+            availableRowWidth,
+            textScale,
+            hasModelControl: true,
+            hasThinkingControl: true,
+            modelLabel: "claude-opus-4-6-high",
+            effortLabel: "xhigh",
+            stopBesideSend: actionMode === "stop_and_send",
+          });
+          assert.equal(fit.clippedPx, 0);
+          assert.ok(fit.totalRequiredWidth <= availableRowWidth);
+          assert.ok(fit.primaryHitSize >= MOBILE_PRIMARY_HIT_TARGET_DP);
+          assert.ok(fit.modelPillMaxWidth > 0 && fit.modelPillMaxWidth <= fit.middleRoomWidth);
+          const opened: string[] = [];
+          const row = phone.render(MobileV3ComposerMetaRow, {
+            fit,
+            online: true,
+            harness: "claude",
+            modelOpen: false,
+            effectiveCurrentModel: "claude-opus-4-6-high",
+            effectiveEffortText: "xhigh",
+            onOpenModelPicker: (target: string) => opened.push(target),
+          });
+          const style = flattenStyle(row[0]!.props.style);
+          assert.equal(style.flex, 1);
+          assert.equal(style.minWidth, 0);
+          const model = one(row, "mobile-v3-composer-model-pill");
+          const pill = flattenStyle(model.style);
+          assert.ok(Number(pill.maxWidth ?? pill.width) <= fit.modelPillMaxWidth);
+          press(model);
+          if (fit.effortMode === "glyph") {
+            const effort = findNodes(row, (n) => String(n.props.accessibilityLabel).startsWith("思考等级："));
+            assert.equal(effort.length, 1);
+            press(effort[0]!.props);
+          }
+          assert.deepEqual(opened, fit.effortMode === "glyph" ? ["model", "thinking"] : ["model"]);
         }
       }
     }
 
-    // Source wiring check on detail.tsx Classic toolbar (strictly budgeted flex row — zero clipping behind Send)
     const detailSrc = readRepo("apps/mobile/src/components/detail.tsx");
-    assert.match(detailSrc, /computeAgentComposerRowFit\(/, "detail.tsx must budget toolbar widths via computeAgentComposerRowFit");
-    const stripMarker = detailSrc.indexOf("Strictly budgeted middle metadata strip");
-    assert.ok(stripMarker > 0, "detail.tsx Classic composer must include the strictly budgeted middle metadata strip");
-    const stripSlice = detailSrc.slice(stripMarker, stripMarker + 6500);
-    assert.match(stripSlice, /flex:\s*1,[\s\S]{0,80}minWidth:\s*0/, "middle metadata strip must flex/shrink cleanly without clipping");
-    assert.match(stripSlice, /切换模型/, "middle metadata strip must contain model pill");
-    assert.match(stripSlice, /切换思考等级/, "middle metadata strip must contain thinking pill");
-    assert.match(stripSlice, /查看上下文窗口与用量/, "middle metadata strip must contain usage/cache pill");
+    assert.match(detailSrc, /computeAgentComposerRowFit\(/);
+    assert.match(detailSrc, /computeMobilePriorityComposerFit\([\s\S]*?<MobileV3ComposerMetaRow fit=\{v3Fit\}/);
+    assert.match(detailSrc, /key: "usage"[\s\S]*?onPress: \(\) => openUsageCard\(\)/);
   });
 });
 
@@ -1199,30 +1511,110 @@ describe("V0310-MOB-DEDUP-02: Ironclad attached-image & ±600s cross-device cloc
 // 10. V3 Experimental ChatUI + Floating Tab Bar Clearance (#231)
 // ---------------------------------------------------------------------------
 
-describe("V0310-MOB-V3-CHAT-01: V3 Experimental ChatUI (Orca header + pill composer) & tab-bar clearance", () => {
-  test("agent/[key].tsx, detail.tsx, settings.tsx, and devices.tsx wire V3 ChatUI & bottom tab-bar clearance", () => {
-    const agentKeySrc = readRepo("apps/mobile/src/app/agent/[key].tsx");
-    const detailSrc = readRepo("apps/mobile/src/components/detail.tsx");
-    const settingsSrc = readRepo("apps/mobile/src/app/(tabs)/settings.tsx");
+describe("V0310-MOB-V3-CHAT-01: Unified Mobile ChatUI (1-row header + pill composer) & tab-bar clearance", () => {
+  test("agent/[key].tsx, detail.tsx, settings.tsx, and devices.tsx wire unified ChatUI & bottom tab-bar clearance", async () => {
+    const { default: Detail } = await import("../../apps/mobile/src/app/agent/[key].tsx");
+    const { ExperimentalTabBar } = await import("../../apps/mobile/src/components/experimental/ExperimentalTabBar.tsx");
+    const { ExperimentalSettingsView } = await import("../../apps/mobile/src/components/experimental/ExperimentalSettingsView.tsx");
+    const { computeV3TabBarMetrics } = await import("../../apps/mobile/src/lib/layoutMetrics.ts");
     const devicesSrc = readRepo("apps/mobile/src/app/(tabs)/devices.tsx");
 
-    // V3 minimal 1-row Orca header + menu + quick agent switcher in agent/[key].tsx
-    assert.match(agentKeySrc, /useSettings\(\(s\)\s*=>\s*s\.mobileUiV3\)/, "agent/[key].tsx must subscribe to mobileUiV3");
-    assert.match(agentKeySrc, /headerShown:\s*!mobileUiV3/, "agent/[key].tsx must hide default stack header in V3 mode");
-    assert.match(agentKeySrc, /name="dots-horizontal"/, "V3 header must render circular [...] menu button");
-    assert.match(agentKeySrc, /switcherAgents\.length/, "V3 header must render [N] agent count badge");
-    assert.match(agentKeySrc, /返回对话/, "V3 non-chat tabs must show crisp 返回对话 pill");
-    assert.match(agentKeySrc, /composerCommand=\{composerCommand\}/, "V3 [...] menu must bridge model/thinking/usage commands into Composer");
+    const show = () => phone.render(Detail);
+    const byTag = (tag: string) => findNodes(show(), (n) => n.tag === tag);
+    // No second layout: neither legacy preference value may revive the stack header or remove the tools.
+    for (const mobileUiV3 of [undefined, false, true]) {
+      phone.reset();
+      Object.assign(settings, { mobileUiV3 });
+      assert.equal((byTag("Screen")[0]!.props.options as { headerShown: boolean }).headerShown, false);
+      assert.equal(one(show(), "experimental-session-title-btn").accessibilityLabel, "切换 Agent（共 " + agents.length + " 个）");
+      const drawer = "experimental-workspace-drawer-btn";
+      assert.equal(findNodes(show(), (n) => n.props.name === "dots-horizontal").length, 1);
+      press(one(show(), "experimental-mode-toggle"));
+      assert.equal(byTag("Composer")[0]!.props.mode, "terminal");
+      const back = findNodes(show(), (n) => n.props.accessibilityLabel === "返回对话");
+      assert.equal(back.length, 1);
+      press(back[0]!.props);
+      assert.equal(byTag("Composer")[0]!.props.mode, "chat");
+      for (const [title, kind] of [
+        ["切换模型", "model"],
+        ["思考等级与用量", "usage"],
+      ]) {
+        press(one(show(), drawer));
+        const commands = byTag("Row").filter((n) => n.props.title === title);
+        assert.equal(commands.length, 1);
+        press(commands[0]!.props);
+        assert.equal((byTag("Composer")[0]!.props.composerCommand as { kind: string }).kind, kind);
+      }
+    }
 
-    // V3 minimal 1-row floating pill composer in detail.tsx
-    assert.match(detailSrc, /useSettings\(\(x\)\s*=>\s*x\.mobileUiV3\)/, "detail.tsx Composer must subscribe to mobileUiV3");
-    assert.match(detailSrc, /mobileUiV3 && mode === "chat"/, "detail.tsx must render dedicated V3 pill composer when mobileUiV3 is enabled");
-    assert.match(detailSrc, /placeholder=\{!online \? "这台电脑离线了" : agent\.status === "working" \? "正在忙，随心输入排队…" : "随心输入"\}/, "V3 pill composer must use clean 随心输入 placeholder");
-    assert.match(detailSrc, /v3PlusOpen/, "V3 pill composer must wire [+] action sheet for image/keys/model/thinking/usage/slash");
+    const { Composer } = await import("../../apps/mobile/src/components/detail.tsx");
+    const agent = agents[0]!;
+    const showComposer = () => phone.render(Composer as never, { agent, bottomInset: insets.bottom, mode: "chat" });
+    const textbox = () => findNodes(showComposer(), (n) => n.props.accessibilityLabel === "发送给 agent 的内容")[0]!.props;
+    for (const mobileUiV3 of [undefined, false, true]) {
+      phone.reset();
+      Object.assign(settings, { mobileUiV3 });
+      const box = textbox();
+      assert.equal(box.placeholder, "随心输入（输入 / 调用命令）…");
+      assert.equal(box.editable, true);
+      const before = input.focuses;
+      (box.onFocus as () => void)();
+      assert.equal(input.focuses, before + 1);
+      press(one(showComposer(), "mobile-v3-composer-plus"));
+      const sheet = findNodes(showComposer(), (n) => n.tag === "PocketActionSheet" && n.props.title === "输入工具" && n.props.visible === true);
+      assert.equal(sheet.length, 1);
+      const actions = sheet[0]!.props.actions as Array<{ key: string; onPress: () => void; disabled?: boolean }>;
+      for (const key of ["image", "file", "keys", "model", "thinking", "usage", "slash"]) {
+        const action = actions.find((a) => a.key === key);
+        assert.ok(action, key);
+        assert.notEqual(action.disabled, true);
+        assert.equal(typeof action.onPress, "function");
+      }
+      input.usage.length = 0;
+      actions.find((a) => a.key === "usage")!.onPress();
+      assert.deepEqual(input.usage, [agent.key]);
+      assert.equal(findNodes(showComposer(), (n) => n.props.accessibilityLabel === "用量与上下文").length, 1);
+    }
+    phone.reset();
+    agent.status = "working";
+    assert.equal(textbox().placeholder, "正在忙，随心输入排队…");
+    devices[0]!.online = false;
+    assert.equal(textbox().placeholder, "这台电脑离线了");
+    assert.equal(textbox().editable, false);
+    devices[0]!.online = true;
+    agent.status = "idle";
 
-    // V3 floating tab bar bottom clearance in settings.tsx & devices.tsx
-    assert.match(settingsSrc, /computeV3TabBarMetrics\(insets\.bottom\)/, "settings.tsx must use computeV3TabBarMetrics for V3 bottom clearance");
-    assert.match(settingsSrc, /scrollIndicatorInsets/, "settings.tsx must set scrollIndicatorInsets for V3 tab bar");
+    // Unified 4-tab bar + Settings/Devices bottom clearance metrics.
+    const routes = ["agents", "index", "devices", "settings"].map((name) => ({ key: name, name }));
+    const descriptors = Object.fromEntries(routes.map((r) => [r.key, { options: {} }]));
+    const hiddenDescriptors = {
+      ...descriptors,
+      settings: { options: { tabBarStyle: { display: "none" } } },
+    };
+    const tabBar = (index: number, desc = descriptors) =>
+      phone.render(ExperimentalTabBar as never, { state: { routes, index }, descriptors: desc });
+    for (const bottom of [0, 34]) {
+      phone.reset();
+      insets.bottom = bottom;
+      const metrics = computeV3TabBarMetrics(bottom);
+      const deviceBar = tabBar(2);
+      assert.equal(flattenStyle(one(deviceBar, "experimental-tab-bar").style).paddingBottom, metrics.bottomOffset);
+      assert.equal(flattenStyle(one(deviceBar, "experimental-tab-strip").style).height, metrics.barHeight);
+      assert.ok(metrics.scrollBottomPadding > metrics.barHeight + metrics.bottomOffset);
+      assert.deepEqual(tabBar(3, hiddenDescriptors), [], "descriptor display:none hides the bottom tab bar cleanly");
+      const settingsTree = phone.render(ExperimentalSettingsView as never, {
+        mode: "chat",
+        onMode: () => {},
+        values: {},
+        onOpen: () => {},
+        bottomPad: metrics.scrollBottomPadding,
+      });
+      const settingsScroll = one(settingsTree, "experimental-settings-screen");
+      assert.equal((settingsScroll.scrollIndicatorInsets as { bottom: number }).bottom, metrics.scrollBottomPadding);
+      assert.equal(flattenStyle(settingsScroll.contentContainerStyle).paddingBottom, metrics.scrollBottomPadding);
+    }
+    phone.reset();
+    assert.match(devicesSrc, /scrollIndicatorInsets=\{\{ bottom: computeV3TabBarMetrics\(insets\.bottom\)\.scrollBottomPadding/);
     assert.match(devicesSrc, /computeV3TabBarMetrics\(insets\.bottom\)\.scrollBottomPadding \+ space\.lg/, "devices.tsx must apply V3 bottom clearance");
   });
 });

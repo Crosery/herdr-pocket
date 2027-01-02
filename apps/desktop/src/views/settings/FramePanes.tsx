@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Activity, ArrowUpCircle, Check, ChevronDown, ChevronUp, Cloud, Copy, Cpu, Laptop, Monitor, Plus, QrCode, Radio, RefreshCw, Server, Smartphone, Trash2, Upload, Wifi, X, Zap } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Activity, ArrowRightLeft, ArrowUpCircle, Check, ChevronDown, ChevronUp, Cloud, Copy, Cpu, Laptop, Monitor, Plus, QrCode, Radio, RefreshCw, Server, Smartphone, Trash2, Upload, Wifi, X, Zap } from "lucide-react";
 import { configKeySpec, type Device } from "@herdr-pocket/protocol";
 import { createRestoreSettings, restoreCopy, restoreRequest } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../../components/MascotAndVendor";
 import { HostMetricsDetailPanel, HostMetricsSummaryStrip, useHostMetricsPoller, type HostMetricsEntry } from "../../components/HostMetricsPanel";
 import { PortalViewerModal } from "../../components/PortalViewerModal";
-import { PocketBadge, PocketButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "../../components/PocketUI";
+import { PocketBadge, PocketButton, PocketInput, PocketModal, PocketSelect, PocketSwitch, useToast } from "../../components/PocketUI";
 import { ServerSettingsAccess } from "../../components/ServerMigrationPanel";
 import { AssetSharePanel } from "../../components/assetShare/AssetSharePanel";
 import { LocalHostDeps } from "../../components/LocalHostDeps";
@@ -41,6 +41,7 @@ import {
   startHostdUpgrade,
   type HostUpgradeEntry,
 } from "../../lib/hostUpgrade";
+import { snapshotCurrentServerProfile } from "../../lib/serverProfiles";
 import { ensureDirectLinkNow, measureHostRtt, measureRelayRtt, pingRelay, refreshHostSpaces, rpcCall } from "../../lib/relay";
 import {
   liveStore,
@@ -60,6 +61,43 @@ import { ConfigSwitch, PaneTitle, SetHeading, SetRow } from "./rows";
 import { H5IdentityLockSection, H5LayoutModeRow, SignOutBlock, StartupRows, ThemeRow, linkLabel, useHostdStatus } from "./SharedRows";
 import { LookGraduatedControls } from "./LookGraduatedControls";
 import { MachinesGraduatedSection } from "./MachinesGraduatedSection";
+
+function SettingsDisclosure({
+  title,
+  summary,
+  open,
+  onToggle,
+  testId,
+  children,
+}: {
+  title: string;
+  summary: string;
+  open: boolean;
+  onToggle: () => void;
+  testId: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="sf-deploy-disclosure" data-testid={testId}>
+      <button
+        type="button"
+        className="sf-deploy-toggle"
+        data-testid={`${testId}-toggle`}
+        aria-expanded={open}
+        onClick={onToggle}
+      >
+        <span className="sf-deploy-toggle-title">{title}</span>
+        <span className="sf-deploy-toggle-meta">
+          <span>{summary}</span>
+          {open ? <ChevronUp size={14} aria-hidden /> : <ChevronDown size={14} aria-hidden />}
+        </span>
+      </button>
+      <div className="sf-disclosure-body" data-testid={`${testId}-body`} hidden={!open}>
+        {children}
+      </div>
+    </div>
+  );
+}
 
 /** Key chips for one combo: ["⌘", "P"] or ["Ctrl", "P"]. */
 function Keys({ keys }: { keys: string[] }) {
@@ -1331,7 +1369,16 @@ export function MachinesPane({
   const real = Boolean(server && !isMockServer(server));
   const serverModeInfo = useMemo(() => classifyServerMode(server), [server]);
   const [deployGuideOpen, setDeployGuideOpen] = useState(() => !real);
+  const [migrationModalOpen, setMigrationModalOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   useEffect(() => { if (!real) setDeployGuideOpen(true); }, [real]);
+  const liveHostSnapshotSig = useMemo(
+    () => Object.values(devices).filter((d) => d.kind === "host").map((d) => `${d.id}:${d.online ? 1 : 0}:${d.name}`).sort().join("|"),
+    [devices],
+  );
+  useEffect(() => {
+    if (real && link === "online") snapshotCurrentServerProfile();
+  }, [real, server, link, liveHostSnapshotSig]);
 
   useEffect(() => {
     return () => {
@@ -1524,156 +1571,9 @@ export function MachinesPane({
 
   return (
     <div className="pane">
-      <div className="sf-pane-head-row">
-        <PaneTitle title="电脑与中继" />
-        <span className="sf-net-overview-title">实时链路与延迟</span>
-        <PocketButton
-          size="sm"
-          variant="soft"
-          disabled={probingAll || link !== "online"}
-          onClick={() => void runProbeAll(false)}
-        >
-          <Activity size={13} className={probingAll ? "pk-spin" : undefined} />
-          <span>{probingAll ? "测速中…" : "一键测速"}</span>
-        </PocketButton>
-      </div>
+      <PaneTitle title="电脑与连接" />
 
-      <div className="sf-net-grid">
-        <div className="sf-net-stat">
-          <span className="sf-net-stat-label">
-            <Activity size={12} aria-hidden />
-            <span>中继延迟</span>
-          </span>
-          <div className="sf-net-stat-val">
-            {link !== "online" ? (
-              <span className="mono">离线</span>
-            ) : typeof relayRttMs === "number" ? (
-              <span className="sf-net-stat-num">
-                <span className="mono">{relayRttMs}</span>
-                <span className="sf-net-stat-unit">ms</span>
-              </span>
-            ) : (
-              <span className="mono">测速中</span>
-            )}
-            {link === "online" && typeof relayRttMs === "number" ? (
-              <PocketBadge tone={relayQuality.tone}>{relayQuality.label}</PocketBadge>
-            ) : null}
-          </div>
-          <span className="sf-net-stat-sub truncate">
-            {link === "online"
-              ? relayConnectMs
-                ? `建连 ${relayConnectMs} ms${lastPongAt ? ` · 心跳 ${relTime(lastPongAt)}` : ""}`
-                : serverLabel(server)
-              : status.text}
-          </span>
-        </div>
-
-        <div className="sf-net-stat">
-          <span className="sf-net-stat-label">
-            <Radio size={12} aria-hidden />
-            <span>加密直连通道</span>
-          </span>
-          <div className="sf-net-stat-val">
-            <span className="mono">
-              {directHostCount}/{onlineHosts.length}
-            </span>
-            <PocketBadge tone={directHostCount > 0 ? "mint" : "neutral"}>
-              {directHostCount > 0 ? "已启用直连" : "中继模式"}
-            </PocketBadge>
-          </div>
-          <span className="sf-net-stat-sub truncate">
-            {onlineHosts.length === 0
-              ? "暂无在线主机"
-              : (() => {
-                  const relayCount = Math.max(0, onlineHosts.length - directHostCount);
-                  const localOrLanCount = Math.max(0, directHostCount - webrtcP2pCount);
-                  if (webrtcP2pCount > 0 && localOrLanCount > 0) {
-                    return `${webrtcP2pCount} 台穿透直连 · ${localOrLanCount} 台局域网直连 · ${relayCount} 台经中继`;
-                  }
-                  if (webrtcP2pCount > 0) {
-                    return `${directHostCount} 台加密直连 · ${relayCount} 台经中继`;
-                  }
-                  return `${directHostCount} 台直连 · ${relayCount} 台经中继`;
-                })()}
-          </span>
-        </div>
-
-        <div className="sf-net-stat">
-          <span className="sf-net-stat-label">
-            <Laptop size={12} aria-hidden />
-            <span>设备与 Agent</span>
-          </span>
-          <div className="sf-net-stat-val">
-            <span className="mono">{totalAgentsCount}</span>
-            <span className="faint" style={{ fontSize: "calc(12px * var(--ts, 1))", fontWeight: 600 }}>个 Agent</span>
-          </div>
-          <span className="sf-net-stat-sub truncate">
-            电脑 {desktopOnlineCount}/{desktop.length} · 移动 {mobileOnlineCount}/{mobile.length}
-          </span>
-        </div>
-      </div>
-
-      <RestartSettings key={JSON.stringify([server, myId])} devices={devices} online={link === "online"} localId={localHostId} />
-
-      <SetHeading>本机服务</SetHeading>
-      <div className="sf-net-card">
-        <div className="sf-net-card-top">
-          <div className="sf-net-card-main">
-            <div className="sf-net-card-title">
-              <Laptop size={15} />
-              <span>
-                {hostd === null
-                  ? checking
-                    ? "正在检查…"
-                    : "未检测到 atma"
-                  : hostd.configured
-                    ? `已登录（${hostd.deviceName || "本机"}）`
-                    : hostd.installed
-                      ? "已安装，未登录"
-                      : "本机未接入"}
-              </span>
-              {hostd?.configured ? (
-                <PocketBadge tone={localDirectActive ? "mint" : "neutral"}>
-                  {localDirectActive ? "本地直连中" : "已就绪"}
-                </PocketBadge>
-              ) : null}
-            </div>
-            <div className="sf-net-card-meta">
-              {hostd === null
-                ? "仅作为控制端连接远程设备"
-                : hostd.configured
-                  ? `本机优先直连（${serverLabel(hostd.server ?? null)}）`
-                  : hostd.installed
-                    ? "在终端运行 atma up（兼容 hrp up）"
-                    : "安装并登录后可作为运行主机"}
-            </div>
-          </div>
-          <span className="sf-combo">
-            {localDirectActive ? (
-              <span className={`sf-rtt-pill is-${classifyLatency(localDirectRtt).level}`}>
-                <span className="sf-rtt-dot" aria-hidden />
-                <span className="mono">{typeof localDirectRtt === "number" ? `${localDirectRtt} ms` : "127.0.0.1"}</span>
-              </span>
-            ) : (
-              <span className={`sf-dot${hostd?.configured ? " on" : ""}`} aria-hidden />
-            )}
-            <button className="sf-icon-btn" aria-label="重新检查" title="重新检查" disabled={checking} onClick={recheck}>
-              <RefreshCw size={14} className={checking ? "pk-spin" : undefined} />
-            </button>
-          </span>
-        </div>
-      </div>
-      {hostd && !hostd.configured ? (
-        <div className="sf-block">
-          <LocalHostDeps status={hostd} server={real ? server! : undefined} checking={checking} onRecheck={recheck} />
-        </div>
-      ) : null}
-
-      <SetHeading>命令行与索引 Skill（可选）</SetHeading>
-      <HrpCliSection />
-      <MachinesGraduatedSection />
-
-      <SetHeading>当前服务器与一键切换档案</SetHeading>
+      <SetHeading>当前服务器</SetHeading>
       <div className="sf-net-card" data-testid="current-server-card" data-server-mode={serverModeInfo.mode}>
         <div className="sf-net-card-top">
           <div className="sf-net-card-main">
@@ -1681,9 +1581,12 @@ export function MachinesPane({
               {serverModeInfo.mode === "lan" ? <Wifi size={15} /> : serverModeInfo.mode === "cloudflare" || serverModeInfo.mode === "official" ? <Cloud size={15} /> : <Server size={15} />}
               <span className="mono truncate">{serverLabel(server)}</span>
               {real ? <span data-testid="current-server-mode-badge"><PocketBadge tone={serverModeInfo.mode === "official" ? "pink" : "sky"}>{serverModeInfo.label}</PocketBadge></span> : null}
-              <PocketBadge tone={link === "online" ? "mint" : link === "connecting" ? "lav" : "pink"}>{status.text}</PocketBadge>
+              <PocketBadge tone={link === "online" ? "mint" : link === "connecting" ? "lav" : "danger"}>{status.text}</PocketBadge>
             </div>
-            <div className="sf-net-card-meta">这台设备在服务器上叫“{deviceName || "未命名"}”{link === "online" && relayConnectMs ? ` · 本次建连 ${relayConnectMs} ms` : ""}</div>
+            <div className="sf-net-card-meta">
+              {deviceName || "未命名"} · 电脑 {desktopOnlineCount}/{desktop.length} · 移动 {mobileOnlineCount}/{mobile.length}
+              {link === "online" && relayConnectMs ? ` · 建连 ${relayConnectMs} ms` : ""}
+            </div>
           </div>
           <span className="sf-combo">
             {link === "online" ? (
@@ -1694,14 +1597,16 @@ export function MachinesPane({
           </span>
         </div>
         <div className="sf-net-card-actions">
-          <PocketButton size="sm" variant="soft" disabled={probingAll || link !== "online"} onClick={() => void runProbeAll(false)}><Activity size={13} className={probingAll ? "pk-spin" : undefined} /><span>测速</span></PocketButton>
-          <PocketButton size="sm" variant="ghost" onClick={() => pingRelay()}><RefreshCw size={13} /><span>立即重连</span></PocketButton>
-          <PocketButton size="sm" variant="ghost" onClick={onConnectRelay}><Server size={13} /><span>换一个服务器</span></PocketButton>
+          <PocketButton size="sm" variant="soft" data-testid="machines-open-migration-modal-btn" onClick={() => setMigrationModalOpen(true)}>
+            <ArrowRightLeft size={13} />
+            <span>切换服务器 / 迁入数据</span>
+          </PocketButton>
+          <PocketButton size="sm" variant="ghost" disabled={probingAll || link !== "online"} onClick={() => void runProbeAll(false)}><Activity size={13} className={probingAll ? "pk-spin" : undefined} /><span>测速</span></PocketButton>
+          <PocketButton size="sm" variant="ghost" onClick={() => pingRelay()}><RefreshCw size={13} /><span>重连</span></PocketButton>
+          <PocketButton size="sm" variant="ghost" onClick={onConnectRelay}><Server size={13} /><span>换服务器</span></PocketButton>
           {real ? <PocketButton size="sm" variant="ghost" onClick={async () => { const ok = await copyToClipboard(server!); toast(ok ? "服务器地址已复制" : "复制失败", !ok); }}><Copy size={13} /><span>复制地址</span></PocketButton> : null}
         </div>
       </div>
-      <ServerSettingsAccess server={server} accountShareSlot={<AssetSharePanel />} />
-      <H5IdentityLockSection />
 
       <div className="sf-deploy-disclosure" data-testid="self-hosted-deploy-disclosure">
         <button type="button" className="sf-deploy-toggle" data-testid="self-hosted-deploy-toggle" aria-expanded={deployGuideOpen} onClick={() => setDeployGuideOpen((v) => !v)}>
@@ -1768,37 +1673,8 @@ export function MachinesPane({
           </div>
         ) : null}
       </div>
-      {syncTargetHost ? (
-        <>
-          <SetHeading>Herdr ↔ Herdr Core 双向同步</SetHeading>
-          <SetRow
-            title={`空间与 Agent 双向同步（${syncTargetHost.name}）`}
-            about="双向保持 herdr 终端与 Herdr Core 的工作空间及 Agent 实时互通，自动去重、不中断运行中实例"
-          >
-            <span className="sf-combo">
-              <PocketButton
-                size="sm"
-                variant="soft"
-                disabled={syncingSpaces !== null}
-                onClick={() => void runSpaceSync("sync")}
-              >
-                <RefreshCw size={13} className={syncingSpaces === "sync" ? "pk-spin" : undefined} />
-                <span>{syncingSpaces === "sync" ? "同步中…" : "双向同步空间与 Agent"}</span>
-              </PocketButton>
-              <PocketButton
-                size="sm"
-                variant="ghost"
-                disabled={syncingSpaces !== null}
-                onClick={() => void runSpaceSync("migrate")}
-              >
-                <span>{syncingSpaces === "migrate" ? "迁移中…" : "迁移会话到 Core"}</span>
-              </PocketButton>
-            </span>
-          </SetRow>
-        </>
-      ) : null}
 
-      <SetHeading>桌面端</SetHeading>
+      <SetHeading>我的设备 · 桌面端</SetHeading>
       {desktop.length ? (
         <div className="sf-device-list">
           {desktop.map((item) => {
@@ -1822,17 +1698,8 @@ export function MachinesPane({
                 onRefreshMetrics={isHost && item.device.online ? () => refreshHostMetrics(id) : undefined}
                 onOpenRemoteDesktop={isHost && (item.device.online || Boolean(directMap[id])) ? () => void openHostRemoteDesktop(item.device) : undefined}
                 onProbe={isHost ? () => void runProbeSingleHost(id, item.device.name) : undefined}
-                onTryDirect={
-                  isHost
-                    ? () => {
-                        ensureDirectLinkNow(id, true);
-                        toast(`正在尝试与 ${item.device.name} 建立直连…`);
-                      }
-                    : undefined
-                }
-                onUpgradeHostd={
-                  isHost ? () => void runUpgradeHostd(id, item.device.name, item.device.version) : undefined
-                }
+                onTryDirect={isHost ? () => { ensureDirectLinkNow(id, true); toast(`正在尝试与 ${item.device.name} 建立直连…`); } : undefined}
+                onUpgradeHostd={isHost ? () => void runUpgradeHostd(id, item.device.name, item.device.version) : undefined}
                 onDismissUpgrade={isHost ? () => dismissHostUpgrade(id) : undefined}
                 onRemove={item.isCurrentDevice ? undefined : () => setRemoving(item.device)}
               />
@@ -1844,44 +1711,106 @@ export function MachinesPane({
       )}
       <div className="sf-actions">
         <PocketButton size="sm" variant="ghost" data-tour="machines-add-computer" onClick={onAddComputer}>
-          <Plus size={14} />
-          <span>添加电脑</span>
+          <Plus size={14} /><span>添加电脑</span>
         </PocketButton>
       </div>
 
       <SetHeading>移动端</SetHeading>
       {mobile.length ? (
         <div className="sf-device-list">
-          {mobile.map((item) => (
-            <DeviceRow
-              key={item.device.id}
-              item={item}
-              onRemove={item.isCurrentDevice ? undefined : () => setRemoving(item.device)}
-            />
-          ))}
+          {mobile.map((item) => <DeviceRow key={item.device.id} item={item} onRemove={item.isCurrentDevice ? undefined : () => setRemoving(item.device)} />)}
         </div>
       ) : (
         <div className="faint sf-note">暂无已配对的移动端</div>
       )}
       <div className="sf-actions">
         <PocketButton size="sm" variant="soft" data-tour="machines-pair-phone" onClick={onPairPhone}>
-          <QrCode size={14} />
-          <span>扫码连接手机</span>
+          <QrCode size={14} /><span>扫码连接手机</span>
         </PocketButton>
       </div>
 
-      <SignOutBlock />
+      <MachinesGraduatedSection />
+
+      <SettingsDisclosure
+        title="高级连接与本机服务"
+        summary={advancedOpen ? "收起" : `延迟 ${typeof relayRttMs === "number" ? `${relayRttMs}ms` : "待测"} · 直连 ${directHostCount}/${onlineHosts.length} · 本机服务与同步`}
+        open={advancedOpen}
+        onToggle={() => setAdvancedOpen((v) => !v)}
+        testId="machines-advanced-disclosure"
+      >
+        <div className="sf-net-grid">
+          <div className="sf-net-stat">
+            <span className="sf-net-stat-label"><Activity size={12} aria-hidden /><span>中继延迟</span></span>
+            <div className="sf-net-stat-val">
+              {link !== "online" ? <span className="mono">离线</span> : typeof relayRttMs === "number" ? <span className="sf-net-stat-num"><span className="mono">{relayRttMs}</span><span className="sf-net-stat-unit">ms</span></span> : <span className="mono">测速中</span>}
+              {link === "online" && typeof relayRttMs === "number" ? <PocketBadge tone={relayQuality.tone}>{relayQuality.label}</PocketBadge> : null}
+            </div>
+            <span className="sf-net-stat-sub truncate">{link === "online" ? (lastPongAt ? `心跳 ${relTime(lastPongAt)}` : serverLabel(server)) : status.text}</span>
+          </div>
+          <div className="sf-net-stat">
+            <span className="sf-net-stat-label"><Radio size={12} aria-hidden /><span>加密直连通道</span></span>
+            <div className="sf-net-stat-val">
+              <span className="mono">{directHostCount}/{onlineHosts.length}</span>
+              <PocketBadge tone={directHostCount > 0 ? "mint" : "neutral"}>{directHostCount > 0 ? "已启用直连" : "中继模式"}</PocketBadge>
+            </div>
+            <span className="sf-net-stat-sub truncate">{onlineHosts.length === 0 ? "暂无在线主机" : `${directHostCount} 台直连 · ${Math.max(0, onlineHosts.length - directHostCount)} 台经中继`}</span>
+          </div>
+          <div className="sf-net-stat">
+            <span className="sf-net-stat-label"><Laptop size={12} aria-hidden /><span>运行会话</span></span>
+            <div className="sf-net-stat-val"><span className="mono">{totalAgentsCount}</span><span className="faint" style={{ fontSize: "calc(12px * var(--ts, 1))", fontWeight: 600 }}>个 Agent</span></div>
+            <span className="sf-net-stat-sub truncate">电脑 {desktopOnlineCount}/{desktop.length} · 移动 {mobileOnlineCount}/{mobile.length}</span>
+          </div>
+        </div>
+        <RestartSettings key={JSON.stringify([server, myId])} devices={devices} online={link === "online"} localId={localHostId} />
+        <SetHeading>本机服务</SetHeading>
+        <div className="sf-net-card">
+          <div className="sf-net-card-top">
+            <div className="sf-net-card-main">
+              <div className="sf-net-card-title">
+                <Laptop size={15} />
+                <span>{hostd === null ? (checking ? "正在检查…" : "未检测到 atma") : hostd.configured ? `已登录（${hostd.deviceName || "本机"}）` : hostd.installed ? "已安装，未登录" : "本机未接入"}</span>
+                {hostd?.configured ? <PocketBadge tone={localDirectActive ? "mint" : "neutral"}>{localDirectActive ? "本地直连中" : "已就绪"}</PocketBadge> : null}
+              </div>
+              <div className="sf-net-card-meta">{hostd === null ? "仅作为控制端连接远程设备" : hostd.configured ? `本机优先直连（${serverLabel(hostd.server ?? null)}）` : hostd.installed ? "在终端运行 atma up（兼容 hrp up）" : "安装并登录后可作为运行主机"}</div>
+            </div>
+            <span className="sf-combo">
+              {localDirectActive ? <span className={`sf-rtt-pill is-${classifyLatency(localDirectRtt).level}`}><span className="sf-rtt-dot" aria-hidden /><span className="mono">{typeof localDirectRtt === "number" ? `${localDirectRtt} ms` : "127.0.0.1"}</span></span> : <span className={`sf-dot${hostd?.configured ? " on" : ""}`} aria-hidden />}
+              <button className="sf-icon-btn" aria-label="重新检查" title="重新检查" disabled={checking} onClick={recheck}><RefreshCw size={14} className={checking ? "pk-spin" : undefined} /></button>
+            </span>
+          </div>
+        </div>
+        {hostd && !hostd.configured ? <div className="sf-block"><LocalHostDeps status={hostd} server={real ? server! : undefined} checking={checking} onRecheck={recheck} /></div> : null}
+        <SetHeading>命令行与索引 Skill（可选）</SetHeading>
+        <HrpCliSection />
+        <H5IdentityLockSection />
+        {syncTargetHost ? (
+          <>
+            <SetHeading>Herdr ↔ Herdr Core 双向同步</SetHeading>
+            <SetRow title={`空间与 Agent 双向同步（${syncTargetHost.name}）`} about="双向保持 herdr 终端与 Herdr Core 的工作空间及 Agent 实时互通，自动去重、不中断运行中实例">
+              <span className="sf-combo">
+                <PocketButton size="sm" variant="soft" disabled={syncingSpaces !== null} onClick={() => void runSpaceSync("sync")}><RefreshCw size={13} className={syncingSpaces === "sync" ? "pk-spin" : undefined} /><span>{syncingSpaces === "sync" ? "同步中…" : "双向同步空间与 Agent"}</span></PocketButton>
+                <PocketButton size="sm" variant="ghost" disabled={syncingSpaces !== null} onClick={() => void runSpaceSync("migrate")}><span>{syncingSpaces === "migrate" ? "迁移中…" : "迁移会话到 Core"}</span></PocketButton>
+              </span>
+            </SetRow>
+          </>
+        ) : null}
+        <SignOutBlock />
+      </SettingsDisclosure>
+
+      <PocketModal
+        open={migrationModalOpen}
+        onOpenChange={setMigrationModalOpen}
+        title="服务器切换与数据迁入"
+        subtitle="切换服务器档案或从来源服务器迁入在线电脑与工作区"
+        width={640}
+      >
+        <div className="stack" style={{ gap: 12 }} data-testid="machines-migration-modal-body">
+          <ServerSettingsAccess server={server} accountShareSlot={<AssetSharePanel />} />
+        </div>
+      </PocketModal>
       <RemoveDeviceDialog device={removing} onClose={() => setRemoving(null)} />
       {remotePortal ? (
-        <PortalViewerModal
-          open
-          onOpenChange={(next) => {
-            if (!next) setRemotePortal(null);
-          }}
-          hostId={remotePortal.hostId}
-          activePortalId={remotePortal.portalId}
-          onSelectPortalId={(pid) => setRemotePortal((prev) => (prev ? { ...prev, portalId: pid } : null))}
-        />
+        <PortalViewerModal open onOpenChange={(next) => { if (!next) setRemotePortal(null); }} hostId={remotePortal.hostId} activePortalId={remotePortal.portalId} onSelectPortalId={(pid) => setRemotePortal((prev) => (prev ? { ...prev, portalId: pid } : null))} />
       ) : null}
     </div>
   );

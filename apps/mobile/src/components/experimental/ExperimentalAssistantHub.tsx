@@ -1,9 +1,8 @@
 /**
- * Experimental Calm Single-Column Assistant & Multi-Bot Hub (Tab 2 `助理`).
- * - The portrait is the center; workspace, team, attention and settings have their own touch areas.
- * - Zero detached project-manager banner inside chat stream; supports Multi-Bot Rooms (`{ roomId, name, memberBotIds, leadBotId, replyMode }`).
- * - Header subscribes ONLY to narrow primitive summary selectors while closed sheets and active room views mount lazily,
- *   shielding `renderChatBody()` / `<AssistantChatBody>` from volatile agent heartbeats and assistant streaming churn.
+ * Calm Single-Column Assistant & Multi-Bot Hub (Tab 2 `助理`).
+ * - Single clean 52dp topbar: unified switcher pill (`[Avatar] 小羊 ⌄`) on left, Calendar / Memo / NeedsYou Bell
+ *   (and conditional Quota alert dot only when exhausted/warn) on right.
+ * - Zero multi-row telemetry HUD clutter, zero non-pink hardcoded palettes, zero duplicate settings gear.
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { Platform, Pressable, StyleSheet, useWindowDimensions, View } from "react-native";
@@ -12,7 +11,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useIsFocused, type Href } from "expo-router";
 import { mobileRouter as router } from "../../lib/routerReadiness";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import type { Agent, ProjectBotOverviewEntry } from "@herdr-pocket/protocol";
+import type { ProjectBotOverviewEntry } from "@herdr-pocket/protocol";
 import { useAssistant } from "../../lib/assistant";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { callUnderlayProps, solveMobileBottomBoundary } from "../../lib/mobileBottomBoundary";
@@ -23,39 +22,32 @@ import {
   selectExperimentalAssistantActionSig,
   selectExperimentalAssistantLiveSummarySig,
 } from "../../lib/experimentalRenderSelectors";
-import { openAgentGuarded, releaseAgentOpenGuard } from "../../lib/mobileNavGuard";
-import { HERO_LAYOUT_HEIGHT_DP } from "../../lib/mobileScrollStability";
+import { releaseAgentOpenGuard } from "../../lib/mobileNavGuard";
+import { isMobileAgentQuotaStuck } from "../../lib/mobileQuotaRecoveryClient";
 import type { PhoneHeroProps } from "./PhoneAssistantHero";
-import { AssistantConversationStrip, selectConversation } from "./AssistantConversationStrip";
+import { selectConversation } from "./AssistantConversationStrip";
 import { ExperimentalActiveRoomView } from "./ExperimentalActiveRoomView";
 import { registerPocketSheetImporter, warmPocketSheetModule } from "./ExpSheet";
 registerPocketSheetImporter(() => import("../pocket"));
 import { ASSISTANT_ROOM_REPLY_MODES, ExperimentalTeamSheet } from "./ExperimentalTeamSheet";
-import {
-  ExperimentalNeedsYouSheet,
-  ExperimentalWorkspaceSheet,
-  type WorkspaceTab,
-} from "./ExperimentalAssistantSheets";
+import { ExperimentalNeedsYouSheet } from "./ExperimentalAssistantSheets";
 import { MobileHeaderQuotaButton } from "../MobileHeaderQuotaButton";
 import type { MobileTopicSwitchSheetProps } from "../MobileTopicSwitchSheet";
-import { cancelPendingMobileMemoGraphReturn, consumeExplicitMobileMemoGraphReturn, registerMobileMemoGraphReturn, resolveMobileProjectSeatFingerprint, setPendingMobileMemoResume } from "../../lib/mobilePhoneMemoStore";
+import {
+  cancelPendingMobileMemoGraphReturn,
+  consumeExplicitMobileMemoGraphReturn,
+  registerMobileMemoGraphReturn,
+  resolveMobileProjectSeatFingerprint,
+  setPendingMobileMemoResume,
+} from "../../lib/mobilePhoneMemoStore";
 import { isMobileProjectBotDeleted } from "../../lib/mobileDeletionTombstones";
 import type { MobileAssistantPhoneSheetProps } from "../MobileAssistantPhoneSheet";
 import { MobileStandaloneMemoModal } from "../MobileStandaloneMemoModal";
 import {
-  MobileSinglePhoneEntryButton,
   consumePendingMobilePhoneLaunch,
   subscribePendingMobilePhoneLaunch,
 } from "../MobileOnboardingPhoneCard";
-import {
-  resolveMobileHudBeacon,
-  type MobilePhoneLaunchTab,
-} from "./MobileAssistantPartyRail";
-import {
-  RadioTelemetryBar,
-  TacticalInstrumentKey,
-  resolveRadioHudPalette,
-} from "./MobileHudChrome";
+import type { MobilePhoneLaunchTab } from "./MobileAssistantPartyRail";
 import * as pocketMotion from "../../theme/pocketMotion";
 import {
   loadMobileBotRooms,
@@ -65,7 +57,9 @@ import {
 import { loadMobileProjectBotOverview, useMobileProjectBots } from "../../lib/mobileProjectBotClient";
 import { useLive, useSettings } from "../../lib/store";
 import { useKeyboardState } from "../../lib/useKeyboardState";
+import { LIQUID_GLASS_METRICS } from "../../theme/glassTokens";
 import { fonts, radius, space, type Palette } from "../../theme/tokens";
+import { PocketGlassContainer, PocketGlassSurface } from "../PocketGlassSurface";
 
 const HEADER_TOPIC_SWIPE_LEFT_MIN_DX = -28;
 const HEADER_TOPIC_SWIPE_RATIO = 1.35;
@@ -115,30 +109,9 @@ export function resolveExperimentalAssistantStatusLine(input: AssistantLiveStatu
   return "随时待命";
 }
 
-// Keep the composer interactive on first paint. Load the motion and editor stack
-// independently, retaining the ordinary portrait picker if a chunk cannot load.
-let loadedHero: ComponentType<PhoneHeroProps> | null = null;
-function HeaderPortrait({ fallback, ...props }: PhoneHeroProps & { fallback: () => void }) {
-  const [Hero, setHero] = useState(() => loadedHero);
-  useEffect(() => {
-    if (Hero) return;
-    let mounted = true;
-    void import("./PhoneAssistantHero").then(module => {
-      loadedHero = module.PhoneAssistantHero;
-      if (mounted) setHero(() => module.PhoneAssistantHero);
-    }).catch(() => { /* The static control still opens the standard picker. */ });
-    return () => { mounted = false; };
-  }, [Hero]);
-  return Hero ? <Hero {...props} /> : (
-    <Pressable accessibilityRole="button" accessibilityLabel={`切换${props.name}的形象`} onPress={fallback} style={styles.heroFrame}>
-      {props.renderCompanion(HERO_LAYOUT_HEIGHT_DP)}
-    </Pressable>
-  );
-}
-
 export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
   palette: p, assistantName, online, busy, busyLabel, coveredByCall = false,
-  renderCompanion, heroScroll, renderChatBody, renderComposer, renderKeyboardAvoiding, renderMarkdown, onOpenPicker, onPrefillReply, onError, onSendFollowUp,
+  renderCompanion, renderChatBody, renderComposer, renderKeyboardAvoiding, renderMarkdown, onPrefillReply, onError, onSendFollowUp,
 }: {
   palette: Palette;
   assistantName: string;
@@ -150,9 +123,7 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
   coveredByCall?: boolean;
   renderChatBody: () => ReactNode;
   renderComposer: () => ReactNode;
-  /** Single keyboard-avoidance wrapper owning BOTH body + composer (and activeRoom) so composer is never buried. */
   renderKeyboardAvoiding?: (children: ReactNode) => ReactNode;
-  /** Optional rich Markdown renderer for frameless multi-bot room replies. */
   renderMarkdown?: (text: string) => ReactNode;
   onOpenPicker: () => void;
   onPrefillReply?: (prompt: string) => void;
@@ -167,9 +138,18 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
   const scale = Number.isFinite(textScale) && textScale > 0 ? Math.min(1.6, Math.max(0.85, textScale)) : 1;
   const { keyboardOpen, keyboardHeight, keyboardScreenY } = useKeyboardState();
   const liveSummarySig = useLive((s) => selectExperimentalAssistantLiveSummarySig(s.agents, s.devices));
+  const quotaStuckCount = useLive((s) => {
+    let n = 0;
+    for (const hid in s.agents) {
+      if (!s.devices[hid]?.online) continue;
+      for (const a of s.agents[hid] ?? []) {
+        if (isMobileAgentQuotaStuck(a, true)) n += 1;
+      }
+    }
+    return n;
+  });
   const actionSummarySig = useAssistant((s) => selectExperimentalAssistantActionSig(s.items));
   const projectNeedsYouCount = useMobileProjectBots((s) => countProjectBotNeedsYou(s.overview));
-  const projectBotsCount = useMobileProjectBots((s) => s.overview?.projects?.length ?? 0);
   const remoteNeedsYouCount = useMobileBotCollaboration((s) => (s.needsYou && !s.needsYou.fromFallback ? s.needsYou.items.length : null));
   const activeRoom = useMobileBotCollaboration((s) => (s.activeRoomId ? s.rooms.find((r) => r.roomId === s.activeRoomId) ?? null : null));
 
@@ -177,7 +157,6 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
   const [topicSheetOpen, setTopicSheetOpen] = useState(false);
   const [TopicSheetComp, setTopicSheetComp] = useState<ComponentType<MobileTopicSwitchSheetProps> | null>(null);
   const [needsSheetOpen, setNeedsSheetOpen] = useState(false);
-  const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const headerTouchRef = useRef<{ x: number; y: number } | null>(null);
   useEffect(() => {
     if (!topicSheetOpen || TopicSheetComp) return;
@@ -189,10 +168,8 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
   const [standaloneMemoOpen, setStandaloneMemoOpen] = useState(false);
   type ExtendedPhoneSheetProps = MobileAssistantPhoneSheetProps & { initialTab?: MobilePhoneLaunchTab; initialAssistantId?: string; initialMemoId?: string };
   const [PhoneSheetComp, setPhoneSheetComp] = useState<ComponentType<ExtendedPhoneSheetProps> | null>(null);
-  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>("sessions");
   const [followUpQueue, setFollowUpQueue] = useState<Array<{ id: string; text: string }>>([]);
   const reducedMotion = typeof pocketMotion.useReducedMotionFlag === "function" ? pocketMotion.useReducedMotionFlag() : true;
-  const radio = useMemo(() => resolveRadioHudPalette(p.dark), [p.dark]);
   const openPhoneSheet = useCallback((opts?: { tab?: MobilePhoneLaunchTab; assistantId?: string }) => {
     pocketMotion.triggerCommitHaptic?.(reducedMotion);
     cancelPendingMobileMemoGraphReturn();
@@ -255,16 +232,7 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
     blockedTitle: liveSummary.firstBlockedTitle,
     busy, busyLabel, workingCount: liveSummary.workingCount, online,
   }), [actionSummary.firstPendingSummary, busy, busyLabel, liveSummary.firstBlockedTitle, liveSummary.workingCount, online]);
-  const hudBeacon = useMemo(() => resolveMobileHudBeacon({
-    online,
-    urgent: Boolean(actionSummary.firstPendingSummary),
-    waiting: Boolean(liveSummary.firstBlockedTitle),
-    busy,
-    workingCount: liveSummary.workingCount,
-  }), [actionSummary.firstPendingSummary, busy, liveSummary.firstBlockedTitle, liveSummary.workingCount, online]);
 
-
-  const workspace = `工作空间 · ${liveSummary.onlineHostsCount} 台电脑在线 · ${liveSummary.workingCount} 个运行中`;
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
   const roomBoundary = useMemo(
@@ -284,20 +252,19 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
   const wrapKeyboardAvoiding = (children: ReactNode) =>
     renderKeyboardAvoiding ? renderKeyboardAvoiding(children) : <View style={{ flex: 1 }}>{children}</View>;
 
-  const openAgentRoute = useCallback((agent: Agent, tab: "chat" | "files" = "chat") => {
-    setWorkspaceOpen(false);
-    setNeedsSheetOpen(false);
-    openAgentGuarded(router, { key: agent.key, tab });
-  }, []);
-
   const dismissTeamSheet = useCallback(() => setTeamSheetOpen(false), []);
   const dismissNeedsSheet = useCallback(() => setNeedsSheetOpen(false), []);
-  const dismissWorkspaceSheet = useCallback(() => setWorkspaceOpen(false), []);
   const { style: visibility, ...underlay } = callUnderlayProps(coveredByCall);
 
   return (
     <View testID="experimental-assistant-hub" {...underlay} style={[{ flex: 1, backgroundColor: p.page }, visibility]}>
-      <View style={{ paddingTop: insets.top + space.xs, paddingHorizontal: Math.max(padLeft, padRight), paddingBottom: space.xs }}>
+      <View
+        style={{
+          paddingTop: insets.top + space.xs,
+          paddingHorizontal: Math.max(padLeft, padRight),
+          paddingBottom: space.xs,
+        }}
+      >
         <View
           style={styles.headerRow}
           onTouchStart={(e) => {
@@ -316,97 +283,84 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
             }
           }}
         >
-          <View style={styles.headerSide}>
-            <TacticalInstrumentKey
-              palette={radio} testID="experimental-team-btn" category="collab" icon={activeRoom ? "account-group" : "account-group-outline"}
-              accessibilityLabel="团队与对话" active={Boolean(activeRoom)} reducedMotion={reducedMotion}
+          <PocketGlassSurface variant="control" interactive palette={p} borderRadius={radius.pill} style={{ flex: 1, minWidth: 0 }}>
+            <Pressable
+              testID="experimental-team-btn"
+              accessibilityRole="button"
+              accessibilityLabel={activeRoom ? `${activeRoom.name}，切换助理或房间` : `${assistantName}，${statusLine}，切换助理或房间`}
               onPress={() => { pocketMotion.triggerCommitHaptic?.(reducedMotion); setTeamSheetOpen(true); }}
-            />
-            <TacticalInstrumentKey
-              palette={radio} testID="experimental-workspace-pill" category="workspace" icon="monitor" accessibilityLabel={workspace}
-              liveDotColor={liveSummary.onlineHostsCount > 0 ? radio.signalCyan : null} reducedMotion={reducedMotion}
-              onPress={() => { pocketMotion.triggerCommitHaptic?.(reducedMotion); setWorkspaceOpen(true); }}
-            />
-          </View>
-          <View style={styles.centerCluster}>
-            {activeRoom ? (
-              <Pressable
-                testID="experimental-topic-switch-trigger"
-                accessibilityRole="button" accessibilityLabel={`${activeRoom.name}，切换话题或助理`}
-                onPress={() => setTopicSheetOpen(true)}
-                style={({ pressed }) => [styles.roomTitle, pressed && { opacity: .68 }]}
-              >
-                <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>{activeRoom.name}</Text>
-                <Text numberOfLines={1} style={{ fontSize: 11, color: p.muted }}>
-                  {activeRoom.kind === "direct"
-                    ? activeRoom.topicName || "一对一"
-                    : `${activeRoom.memberBotIds.length} 位助理 · ${
-                        ASSISTANT_ROOM_REPLY_MODES.find((m) => m.value === activeRoom.replyMode)?.label ?? "主理人回复"
-                      }`}
+              onLongPress={() => openPhoneSheet({ tab: "messages", assistantId: "main" })}
+              style={({ pressed }) => [styles.switcherPill, { opacity: pressed ? 0.72 : 1 }]}
+            >
+              <View style={[styles.avatarRing, { backgroundColor: p.accentContainer, borderColor: p.accentBorder }]}>
+                {renderCompanion(28)}
+                <View style={[styles.liveDot, { backgroundColor: online ? p.mint : p.faint, borderColor: p.page }]} />
+              </View>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 15.5, color: p.ink }}>
+                  {activeRoom ? activeRoom.name : assistantName}
                 </Text>
+                <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
+                  {activeRoom
+                    ? (activeRoom.kind === "direct"
+                        ? activeRoom.topicName || "专项助理 · 一对一"
+                        : `${activeRoom.memberBotIds.length} 位助理 · ${ASSISTANT_ROOM_REPLY_MODES.find((m) => m.value === activeRoom.replyMode)?.label ?? "主理人回复"}`)
+                    : statusLine}
+                </Text>
+              </View>
+              <MaterialCommunityIcons name="chevron-down" size={18} color={p.muted} />
+            </Pressable>
+          </PocketGlassSurface>
+
+          <PocketGlassContainer spacing={LIQUID_GLASS_METRICS.headerContainerSpacing} style={styles.headerActions}>
+            {quotaStuckCount > 0 ? <MobileHeaderQuotaButton palette={p} compact testID="experimental-assistant-quota-dot" /> : null}
+            <PocketGlassSurface variant="control" interactive palette={p} borderRadius={20}>
+              <Pressable
+                testID="mobile-single-phone-entry-btn"
+                accessibilityRole="button"
+                accessibilityLabel={`打开 ${assistantName} 的随身手机`}
+                onPress={() => { pocketMotion.triggerCommitHaptic?.(reducedMotion); openPhoneSheet({ tab: "messages", assistantId: "main" }); }}
+                style={({ pressed }) => [styles.iconActionBtn, { opacity: pressed ? 0.72 : 1 }]}
+              >
+                <MaterialCommunityIcons name="cellphone" size={19} color={p.ink} />
               </Pressable>
-            ) : (
-              <HeaderPortrait
-                name={assistantName} status={statusLine} workspace={workspace} fallback={onOpenPicker}
-                scroll={heroScroll} renderCompanion={renderCompanion} compact={keyboardOpen}
-                active={focused && !coveredByCall && !teamSheetOpen && !topicSheetOpen && !needsSheetOpen && !workspaceOpen && !phoneLaunch.open}
-              />
-            )}
-          </View>
-          <View style={[styles.headerSide, { justifyContent: "flex-end" }]}>
-            <MobileHeaderQuotaButton palette={p} compact testID="experimental-assistant-quota-dot" />
-            <TacticalInstrumentKey
-              palette={radio} testID="experimental-needs-bell-btn" category="alert" icon={needsYouCount > 0 ? "bell-ring-outline" : "bell-outline"}
-              accessibilityLabel={`需要你，${needsYouCount} 项待处理，${statusLine}`}
-              alertColor={needsYouCount > 0 ? radio.signalOrange : null} alertDotTestID="experimental-needs-bell-dot"
-              reducedMotion={reducedMotion} onPress={() => { pocketMotion.triggerCommitHaptic?.(reducedMotion); setNeedsSheetOpen(true); }}
-            />
-            <TacticalInstrumentKey
-              palette={radio} testID="experimental-assistant-settings" category="settings" icon="cog-outline" accessibilityLabel="设置"
-              reducedMotion={reducedMotion} onPress={() => { pocketMotion.triggerCommitHaptic?.(reducedMotion); router.navigate("/(tabs)/settings"); }}
-            />
-          </View>
-        </View>
-        {projectBotsCount > 0 && !keyboardOpen && (!activeRoom || activeRoom.kind === "direct") ? (
-          <AssistantConversationStrip key={roomPair} palette={p} name={assistantName}
-            active={activeRoom?.directBotId ?? "main"} renderMain={renderCompanion}
-            onMore={() => setTopicSheetOpen(true)} onError={onError} />
-        ) : null}
-        {!activeRoom && !keyboardOpen ? (
-          <>
-            <RadioTelemetryBar
-              palette={radio} code={hudBeacon.code} kind={hudBeacon.kind}
-              statusText={actionSummary.firstPendingSummary || liveSummary.firstBlockedTitle || !busy ? statusLine : hudBeacon.label}
-              hostReadout={liveSummary.onlineHostsCount > 0 ? `${liveSummary.onlineHostsCount} 台在线` : "本机"}
-              accessibilityLabel={needsYouCount > 0 ? `查看待处理事项：${statusLine}` : `打开工作空间：${workspace}`}
-              onPress={() => {
-                pocketMotion.triggerCommitHaptic?.(reducedMotion);
-                if (needsYouCount > 0) setNeedsSheetOpen(true);
-                else setWorkspaceOpen(true);
-              }}
-            />
-            <View testID="mobile-party-hud-bar" style={{ marginTop: 6, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <MobileSinglePhoneEntryButton
-                palette={p}
-                assistantName={assistantName}
-                assistantCount={1 + projectBotsCount}
-                unreadCount={needsYouCount}
-                onPress={() => openPhoneSheet({ tab: "messages", assistantId: "main" })}
-              />
+            </PocketGlassSurface>
+            <PocketGlassSurface variant="control" interactive palette={p} borderRadius={20}>
+              <Pressable
+                testID="mobile-hub-open-calendar-btn"
+                accessibilityRole="button"
+                accessibilityLabel="日历与日程"
+                onPress={() => { pocketMotion.triggerCommitHaptic?.(reducedMotion); router.push("/calendar"); }}
+                style={({ pressed }) => [styles.iconActionBtn, { opacity: pressed ? 0.72 : 1 }]}
+              >
+                <MaterialCommunityIcons name="calendar-month-outline" size={20} color={p.ink} />
+              </Pressable>
+            </PocketGlassSurface>
+            <PocketGlassSurface variant="control" interactive palette={p} borderRadius={20}>
               <Pressable
                 testID="mobile-hub-open-memo-btn"
                 accessibilityRole="button"
                 accessibilityLabel="备忘录"
                 onPress={() => { pocketMotion.triggerCommitHaptic?.(reducedMotion); setStandaloneMemoOpen(true); }}
-                hitSlop={6}
-                style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.pill, backgroundColor: pressed ? p.surface3 : p.surface, borderWidth: 1, borderColor: p.divider })}
+                style={({ pressed }) => [styles.iconActionBtn, { opacity: pressed ? 0.72 : 1 }]}
               >
-                <MaterialCommunityIcons name="notebook-edit-outline" size={14} color={p.muted} />
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>备忘录</Text>
+                <MaterialCommunityIcons name="notebook-edit-outline" size={20} color={p.ink} />
               </Pressable>
-            </View>
-          </>
-        ) : null}
+            </PocketGlassSurface>
+            <PocketGlassSurface variant="control" interactive active={needsYouCount > 0} palette={p} borderRadius={20}>
+              <Pressable
+                testID="experimental-needs-bell-btn"
+                accessibilityRole="button"
+                accessibilityLabel={`需要你，${needsYouCount} 项待处理，${statusLine}`}
+                onPress={() => { pocketMotion.triggerCommitHaptic?.(reducedMotion); setNeedsSheetOpen(true); }}
+                style={({ pressed }) => [styles.iconActionBtn, { opacity: pressed ? 0.72 : 1 }]}
+              >
+                <MaterialCommunityIcons name={needsYouCount > 0 ? "bell-ring-outline" : "bell-outline"} size={20} color={needsYouCount > 0 ? p.accentText : p.ink} />
+                {needsYouCount > 0 ? <View testID="experimental-needs-bell-dot" style={[styles.bellDot, { backgroundColor: p.primary, borderColor: p.page }]} /> : null}
+              </Pressable>
+            </PocketGlassSurface>
+          </PocketGlassContainer>
+        </View>
       </View>
 
       {activeRoom ? (
@@ -497,16 +451,17 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
         />
       ) : null}
       {needsSheetOpen ? <ExperimentalNeedsYouSheet palette={p} onDismiss={dismissNeedsSheet} onError={onError} onPrefillReply={onPrefillReply} /> : null}
-      {workspaceOpen ? <ExperimentalWorkspaceSheet palette={p} workspaceTab={workspaceTab} onSelectTab={setWorkspaceTab} onOpenAgent={openAgentRoute} onDismiss={dismissWorkspaceSheet} /> : null}
     </View>
   );
 });
 
 const styles = StyleSheet.create({
-  headerRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", height: HERO_LAYOUT_HEIGHT_DP },
-  heroFrame: { width: HERO_LAYOUT_HEIGHT_DP, height: HERO_LAYOUT_HEIGHT_DP, alignItems: "center", justifyContent: "center" },
-  headerSide: { width: 108, flexDirection: "row", alignItems: "center", gap: 4 },
-  centerCluster: { flex: 1, minWidth: 0, alignItems: "center", justifyContent: "center" },
-  roomTitle: { minHeight: 44, maxWidth: "100%", alignItems: "center", justifyContent: "center", paddingHorizontal: 4 },
+  headerRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 52, gap: 8 },
+  switcherPill: { flex: 1, minWidth: 0, minHeight: 44, flexDirection: "row", alignItems: "center", gap: 9, paddingHorizontal: 8, paddingVertical: 4, borderRadius: radius.pill },
+  avatarRing: { width: 32, height: 32, borderRadius: 16, borderWidth: StyleSheet.hairlineWidth, alignItems: "center", justifyContent: "center", position: "relative" },
+  liveDot: { position: "absolute", right: -1, bottom: -1, width: 9, height: 9, borderRadius: 5, borderWidth: 1.5 },
+  headerActions: { flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 },
+  iconActionBtn: { width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center", position: "relative" },
+  bellDot: { position: "absolute", right: 8, top: 8, width: 8, height: 8, borderRadius: 4, borderWidth: 1.5 },
   queueItem: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, paddingVertical: 5, borderRadius: radius.pill, borderWidth: StyleSheet.hairlineWidth },
 });

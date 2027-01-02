@@ -143,16 +143,11 @@ export * from "./actionChainPlugin.ts";
 import type { SyncedUiStateV1 } from "./uiState.ts";
 export * from "./uiState.ts";
 import type {
-  AccountsCaptureParams,
-  AccountsCaptureResult,
-  AccountsListParams,
-  AccountsListResult,
-  AccountsRemoveParams,
-  AccountsRemoveResult,
-  AccountsSwitchParams,
-  AccountSwitchResult,
+  AccountsCaptureParams, AccountsCaptureResult, AccountsListParams, AccountsListResult,
+  AccountsRemoveParams, AccountsRemoveResult, AccountsSwitchParams, AccountSwitchResult,
 } from "./accountRegistry.ts";
 export * from "./accountRegistry.ts";
+export * from "./accountPoolSync.ts";
 import type {
   ViewerActivityFrame,
 } from "./assistantTriage.ts";
@@ -1395,15 +1390,16 @@ export interface RpcMethods {
     params: { window?: HostUsageWindow; forceRefresh?: boolean };
     result: HostUsageResult;
   };
-  /** Lists non-secret locally registered multi-account metadata on this host (zero tokens/secrets). */
   "accounts.list": { params: AccountsListParams; result: AccountsListResult };
-  /** Captures the host's currently logged-in OAuth credential(s) into the local private account vault. */
   "accounts.capture": { params: AccountsCaptureParams; result: AccountsCaptureResult };
-  /** Atomically switches a managed provider's active local credential slot with automatic rollback on failure. */
   "accounts.switch": { params: AccountsSwitchParams; result: AccountSwitchResult };
-  /** Removes a registered account slot and its local vaulted snapshot from the host. */
   "accounts.remove": { params: AccountsRemoveParams; result: AccountsRemoveResult };
   "accounts.rename": import("./accountRegistry.ts").AccountsRenameRpc;
+  "accounts.dedup": import("./accountPoolSync.ts").AccountsDedupRpc;
+  "accounts.revealLabels": import("./accountPoolSync.ts").AccountsRevealLabelsRpc;
+  "accounts.sync.beginReceive": import("./accountPoolSync.ts").AccountsSyncBeginReceiveRpc;
+  "accounts.sync.exportSealed": import("./accountPoolSync.ts").AccountsSyncExportSealedRpc;
+  "accounts.sync.importSealed": import("./accountPoolSync.ts").AccountsSyncImportSealedRpc;
   "accounts.switchAndRecover": import("./accountRecovery.ts").AccountsSwitchAndRecoverRpc;
   "accounts.recoverStuck": import("./accountRecovery.ts").AccountsRecoverStuckRpc;
   "accounts.policy.get": import("./accountRecovery.ts").AccountsPolicyGetRpc;

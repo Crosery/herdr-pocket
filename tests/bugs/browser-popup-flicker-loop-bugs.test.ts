@@ -219,7 +219,7 @@ class ScenarioFakePool {
 }
 
 describe("B-POP-01..B-POP-06: Bilibili click-to-video popup flicker loop regression", () => {
-  test("B-POP-01: full-chain Bilibili click -> target=_blank popup stays on p2 with 0 bounces, 0 default cdp/eval spam, and 2293x1284 viewport", async () => {
+  test("B-POP-01: full-chain Bilibili click -> target=_blank popup stays on p2 with 0 bounces, 0 default cdp/eval spam, and 2293x1284 viewport", async (t) => {
     const resolveActiveBrowserPages = (tabBadges as Record<string, unknown>).resolveActiveBrowserPages as
       | ((input: {
           portalPages?: ReadonlyArray<{ label?: string; title?: string; url?: string; active?: boolean }>;
@@ -347,6 +347,13 @@ describe("B-POP-01..B-POP-06: Bilibili click-to-video popup flicker loop regress
     });
 
     const p1 = pool.get("ai-ai-1-p1")!;
+    let netTimer: ReturnType<typeof setInterval> | null = null;
+    t.after(() => {
+      if (netTimer) clearInterval(netTimer);
+      unsub();
+      pm.stop();
+      pool.closeAll();
+    });
     // User clicks Bilibili video card -> target="_blank" popup
     pool.emitPopup({
       targetId: "T-BILI-VID-1",
@@ -355,14 +362,16 @@ describe("B-POP-01..B-POP-06: Bilibili click-to-video popup flicker loop regress
       title: "新人入坑必看！_bilibili",
     });
 
-    // High-frequency Bilibili background network activity on both tabs
-    const netTimer = setInterval(() => {
+    // High-frequency Bilibili background network activity on both tabs (40Hz tick cadence)
+    const NETWORK_TICK_INTERVAL_MS = 25;
+    netTimer = setInterval(() => {
       p1.fireNetworkTick();
       pool.get("ai-ai-1-p2")?.fireNetworkTick();
-    }, 25);
+    }, NETWORK_TICK_INTERVAL_MS);
 
     await new Promise((r) => setTimeout(r, 350));
     clearInterval(netTimer);
+    netTimer = null;
     unsub();
 
     const finalSpace = (await engine.getStatus()).spaces[0]!;
@@ -377,9 +386,6 @@ describe("B-POP-01..B-POP-06: Bilibili click-to-video popup flicker loop regress
 
     const undersizedVideoFrames = streamFrames.filter((f) => f.url?.includes("/video/") && (f.w !== 2293 || f.h !== 1284));
     assert.equal(undersizedVideoFrames.length, 0, "video popup frames must never flash 1280x820 geometry anomaly");
-
-    pm.stop();
-    pool.closeAll();
   });
 
   test("B-POP-06: rapid 6-popup burst with explicit dark-mode override & stale p1 RPCs has 0 backwards activePage jumps", async () => {
@@ -470,7 +476,9 @@ describe("B-POP-01..B-POP-06: Bilibili click-to-video popup flicker loop regress
     // Ensure viewport sync effect re-syncs when active livePageLabel changes
     const vpIdx = AI_BROWSER_TAB_PANE_SRC.indexOf("// Sync stage viewport when a space becomes live");
     assert.ok(vpIdx > 0, "viewport sync effect must exist");
-    const vpSlice = AI_BROWSER_TAB_PANE_SRC.slice(vpIdx, vpIdx + 550);
+    const vpEnd = AI_BROWSER_TAB_PANE_SRC.indexOf("]);", vpIdx);
+    assert.ok(vpEnd > vpIdx, "viewport sync useEffect must terminate with dependency array");
+    const vpSlice = AI_BROWSER_TAB_PANE_SRC.slice(vpIdx, vpEnd + 3);
     assert.match(
       vpSlice,
       /\blivePageLabel\b/,
@@ -478,9 +486,17 @@ describe("B-POP-01..B-POP-06: Bilibili click-to-video popup flicker loop regress
     );
   });
 
-  test("B-POP-08 (Chaos Stress): 50 rapid popups + 2,500 interleaved stale RPCs, network ticks, viewport resizes & status polls maintain 0 activePage hijacks", async () => {
+  test("B-POP-08 (Chaos Stress): 50 rapid popups + 2,500 interleaved stale RPCs, network ticks, viewport resizes & status polls maintain 0 activePage hijacks", async (t) => {
+    const CHAOS_POPUP_COUNT = 50;
+    const EXPECTED_TOTAL_PAGES = CHAOS_POPUP_COUNT + 1;
     const pool = new ScenarioFakePool();
-    const engine = new AiBrowserEngine({ pool: pool as unknown as CdpBrowserPool });
+    // Raise per-space/global page cap strictly for this 50-popup stress test so LRU governance
+    // does not evict background tabs while we verify all 51 pages keep full stage viewport.
+    const engine = new AiBrowserEngine({
+      pool: pool as unknown as CdpBrowserPool,
+      maxPagesPerSpace: EXPECTED_TOTAL_PAGES,
+      maxTotalPages: EXPECTED_TOTAL_PAGES,
+    });
     const activeOrder: number[] = [];
     const framesByPage = new Map<string, Array<{ w: number; h: number }>>();
     let lastPageNum = 1;
@@ -501,6 +517,13 @@ describe("B-POP-01..B-POP-06: Bilibili click-to-video popup flicker loop regress
     });
     pm.bindAiBrowserEngine(engine);
 
+    let unsub: (() => void) | null = null;
+    t.after(() => {
+      unsub?.();
+      pm.stop();
+      pool.closeAll();
+    });
+
     await engine.act({
       op: "open",
       spaceId: "chaos-1",
@@ -508,7 +531,7 @@ describe("B-POP-01..B-POP-06: Bilibili click-to-video popup flicker loop regress
       url: "https://www.bilibili.com/",
     });
     await engine.dispatchPortalInput("chaos-1", { type: "viewport", width: 2293, height: 1284, dpr: 1 });
-    const unsub = pm.subscribe("w-chaos", { portalId: "ptl-aib-chaos-1", fps: 45, maxWidth: 2560, quality: 82 }, (ev) => {
+    unsub = pm.subscribe("w-chaos", { portalId: "ptl-aib-chaos-1", fps: 45, maxWidth: 2560, quality: 82 }, (ev) => {
       if (ev.kind === "portal_frame" && ev.url) {
         const arr = framesByPage.get(ev.url) ?? [];
         arr.push({ w: ev.width, h: ev.height });
@@ -525,7 +548,7 @@ describe("B-POP-01..B-POP-06: Bilibili click-to-video popup flicker loop regress
     };
 
     const inflightOps: Promise<unknown>[] = [];
-    for (let i = 1; i <= 50; i += 1) {
+    for (let i = 1; i <= CHAOS_POPUP_COUNT; i += 1) {
       const targetId = `T-CHAOS-${i}`;
       // Emit duplicate popup notifications concurrently on every 5th popup
       pool.emitPopup({
@@ -587,18 +610,20 @@ describe("B-POP-01..B-POP-06: Bilibili click-to-video popup flicker loop regress
         pool.get(`ai-chaos-1-p${lastPageNum}`)?.fireNetworkTick();
       }
       if (i % 10 === 0) {
-        await new Promise((r) => setTimeout(r, 8));
+        await new Promise<void>((r) => setImmediate(r));
       }
     }
 
     await Promise.all(inflightOps);
-    await new Promise((r) => setTimeout(r, 40));
+    // Drain pending popup-attach microtasks/callbacks without a guessed literal delay.
+    await new Promise<void>((r) => setImmediate(r));
     unsub();
+    unsub = null;
 
     // Verify invariants across all 50 popups & 2,500+ chaos events:
     const finalStatus = await engine.getStatus();
     const sp = finalStatus.spaces.find((s) => s.id === "chaos-1")!;
-    assert.equal(sp.pages.length, 51, "50 popups (including concurrent duplicates) must produce exactly 51 pages");
+    assert.equal(sp.pages.length, EXPECTED_TOTAL_PAGES, "50 popups (including concurrent duplicates) must produce exactly 51 pages");
     assert.equal(sp.activePage, "p51", "final activePage must land cleanly on p51");
 
     // ZERO backwards jumps across the entire recorded timeline
@@ -616,8 +641,5 @@ describe("B-POP-01..B-POP-06: Bilibili click-to-video popup flicker loop regress
     // Every popup tab inherited full 2293x1284 stage viewport
     const wrongViewportPopups = [...pool.sessions.values()].filter((s) => s.viewportW !== 2293 || s.viewportH !== 1284);
     assert.equal(wrongViewportPopups.length, 0, "all 51 pages must preserve 2293x1284 viewport");
-
-    pm.stop();
-    pool.closeAll();
   });
 });

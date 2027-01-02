@@ -18,6 +18,7 @@ import {
   getPausedAccountIds, isAutoSwitchEnabledForProvider, isManagedAccountProvider, isSecretLikeAccountString,
   managedAccountProviderTitle, managedProviderForHarness, normalizeAutoAccountSwitchPolicy,
   pickBestSwitchableAccount,
+  type AccountSwitchManualActionItem,
   type AccountsLoginPollParams, type AccountsLoginSessionView, type AccountsLoginStartParams,
   type AccountsPolicyGetResult, type AccountsPolicySetParams, type AccountsRecoverStuckParams,
   type AccountsRecoverStuckResult, type AccountsSwitchAndRecoverParams, type AccountsSwitchAndRecoverResult,
@@ -228,6 +229,48 @@ export class QuotaAccountRecoveryManager {
     return true;
   }
 
+  /** Inspects currently running stale provider sessions so even credentials-only switches report truthful impact. */
+  summarizeProviderRunningAgents(provider: ManagedAccountProvider, switchTs = this.now()): {
+    runningAgentsAffected: number;
+    stillOnOldAccountKeys: string[];
+    missingSessionKeyAgentKeys: string[];
+    manualActionRequired: AccountSwitchManualActionItem[];
+  } {
+    const staleKeys: string[] = [];
+    const missingSessionKeys: string[] = [];
+    for (const agent of this.deps.listAgents()) {
+      if (agent.isShell || agent.exitedToShell || agent.dormant) continue;
+      if (managedProviderForHarness(agent.harness) !== provider) continue;
+      const term = this.deps.getTerminal(agent.localId);
+      const startedAt = this.deps.getProgramStartedAt(agent, term);
+      if (typeof startedAt === "number" && Number.isFinite(startedAt) && startedAt >= switchTs) continue;
+      staleKeys.push(agent.key);
+      if (!agent.sessionKey?.trim()) missingSessionKeys.push(agent.key);
+    }
+    const manualActionRequired: AccountSwitchManualActionItem[] = [];
+    if (missingSessionKeys.length > 0) {
+      manualActionRequired.push({
+        reason: "missing_session_key",
+        agentKeys: missingSessionKeys,
+        hint: "以下终端未绑定可续接会话 ID，请手动重启终端进程以加载新账号",
+      });
+    }
+    const remainingKeys = staleKeys.filter((k) => !missingSessionKeys.includes(k));
+    if (remainingKeys.length > 0) {
+      manualActionRequired.push({
+        reason: "sessions_still_on_old_account",
+        agentKeys: remainingKeys,
+        hint: "以下运行中会话仍持有旧账号内存凭据，重启或重拉后才会生效",
+      });
+    }
+    return {
+      runningAgentsAffected: staleKeys.length,
+      stillOnOldAccountKeys: staleKeys,
+      missingSessionKeyAgentKeys: missingSessionKeys,
+      manualActionRequired,
+    };
+  }
+
   /** Atomically switches to an explicit or best-available standby account and optionally recovers stuck sessions. */
   async switchAndRecover(params: AccountsSwitchAndRecoverParams, internalOpts?: { minRemainPct?: number; excludeAccountIds?: readonly string[] }): Promise<AccountsSwitchAndRecoverResult> {
     if (!isManagedAccountProvider(params.provider)) {
@@ -284,6 +327,9 @@ export class QuotaAccountRecoveryManager {
     if (!sw.ok) {
       return {
         ok: false, provider, switched: false, rolledBack: sw.rolledBack,
+        verifiedLiveIdentity: sw.verifiedLiveIdentity ?? false,
+        ...(sw.keychainAclBlocked ? { keychainAclBlocked: true } : {}),
+        ...(sw.manualActionRequired ? { manualActionRequired: sw.manualActionRequired } : {}),
         ...(sw.previousAccountId ? { previousAccountId: sw.previousAccountId } : {}),
         ...(sw.activeAccountId ? { activeAccountId: sw.activeAccountId } : {}),
         error: sw.error ?? "切换账号失败", errorCode: sw.errorCode ?? "swap_failed", accounts: sw.accounts, summaryText: sw.error ?? "切换账号失败",
@@ -301,21 +347,59 @@ export class QuotaAccountRecoveryManager {
     const freshAccounts = await this.deps.registry.listAccounts({ provider, sweepStandby: false }).catch(() => sw.accounts ?? currentAccounts);
     const nextActive = freshAccounts.find((a) => a.id === sw.activeAccountId) ?? freshAccounts.find((a) => a.isActive);
     const activeRemainPct = nextActive?.primaryRemainPct ?? targetRemainPct;
+    const preImpact = this.summarizeProviderRunningAgents(provider, switchTs);
+    const effectiveScope: QuotaRecoveryScope = params.scope ?? (params.recoverStuck === false ? "credentials_only" : "quota_stuck_only");
 
     let recovery: QuotaRecoveryReport | undefined;
-    if (params.recoverStuck !== false) {
+    if (params.recoverStuck !== false && effectiveScope !== "credentials_only") {
       const rec = await this.recoverStuck({
-        provider, scope: params.scope ?? "quota_stuck_only", agentKeys: params.agentKeys,
+        provider, scope: effectiveScope, agentKeys: params.agentKeys,
         autoContinue: params.autoContinue ?? true, continueText: params.continueText, lastSwitchAt: switchTs,
       });
       recovery = { provider, scope: rec.scope, resumed: rec.resumed, continued: rec.continued, skippedHealthy: rec.skippedHealthy, failed: rec.failed, summaryText: rec.summaryText, durationMs: rec.durationMs };
     }
 
+    const restartedAgentKeys = recovery ? recovery.resumed.map((r) => r.agentKey) : [];
+    const restartedSet = new Set(restartedAgentKeys);
+    const stillOnOldAccountKeys = preImpact.stillOnOldAccountKeys.filter((k) => !restartedSet.has(k));
+    const manualActionRequired: AccountSwitchManualActionItem[] = [...(sw.manualActionRequired ?? [])];
+    const crossRefusedKeys = (recovery?.failed ?? []).filter((f) => f.crossAccountRefused).map((f) => f.agentKey);
+    if (crossRefusedKeys.length > 0) {
+      manualActionRequired.push({
+        reason: "cross_account_resume_refused",
+        agentKeys: crossRefusedKeys,
+        hint: "以下会话归属旧账号，CLI 拒绝跨账号交互续接；请带交接摘要新开会话",
+      });
+    }
+    const missingKeyRemaining = preImpact.missingSessionKeyAgentKeys.filter((k) => !restartedSet.has(k) && !crossRefusedKeys.includes(k));
+    if (missingKeyRemaining.length > 0) {
+      manualActionRequired.push({
+        reason: "missing_session_key",
+        agentKeys: missingKeyRemaining,
+        hint: "以下终端未绑定可续接会话 ID，请手动重启终端进程以加载新账号",
+      });
+    }
+    const otherStillOld = stillOnOldAccountKeys.filter((k) => !crossRefusedKeys.includes(k) && !missingKeyRemaining.includes(k));
+    if (otherStillOld.length > 0) {
+      manualActionRequired.push({
+        reason: "sessions_still_on_old_account",
+        agentKeys: otherStillOld,
+        hint: "以下运行中会话仍持有旧账号内存凭据，重启或重拉后才会生效",
+      });
+    }
+
     const targetLabel = nextActive?.label ?? sw.activeAccountId ?? targetId;
     const pctNote = typeof activeRemainPct === "number" ? `（剩 ${Math.round(activeRemainPct)}%）` : "";
-    const summaryText = `已切换 ${managedAccountProviderTitle(provider)} 至 ${targetLabel}${pctNote}${recovery ? `；${recovery.summaryText}` : ""}`;
+    const oldNote = !recovery && stillOnOldAccountKeys.length > 0 ? `；仍有 ${stillOnOldAccountKeys.length} 个运行中会话需重启生效` : "";
+    const summaryText = `已切换 ${managedAccountProviderTitle(provider)} 至 ${targetLabel}${pctNote}${recovery ? `；${recovery.summaryText}` : oldNote}`;
     return {
       ok: true, provider, switched: true, rolledBack: false,
+      verifiedLiveIdentity: sw.verifiedLiveIdentity ?? true,
+      runningAgentsAffected: preImpact.runningAgentsAffected,
+      restartedAgentKeys,
+      stillOnOldAccountKeys,
+      ...(manualActionRequired.length > 0 ? { manualActionRequired } : {}),
+      ...(sw.keychainAclBlocked ? { keychainAclBlocked: true } : {}),
       ...(prevActive ? { previousAccountId: prevActive.id, previousAccountLabel: prevActive.label } : sw.previousAccountId ? { previousAccountId: sw.previousAccountId } : {}),
       ...(sw.activeAccountId ? { activeAccountId: sw.activeAccountId } : {}),
       activeAccountLabel: targetLabel, ...(activeRemainPct !== undefined ? { activeRemainPct } : {}),
@@ -331,10 +415,19 @@ export class QuotaAccountRecoveryManager {
     };
   }
 
-  /** Recovers quota-stuck sessions in place with hard health protection & bounded concurrency (<= 2). */
+  /** Recovers quota-stuck (and optionally idle/all stale) sessions in place with hard health protection & bounded concurrency (<= 2). */
   async recoverStuck(params: AccountsRecoverStuckParams): Promise<AccountsRecoverStuckResult> {
     const startMs = this.now();
     const scope: QuotaRecoveryScope = params.scope ?? "quota_stuck_only";
+    if (scope === "credentials_only") {
+      return {
+        ok: true, ...(params.provider ? { provider: params.provider } : {}), scope,
+        resumed: [], continued: [], skippedHealthy: [], failed: [],
+        summaryText: "仅切换凭据，未重启运行中会话", durationMs: Math.max(0, this.now() - startMs),
+      };
+    }
+    const classifyScope: QuotaRecoveryScope =
+      scope === "stuck_and_idle" || scope === "all_provider_agents" ? "all_stale_provider" : scope;
     const autoContinue = params.autoContinue !== false;
     const continueText = params.continueText?.trim() || QUOTA_RECOVERY_CONTINUE_TEXT;
     const resumed: QuotaRecoveredAgentItem[] = [];
@@ -353,15 +446,31 @@ export class QuotaAccountRecoveryManager {
       const programStartedAt = this.deps.getProgramStartedAt(agent, term);
       const hasSwarm = Boolean(this.deps.hasActiveSwarmOrSubagents?.(agent) || (agent.subagentsWorking ?? 0) > 0);
       const hasInline = this.deps.hasInlineQuotaError(agent.key);
-      let decision = classifyQuotaRecoveryEligibility({ agent, provider: params.provider, scope, hasInlineQuotaError: hasInline, hasActiveSwarmOrSubagents: hasSwarm, programStartedAt, lastSwitchAt, targetAgentKeys: targetSet });
+      let decision = classifyQuotaRecoveryEligibility({ agent, provider: params.provider, scope: classifyScope, hasInlineQuotaError: hasInline, hasActiveSwarmOrSubagents: hasSwarm, programStartedAt, lastSwitchAt, targetAgentKeys: targetSet });
       if (!decision.eligible && (decision.skipReason === "not_quota_stuck" || decision.skipReason === "healthy_working") && term && !isActualBareShell(term)) {
         const snap = await this.deps.snapshotTerminal(agent.localId).catch(() => ({ text: "", frame: null }));
         if (hasQuotaPopupOnScreen(snap.text, agent.harness)) {
-          decision = classifyQuotaRecoveryEligibility({ agent, provider: params.provider, scope, hasInlineQuotaError: hasInline, hasTerminalQuotaPopup: true, hasActiveSwarmOrSubagents: hasSwarm, programStartedAt, lastSwitchAt, targetAgentKeys: targetSet });
+          decision = classifyQuotaRecoveryEligibility({ agent, provider: params.provider, scope: classifyScope, hasInlineQuotaError: hasInline, hasTerminalQuotaPopup: true, hasActiveSwarmOrSubagents: hasSwarm, programStartedAt, lastSwitchAt, targetAgentKeys: targetSet });
+        }
+      }
+      // `all_provider_agents` also restarts non-swarm stale working sessions when they carry a resumable sessionKey.
+      if (!decision.eligible && scope === "all_provider_agents" && decision.skipReason === "healthy_working") {
+        if (agent.sessionKey?.trim()) {
+          decision = { eligible: true, reason: "stale_provider_session" };
+        } else {
+          decision = { eligible: false, skipReason: "no_session_key" };
         }
       }
       if (!decision.eligible) {
-        if (decision.skipReason === "healthy_working" || decision.skipReason === "active_subagents_or_swarm" || decision.skipReason === "already_on_new_account") {
+        if (decision.skipReason === "no_session_key" && (classifyScope === "all_stale_provider" || hasInline || agent.errored)) {
+          failed.push({
+            agentKey: agent.key, localId: agent.localId, harness: agent.harness,
+            ...(agent.title ? { title: agent.title } : {}),
+            ...(agent.programPid ? { oldPid: agent.programPid } : {}),
+            reason: "missing_session_key",
+            error: "终端未绑定可恢复会话 ID（缺少 sessionKey），请手动重启该终端以加载新账号",
+          });
+        } else if (decision.skipReason === "healthy_working" || decision.skipReason === "active_subagents_or_swarm" || decision.skipReason === "already_on_new_account") {
           skippedHealthy.push({ agentKey: agent.key, localId: agent.localId, harness: agent.harness, ...(agent.title ? { title: agent.title } : {}), ...(agent.sessionKey ? { sessionKey: agent.sessionKey } : {}), ...(agent.programPid ? { oldPid: agent.programPid } : {}), reason: healthySkipLabel(decision.skipReason) });
         }
         continue;

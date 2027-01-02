@@ -87,14 +87,13 @@ test("upgraded H5 profiles keep tasks, gated partners and a one-step return on t
       await page.waitFor(item(next));
     }
 
-    await click("mp-exp-tab-more", "phone-more-tasks");
-    assert.equal(await page.evalJson(`!!${item("phone-more-partners")}`), false);
-    await click("phone-more-tasks", "mobile-tasks-back-btn");
-    await click("mobile-tasks-back-btn", "mp-exp-tab-devices");
-    assert.equal(await page.evalJson(`${item("mp-exp-tab-devices")}.getAttribute("aria-current")`), "page");
+    await click("mp-exp-tab-assistant", "experimental-web-tasks-btn");
+    assert.equal(await page.evalJson(`!!${item("phone-partners-entry")}`), false);
+    await click("experimental-web-tasks-btn", "mobile-tasks-back-btn");
+    await click("mobile-tasks-back-btn", "mp-exp-tab-assistant");
+    assert.equal(await page.evalJson(`${item("mp-exp-tab-assistant")}.getAttribute("aria-current")`), "page");
     await page.evalJson("partners(true)");
-    await click("mp-exp-tab-more", "phone-more-partners");
-    await click("phone-more-partners", "phone-partners-back");
+    await click("phone-partners-entry", "phone-partners-back");
     assert.equal(await page.evalJson(`!!${item("tea-side-toggle-wide-btn")}`), false);
     assert.equal(await page.evalJson(`!!${item("tea-side-open-full-btn")}`), false);
     const drift = await page.evalJson(`(() => {
@@ -107,25 +106,18 @@ test("upgraded H5 profiles keep tasks, gated partners and a one-step return on t
     await click("tea-comp-tab-chats", "tea-side-dm-row");
     await click("tea-side-dm-row", "tea-side-thread-back-btn");
     await click("tea-side-thread-back-btn", "phone-partners-back");
-    await click("phone-partners-back", "mp-exp-tab-devices");
-    assert.equal(await page.evalJson(`${item("mp-exp-tab-devices")}.getAttribute("aria-current")`), "page");
-    await click("mp-exp-tab-more", "phone-more-settings");
-    await click("phone-more-settings", "phone-setting-labs");
+    await click("phone-partners-back", "mp-exp-tab-assistant");
+    assert.equal(await page.evalJson(`${item("mp-exp-tab-assistant")}.getAttribute("aria-current")`), "page");
+    await click("mp-exp-tab-settings", "phone-setting-about");
+    await click("phone-setting-about", "phone-setting-labs");
     await click("phone-setting-labs", "phone-settings-back");
     await page.waitFor('document.querySelector(".phone-detail")?.innerText.includes("伙伴")');
     assert.doesNotMatch(await page.evalJson("document.body.innerText"), /经典布局|切回经典|聚焦极简布局|实验性新版界面/);
-    await click("phone-settings-back", "phone-setting-labs");
-    await click("phone-settings-back", "mp-exp-tab-devices");
+    await click("phone-settings-back", "phone-setting-about");
+    await click("mp-exp-tab-devices", "mp-exp-tab-devices");
     assert.equal(await page.evalJson(`${item("mp-exp-tab-devices")}.getAttribute("aria-current")`), "page");
-    const key = await page.evalJson("window.pinnedKey");
-    const pin = "mobile-qs-pin-" + key;
     await click("mp-exp-tab-agents", "mp-exp-scope-trigger");
-    await click("mp-exp-scope-trigger", pin);
-    assert.equal(await page.evalJson(`${item(pin)}.getAttribute("aria-pressed")`), "true");
-    await page.evalJson(`${item(pin)}.click()`);
-    await page.waitFor("readPins().length === 0");
-    await page.evalJson(`${item(pin)}.click()`);
-    await page.waitFor("readPins()[0] === window.pinnedKey");
+    await click("mp-exp-scope-trigger", "mp-exp-scope-open-projects");
     await page.setViewport(1440, 900);
     await page.evalJson("desktopPartner()");
     await page.waitFor(item("tea-side-toggle-wide-btn"));

@@ -196,7 +196,7 @@ import {
   type EqualAreaGridPlan,
   type SpatialTabLayout,
 } from "./spatialLayout.ts";
-import { HotRead } from "./hotRead.ts";
+import { HotRead } from "./hotRead.ts"; import { AdaptiveBackoffScheduler, HOST_SWR_REVISION_WAIT_MS, HOST_SWR_STALE_WINDOW_MS, HOST_USAGE_TTL_FULL_MS, HOST_USAGE_TTL_LITE_MS, HostRpcPerfTracker, setSharedProbePressureReader, sharedHeavyProbeGate } from "./rpcProbeIsolation.ts";
 import { CachedModelCatalog, RevisionHotCache } from "./hotReadCache.ts";
 import { BoundedUnifloSemaphore, UNIFLO_JSON_WORKER_BYTES } from "./unifloTransport.ts";
 import { AdaptiveDebouncer, AgentSnapshotDiffer, FOREGROUND_INTERACTIVE_RPCS, HostLoadController, runBoundedWithYield } from "./hostBackpressure.ts";
@@ -234,7 +234,7 @@ import {
 } from "./usage.ts";
 import { shouldSkipSessionOfInAgentUsage } from "./usagePerformanceHelpers.ts";
 import { AccountRegistryManager } from "./accountRegistry.ts";
-import { registerExternalAccountChangeHook } from "./accountVaultAgy.ts"; import { createHostQuotaRecoveryManager, QuotaAccountRecoveryManager } from "./quotaAccountRecovery.ts";
+import { AccountPoolSyncHostController, isAuthorizedOwnerViewerCaller } from "./accountPoolSyncHost.ts"; import { registerExternalAccountChangeHook } from "./accountVaultAgy.ts"; import { createHostQuotaRecoveryManager, QuotaAccountRecoveryManager } from "./quotaAccountRecovery.ts";
 import { scanAgentListeningPorts, stopAgentListeningPort } from "./ports.ts";
 import { runPaletteSearch, searchWorkspaceFiles, type PaletteSearchLiveTranscript, type PaletteSearchRoot } from "./paletteSearch.ts";
 import { mergeHerdrWorkspacesIntoSpaces, syncCoreAgentsToHerdr, syncSpacesBidirectional } from "./spaceBridge.ts";
@@ -283,7 +283,7 @@ const MUTATING = new Set([
   "files.write", "files.delete", "portal.open", "portal.input", "portal.close", "browser.act",
   "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install", "cu.setup",
   "cu.setEnabled", "cu.setWindowMoveConsent", "skill.install", "acp.prompt", "acp.cancel", "actionChain.run", "actionChain.cancel",
-  "accounts.capture", "accounts.switch", "accounts.remove", "accounts.rename", "accounts.switchAndRecover", "accounts.recoverStuck", "accounts.policy.set", "accounts.loginStart",
+  "accounts.capture", "accounts.switch", "accounts.remove", "accounts.rename", "accounts.dedup", "accounts.sync.beginReceive", "accounts.sync.importSealed", "accounts.switchAndRecover", "accounts.recoverStuck", "accounts.policy.set", "accounts.loginStart",
   "assistant.service.register", "assistant.service.restart", "assistant.service.stop",
 ]);
 
@@ -661,7 +661,7 @@ export class Host {
   private activeControlRpcMethods = new Map<string, number>();
   toolUpdater: ToolUpdateManager;
   sessionRestorer: AgentSessionRestorer;
-  private accountRegistryInstance: AccountRegistryManager | null = null; private quotaRecoveryInstance: QuotaAccountRecoveryManager | null = null;
+  private accountRegistryInstance: AccountRegistryManager | null = null; private quotaRecoveryInstance: QuotaAccountRecoveryManager | null = null; private accountPoolSyncInstance: AccountPoolSyncHostController | null = null;
   private getAccountRegistry(): AccountRegistryManager {
     if (!this.accountRegistryInstance) {
       this.accountRegistryInstance = new AccountRegistryManager({
@@ -681,6 +681,7 @@ export class Host {
     return this.accountRegistryInstance;
   }
   private getQuotaRecovery(): QuotaAccountRecoveryManager { return (this.quotaRecoveryInstance ??= createHostQuotaRecoveryManager({ registry: this.getAccountRegistry(), vaultRoot: join(stateDir(), "account-vault"), hostId: () => this.deviceId || undefined, hc: this.hc, uniflo: this.uniflo, listAgents: () => this.collect(), hasInlineQuotaError: (k) => { const e = this.inlineQuotaErrorByAgent.get(k); return Boolean(e && isQuotaOrRateLimitErrorKind(e.error.kind)); }, clearInlineQuotaError: (k) => { this.inlineQuotaErrorByAgent.delete(k); this.inlineErrorNotedByAgent.clear(k); }, getProgramStartedAt: (a, t) => (a.programPid ? this.procStarts.get(a.programPid) : undefined) ?? t?.created_ms, wrapShellCommand: (addr, cmd, shell, term) => this.sessionBindings.resume(addr, cmd, this.hrpEnabled, shell, term), refreshProviderQuota: (p) => refreshProviderQuotaNow(p).then(() => undefined), onAutoSwitchNotice: (r) => this.note("info", "accounts.auto_switch", r.summaryText, { provider: r.provider, activeAccountId: r.activeAccountId }) })); }
+  private getAccountPoolSync(): AccountPoolSyncHostController { return (this.accountPoolSyncInstance ??= new AccountPoolSyncHostController({ registry: this.getAccountRegistry(), hostId: () => this.deviceId || this.opts.config.name || hostname() || "local-host", isOwnerCaller: (from) => isAuthorizedOwnerViewerCaller(from, { hostDeviceId: this.deviceId || undefined, getDeviceKind: (id) => this.devices.get(id)?.kind }) })); }
   private waking = new Map<string, { initial: Agent; promise: Promise<WakeBinding> }>();
   // The requester knows the pre-launch address/session. Local reply authorization still requires the new PID.
   private peerWakeRecipients = new Map<string, PeerAgentRef>();
@@ -839,7 +840,9 @@ export class Host {
   /** Space and tab names from the desktop app; the last good copy is kept while its window is closed. */
   private names: AppNames | undefined;
   private namesSig = "";
-  private namesTimer: NodeJS.Timeout | null = null;
+  private namesInFlight: Promise<void> | null = null;
+  private namesScheduler = new AdaptiveBackoffScheduler({ shouldDefer: () => this.loadCtrl.shouldDeferBackground("names"), run: async () => { const prev = this.namesSig; await this.refreshNames(); return this.namesSig !== prev; } });
+  private rpcPerf = new HostRpcPerfTracker({ emitSlow: (msg, data) => this.note("warn", "perf.host_rpc", msg, data) });
   /** Resolved space folders cached from `spaces.list` so empty `agent.create` folder inherits live cwd. */
   private spaceFolders = new Map<string, string>();
   /** Set once the user explicitly deletes `~` so empty/bare-shell default `~` stays suppressed. */
@@ -858,8 +861,8 @@ export class Host {
   private observedModels = new ObservedModels();
   private postSwitchModelRechecks = new PostSwitchModelRechecker({ isStopped: () => this.stopped, resolve: (k) => this.resolve(k), readModelText: (a) => this.readModelText(a), observedModels: this.observedModels, onObserved: (a) => { this.modelReads.drop(this.modelReadKey(a)); this.publishNow(); } });
   // Match one normal screen scan. Selection changes explicitly invalidate rather than waiting for TTL.
-  private modelReads = new HotRead<AgentModelsResult>(MODEL_READ_TTL_MS); private hotModelCatalog = new CachedModelCatalog(modelCatalogCache);
-  private appSpacesReads = new HotRead<Awaited<ReturnType<HerdrApp["spaces"]>>>(APP_SPACES_READ_TTL_MS);
+  private modelReads = new HotRead<AgentModelsResult>(MODEL_READ_TTL_MS, { swr: { staleMaxAgeMs: HOST_SWR_STALE_WINDOW_MS } }); private hotModelCatalog = new CachedModelCatalog(modelCatalogCache);
+  private appSpacesReads = new HotRead<Awaited<ReturnType<HerdrApp["spaces"]>>>(APP_SPACES_READ_TTL_MS, { swr: { staleMaxAgeMs: HOST_SWR_STALE_WINDOW_MS, allowAnyKeyStale: true, waitMs: () => (this.loadCtrl.pressure === "normal" ? HOST_SWR_REVISION_WAIT_MS : 0) } });
   private usageReads = new RevisionHotCache<Awaited<ReturnType<typeof getAgentUsageReport>>>();
   private agyVersions = new HotRead<string | undefined>(10 * 60_000);
   private agyVersion(a: Agent) {
@@ -872,7 +875,7 @@ export class Host {
       return version.trim().match(/^(?:agy\s+)?(\d+\.\d+\.\d+)$/)?.[1];
     });
   }
-  private commandsReads = new HotRead<Awaited<ReturnType<typeof scanAgentSlashCommands>>>(AGENT_COMMANDS_READ_TTL_MS);
+  private commandsReads = new HotRead<Awaited<ReturnType<typeof scanAgentSlashCommands>>>(AGENT_COMMANDS_READ_TTL_MS, { swr: { staleMaxAgeMs: HOST_SWR_STALE_WINDOW_MS } });
   private childrenReads = new RevisionHotCache<{ sessions: Awaited<ReturnType<UnifloAdapter["children"]>> }>();
   private appSpacesKey(): string {
     if (this.hc.terminals.size === 0) return "empty";
@@ -1204,7 +1207,7 @@ export class Host {
   constructor(opts: HostOptions) {
     this.opts = opts; this.testSandbox = createHostTestSandbox({ restoreStatePath: opts.restoreStatePath, allowRealLocalServices: opts.allowRealLocalServices });
     // H1: never block Host's 100ms publishNow() event loop with synchronous JSONL tail reads.
-    this.uniflo.asyncTranscriptMeta = true;
+    this.uniflo.asyncTranscriptMeta = true; setSharedProbePressureReader(() => ({ pressure: this.loadCtrl.pressure, foregroundRpcs: this.loadCtrl.foregroundRpcs }));
     const out = opts.log ?? ((m: string) => console.log(formatHostdLogLine(m)));
     this.logOut = out;
     // Every plain line also goes to the relay's log, so trouble here can be seen from there.
@@ -1635,13 +1638,9 @@ export class Host {
     }
     this.stopTelemetry = startHostTelemetry(
       (level, kind, msg, data) => this.note(level, kind, msg, data),
-      () => ({
-        agentCount: this.agents.length,
-        activeStreams: this.streamStops.size,
-        directPeers: this.direct.connected().length,
-      }),
+      () => ({ agentCount: this.agents.length, activeStreams: this.streamStops.size, directPeers: this.direct.connected().length, portal: this.portal.browser.getRuntimeStats() }),
       60_000,
-      { onEventLoopSample: (sample) => { this.loadCtrl.observeLag(sample.lagMs); } },
+      { onEventLoopSample: (sample) => { this.loadCtrl.observeLag(sample.lagMs); }, drainRpcPulse: () => this.rpcPerf.drainPulseSummary() },
     );
     this.screenQueueTimer = setInterval(() => {
       if (!this.loadCtrl.shouldDeferBackground("screenQueue")) void this.refreshScreenQueues();
@@ -1744,13 +1743,13 @@ export class Host {
         }
       });
       this.hc.on("doc", () => {
+        this.namesScheduler.notifyEvent();
         void this.refreshNames().then(() => this.publish());
       });
       this.hc.start();
       this.sessionRestorer.scheduleRecovery();
       void this.refreshNames();
-      this.namesTimer = setInterval(() => { if (!this.loadCtrl.shouldDeferBackground("names")) void this.refreshNames(); }, 10_000);
-      this.namesTimer.unref?.();
+      this.namesScheduler.start();
       added.push(`herdr GUI core (hc) ${this.hc.version ?? ""}`.trim());
     }
     if (herdr) {
@@ -1788,7 +1787,7 @@ export class Host {
       version: PROTOCOL_VERSION,
       platform: platform(),
       sources: this.sources,
-      capabilities: { guardedIdleClose: this.idleClose.supported(), workspaceImport: !this.opts.readOnly && this.sources.includes("hc"), transientAutoResume: !this.opts.readOnly },
+      capabilities: { guardedIdleClose: this.idleClose.supported(), workspaceImport: !this.opts.readOnly && this.sources.includes("hc"), transientAutoResume: !this.opts.readOnly, serverMigration: true },
       appVersion: HOSTD_VERSION,
       tools: this.tools(),
     });
@@ -1810,7 +1809,7 @@ export class Host {
     for (const t of this.resetRefreshTimers) clearTimeout(t);
     this.resetRefreshTimers.clear();
     this.postSwitchModelRechecks.clearAll();
-    if (this.namesTimer) clearInterval(this.namesTimer);
+    this.namesScheduler.stop(); setSharedProbePressureReader(null);
     if (this.sourceTimer) clearInterval(this.sourceTimer);
     if (this.logTimer) clearInterval(this.logTimer);
     if (this.urgentLogTimer) { clearTimeout(this.urgentLogTimer); this.urgentLogTimer = null; }
@@ -1845,7 +1844,7 @@ export class Host {
     stopSharedOpenCuAutoUpdater();
     void shutdownComputerUsePlugin();
     this.chunkedPut.dispose();
-    this.accountRegistryInstance?.stop(); this.quotaRecoveryInstance?.stop(); this.transientAutoResume.stop();
+    this.accountRegistryInstance?.stop(); this.quotaRecoveryInstance?.stop(); this.accountPoolSyncInstance?.stop(); this.transientAutoResume.stop();
     this.assistantServices.close();
     void this.directP2p.stop(); this.direct.stop(); this.webrtc.stop();
     for (const stop of this.streamStops.values()) stop();
@@ -1861,26 +1860,23 @@ export class Host {
 
   // -------------------------------------------------------------------------
 
-  /** Re-reads the desktop app's space and tab names (a rename there does not always reach hc). */
+  /** Re-reads the desktop app's space and tab names (single-flight + probe-gated). */
   private async refreshNames(): Promise<void> {
-    let names: AppNames;
-    try {
-      names = await this.app.names(this.hc.terminals);
-    } catch (e) {
-      if (e instanceof NoDesktopApp) return;
-      const fallback = this.app.namesFromDocs(this.hc.terminals);
-      if (!fallback || (this.names && fallback.spaces.size === 0)) return;
-      names = fallback;
-    }
-    const sig = JSON.stringify([
-      [...names.spaces],
-      [...names.tabs],
-      [...(names.terminals?.entries() ?? [])],
-    ]);
-    if (sig === this.namesSig) return;
-    this.namesSig = sig;
-    this.names = names;
-    this.publish();
+    if (this.namesInFlight) return this.namesInFlight;
+    const run = (async () => {
+      let names: AppNames;
+      try { names = await sharedHeavyProbeGate.run(() => this.app.names(this.hc.terminals), "background"); } catch (e) {
+        if (e instanceof NoDesktopApp) return;
+        const fallback = this.app.namesFromDocs(this.hc.terminals);
+        if (!fallback || (this.names && fallback.spaces.size === 0)) return;
+        names = fallback;
+      }
+      const sig = JSON.stringify([[...names.spaces], [...names.tabs], [...(names.terminals?.entries() ?? [])]]);
+      if (sig === this.namesSig) return;
+      this.namesSig = sig; this.names = names; this.publish();
+    })().finally(() => { if (this.namesInFlight === run) this.namesInFlight = null; });
+    this.namesInFlight = run;
+    return run;
   }
 
   collect(): Agent[] {
@@ -2930,6 +2926,7 @@ export class Host {
       const result = await handler((f.params ?? {}) as never, f.from);
       reply({ type: "rpc_result", id: f.id, result });
       const ms = Date.now() - t0;
+      this.rpcPerf?.record({ method: f.method, ms, ok: true, pressure: this.loadCtrl?.pressure ?? "normal", fgRpcs: this.loadCtrl?.foregroundRpcs ?? 0 });
       if (MUTATING.has(f.method) || MUTATING.has(method)) {
         const inp = f.method === "portal.input" ? (f.params as { input?: { type?: string; action?: string } } | undefined)?.input : undefined;
         const quietPortalTick = inp?.type === "ack" || inp?.type === "wheel" || (inp?.type === "pointer" && (inp.action === "move" || inp.action === "drag"));
@@ -2948,10 +2945,11 @@ export class Host {
       reply({ type: "rpc_result", id: f.id, error });
       const portalInputType = f.method === "portal.input" ? (f.params as { input?: { type?: string } } | undefined)?.input?.type : undefined;
       const quiet = (error.code === "not_found" && (!MUTATING.has(f.method) || portalInputType === "ack" || portalInputType === "config")) || (e instanceof SessionReadFailure && e.duplicate);
+      const errMs = Date.now() - t0;
+      this.rpcPerf?.record({ method: f.method, ms: errMs, ok: false, pressure: this.loadCtrl?.pressure ?? "normal", fgRpcs: this.loadCtrl?.foregroundRpcs ?? 0 });
       if (!quiet) {
         this.note(error.code === "internal" ? "error" : "warn", "rpc", `${f.method} from ${this.who(f.from)} failed: ${error.code}${omitPayload ? "" : ": " + error.message}`, {
-          ...(callSummary(logParams) ?? {}),
-          ms: Date.now() - t0,
+          ...(callSummary(logParams) ?? {}), ms: errMs,
         });
       }
     } finally {
@@ -6559,7 +6557,7 @@ export class Host {
         cacheKey: JSON.stringify([target.owner, p.sub ?? "", target.key]),
         revision: `${target.owner}:${this.uniflo.childrenRevision(target.key)}`,
         ttlMs: this.uniflo.live ? 30_000 : SESSION_CHILDREN_READ_TTL_MS,
-        staleFallbackMs: SESSION_CHILDREN_STALE_FALLBACK_MS,
+        staleFallbackMs: SESSION_CHILDREN_STALE_FALLBACK_MS, staleWhileRevalidateMs: SESSION_CHILDREN_STALE_FALLBACK_MS, swrWaitMs: this.loadCtrl.pressure === "normal" ? HOST_SWR_REVISION_WAIT_MS : 0,
         sessionKey: target.key,
         cache: this.childrenReads,
         load: () => this.uniflo.children(target.key),
@@ -6590,7 +6588,7 @@ export class Host {
           ? Promise.resolve(this.herdr.workspaces)
           : null;
       try {
-        spaces = await this.appSpacesReads.get(this.appSpacesKey(), () => this.app.spaces(this.hc.terminals));
+        spaces = await this.appSpacesReads.get(this.appSpacesKey(), () => this.app.spaces(this.hc.terminals, (fn) => sharedHeavyProbeGate.run(fn, "high")));
       } catch (e) {
         // Without the desktop app (Windows, servers) or when its window is closed, hc still runs terminals.
         if (e instanceof NoDesktopApp) {
@@ -7214,7 +7212,7 @@ export class Host {
       if (a.isShell) return { harness: a.harness, commands: [] };
       const cacheKey = `${a.harness}\0${a.cwd ?? ""}`;
       const [commands, agyVersion] = await Promise.all([
-        this.commandsReads.get(cacheKey, () => this.withBgRpc(() => scanAgentSlashCommands(a.harness, a.cwd), "high")), this.agyVersion(a),
+        this.commandsReads.get(cacheKey, () => this.withBgRpc(() => sharedHeavyProbeGate.run(() => scanAgentSlashCommands(a.harness, a.cwd), "high"), "high")), this.agyVersion(a),
       ]);
       return { harness: a.harness, commands, ...(agyVersion ? { agyVersion } : {}) };
     },
@@ -7223,7 +7221,7 @@ export class Host {
       const key = shouldSkipSessionOfInAgentUsage(a, isLite) ? a.sessionKey : ((await this.sessionOf(p.agent, undefined).catch(() => null)) ?? a.sessionKey);
       const quotaRev = getUsageQuotaRevision(), sessionRev = key ? this.uniflo.sessionRevision(key) : 0;
       const revision = `${quotaRev}:${unifloReady ? 1 : 0}:${sessionRev}:${a.model ?? ""}:${a.turn ?? 0}:${a.contextTokens ?? ""}:${a.costUsd ?? ""}:${isLite ? getUsageWindowCacheStamp() : ""}`;
-      return this.usageReads.getOrLoad(`${binding(a)}:${key ?? ""}:${isLite ? "lite" : "full"}`, { revision, ttlMs: isLite ? 30_000 : 15_000, tags: key ? [key, a.key] : [a.key] }, () =>
+      return this.usageReads.getOrLoad(`${binding(a)}:${key ?? ""}:${isLite ? "lite" : "full"}`, { revision, ttlMs: isLite ? HOST_USAGE_TTL_LITE_MS : HOST_USAGE_TTL_FULL_MS, staleWhileRevalidateMs: HOST_SWR_STALE_WINDOW_MS, swrWaitMs: this.loadCtrl.pressure === "normal" ? HOST_SWR_REVISION_WAIT_MS : 0, tags: key ? [key, a.key] : [a.key] }, () =>
         this.withBgRpc(() => getAgentUsageReport(a, { uniflo: this.uniflo, unifloReady, sessionKey: key ?? undefined, lite: isLite, quotaRevision: quotaRev })),
       );
     },
@@ -7288,37 +7286,31 @@ export class Host {
     },
     "accounts.switch": async (p) => {
       this.writable();
-      if (!isManagedAccountProvider(p?.provider)) {
-        throw new RpcFailure("bad_request", `unsupported account provider: ${String(p?.provider)}`);
-      }
+      if (!isManagedAccountProvider(p?.provider)) throw new RpcFailure("bad_request", `unsupported account provider: ${String(p?.provider)}`);
       const accountId = typeof p?.accountId === "string" ? p.accountId.trim() : "";
-      if (!accountId) {
-        throw new RpcFailure("bad_request", "accountId is required");
-      }
+      if (!accountId) throw new RpcFailure("bad_request", "accountId is required");
       const registry = this.getAccountRegistry();
       const switched = await registry.switchAccount(p.provider, accountId);
-      if (switched.ok) {
-        await refreshProviderQuotaNow(p.provider).catch(() => undefined);
-        const freshAccounts = await registry.listAccounts({ provider: p.provider, sweepStandby: false }).catch(() => switched.accounts);
-        return { ...switched, accounts: freshAccounts };
-      }
-      return switched;
+      if (!switched.ok) return switched;
+      await refreshProviderQuotaNow(p.provider).catch(() => undefined);
+      const freshAccounts = await registry.listAccounts({ provider: p.provider, sweepStandby: false }).catch(() => switched.accounts);
+      const impact = this.getQuotaRecovery().summarizeProviderRunningAgents(p.provider);
+      const manual = [...(switched.manualActionRequired ?? []), ...impact.manualActionRequired];
+      return { ...switched, accounts: freshAccounts, runningAgentsAffected: impact.runningAgentsAffected, restartedAgentKeys: [], stillOnOldAccountKeys: impact.stillOnOldAccountKeys, ...(manual.length > 0 ? { manualActionRequired: manual } : {}) };
     },
     "accounts.remove": async (p) => {
       this.writable();
-      if (!isManagedAccountProvider(p?.provider)) {
-        throw new RpcFailure("bad_request", `unsupported account provider: ${String(p?.provider)}`);
-      }
+      if (!isManagedAccountProvider(p?.provider)) throw new RpcFailure("bad_request", `unsupported account provider: ${String(p?.provider)}`);
       const accountId = typeof p?.accountId === "string" ? p.accountId.trim() : "";
-      if (!accountId) {
-        throw new RpcFailure("bad_request", "accountId is required");
-      }
-      const registry = this.getAccountRegistry();
-      return registry.removeAccount(p.provider, accountId, {
-        allowActive: p?.allowActive === true,
-      });
+      if (!accountId) throw new RpcFailure("bad_request", "accountId is required");
+      return this.getAccountRegistry().removeAccount(p.provider, accountId, { allowActive: p?.allowActive === true });
     },
     "accounts.rename": async (p) => { this.writable(); if (!isManagedAccountProvider(p?.provider)) throw new RpcFailure("bad_request", `unsupported account provider: ${String(p?.provider)}`); return this.getAccountRegistry().renameAccount(p.provider, String(p?.accountId ?? "").trim(), String(p?.label ?? "")); },
+    "accounts.dedup": (p) => { if (!p?.dryRun) this.writable(); return this.getAccountPoolSync().dedup(p); },
+    "accounts.revealLabels": (p, from) => this.getAccountPoolSync().revealLabels(p, from),
+    "accounts.sync.beginReceive": async (p, from) => { this.writable(); return this.getAccountPoolSync().beginReceive(p, from); },
+    "accounts.sync.exportSealed": (p, from) => this.getAccountPoolSync().exportSealed(p, from),
+    "accounts.sync.importSealed": (p, from) => { this.writable(); return this.getAccountPoolSync().importSealed(p, from); },
     "accounts.switchAndRecover": (p) => { this.writable(); return this.getQuotaRecovery().switchAndRecover(p); }, "accounts.recoverStuck": (p) => { this.writable(); return this.getQuotaRecovery().recoverStuck(p); },
     "accounts.policy.get": async () => this.getQuotaRecovery().getPolicy(), "accounts.policy.set": async (p) => { this.writable(); return this.getQuotaRecovery().setPolicy(p); },
     "accounts.loginStart": (p) => { this.writable(); return this.getQuotaRecovery().startManagedLogin(p); }, "accounts.loginPoll": async (p) => { if (p?.cancel) this.writable(); return this.getQuotaRecovery().pollManagedLogin(p); },

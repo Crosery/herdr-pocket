@@ -356,7 +356,7 @@ describe("RC-M1: PhoneAssistantHero & ExperimentalAssistantHub fixed header heig
     assert.ok(Math.abs(restoredTransform[0]!.scale - 1) < 1e-6);
   });
 
-  test("ExperimentalAssistantHub locks headerRow to fixed HERO_LAYOUT_HEIGHT_DP (72dp) in Light & Dark and index layout guard filters sub-pixel noise", () => {
+  test("ExperimentalAssistantHub keeps compact 52dp single-row topbar in Light & Dark and index layout guard filters sub-pixel noise", () => {
     useLive.setState({ devices: { h1: makeDevice("h1", true, "Mac") }, agents: { h1: [] } });
     useAssistant.setState({ items: [] });
 
@@ -378,9 +378,9 @@ describe("RC-M1: PhoneAssistantHero & ExperimentalAssistantHub fixed header heig
       });
       const headerRows = findNodes(
         tree,
-        (n) => n.tag === "View" && flattenStyle(n.props.style).height === HERO_LAYOUT_HEIGHT_DP && flattenStyle(n.props.style).flexDirection === "row",
+        (n) => n.tag === "View" && flattenStyle(n.props.style).minHeight === 52 && flattenStyle(n.props.style).flexDirection === "row",
       );
-      assert.equal(headerRows.length, 1, `dark=${dark}: ExperimentalAssistantHub headerRow must have fixed height ${HERO_LAYOUT_HEIGHT_DP}dp`);
+      assert.equal(headerRows.length, 1, `dark=${dark}: ExperimentalAssistantHub headerRow must stay locked at compact 52dp single-row`);
     }
 
     // Sub-pixel layout height guard for AssistantChatBody.handleListLayout

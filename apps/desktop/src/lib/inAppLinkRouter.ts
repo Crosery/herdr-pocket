@@ -4,6 +4,12 @@ const { createContext, createElement, useContext, useMemo, useState } = React;
 const useSafeLayoutEffect = React.useLayoutEffect ?? React.useEffect;
 import type { Agent, PortalItem } from "@herdr-pocket/protocol";
 import { localHostIdStore } from "./fonts";
+import {
+  beginPendingRemoteLinkTab,
+  promotePendingRemoteLinkTab,
+  rollbackPendingRemoteLinkTab,
+} from "./remoteLinkPending";
+import { ensureDirectLinkNow } from "./relay";
 import { findAgent, liveStore, settingsStore } from "./store";
 import { openAgentFileTarget, parseFileTarget } from "./openFileTarget";
 import {
@@ -303,11 +309,23 @@ function validateSource(source: RemoteLinkSource): RemoteLinkIssue | null {
   return null;
 }
 
+let portalClientModulePromise: Promise<typeof import("./portalClient")> | null = null;
+function loadPortalClientModule(): Promise<typeof import("./portalClient")> {
+  if (!portalClientModulePromise) {
+    portalClientModulePromise = import("./portalClient").catch((err) => {
+      portalClientModulePromise = null;
+      throw err;
+    });
+  }
+  return portalClientModulePromise;
+}
+
 const defaultRemoteRuntime: RemoteLinkRuntime = {
   validate: validateSource,
   copy: copyToClipboard,
   open: async (host, request, beforePublish, beforeDispatch) => {
-    const { openPortalSurface } = await import("./portalClient");
+    ensureDirectLinkNow(host, false);
+    const { openPortalSurface } = await loadPortalClientModule();
     beforeDispatch();
     return openPortalSurface(host, request, beforePublish);
   },
@@ -422,6 +440,18 @@ export function RemoteLinkScope({
     let live = true;
     const source = bindViewer({
       deviceId: deviceId ?? "", agentKey, sessionScopeKey, notify, present,
+      onOpening: ({ deviceId: targetHostId, agentKey: targetAgentKey, url }) => {
+        ensureDirectLinkNow(targetHostId, false);
+        return beginPendingRemoteLinkTab({ hostId: targetHostId, agentKey: targetAgentKey, url })?.id ?? null;
+      },
+      onOpened: (pendingId, item) => {
+        if (!promotePendingRemoteLinkTab(pendingId, item)) {
+          present(item);
+        }
+      },
+      onOpenFailed: (pendingId) => {
+        rollbackPendingRemoteLinkTab(pendingId);
+      },
       isCurrent: () => live && visible,
     });
     return { source, mount: () => { live = true; }, unmount: () => { live = false; } };

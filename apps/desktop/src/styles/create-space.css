@@ -224,3 +224,95 @@
   align-items: center;
   justify-content: center;
 }
+
+.cs-host-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cs-host-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cs-host-bar-hint {
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.cs-host-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cs-host-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.cs-host-pill:hover {
+  border-color: var(--line-pink);
+}
+
+.cs-host-pill.is-selected {
+  border-color: var(--line-pink);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.cs-host-pill.is-offline {
+  opacity: 0.6;
+}
+
+.cs-host-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--faint);
+  flex-shrink: 0;
+}
+
+.cs-host-dot.is-online {
+  background: var(--mint-text, #10b981);
+}
+
+.cs-host-ico {
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.cs-host-name {
+  max-width: 140px;
+}
+
+.cs-host-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--muted);
+  border: 1px solid var(--divider);
+  flex-shrink: 0;
+}
+
+.cs-host-badge.is-direct {
+  color: var(--mint-text, #10b981);
+  border-color: color-mix(in srgb, var(--mint-text, #10b981) 35%, var(--divider));
+}

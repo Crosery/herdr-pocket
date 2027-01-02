@@ -3,6 +3,12 @@ import { ArrowLeftRight, ExternalLink, X } from "lucide-react";
 import type { ManagedAccountProvider, QuotaAlertItem, RegisteredAccountView } from "@herdr-pocket/protocol";
 import { useToast } from "./PocketUI";
 import {
+  resolveAccountDisplayIdentity,
+  revealOwnerAccountEmails,
+  usePrivacyMask,
+  useRevealedAccountEmails,
+} from "../lib/accountPoolSyncClient";
+import {
   classifyAccountRowVisualState,
   findQuotaStuckAgentsForProvider,
   formatResetEtaShort,
@@ -47,8 +53,16 @@ export const QuotaAlertSwitchPopover = memo(function QuotaAlertSwitchPopover({
 }: QuotaAlertSwitchPopoverProps) {
   const toast = useToast();
   const agentsMap = liveStore.use((s) => s.agents);
+  const revealedEmails = useRevealedAccountEmails();
+  const privacyMask = usePrivacyMask();
   const [switchingKey, setSwitchingKey] = useState<string | null>(null);
   const popRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (open && !privacyMask && onlineHosts.length > 0) {
+      void revealOwnerAccountEmails(onlineHosts);
+    }
+  }, [onlineHosts, open, privacyMask]);
 
   useEffect(() => {
     if (!open || typeof window === "undefined") return;
@@ -124,14 +138,14 @@ export const QuotaAlertSwitchPopover = memo(function QuotaAlertSwitchPopover({
         const res = await switchAndRecoverAccount(host, {
           provider: acct.provider,
           accountId: acct.id,
-          recoverStuck: stuckCount > 0,
-          scope: "quota_stuck_only",
-          autoContinue: stuckCount > 0,
+          recoverStuck: true,
+          scope: "stuck_and_idle",
+          autoContinue: true,
           trigger: "manual",
         });
         const fb = formatSwitchAndRecoverFeedback(res);
         toast(fb.text, fb.tone === "error");
-        if (res.ok) {
+        if (res.ok && res.verifiedLiveIdentity !== false && res.keychainAclBlocked !== true) {
           onSwitchedSuccess();
         }
       } catch (err) {
@@ -179,7 +193,10 @@ export const QuotaAlertSwitchPopover = memo(function QuotaAlertSwitchPopover({
         {accounts.length > 0 ? (
           accounts.map((acct) => {
             const state = classifyAccountRowVisualState(acct, nowMs);
-            const alias = formatShortAccountAlias(acct);
+            const identity = resolveAccountDisplayIdentity(acct, revealedEmails, privacyMask);
+            const alias = identity.isRevealed
+              ? identity.primaryText
+              : formatShortAccountAlias(acct, identity.primaryText);
             const pctText =
               typeof acct.primaryRemainPct === "number"
                 ? `剩 ${fmtPctClean(acct.primaryRemainPct)}`
@@ -187,7 +204,10 @@ export const QuotaAlertSwitchPopover = memo(function QuotaAlertSwitchPopover({
                   ? "需重新登录"
                   : "待检测";
             const resetEta = acct.primaryResetAt ? formatResetEtaShort(acct.primaryResetAt, nowMs) : "";
-            const detail = resetEta ? `${pctText} · ${resetEta}` : pctText;
+            const detailParts = [pctText];
+            if (identity.identityHint) detailParts.push(identity.identityHint);
+            if (resetEta) detailParts.push(resetEta);
+            const detail = detailParts.join(" · ");
             const rowKey = `${acct.hostId ?? targetHost?.id ?? ""}:${acct.id}`;
             const isBusy = switchingKey === rowKey;
             const canSwitch = !acct.isActive && state !== "expired";
@@ -200,7 +220,7 @@ export const QuotaAlertSwitchPopover = memo(function QuotaAlertSwitchPopover({
               >
                 <span className={`pk-quota-switch-dot is-${state}`} aria-hidden="true" />
                 <div className="pk-quota-switch-meta">
-                  <div className="pk-quota-switch-alias truncate" title={acct.label || alias}>
+                  <div className="pk-quota-switch-alias truncate" title={identity.primaryText || alias}>
                     {alias}
                   </div>
                   <div className="pk-quota-switch-detail mono truncate">{detail}</div>

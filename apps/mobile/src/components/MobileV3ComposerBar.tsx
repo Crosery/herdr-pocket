@@ -24,9 +24,11 @@ import { resolveV3PrimaryActionTurnKey, shouldNoteV3NaturalEnd } from "../lib/mo
 import { bumpKeyboardShowSeq, useKeyboardState } from "../lib/useKeyboardState";
 import { PocketMobileComposerShell, computeComposerKeyboardSync } from "./PocketMobileComposerShell";
 import { triggerCommitHaptic, useReducedMotionFlag } from "../theme/pocketMotion";
+import { LIQUID_GLASS_METRICS } from "../theme/glassTokens";
 import { usePalette } from "../theme/theme";
-import { fonts, radius, space } from "../theme/tokens";
+import { fonts, space } from "../theme/tokens";
 import { ModelBrandIcon } from "./ModelBrandIcon";
+import { PocketGlassSurface } from "./PocketGlassSurface";
 import { PocketActionSheet, type SheetAction } from "./pocket";
 
 export interface MobileV3ComposerBarProps {
@@ -433,8 +435,11 @@ export const MobileV3ComposerBar = memo(function MobileV3ComposerBar({
 
   return (
     <PocketMobileComposerShell keyboardOpen={keyboardOpen} keyboardHeight={keyboardHeight} swipeToDismiss palette={p} reducedMotion={reducedMotion}>
-      <View
+      <PocketGlassSurface
         testID="mobile-v3-composer-card"
+        variant="composer"
+        palette={p}
+        borderRadius={LIQUID_GLASS_METRICS.composerOuterRadius}
         style={{
           marginLeft: padLeft,
           marginRight: padRight,
@@ -442,15 +447,6 @@ export const MobileV3ComposerBar = memo(function MobileV3ComposerBar({
           paddingHorizontal: 10,
           paddingTop: 4,
           paddingBottom: 8,
-          borderRadius: 24,
-          backgroundColor: p.surface,
-          borderWidth: 1,
-          borderColor: p.divider,
-          shadowColor: p.shadow,
-          shadowOpacity: p.dark ? 0.24 : 0.08,
-          shadowRadius: 12,
-          shadowOffset: { width: 0, height: 3 },
-          elevation: p.dark ? 0 : 2,
           gap: 4,
         }}
       >
@@ -691,7 +687,7 @@ export const MobileV3ComposerBar = memo(function MobileV3ComposerBar({
             </Pressable>
           </View>
         </View>
-      </View>
+      </PocketGlassSurface>
 
       {plusOpen ? (
         <PocketActionSheet

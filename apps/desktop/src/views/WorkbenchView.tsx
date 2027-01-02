@@ -10,6 +10,7 @@ import "../styles/file-editor.css";
 import "../styles/space-close.css";
 import { EmptyState, PocketButton, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { PocketAudioPlayer, PocketVideoPlayer } from "../components/PocketMediaPlayer";
+import { MediaExternalActionButtons, MediaFullPathPill } from "../components/MediaExternalActions";
 import { probeLocalMediaHttpStatus, shouldFallbackFromLocalMediaError } from "../lib/mediaPlayerController";
 import { PocketDataGrid, PocketDocViewer, PocketImageViewer, PocketPdfViewer, PocketPptxViewer } from "../components/FilePreviewRenderers";
 import { BrowserFindBar } from "../components/BrowserFindBar";
@@ -104,11 +105,18 @@ import {
   canActOnLocalFile,
   openLocalFileDefault,
   openLocalFileInBuiltinBrowser,
-  resolveLocalActionTarget,
   revealInFolderLabel,
   revealInFolderShortLabel,
   revealLocalFile,
 } from "../lib/localFileActions";
+import {
+  isExtendedAudioPath,
+  isExtendedVideoPath,
+  isRasterImagePath,
+  openFileExternally,
+  resolveDisplayFullPath,
+  revealFileInFolder,
+} from "../lib/mediaFileActions";
 import { isMockServer } from "../lib/mock";
 import { native } from "../lib/native";
 import { autoCookieSync } from "../lib/autoCookieSync";
@@ -2400,52 +2408,8 @@ export function FileTree({
                         </button>
                       </>
                     ) : null}
+                    <div className="menu-sep" />
                     {canLocalItem ? (
-                      <>
-                        <div className="menu-sep" />
-                        <button
-                          type="button"
-                          className="menu-item v3-menu-item"
-                          role="menuitem"
-                          onClick={() => {
-                            const t = ctxMenu;
-                            setCtxMenu(null);
-                            void openLocalFileInBuiltinBrowser({
-                              path: t.path,
-                              absPath: t.absPath,
-                              agentCwd: agent.cwd,
-                              title: t.name,
-                              spaceKey: shellStore.get().selectedSpace,
-                            }).catch((err: Error) => toast(err.message || "无法用内置浏览器打开", true));
-                          }}
-                        >
-                          <Globe size={14} />
-                          <span className="grow">用内置浏览器打开</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="menu-item v3-menu-item"
-                          role="menuitem"
-                          onClick={() => {
-                            const t = ctxMenu;
-                            setCtxMenu(null);
-                            void openLocalFileDefault({
-                              path: t.path,
-                              absPath: t.absPath,
-                              agentCwd: agent.cwd,
-                            }).catch((err: Error) => toast(err.message || "无法用系统默认应用打开", true));
-                          }}
-                        >
-                          <ExternalLink size={14} />
-                          <span className="grow">用系统默认应用打开</span>
-                        </button>
-                      </>
-                    ) : null}
-                  </>
-                ) : null}
-                {canLocalItem ? (
-                  <>
-                    {ctxMenu.isDir ? (
                       <button
                         type="button"
                         className="menu-item v3-menu-item"
@@ -2453,17 +2417,84 @@ export function FileTree({
                         onClick={() => {
                           const t = ctxMenu;
                           setCtxMenu(null);
-                          void openLocalFileDefault({
+                          void openLocalFileInBuiltinBrowser({
                             path: t.path,
                             absPath: t.absPath,
                             agentCwd: agent.cwd,
-                          }).catch((err: Error) => toast(err.message || "无法打开文件夹", true));
+                            title: t.name,
+                            spaceKey: shellStore.get().selectedSpace,
+                          }).catch((err: Error) => toast(err.message || "无法用内置浏览器打开", true));
                         }}
                       >
-                        <ExternalLink size={14} />
-                        <span className="grow">在系统默认应用中打开</span>
+                        <Globe size={14} />
+                        <span className="grow">用内置浏览器打开</span>
                       </button>
                     ) : null}
+                    <button
+                      type="button"
+                      className="menu-item v3-menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        const t = ctxMenu;
+                        setCtxMenu(null);
+                        void openFileExternally({
+                          path: t.path,
+                          absPath: t.absPath,
+                          agentCwd: agent.cwd,
+                          deviceId: agent.deviceId,
+                          agentKey: agent.key,
+                          localHostId,
+                          fileName: t.name,
+                          notify: toast,
+                        });
+                      }}
+                    >
+                      <ExternalLink size={14} />
+                      <span className="grow">外部打开</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="menu-item v3-menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        const t = ctxMenu;
+                        setCtxMenu(null);
+                        void revealFileInFolder({
+                          path: t.path,
+                          absPath: t.absPath,
+                          agentCwd: agent.cwd,
+                          deviceId: agent.deviceId,
+                          agentKey: agent.key,
+                          localHostId,
+                          fileName: t.name,
+                          notify: toast,
+                        });
+                      }}
+                    >
+                      <FolderOpen size={14} />
+                      <span className="grow">{revealLabel}</span>
+                    </button>
+                  </>
+                ) : null}
+                {ctxMenu.isDir && canLocalItem ? (
+                  <>
+                    <button
+                      type="button"
+                      className="menu-item v3-menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        const t = ctxMenu;
+                        setCtxMenu(null);
+                        void openLocalFileDefault({
+                          path: t.path,
+                          absPath: t.absPath,
+                          agentCwd: agent.cwd,
+                        }).catch((err: Error) => toast(err.message || "无法打开文件夹", true));
+                      }}
+                    >
+                      <ExternalLink size={14} />
+                      <span className="grow">在系统默认应用中打开</span>
+                    </button>
                     <button
                       type="button"
                       className="menu-item v3-menu-item"
@@ -2491,7 +2522,8 @@ export function FileTree({
                   onClick={() => {
                     const t = ctxMenu;
                     setCtxMenu(null);
-                    void copyToClipboard(t.absPath || t.path).then((ok) => toast(ok ? "路径已复制" : "复制失败", !ok));
+                    const full = resolveDisplayFullPath({ path: t.path, absPath: t.absPath, agentCwd: agent.cwd }) || t.absPath || t.path;
+                    void copyToClipboard(full).then((ok) => toast(ok ? "完整路径已复制" : "复制失败", !ok));
                   }}
                 >
                   <Copy size={14} />
@@ -2780,10 +2812,10 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
   const isPsv = /\.psv$/i.test(tab.path);
   const isJsonLines = /\.(jsonl|ndjson)$/i.test(tab.path);
   const isJson = /\.json$/i.test(tab.path);
-  const isImageExt = /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i.test(tab.path);
+  const isImageExt = isRasterImagePath(tab.path);
   const isPdfExt = /\.pdf$/i.test(tab.path);
-  const isAudioExt = /\.(mp3|wav|ogg|flac|m4a|aac|opus|weba|aiff|aif|caf)$/i.test(tab.path);
-  const isVideoExt = /\.(mp4|webm|mov|m4v|mkv|avi|ogv|mpe?g)$/i.test(tab.path);
+  const isAudioExt = isExtendedAudioPath(tab.path);
+  const isVideoExt = isExtendedVideoPath(tab.path);
   const isDocxExt = /\.docx$/i.test(tab.path);
   const isDocExt = /\.doc$/i.test(tab.path);
   const isRtfExt = /\.rtf$/i.test(tab.path);
@@ -2819,12 +2851,6 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
   const hostOffline = liveStore.use((s) =>
     effectiveRemoteDeviceId ? s.devices[effectiveRemoteDeviceId]?.online === false : false,
   );
-  const localTarget = resolveLocalActionTarget({
-    path: tab.path,
-    absPath: tab.absPath,
-    agentCwd: agent?.cwd,
-  });
-  const handleRevealLocal = () => { void revealLocalFile({ path: tab.path, absPath: tab.absPath, agentCwd: agent?.cwd }).catch((e: Error) => toast(e.message || "打开所在目录失败", true)); };
   const handleOpenDefaultLocal = () => { void openLocalFileDefault({ path: tab.path, absPath: tab.absPath, agentCwd: agent?.cwd }).catch((e: Error) => toast(e.message || "无法用系统默认应用打开", true)); };
   const handleOpenBuiltinBrowserLocal = () => { void openLocalFileInBuiltinBrowser({ path: tab.path, absPath: tab.absPath, agentCwd: agent?.cwd, title: tab.title, spaceKey: shellStore.get().selectedSpace }).catch((e: Error) => toast(e.message || "无法用内置浏览器打开", true)); };
   const isRelWorkspaceTarget = !/^(?:\/|~\/|~|[A-Za-z]:[\\/]|file:\/\/)/i.test(tab.path);
@@ -4752,78 +4778,6 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
     }
   };
 
-  const compactExternalAction = canRevealLocal ? (
-    <>
-      <PocketButton size="sm" variant="ghost" onClick={handleOpenBuiltinBrowserLocal} title="用内置浏览器打开">
-        <Globe size={12} />
-        <span>内置浏览器</span>
-      </PocketButton>
-      <PocketButton size="sm" variant="ghost" onClick={handleOpenDefaultLocal} title="用系统默认应用打开">
-        <ExternalLink size={12} />
-        <span>系统打开</span>
-      </PocketButton>
-      <PocketButton size="sm" variant="ghost" onClick={handleRevealLocal} title={`${revealLabel}（${localTarget.path}）`}>
-        <FolderOpen size={12} />
-        <span>{platform === "macos" ? "访达" : "目录"}</span>
-      </PocketButton>
-    </>
-  ) : effectiveRemoteDeviceId ? (
-    <>
-      {isHtml && activeHtmlUrl ? (
-        <PocketButton
-          size="sm"
-          variant="ghost"
-          onClick={() => openWebTab(activeHtmlUrl, tab.title, { spaceKey: shellStore.get().selectedSpace })}
-          title="用内置浏览器打开"
-        >
-          <Globe size={12} />
-          <span>内置浏览器</span>
-        </PocketButton>
-      ) : null}
-      <PocketButton size="sm" variant="ghost" onClick={handleDownloadRemote} title="通过加密直连或中继下载到本地">
-        <Download size={12} />
-        <span>下载</span>
-      </PocketButton>
-    </>
-  ) : !native.available() && tab.absPath ? (
-    <PocketButton
-      size="sm"
-      variant="ghost"
-      onClick={() => void openExternalUrl(toFileUrl(tab.absPath!))}
-      title="用系统默认应用打开"
-    >
-      <ExternalLink size={12} />
-      <span>系统打开</span>
-    </PocketButton>
-  ) : null;
-
-  const binaryActions = canRevealLocal ? (
-    <div className="viewer-media-actions">
-      <PocketButton size="sm" variant="soft" onClick={handleOpenBuiltinBrowserLocal}>
-        <Globe size={13} />
-        <span>用内置浏览器打开</span>
-      </PocketButton>
-      <PocketButton size="sm" variant="soft" onClick={handleRevealLocal}>
-        <FolderOpen size={13} />
-        <span>{revealLabel}</span>
-      </PocketButton>
-      <PocketButton size="sm" variant="ghost" onClick={handleOpenDefaultLocal}>
-        <ExternalLink size={13} />
-        <span>用系统默认应用打开</span>
-      </PocketButton>
-    </div>
-  ) : effectiveRemoteDeviceId ? (
-    <PocketButton size="sm" variant="soft" onClick={handleDownloadRemote}>
-      <Download size={13} />
-      <span>下载到本地</span>
-    </PocketButton>
-  ) : !native.available() && tab.absPath ? (
-    <PocketButton size="sm" variant="soft" onClick={() => void openExternalUrl(toFileUrl(tab.absPath!))}>
-      <ExternalLink size={13} />
-      <span>用系统默认应用打开</span>
-    </PocketButton>
-  ) : null;
-
   const isolatedPreviewInstanceId = useId();
 
   const remoteDirectMedia = !isLocalOwner && isDirectStreamMedia ? p2pStreamUrl : null;
@@ -4831,6 +4785,54 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
   const fullMediaSrc =
     (preferredLocalMedia || remoteDirectMedia) && isDirectStreamMedia ? (preferredLocalMedia || remoteDirectMedia) : blobUrl;
   const effectiveMediaSrc = fullMediaSrc ?? (isImageExt ? progressiveImageSrc : null);
+  const displayFullPath = resolveDisplayFullPath({
+    path: tab.path,
+    absPath: tab.absPath,
+    resolvedPath: data?.resolvedPath,
+    agentCwd: agent?.cwd,
+  });
+  const mediaActionTarget = {
+    path: tab.path,
+    absPath: tab.absPath,
+    resolvedPath: data?.resolvedPath,
+    agentCwd: agent?.cwd,
+    deviceId: effectiveRemoteDeviceId ?? inferredAgentDeviceId,
+    agentKey,
+    localHostId: localId,
+    mediaUrl: effectiveMediaSrc || activeHtmlUrl || blobUrl,
+    fileName: tab.title,
+  };
+  const handleOpenExternalAny = () => { void openFileExternally({ ...mediaActionTarget, notify: toast }); };
+  const handleRevealAny = () => { void revealFileInFolder({ ...mediaActionTarget, notify: toast }); };
+  const builtinBrowserAction = canRevealLocal
+    ? handleOpenBuiltinBrowserLocal
+    : isHtml && activeHtmlUrl
+      ? () => openWebTab(activeHtmlUrl, tab.title, { spaceKey: shellStore.get().selectedSpace })
+      : undefined;
+
+  const compactExternalAction = (
+    <>
+      <MediaExternalActionButtons target={mediaActionTarget} variant="compact" onOpenBuiltinBrowser={builtinBrowserAction} />
+      {!canRevealLocal && effectiveRemoteDeviceId ? (
+        <PocketButton size="sm" variant="ghost" onClick={handleDownloadRemote} title="通过加密直连或中继下载到本地">
+          <Download size={12} />
+          <span>下载</span>
+        </PocketButton>
+      ) : null}
+    </>
+  );
+
+  const binaryActions = (
+    <div className="viewer-media-actions">
+      <MediaExternalActionButtons target={mediaActionTarget} variant="soft" onOpenBuiltinBrowser={builtinBrowserAction} />
+      {!canRevealLocal && effectiveRemoteDeviceId ? (
+        <PocketButton size="sm" variant="soft" onClick={handleDownloadRemote}>
+          <Download size={13} />
+          <span>下载到本地</span>
+        </PocketButton>
+      ) : null}
+    </div>
+  );
   const isFullFrameBody =
     !editing &&
     !error &&
@@ -5106,7 +5108,7 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
     <div ref={viewerRootRef} className="viewer">
       {!embedded ? (
         <div className="viewer-head">
-          <span className="mono truncate grow" title={tab.absPath || tab.path}>{tab.path}</span>
+          <MediaFullPathPill fullPath={displayFullPath || tab.path} className="grow" />
           {editing && dirty ? (
             <span className="file-head-dirty-pill">
               <span className="file-head-dirty-dot" aria-hidden="true" />
@@ -5189,68 +5191,20 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
               </PocketButton>
             </>
           ) : null}
-          {canRevealLocal ? (
-            <>
-              <button
-                type="button"
-                className="side-icon-btn"
-                aria-label="用内置浏览器打开"
-                title="用内置浏览器打开"
-                onClick={handleOpenBuiltinBrowserLocal}
-              >
-                <Globe size={14} />
-              </button>
-              <button
-                type="button"
-                className="side-icon-btn"
-                aria-label="用系统默认应用打开"
-                title="用系统默认应用打开"
-                onClick={handleOpenDefaultLocal}
-              >
-                <ExternalLink size={14} />
-              </button>
-              <button
-                type="button"
-                className="side-icon-btn"
-                aria-label={revealShort}
-                title={`${revealLabel}（${localTarget.path}）`}
-                onClick={handleRevealLocal}
-              >
-                <FolderOpen size={14} />
-              </button>
-            </>
-          ) : effectiveRemoteDeviceId ? (
-            <>
-              {isHtml && activeHtmlUrl ? (
-                <button
-                  type="button"
-                  className="side-icon-btn"
-                  aria-label="用内置浏览器打开"
-                  title="用内置浏览器打开"
-                  onClick={() => openWebTab(activeHtmlUrl, tab.title, { spaceKey: shellStore.get().selectedSpace })}
-                >
-                  <Globe size={14} />
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className="side-icon-btn"
-                aria-label="下载到本地"
-                title="下载到本地"
-                onClick={handleDownloadRemote}
-              >
-                <Download size={14} />
-              </button>
-            </>
+          <MediaExternalActionButtons target={mediaActionTarget} variant="icon" onOpenBuiltinBrowser={builtinBrowserAction} />
+          {!canRevealLocal && effectiveRemoteDeviceId ? (
+            <button type="button" className="side-icon-btn" aria-label="下载到本地" title="下载到本地" onClick={handleDownloadRemote}>
+              <Download size={14} />
+            </button>
           ) : null}
           <button
             type="button"
             className="side-icon-btn"
             aria-label="复制路径"
-            title="复制路径"
+            title="复制完整路径"
             onClick={async () => {
-              const ok = await copyToClipboard(tab.absPath || tab.path);
-              toast(ok ? "路径已复制" : "复制失败", !ok);
+              const ok = await copyToClipboard(displayFullPath || tab.absPath || tab.path);
+              toast(ok ? "完整路径已复制" : "复制失败", !ok);
             }}
           >
             <Copy size={14} />
@@ -5328,12 +5282,16 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
                   <span>在工作区搜索同名文件</span>
                 </PocketButton>
               ) : null}
-              {canRevealLocal ? (
-                <PocketButton
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => {
-                    const rawTarget = tab.absPath || tab.path;
+              <PocketButton size="sm" variant="ghost" onClick={handleOpenExternalAny}>
+                <ExternalLink size={12} />
+                <span>外部打开</span>
+              </PocketButton>
+              <PocketButton
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  if (canRevealLocal) {
+                    const rawTarget = displayFullPath || tab.absPath || tab.path;
                     const norm = rawTarget.replace(/\\/g, "/").replace(/\/+$/, "");
                     const slash = norm.lastIndexOf("/");
                     const parentPath = slash > 0 ? norm.slice(0, slash) : agentCwd || rawTarget;
@@ -5342,12 +5300,14 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
                       absPath: parentPath.startsWith("/") ? parentPath : undefined,
                       agentCwd: agent?.cwd,
                     }).catch((e: Error) => toast(e.message || "打开所在目录失败", true));
-                  }}
-                >
-                  <FolderOpen size={12} />
-                  <span>打开所在目录</span>
-                </PocketButton>
-              ) : null}
+                  } else {
+                    handleRevealAny();
+                  }
+                }}
+              >
+                <FolderOpen size={12} />
+                <span>{revealShort}</span>
+              </PocketButton>
             </div>
           </div>
         ) : data?.kind === "dir" ? (
@@ -5648,6 +5608,9 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
                     }
                   : undefined
               }
+              onOpenExternal={handleOpenExternalAny}
+              onRevealInFolder={handleRevealAny}
+              revealLabel={revealShort}
               extraActions={compactExternalAction}
             />
           )
@@ -5674,6 +5637,9 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
                       }
                     : undefined
                 }
+                onOpenExternal={handleOpenExternalAny}
+                onRevealInFolder={handleRevealAny}
+                revealLabel={revealShort}
                 extraActions={compactExternalAction}
               />
             </div>
@@ -5910,25 +5876,18 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
                           <span>在独立进程浏览器打开</span>
                         </PocketButton>
                       ) : null}
-                      {canRevealLocal ? (
-                        <PocketButton
-                          size="sm"
-                          variant="soft"
-                          data-testid="html-heavy-open-system-btn"
-                          onClick={handleOpenDefaultLocal}
-                        >
-                          <ExternalLink size={13} />
-                          <span>用系统默认浏览器打开</span>
-                        </PocketButton>
-                      ) : effectiveRemoteDeviceId ? (
-                        <PocketButton
-                          size="sm"
-                          variant="soft"
-                          data-testid="html-heavy-download-btn"
-                          onClick={handleDownloadRemote}
-                        >
+                      <PocketButton size="sm" variant="soft" data-testid="html-heavy-open-system-btn" onClick={handleOpenExternalAny}>
+                        <ExternalLink size={13} />
+                        <span>外部打开</span>
+                      </PocketButton>
+                      <PocketButton size="sm" variant="soft" onClick={handleRevealAny}>
+                        <FolderOpen size={13} />
+                        <span>{revealShort}</span>
+                      </PocketButton>
+                      {!canRevealLocal && effectiveRemoteDeviceId ? (
+                        <PocketButton size="sm" variant="ghost" data-testid="html-heavy-download-btn" onClick={handleDownloadRemote}>
                           <Download size={13} />
-                          <span>下载到本地打开</span>
+                          <span>下载到本地</span>
                         </PocketButton>
                       ) : null}
                       <PocketButton
@@ -6028,22 +5987,8 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
                   {activeHtml.message || "预览失败，请查看源码"}
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-                  {canRevealLocal ? (
-                    <>
-                      <PocketButton size="sm" variant="soft" onClick={handleOpenBuiltinBrowserLocal}>
-                        <Globe size={13} />
-                        <span>用内置浏览器打开</span>
-                      </PocketButton>
-                      <PocketButton size="sm" variant="soft" onClick={handleOpenDefaultLocal}>
-                        <ExternalLink size={13} />
-                        <span>用系统默认应用打开</span>
-                      </PocketButton>
-                      <PocketButton size="sm" variant="ghost" onClick={handleRevealLocal}>
-                        <FolderOpen size={13} />
-                        <span>{revealLabel}</span>
-                      </PocketButton>
-                    </>
-                  ) : effectiveRemoteDeviceId ? (
+                  <MediaExternalActionButtons target={mediaActionTarget} variant="soft" onOpenBuiltinBrowser={builtinBrowserAction} />
+                  {!canRevealLocal && effectiveRemoteDeviceId ? (
                     <PocketButton
                       size="sm"
                       variant="soft"
@@ -6052,15 +5997,6 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
                     >
                       <Download size={13} />
                       <span>下载到本地</span>
-                    </PocketButton>
-                  ) : !native.available() && tab.absPath ? (
-                    <PocketButton
-                      size="sm"
-                      variant="soft"
-                      onClick={() => void openExternalUrl(toFileUrl(tab.absPath!))}
-                    >
-                      <ExternalLink size={13} />
-                      <span>用系统默认应用打开</span>
                     </PocketButton>
                   ) : null}
                   <PocketButton

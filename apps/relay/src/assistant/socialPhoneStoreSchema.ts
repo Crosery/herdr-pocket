@@ -41,15 +41,36 @@ export function isSqliteBusyError(err: unknown): boolean {
   return /SQLITE_BUSY|database is locked|database table is locked/i.test(msg);
 }
 
+let sqliteBusyRetryObserver: ((info: { retries: number; waitedMs: number; exhausted: boolean }) => void) | null = null;
+
+/** Registers an optional Relay telemetry observer for `SQLITE_BUSY` retry stalls. */
+export function setSqliteBusyRetryObserver(
+  fn: ((info: { retries: number; waitedMs: number; exhausted: boolean }) => void) | null,
+): void {
+  sqliteBusyRetryObserver = fn;
+}
+
 export function withSqliteBusyRetry<T>(fn: () => T): T {
   let lastErr: unknown;
+  let waitedMs = 0;
   for (let attempt = 0; attempt <= SQLITE_BUSY_MAX_RETRIES; attempt += 1) {
     try {
-      return fn();
+      const out = fn();
+      if (attempt > 0) {
+        try { sqliteBusyRetryObserver?.({ retries: attempt, waitedMs, exhausted: false }); } catch { /* ignore */ }
+      }
+      return out;
     } catch (err) {
-      if (!isSqliteBusyError(err) || attempt === SQLITE_BUSY_MAX_RETRIES) throw err;
+      if (!isSqliteBusyError(err) || attempt === SQLITE_BUSY_MAX_RETRIES) {
+        if (attempt > 0) {
+          try { sqliteBusyRetryObserver?.({ retries: attempt, waitedMs, exhausted: isSqliteBusyError(err) }); } catch { /* ignore */ }
+        }
+        throw err;
+      }
       lastErr = err;
-      Atomics.wait(RETRY_WAIT_ARRAY, 0, 0, Math.min(SQLITE_BUSY_MAX_DELAY_MS, SQLITE_BUSY_BASE_DELAY_MS * (attempt + 1)));
+      const delayMs = Math.min(SQLITE_BUSY_MAX_DELAY_MS, SQLITE_BUSY_BASE_DELAY_MS * (attempt + 1));
+      waitedMs += delayMs;
+      Atomics.wait(RETRY_WAIT_ARRAY, 0, 0, delayMs);
     }
   }
   throw lastErr;

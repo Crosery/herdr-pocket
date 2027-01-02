@@ -8,6 +8,9 @@ import {
   classifyAgentErrorCategory,
   normalizeManagedAccountProvider,
   type AccountSwitchErrorCode,
+  type AccountSwitchManualActionItem,
+  type AccountSwitchReceiptFields,
+  type AccountSwitchScope,
   type Agent,
   type ManagedAccountProvider,
   type RegisteredAccountView,
@@ -44,7 +47,25 @@ export interface AccountsRenameResult {
 
 export type AccountRowVisualState = "active" | "expired" | "cooldown" | "standby";
 
+/**
+ * Orthogonal live health classification for a registered account slot.
+ * Strictly decoupled from active role (`isActive`) so an exhausted 0% active account
+ * NEVER classifies as healthy or renders a false green indicator.
+ */
+export type AccountHealthState =
+  | "healthy"
+  | "low"
+  | "exhausted"
+  | "cooldown"
+  | "expired"
+  | "signed_out"
+  | "unknown";
+
+/** Default remaining percentage threshold below/at which a live account is classified as `low`. */
+export const DEFAULT_ACCOUNT_LOW_HEALTH_PCT = 20;
+
 export type QuotaRecoveryScope = "quota_stuck_only" | "all_stale_provider";
+export type UnifiedAccountSwitchScope = QuotaRecoveryScope | AccountSwitchScope;
 export type AccountRecoveryErrorCode =
   | AccountSwitchErrorCode | "no_available_account" | "cooldown_active" | "login_failed" | "login_timeout";
 
@@ -55,7 +76,7 @@ export interface QuotaRecoveredAgentItem {
 }
 
 export interface QuotaRecoveryReport {
-  provider: ManagedAccountProvider; scope: QuotaRecoveryScope;
+  provider: ManagedAccountProvider; scope: UnifiedAccountSwitchScope;
   resumed: QuotaRecoveredAgentItem[]; continued: QuotaRecoveredAgentItem[];
   skippedHealthy: QuotaRecoveredAgentItem[]; failed: QuotaRecoveredAgentItem[];
   summaryText: string; durationMs: number;
@@ -63,11 +84,11 @@ export interface QuotaRecoveryReport {
 
 export interface AccountsSwitchAndRecoverParams {
   provider: ManagedAccountProvider; accountId?: string; recoverStuck?: boolean;
-  scope?: QuotaRecoveryScope; agentKeys?: string[]; autoContinue?: boolean;
+  scope?: UnifiedAccountSwitchScope; agentKeys?: string[]; autoContinue?: boolean;
   continueText?: string; trigger?: "manual" | "assistant" | "auto";
 }
 
-export interface AccountsSwitchAndRecoverResult {
+export interface AccountsSwitchAndRecoverResult extends AccountSwitchReceiptFields {
   ok: boolean; provider: ManagedAccountProvider;
   previousAccountId?: string; previousAccountLabel?: string;
   activeAccountId?: string; activeAccountLabel?: string; activeRemainPct?: number;
@@ -77,15 +98,26 @@ export interface AccountsSwitchAndRecoverResult {
 }
 
 export interface AccountsRecoverStuckParams {
-  provider?: ManagedAccountProvider; scope?: QuotaRecoveryScope; agentKeys?: string[];
+  provider?: ManagedAccountProvider; scope?: UnifiedAccountSwitchScope; agentKeys?: string[];
   autoContinue?: boolean; continueText?: string; lastSwitchAt?: number;
 }
 
 export interface AccountsRecoverStuckResult {
-  ok: boolean; provider?: ManagedAccountProvider; scope: QuotaRecoveryScope;
+  ok: boolean; provider?: ManagedAccountProvider; scope: UnifiedAccountSwitchScope;
   resumed: QuotaRecoveredAgentItem[]; continued: QuotaRecoveredAgentItem[];
   skippedHealthy: QuotaRecoveredAgentItem[]; failed: QuotaRecoveredAgentItem[];
   summaryText: string; durationMs: number; error?: string; errorCode?: AccountRecoveryErrorCode;
+}
+
+export interface SwitchActionReceipt {
+  host: HostQuotaTarget;
+  provider: ManagedAccountProvider;
+  activeAccountLabel: string;
+  verifiedLiveIdentity?: boolean;
+  restartedCount: number;
+  stillOnOldAccountKeys: string[];
+  manualActionRequired: AccountSwitchManualActionItem[];
+  at: number;
 }
 
 export interface AutoAccountSwitchPolicy {
@@ -217,12 +249,15 @@ export function pickBestBackupAccount(
   return { best: knownPositive[0] ?? resetElapsed[0] ?? unprobed[0] ?? null, earliestResetAt };
 }
 
-/** Concise single-line masked alias for compact UI buttons and rows. */
-export function formatShortAccountAlias(acct: Pick<RegisteredAccountView, "maskedEmail" | "label" | "id">): string {
-  const raw = (acct.maskedEmail || acct.label || acct.id || "").trim();
-  if (raw.length <= 20) return raw;
+/** Concise single-line alias for compact UI buttons and rows (respects optional revealed override). */
+export function formatShortAccountAlias(
+  acct: Pick<RegisteredAccountView, "maskedEmail" | "label" | "id">,
+  displayOverride?: string,
+): string {
+  const raw = (displayOverride || acct.maskedEmail || acct.label || acct.id || "").trim();
+  if (raw.length <= 24) return raw;
   const at = raw.indexOf("@");
-  return at > 0 ? raw.slice(0, Math.min(at, 12)) : `${raw.slice(0, 18)}…`;
+  return at > 0 ? raw.slice(0, Math.min(at, 14)) : `${raw.slice(0, 22)}…`;
 }
 
 export function formatResetEtaShort(resetAt?: number, nowMs = Date.now()): string {
@@ -239,25 +274,81 @@ export function formatResetEtaShort(resetAt?: number, nowMs = Date.now()): strin
   return remHrs > 0 ? `${days} 天 ${remHrs} 小时后重置` : `${days} 天后重置`;
 }
 
-/** Formats a calm single-line toast summary from an `accounts.switchAndRecover` RPC result. */
+/** Extracts an actionable follow-up receipt when a switch leaves running agents on the old account. */
+export function buildSwitchActionReceipt(
+  host: HostQuotaTarget,
+  provider: ManagedAccountProvider,
+  res: AccountsSwitchAndRecoverResult,
+): SwitchActionReceipt | null {
+  if (!res?.ok || res.verifiedLiveIdentity === false || res.keychainAclBlocked === true) return null;
+  const stillKeys = Array.isArray(res.stillOnOldAccountKeys) ? res.stillOnOldAccountKeys.filter(Boolean) : [];
+  const manual = Array.isArray(res.manualActionRequired) ? res.manualActionRequired.filter((m) => Boolean(m?.reason)) : [];
+  if (stillKeys.length === 0 && manual.length === 0) return null;
+  const restartedCount = Array.isArray(res.restartedAgentKeys)
+    ? res.restartedAgentKeys.length
+    : (res.recovery?.resumed.length ?? 0);
+  return {
+    host,
+    provider,
+    activeAccountLabel: res.activeAccountLabel || res.activeAccountId || "新账号",
+    verifiedLiveIdentity: res.verifiedLiveIdentity,
+    restartedCount,
+    stillOnOldAccountKeys: stillKeys,
+    manualActionRequired: manual,
+    at: Date.now(),
+  };
+}
+
+/** Formats a truthful single-line toast summary from an `accounts.switchAndRecover` RPC result. */
 export function formatSwitchAndRecoverFeedback(
   res: AccountsSwitchAndRecoverResult,
 ): { tone: "ok" | "error"; text: string } {
+  if (res.keychainAclBlocked === true) {
+    return { tone: "error", text: res.error || "macOS 钥匙串授权被拒，请解锁钥匙串或允许访问后重试" };
+  }
   if (!res.ok) {
+    if (res.verifiedLiveIdentity === false) {
+      return {
+        tone: "error",
+        text: res.error || (res.rolledBack ? "切换后实态校验未生效，已自动回滚，请检查本机 CLI 登录状态" : "切换后实态校验未生效，请检查本机 CLI 登录状态"),
+      };
+    }
     if (res.errorCode === "no_available_account") {
       const eta = formatResetEtaShort(res.earliestResetAt);
       return { tone: "error", text: eta ? `当前无可用高额备用号，最早 ${eta}` : "当前无可用高额备用号" };
     }
     return { tone: "error", text: res.error || res.summaryText || "切换账号失败" };
   }
-  if (res.summaryText?.trim()) return { tone: "ok", text: res.summaryText.trim() };
+  if (res.verifiedLiveIdentity === false) {
+    return { tone: "error", text: res.error || "凭据已写入但实态校验未生效，请检查本机 CLI 登录状态或重试" };
+  }
+  const stillCount = Array.isArray(res.stillOnOldAccountKeys) ? res.stillOnOldAccountKeys.length : 0;
+  const restartedCount = Array.isArray(res.restartedAgentKeys) ? res.restartedAgentKeys.length : 0;
+  if (res.summaryText?.trim()) {
+    const base = res.summaryText.trim();
+    if (stillCount > 0 && !base.includes("旧账号") && !base.includes("需重启")) {
+      return { tone: "ok", text: `${base} · 仍有 ${stillCount} 个活跃会话需重启生效` };
+    }
+    return { tone: "ok", text: base };
+  }
   const label = res.activeAccountLabel || res.activeAccountId || "新账号";
   const pct = typeof res.activeRemainPct === "number" ? `（剩 ${Math.round(res.activeRemainPct)}%）` : "";
   const rec = res.recovery;
-  if (!rec) return { tone: "ok", text: `已切换至 ${label}${pct}` };
+  if (!rec) {
+    const parts = [`已切换至 ${label}${pct}`];
+    if (res.verifiedLiveIdentity === true) parts.push("实态校验生效");
+    if (restartedCount > 0) parts.push(`已重启 ${restartedCount} 个会话`);
+    if (stillCount > 0) parts.push(`仍有 ${stillCount} 个活跃会话需重启`);
+    if (res.manualActionRequired?.length) {
+      parts.push(res.manualActionRequired[0]?.hint || res.manualActionRequired[0]?.reason || "需手动确认");
+    }
+    return { tone: "ok", text: parts.join(" · ") };
+  }
   const parts = [`已切至 ${label}${pct}`];
   if (rec.resumed.length > 0) parts.push(`重拉 ${rec.resumed.length} 个受阻会话`);
+  else if (restartedCount > 0) parts.push(`已重启 ${restartedCount} 个会话`);
   if (rec.skippedHealthy.length > 0) parts.push(`跳过 ${rec.skippedHealthy.length} 个健康会话`);
+  if (stillCount > 0) parts.push(`仍有 ${stillCount} 个活跃会话需重启`);
   if (rec.failed.length > 0) parts.push(`${rec.failed.length} 个待手动处理`);
   return { tone: "ok", text: parts.join(" · ") };
 }
@@ -420,6 +511,49 @@ export function classifyAccountRowVisualState(
     acct.primaryResetAt > nowMs;
   if (inRetryBackoff || exhaustedCooling) return "cooldown";
   return "standby";
+}
+
+/**
+ * Classifies live quota/auth health of an account independently of `acct.isActive`.
+ * Active 0% accounts classify as `exhausted` (never `healthy`), standby cooling accounts as `cooldown`,
+ * expired/signed-out accounts as `expired`/`signed_out`, and low-quota accounts as `low`.
+ */
+export function classifyAccountHealthState(
+  acct: RegisteredAccountView,
+  nowMs = Date.now(),
+  warnPct = DEFAULT_ACCOUNT_LOW_HEALTH_PCT,
+): AccountHealthState {
+  if (acct.status === "signed_out") return "signed_out";
+  if (acct.status === "expired") return "expired";
+
+  const inRetryBackoff = typeof acct.retryAfterUntilMs === "number" && acct.retryAfterUntilMs > nowMs;
+  const remainPct =
+    typeof acct.primaryRemainPct === "number" && Number.isFinite(acct.primaryRemainPct)
+      ? acct.primaryRemainPct
+      : null;
+  const resetAt =
+    typeof acct.primaryResetAt === "number" && Number.isFinite(acct.primaryResetAt)
+      ? acct.primaryResetAt
+      : typeof acct.resetAt === "number" && Number.isFinite(acct.resetAt)
+        ? acct.resetAt
+        : null;
+
+  if (remainPct !== null && remainPct <= 0) {
+    if (acct.isActive) return "exhausted";
+    if (inRetryBackoff || acct.status === "cooldown" || (resetAt !== null && resetAt > nowMs)) {
+      return "cooldown";
+    }
+    return "exhausted";
+  }
+
+  if (inRetryBackoff || (!acct.isActive && acct.status === "cooldown")) return "cooldown";
+  if (acct.status === "cooldown") return "exhausted";
+
+  if (remainPct !== null) {
+    return remainPct <= warnPct ? "low" : "healthy";
+  }
+  if (acct.status === "ok") return "healthy";
+  return "unknown";
 }
 
 /** Returns paused account IDs for `provider` under the current auto-switch policy. */

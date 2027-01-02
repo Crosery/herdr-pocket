@@ -157,6 +157,7 @@ import {
   refreshWarmWebglAddon,
   unregisterWebglAddonInstance,
 } from "../lib/terminalWebglPatch";
+import { installXtermMouseDimensionsGuard } from "../lib/terminalMouseGuard";
 import {
   LOCAL_FONT_WAIT_MS,
   LOCAL_HOST_READY_FALLBACK_MS,
@@ -2044,6 +2045,7 @@ export function TerminalSurface({
     term.loadAddon(fitAddon);
     term.loadAddon(unicode11);
     term.unicode.activeVersion = "11";
+    installXtermMouseDimensionsGuard(term);
 
     const isAlt = () => term.buffer.active === term.buffer.alternate;
     const numParam = (p: number | number[] | undefined, def = 0): number =>

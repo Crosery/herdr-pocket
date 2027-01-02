@@ -140,7 +140,8 @@ export const SCENARIO_SPECS = Object.freeze([
     title: "飞书通道与纯文本/身份鉴权",
     weight: 12,
     kind: "test-suites",
-    description: "飞书纯文本收发（非卡片退化）、头像代理、机主与外部身份隔离及飞书内工具调度",
+    description:
+      "飞书纯文本收发、无静默丢回复与状态标签清理、429 容错、图文收发与卡片回调、身份隔离及全链路 Trace 追踪",
     checks: Object.freeze([
       Object.freeze({
         id: "feishu-text-mode-and-avatars",
@@ -168,6 +169,27 @@ export const SCENARIO_SPECS = Object.freeze([
         minimumCases: 2,
         title: "机主私聊：限制操作、保留指定格式、同会话追问和账号隔离（受控模型）",
         file: "apps/relay/test/b33-feishu-owner-dialogue.test.ts",
+        mode: "test",
+      }),
+      Object.freeze({
+        id: "feishu-no-silent-drop-and-status-tag",
+        minimumCases: 5,
+        title: "飞书防静默丢回复、done 清空状态标签、429 不永久毒化卡片与慢轮次进度提示",
+        file: "apps/relay/test/b34-feishu-no-silent-drop-and-status-tag.test.ts",
+        mode: "test",
+      }),
+      Object.freeze({
+        id: "feishu-media-markdown-and-callbacks",
+        minimumCases: 6,
+        title: "飞书图文双向收发、纯文本 Markdown 清洗、card.action.trigger 路由与 OAuth 降级",
+        file: "apps/relay/test/b34-feishu-media-markdown-and-callbacks.test.ts",
+        mode: "test",
+      }),
+      Object.freeze({
+        id: "feishu-trace-and-im-observability",
+        minimumCases: 5,
+        title: "飞书 feishu.turn 全链路 traceId、零泄露 rootSpan、工具失败透传与鉴权回归",
+        file: "apps/relay/test/b34-telemetry-traces-and-im-observability.test.ts",
         mode: "test",
       }),
     ]),

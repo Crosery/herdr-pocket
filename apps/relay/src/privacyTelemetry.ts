@@ -11,6 +11,7 @@
 export const TELEMETRY_ALLOWED_EVENTS = [
   "app.boot",
   "app.error",
+  "app.boundary",
   "ws.connect",
   "ws.reconnect",
   "rpc.latency",
@@ -24,7 +25,19 @@ export const TELEMETRY_ALLOWED_EVENTS = [
   "assistant.turn",
   "assistant.tool",
   "assistant.capability",
+  "assistant.wake",
   "plugin.setup",
+  "social.turn",
+  "social.delivery",
+  "chat.deliver",
+  "perf.fps",
+  "perf.freeze",
+  "perf.click",
+  "perf.tap",
+  "perf.host_lag",
+  "perf.relay_lag",
+  "perf.sqlite",
+  "perf.ws_snapshot",
 ] as const;
 
 export type TelemetryEventName = (typeof TELEMETRY_ALLOWED_EVENTS)[number];

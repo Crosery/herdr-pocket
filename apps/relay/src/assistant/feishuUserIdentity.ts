@@ -70,6 +70,9 @@ export interface FeishuUserReadOnlyQueryResult {
   errorCode?: string;
   message?: string;
   items?: unknown[];
+  source?: "user_oauth" | "bot_fallback";
+  authGuidance?: string;
+  authUrl?: string;
 }
 
 export interface FeishuUserSendResult {
@@ -80,16 +83,44 @@ export interface FeishuUserSendResult {
   externalMessageId?: string;
 }
 
-/** Performs strictly read-only GET queries under the authorized user's personal OAuth token. */
+/** Performs strictly read-only GET queries under the authorized user's personal OAuth token, with bot `listChats()` fallback for group discovery. */
 export async function executeFeishuUserReadOnlyQuery(opts: {
   tokenInfo: FeishuUserAccessTokenResolved | null;
   input: FeishuUserReadOnlyQueryInput;
   fetchImpl?: typeof fetch;
+  listBotChatsFallback?: (pageSize: number) => Promise<unknown[] | null>;
+  authUrl?: string;
 }): Promise<FeishuUserReadOnlyQueryResult> {
-  if (!opts.tokenInfo) {
-    return { ok: false, errorCode: "user_oauth_required", message: "尚未完成飞书个人身份只读授权，请先点击授权链接或扫码完成授权。" };
-  }
   const pageSize = Math.min(FEISHU_USER_QUERY_MAX_PAGE_SIZE, Math.max(1, Math.trunc(opts.input.pageSize ?? FEISHU_USER_QUERY_DEFAULT_PAGE_SIZE)));
+  const authGuidance = opts.authUrl
+    ? `请先打开飞书个人授权链接完成授权：${opts.authUrl}`
+    : "请在 Atmamis「设置 → 飞书连接 → 个人身份授权」中点击一键扫码授权。";
+  if (!opts.tokenInfo) {
+    if (opts.input.resource === "chats" && typeof opts.listBotChatsFallback === "function") {
+      try {
+        const botChats = await opts.listBotChatsFallback(pageSize);
+        if (Array.isArray(botChats)) {
+          return {
+            ok: true,
+            source: "bot_fallback",
+            items: botChats,
+            message: "尚未完成飞书个人身份授权，已使用机器人身份返回机器人已加入的群聊列表；如需查看全部个人私聊或联系人，请先完成个人授权。",
+            authGuidance,
+            ...(opts.authUrl ? { authUrl: opts.authUrl } : {}),
+          };
+        }
+      } catch {
+        // Fall through to structured OAuth guidance error below.
+      }
+    }
+    return {
+      ok: false,
+      errorCode: "user_oauth_required",
+      message: `尚未完成飞书个人身份只读授权。${authGuidance}`,
+      authGuidance,
+      ...(opts.authUrl ? { authUrl: opts.authUrl } : {}),
+    };
+  }
   const base = FEISHU_OAUTH_API_BASE[opts.tokenInfo.region];
   let path: string;
   if (opts.input.resource === "chats") {
@@ -123,7 +154,7 @@ export async function executeFeishuUserReadOnlyQuery(opts: {
         message: safeApiError(json?.msg, opts.tokenInfo.token, "飞书个人只读查询失败"),
       };
     }
-    return { ok: true, items: json.data?.items ?? json.data?.users ?? [] };
+    return { ok: true, source: "user_oauth", items: json.data?.items ?? json.data?.users ?? [] };
   } catch (err) {
     return { ok: false, errorCode: "network_error", message: safeApiError(err, opts.tokenInfo.token, "飞书个人只读查询网络异常") };
   }

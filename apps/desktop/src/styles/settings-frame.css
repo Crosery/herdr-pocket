@@ -1718,40 +1718,6 @@ html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
   background: color-mix(in srgb, currentColor 12%, transparent);
 }
 
-/* Sidebar footer server mode & online-host micro-pill ------------------------ */
-
-.v3-foot-host-pill {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  height: 17px;
-  padding: 0 6px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--ink) 12%, transparent);
-  background: color-mix(in srgb, var(--ink) 5%, var(--surface));
-  color: var(--muted);
-  font-size: calc(10px * var(--ts, 1));
-  font-weight: 650;
-  line-height: 1;
-  white-space: nowrap;
-}
-
-.v3-foot-row.v3-foot-server[data-server-mode="lan"] > svg {
-  color: var(--mint-text);
-}
-
-.v3-foot-row.v3-foot-server[data-server-mode="cloudflare"] > svg {
-  color: var(--sky-text);
-}
-
-.v3-foot-row.v3-foot-server[data-server-mode="relay"] > svg {
-  color: var(--accent-text);
-}
-
-.v3-foot-row.v3-foot-server[data-server-mode="official"] > svg {
-  color: var(--accent-text);
-}
-
 /* Server profiles, one-click migration panel & collapsible self-hosted deploy drawer */
 .sf-mig-stack {
   display: flex;
@@ -1951,16 +1917,99 @@ html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
   color: var(--muted);
 }
 
+/* Consolidated Settings sub-tabs & disclosures ----------------------------- */
+
+.sf-subtabs {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px;
+  margin-bottom: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+}
+
+.sf-subtab-btn {
+  appearance: none;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: calc(12.5px * var(--ts, 1));
+  font-weight: 600;
+  padding: 6px 12px;
+  min-height: 30px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.sf-subtab-btn:hover {
+  color: var(--ink);
+}
+
+.sf-subtab-btn.is-active {
+  background: var(--surface);
+  color: var(--accent-text);
+  box-shadow: var(--shadow-sm);
+}
+
+.sf-disclosure-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+}
+
+.sf-disclosure-body[hidden] {
+  display: none;
+}
+
+.sf-assistant-bridge-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  margin-bottom: 14px;
+}
+
+.sf-assistant-bridge-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.sf-assistant-bridge-copy strong {
+  font-size: calc(13.5px * var(--ts, 1));
+  color: var(--ink);
+}
+
+.sf-assistant-bridge-copy span {
+  font-size: calc(12px * var(--ts, 1));
+}
+
 /* MachinesPane 3-mode access cards (LAN / Cloudflare Tunnel / Cloud Relay) --- */
 
-.settings-frame .sf-access-modes {
+.sf-access-modes {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
   gap: 10px;
   margin-bottom: 6px;
 }
 
-.settings-frame .sf-access-card {
+.sf-access-card {
   display: flex;
   flex-direction: column;
   gap: 9px;

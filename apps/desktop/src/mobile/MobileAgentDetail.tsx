@@ -1,6 +1,6 @@
 import { promptStatus } from "../lib/agentPromptEvidence";
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, AlertTriangle, Bot, CheckCircle2, ChevronLeft, ChevronRight, Circle, Copy, FolderOpen, Gauge, Keyboard, Laptop, ListChecks, Loader2, Power, Radio, ScreenShare, Search, Square, XCircle } from "lucide-react";
+import { Activity, AlertTriangle, Bot, CheckCircle2, ChevronLeft, ChevronRight, Circle, Copy, FolderOpen, Gauge, Info, Keyboard, Laptop, ListChecks, Loader2, MessageSquareText, MoreHorizontal, Power, Radio, ScreenShare, Search, Square, Terminal, XCircle } from "lucide-react";
 import {
   evaluateQuotaAlerts,
   filterEligibleQuotaAlerts,
@@ -104,6 +104,7 @@ export function MobileAgentDetail({
   const [liveRuntime, setLiveRuntime] = useState<H5RuntimeInfo | null>(null);
   const [portsLoading, setPortsLoading] = useState(false);
   const [stoppingPort, setStoppingPort] = useState<number | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [killOpen, setKillOpen] = useState(false);
 
   const ports = livePorts ?? agent.listeningPorts ?? [];
@@ -246,115 +247,50 @@ export function MobileAgentDetail({
     }
   };
 
+  const runtimeCount = ports.length + processes.length + (todoList?.items.length ?? 0) + (subs.length || agent.subagents || 0);
+  const primaryMode: "chat" | "term" = seg === "term" || !chatAllowed ? "term" : "chat";
+  const inSubView = seg === "files" || seg === "subs" || seg === "info";
+
   return (
     <div className="mp-detail-root" style={{ position: "relative" }}>
       <div className="mp-detail-header">
         <div className="mp-detail-top">
-          <PocketIconButton size="sm" tooltip="返回列表" onClick={onBack}>
+          <PocketIconButton size="sm" tooltip={inSubView ? "返回会话" : "返回列表"} onClick={() => { if (inSubView) setSeg(chatAllowed ? "chat" : "term"); else onBack(); }}>
             <ChevronLeft size={19} />
           </PocketIconButton>
-          <VendorAvatar harness={agent.harness} isShell={agent.isShell} dark={dark} size={34} />
+          <VendorAvatar harness={agent.harness} isShell={agent.isShell} dark={dark} size={28} />
           <div className="grow" style={{ minWidth: 0, overflow: "hidden" }}>
-            <div className="truncate" style={{ fontWeight: 800, fontSize: fs(15) }}>{title}</div>
-            <div className="row" style={{ gap: 5, fontSize: fs(11.5), color: "var(--mp-muted)", minWidth: 0, overflow: "hidden" }}>
-              <Laptop size={12} style={{ flexShrink: 0 }} />
+            <div className="truncate" style={{ fontWeight: 750, fontSize: fs(14.5) }}>{title}</div>
+            <div className="row" style={{ gap: 5, fontSize: fs(11), color: "var(--mp-muted)", minWidth: 0, overflow: "hidden" }}>
               <span className="truncate">{device?.name ?? agent.deviceId}</span>
-              <span
-                style={{
-                  width: 7,
-                  height: 7,
-                  borderRadius: 4,
-                  flexShrink: 0,
-                  background: online ? "#3FB68B" : "var(--mp-faint)",
-                }}
-              />
-              {ports.length > 0 ? (
-                <span className="v3-port-chip" style={{ marginLeft: 2 }}>
-                  <Radio size={9.5} aria-hidden />
-                  <span>:{ports[0]!.port}{ports.length > 1 ? ` +${ports.length - 1}` : ""}</span>
-                </span>
-              ) : null}
+              <span>·</span>
+              <span className="truncate">{!online ? "离线" : agent.errored ? "出错了" : STATUS_LABEL[status]}</span>
             </div>
           </div>
-          {(seg === "chat" || seg === "term") && !agent.isShell && inlineQuota ? (
-            <button
-              type="button"
-              className={`mp-quota-chip mono tone-${inlineQuota.tone}`}
-              data-testid="mobile-quota-chip"
-              aria-label={`OAuth 额度 ${inlineQuota.compactText}`}
-              title={`${inlineQuota.tooltip}\n点击查看用量与额度详情`}
-              onClick={(e) => openUsageCardFromElement(e.currentTarget)}
-            >
-              <Gauge size={11} className="mp-quota-ic" aria-hidden="true" />
-              <span className="truncate">{inlineQuota.shortText}</span>
-            </button>
-          ) : null}
-          {seg === "chat" || seg === "term" || seg === "files" ? (
-            <PocketIconButton
+          {chatAllowed ? (
+            <PocketButton
               size="sm"
-              tooltip="在当前视图查找"
-              aria-label="查找"
-              data-testid="mobile-detail-find-btn"
-              onMouseDown={(e) => e.preventDefault()}
+              variant="soft"
+              data-testid="mobile-detail-mode-toggle"
               onClick={() => {
-                const seedQuery = extractSingleLineSelection();
-                dispatchPaneFind({
-                  action: "open",
-                  ...(seg === "chat" || seg === "term" ? { targetAgentKey: agent.key } : {}),
-                  ...(seedQuery ? { seedQuery } : {}),
-                });
+                const next = primaryMode === "chat" ? "term" : "chat";
+                setSeg(next);
+                recordLocalAgentViewMode(agent.key, next, { isShell: agent.isShell });
               }}
             >
-              <Search size={15} />
-            </PocketIconButton>
+              {primaryMode === "chat" ? <Terminal size={14} /> : <MessageSquareText size={14} />}
+              <span>{primaryMode === "chat" ? "终端" : "对话"}</span>
+            </PocketButton>
           ) : null}
-          {seg === "term" ? (
-            <PocketIconButton
-              size="sm"
-              tooltip={padOpen ? "收起虚拟键盘" : "打开虚拟键盘"}
-              active={padOpen}
-              onClick={() => setPadOpen((v) => !v)}
-            >
-              <Keyboard size={16} />
-            </PocketIconButton>
-          ) : null}
-          <PocketBadge tone={online ? statusTone(status) : "neutral"} pulse={online && !agent.errored && (status === "working" || status === "blocked")}>
-            {!online ? "离线" : agent.errored ? "出错了" : STATUS_LABEL[status]}
-          </PocketBadge>
-        </div>
-
-        <div className="mp-seg" role="tablist" aria-label="详情视图">
-          {(
-            [
-              ...(chatAllowed ? [{ id: "chat" as const, label: "对话" }] : []),
-              { id: "term" as const, label: "终端" },
-              { id: "files" as const, label: "文件" },
-              {
-                id: "subs" as const,
-                label:
-                  ports.length + processes.length + (todoList?.items.length ?? 0) + (subs.length || agent.subagents || 0) > 0
-                    ? `实例(${ports.length + processes.length + (todoList?.items.length ?? 0) + (subs.length || agent.subagents || 0)})`
-                    : "实例",
-              },
-              { id: "info" as const, label: "信息" },
-            ]
-          ).map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              role="tab"
-              aria-selected={seg === t.id}
-              className={`mp-seg-btn${seg === t.id ? " active" : ""}`}
-              onClick={() => {
-                setSeg(t.id);
-                if (t.id === "chat" || t.id === "term") {
-                  recordLocalAgentViewMode(agent.key, t.id, { isShell: agent.isShell });
-                }
-              }}
-            >
-              {t.label}
-            </button>
-          ))}
+          <PocketIconButton
+            size="sm"
+            tooltip="工作区与更多操作"
+            aria-label="工作区与更多操作"
+            data-testid="mobile-detail-more-btn"
+            onClick={() => setDrawerOpen(true)}
+          >
+            <MoreHorizontal size={18} />
+          </PocketIconButton>
         </div>
 
         {topQuotaAlert ? (
@@ -374,6 +310,56 @@ export function MobileAgentDetail({
           </button>
         ) : null}
       </div>
+
+      <PocketModal
+        open={drawerOpen}
+        onOpenChange={setDrawerOpen}
+        title="会话工作区"
+        subtitle={title}
+        className="phone-sheet"
+        width={380}
+      >
+        <div className="phone-sheet-body" data-testid="mobile-detail-workspace-drawer">
+          <div className="phone-inset">
+            <button type="button" className="phone-setting-row" data-testid="mobile-detail-nav-files" onClick={() => { setDrawerOpen(false); setSeg("files"); }}>
+              <FolderOpen size={19} /><span>工作区文件</span><ChevronRight size={17} />
+            </button>
+            <button type="button" className="phone-setting-row" data-testid="mobile-detail-nav-subs" onClick={() => { setDrawerOpen(false); setSeg("subs"); }}>
+              <ListChecks size={19} /><span>运行实例与端口</span>{runtimeCount > 0 ? <small>{runtimeCount}</small> : null}<ChevronRight size={17} />
+            </button>
+            <button type="button" className="phone-setting-row" data-testid="mobile-detail-nav-info" onClick={() => { setDrawerOpen(false); setSeg("info"); }}>
+              <Info size={19} /><span>会话信息</span><ChevronRight size={17} />
+            </button>
+            <button type="button" className="phone-setting-row" data-testid="mobile-detail-find-btn" onClick={() => {
+              setDrawerOpen(false);
+              const seedQuery = extractSingleLineSelection();
+              dispatchPaneFind({ action: "open", ...(seg === "chat" || seg === "term" ? { targetAgentKey: agent.key } : {}), ...(seedQuery ? { seedQuery } : {}) });
+            }}>
+              <Search size={19} /><span>在当前会话查找</span><ChevronRight size={17} />
+            </button>
+            {seg === "term" ? (
+              <button type="button" className="phone-setting-row" onClick={() => { setDrawerOpen(false); setPadOpen((v) => !v); }}>
+                <Keyboard size={19} /><span>{padOpen ? "收起虚拟键盘" : "打开虚拟键盘"}</span><ChevronRight size={17} />
+              </button>
+            ) : null}
+            {!agent.isShell && inlineQuota ? (
+              <button type="button" className="phone-setting-row" data-testid="mobile-quota-chip" onClick={(e) => { setDrawerOpen(false); openUsageCardFromElement(e.currentTarget); }}>
+                <Gauge size={19} /><span>订阅额度</span><small>{inlineQuota.shortText}</small><ChevronRight size={17} />
+              </button>
+            ) : null}
+            {online ? (
+              <button type="button" className="phone-setting-row" onClick={() => { setDrawerOpen(false); void openPortalSurface(agent.deviceId, { kind: "window", title: device?.name ?? title }).catch(() => {}); }}>
+                <ScreenShare size={19} /><span>打开远程桌面</span><ChevronRight size={17} />
+              </button>
+            ) : null}
+          </div>
+          {online ? (
+            <PocketButton variant="danger" onClick={() => { setDrawerOpen(false); setKillOpen(true); }}>
+              <Power size={15} /><span>结束当前会话</span>
+            </PocketButton>
+          ) : null}
+        </div>
+      </PocketModal>
 
       <div className="mp-detail-body" style={{ position: "relative" }}>
         <div

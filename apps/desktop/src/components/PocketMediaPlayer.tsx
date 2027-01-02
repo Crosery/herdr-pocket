@@ -98,17 +98,10 @@ function fastSeekIfAvailable(el: HTMLMediaElement, targetSec: number): void {
 
 /** Custom non-occluding studio video player with 120fps coalesced scrubber, frame-step, speed, PiP & keyboard shortcuts. */
 export function PocketVideoPlayer({
-  src,
-  title,
-  autoPlay = false,
-  onError,
-  extraActions,
+  src, title, autoPlay = false, onError, onOpenExternal, onRevealInFolder, revealLabel = "在访达中显示", extraActions,
 }: {
-  src: string;
-  title?: string;
-  autoPlay?: boolean;
-  onError?: (mediaErrorCode?: number) => void;
-  extraActions?: ReactNode;
+  src: string; title?: string; autoPlay?: boolean; onError?: (mediaErrorCode?: number) => void;
+  onOpenExternal?: () => void; onRevealInFolder?: () => void; revealLabel?: string; extraActions?: ReactNode;
 }) {
   const shellRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -558,18 +551,10 @@ export function PocketVideoPlayer({
         />
         {hasError ? (
           <div className="pk-video-badge-center err" onClick={(e) => e.stopPropagation()}>
-            <span>无法解码此视频流，可重试或用系统默认播放器打开</span>
-            <button
-              type="button"
-              className="pk-vc-btn"
-              style={{ marginLeft: 10 }}
-              onClick={() => {
-                setHasError(false);
-                setReloadNonce((n) => n + 1);
-              }}
-            >
-              重试
-            </button>
+            <span>无法解码此视频流，可重试或外部打开</span>
+            <button type="button" className="pk-vc-btn" onClick={() => { setHasError(false); setReloadNonce((n) => n + 1); }}>重试</button>
+            {onOpenExternal ? <button type="button" className="pk-vc-btn" data-testid="video-error-open-external" onClick={onOpenExternal}>外部打开</button> : null}
+            {onRevealInFolder ? <button type="button" className="pk-vc-btn" data-testid="video-error-reveal-finder" onClick={onRevealInFolder}>{revealLabel}</button> : null}
           </div>
         ) : waiting ? (
           <div className="pk-video-badge-center">
@@ -766,17 +751,10 @@ export function PocketVideoPlayer({
 
 /** Styled Pocket studio audio player with full lifecycle parity, 120fps coalesced scrubbing & zero seeked->pause regressions. */
 export function PocketAudioPlayer({
-  src,
-  title,
-  autoPlay = false,
-  onError,
-  extraActions,
+  src, title, autoPlay = false, onError, onOpenExternal, onRevealInFolder, revealLabel = "在访达中显示", extraActions,
 }: {
-  src: string;
-  title?: string;
-  autoPlay?: boolean;
-  onError?: (mediaErrorCode?: number) => void;
-  extraActions?: ReactNode;
+  src: string; title?: string; autoPlay?: boolean; onError?: (mediaErrorCode?: number) => void;
+  onOpenExternal?: () => void; onRevealInFolder?: () => void; revealLabel?: string; extraActions?: ReactNode;
 }) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const scrubRef = useRef<HTMLDivElement>(null);
@@ -1056,8 +1034,10 @@ export function PocketAudioPlayer({
       </div>
 
       {hasError ? (
-        <div className="pk-audio-status err" role="alert">
-          无法解码此音频流，可尝试用系统默认播放器打开
+        <div className="pk-audio-status err" role="alert" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <span>无法解码此音频流，可尝试外部打开</span>
+          {onOpenExternal ? <button type="button" className="pk-vc-btn" data-testid="audio-error-open-external" onClick={onOpenExternal}>外部打开</button> : null}
+          {onRevealInFolder ? <button type="button" className="pk-vc-btn" data-testid="audio-error-reveal-finder" onClick={onRevealInFolder}>{revealLabel}</button> : null}
         </div>
       ) : null}
 

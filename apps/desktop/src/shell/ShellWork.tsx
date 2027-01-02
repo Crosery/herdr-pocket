@@ -54,15 +54,8 @@ import { dirtyFilePanesStore, setDirtyFilePaneState, type DirtyFilePaneEntry } f
 import { matchesDeletedFilePath } from "./fileTabDedupe";
 import { FileTree, FileViewer, WebPane, type FileViewerHeadState } from "../views/WorkbenchSurfaces";
 import { assistantActionError, assistantStore, loadAssistant } from "../lib/assistant";
-import {
-  browserSpacesStore,
-  closeBrowserTab,
-  deleteBrowserSpace,
-  openBrowserTab,
-  selectBrowserTab,
-  updateBrowserTab,
-  useBrowserSpaces,
-} from "../lib/browserSpaces";
+import { browserSpacesStore, closeBrowserTab, deleteBrowserSpace, openBrowserTab, selectBrowserTab, updateBrowserTab, useBrowserSpaces } from "../lib/browserSpaces";
+import { FluidSegThumb } from "../components/FluidSegThumb";
 import { assetUrl, copyToClipboard, detectPlatform, isH5Web } from "../lib/bridge";
 import { clientConfigStore } from "../lib/config";
 import { isDesktopUpdateBadgeVisible, restoreUpdatePrompt, updateStore } from "../lib/updates";
@@ -2692,7 +2685,8 @@ const PaneHead = memo(function PaneHead({
           <InstanceRuntimePopover agent={agent} subHead={subHead} tabId={tabId} paneId={paneId} />
         ) : null}
         {previewToggleable && fileHead ? (
-          <div className="v3-mode-switch" role="group" aria-label="视图">
+          <div className="v3-mode-switch" data-fluid-thumb="1" role="group" aria-label="视图">
+            <FluidSegThumb activeKey={fileHead.editing ? "edit" : fileHead.preview ? "preview" : "source"} activeSelector=".v3-mode-btn.on" insetPx={0} className="v3-seg-thumb" />
             <button
               type="button"
               className={`v3-mode-btn v3-pane-mode-text${!fileHead.editing && fileHead.preview ? " on" : ""}`}

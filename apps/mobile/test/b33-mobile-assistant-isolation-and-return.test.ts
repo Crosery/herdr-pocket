@@ -351,6 +351,7 @@ test("5. AssistantConversationStrip fences stale async errors and ExperimentalAs
     host.reset();
   });
   const { ExperimentalAssistantHub } = await import("../src/components/experimental/ExperimentalAssistantHub.tsx");
+  const { AssistantConversationStrip } = await import("../src/components/experimental/AssistantConversationStrip.tsx");
   const { default: AssistantScreen } = await import("../src/app/(tabs)/index.tsx");
   const { default: AssistantLink } = await import("../src/app/assistant.tsx");
   const { useMobileBotCollaboration: rooms, BOT_ROOMS_API_PATH } = await import("../src/lib/mobileBotCollaborationClient.ts");
@@ -418,19 +419,8 @@ roomId, id: "failed", messageId: "failed", runId: "run", ts: 2, createdAt: 2, ro
     absent("experimental-team-sheet-body");
     assert.equal(rooms.getState().activeRoomId, null);
     assert.ok(collectText(render()).includes("主对话内容"));
-    tap("experimental-workspace-pill");
-    const workspace = render();
-    const tabs = findNodes(workspace, n => n.props.accessibilityRole === "tab");
-    assert.deepEqual(tabs.map(n => collectText([n])), ["活跃会话", "浏览器", "桌面", "文件"]);
-    for (const tab of tabs) {
-      press(tab);
-      const current = render();
-      checkCopy(current);
-      const selected = one(current, n => n.props.accessibilityRole === "tab" && (n.props.accessibilityState as { selected: boolean }).selected, "active workspace tab");
-      assert.equal(collectText([selected]), collectText([tab]));
-      assert.equal(style(selected).backgroundColor, makePalette(dark).primary);
-    }
-    press(one(render(), n => n.props.accessibilityLabel === "关闭", "close workspace"));
+    // Decluttered 52dp single-row header omits legacy workspace pill while keeping NeedsYou bell
+    absent("experimental-workspace-pill");
     tap("experimental-needs-bell-btn");
     const needs = render();
     checkCopy(needs);
@@ -439,33 +429,49 @@ roomId, id: "failed", messageId: "failed", runId: "run", ts: 2, createdAt: 2, ro
     select(deer.roomId);
   }
 
+  const renderStrip = () => {
+    const activeId = rooms.getState().activeRoomId;
+    const activeBot = activeId === deer.roomId ? "deer" : activeId === fox.roomId ? "fox" : "main";
+    return mount(AssistantConversationStrip, {
+      palette: makePalette(host.isDark()),
+      name: "小羊",
+      active: activeBot,
+      renderMain: (size: number) => ({ $$type: "el", type: "Companion", props: { size } }),
+      onMore: () => {},
+      onError: (message: string) => errors.push(message),
+    });
+  };
+  const tapStrip = (id: string) => press(byId(renderStrip(), id));
+
   await withRelay(async take => {
     tap("experimental-room-back-main-btn");
     assert.equal(rooms.getState().activeRoomId, null);
     assert.ok(collectText(render()).includes("主对话内容"));
-    checkCopy([byId(render(), "assistant-conversations")]);
+    host.reset();
+    checkCopy([byId(renderStrip(), "assistant-conversations")]);
     const direct = BOT_ROOMS_API_PATH + "/direct";
-    tap("assistant-conversation-deer");
+    tapStrip("assistant-conversation-deer");
     const older = await take("POST", direct);
     assert.equal(older.body?.botId, "deer");
-    tap("assistant-conversation-fox");
+    tapStrip("assistant-conversation-fox");
     const latest = await take("POST", direct);
     assert.equal(latest.body?.botId, "fox");
     older.reply(503, { error: "stale" });
     await settled();
     assert.deepEqual(errors, []);
-    assert.deepEqual(byId(render(), "assistant-conversation-fox").props.accessibilityState, { selected: false, busy: true });
+    assert.deepEqual(byId(renderStrip(), "assistant-conversation-fox").props.accessibilityState, { selected: false, busy: true });
     latest.reply(503, { error: "newest" });
     await settled();
     assert.deepEqual(errors.splice(0), ["暂时无法打开这位助理的对话，请重试"]);
 
-    tap("assistant-conversation-deer");
+    tapStrip("assistant-conversation-deer");
     const late = await take("POST", direct);
-    tap("assistant-conversation-fox");
+    tapStrip("assistant-conversation-fox");
     (await take("POST", direct)).reply(200, { room: fox, messages: history(fox.roomId) });
     await settled();
     late.reply(200, { room: deer, messages: history(deer.roomId) });
     await settled();
+    host.reset();
     assert.equal(rooms.getState().activeRoomId, fox.roomId);
     assert.ok(collectText(render()).includes(fox.roomId + " 专属提问"));
     assert.ok(!collectText(render()).includes(deer.roomId + " 专属提问"));

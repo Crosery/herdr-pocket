@@ -3,6 +3,7 @@ import { Laptop, Monitor, MoreHorizontal, Plus, Smartphone } from "lucide-react"
 import type { Device } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { copyToClipboard } from "../lib/bridge";
+import { openPortalSurface } from "../lib/portalClient";
 import { partitionDevices, type ClassifiedDevice } from "../lib/deviceRole";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { ensureDirectLinkNow } from "../lib/relay";
@@ -98,6 +99,22 @@ export function MobileDevicesTab({
           </div>
           <div className="faint truncate" style={{ fontSize: fs(12.5), marginTop: 2 }}>{sub}</div>
         </div>
+        {isHost && online ? (
+          <PocketButton
+            size="sm"
+            variant="soft"
+            data-testid={`mp-device-remote-${d.id}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              void openPortalSurface(d.id, { kind: "window", title: d.name }).catch((err) =>
+                toast((err as Error).message || "打开远程桌面失败", true),
+              );
+            }}
+          >
+            <Monitor size={13} />
+            <span>桌面</span>
+          </PocketButton>
+        ) : null}
         {!item.isCurrentDevice ? (
           <PocketIconButton
             size="sm"

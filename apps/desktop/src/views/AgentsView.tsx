@@ -8459,35 +8459,19 @@ export function AgentsView({
 }
 
 export function CreateAgentModal({
-  open,
-  onOpenChange,
-  hosts,
-  defaultHost,
-  defaultSpace,
-  preferNewSpace = false,
-  onCreated,
-  onOpenExistingSpace,
+  open, onOpenChange, hosts, defaultHost, defaultSpace, preferNewSpace = false, onCreated, onStartOptimisticCreate, onOpenExistingSpace,
 }: {
-  open: boolean;
-  onOpenChange: (v: boolean) => void;
-  hosts: Device[];
-  defaultHost: string | null;
-  defaultSpace: string | null;
-  preferNewSpace?: boolean;
+  open: boolean; onOpenChange: (v: boolean) => void; hosts: Device[];
+  defaultHost: string | null; defaultSpace: string | null; preferNewSpace?: boolean;
   onCreated: (info: CreatedAgentInfo) => void;
+  onStartOptimisticCreate?: (req: import("../components/createSpace/optimisticSpaceCreate").OptimisticCreateSpaceRequest) => boolean;
   onOpenExistingSpace?: (hostId: string, space: SpaceInfo) => void;
 }) {
   return (
     <CreateSpaceForm
-      open={open}
-      onOpenChange={onOpenChange}
-      hosts={hosts}
-      defaultHost={defaultHost}
-      defaultSpace={defaultSpace}
-      preferNewSpace={preferNewSpace}
-      dataTour="create-agent-modal"
-      onCreated={onCreated}
-      onOpenExistingSpace={onOpenExistingSpace}
+      open={open} onOpenChange={onOpenChange} hosts={hosts}
+      defaultHost={defaultHost} defaultSpace={defaultSpace} preferNewSpace={preferNewSpace}
+      dataTour="create-agent-modal" onCreated={onCreated} onStartOptimisticCreate={onStartOptimisticCreate} onOpenExistingSpace={onOpenExistingSpace}
     />
   );
 }

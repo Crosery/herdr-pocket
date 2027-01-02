@@ -300,7 +300,7 @@ export function PocketBadge({
   style,
   children,
 }: {
-  tone?: "pink" | "lav" | "mint" | "sky" | "blush" | "warn" | "neutral";
+  tone?: "pink" | "lav" | "mint" | "sky" | "blush" | "danger" | "warn" | "neutral";
   pulse?: boolean;
   className?: string;
   style?: CSSProperties;

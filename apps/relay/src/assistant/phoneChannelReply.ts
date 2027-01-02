@@ -47,9 +47,13 @@ export async function executeChannelReply(
     : name === CHANNEL_REPLY_TOOL_MAP.qq ? "qq" : name === CHANNEL_REPLY_TOOL_MAP.wecom ? "wecom"
       : name === CHANNEL_REPLY_TOOL_MAP.dingtalk ? "dingtalk" : "feishu";
   const managedPhone = Boolean(turn.appPhone?.managesChannel(targetChannel));
-  // The live phone bridges currently confirm text only, never fabricate an attachment receipt.
-  if (managedPhone && asset) throw new Error("该手机渠道暂不能核实媒体投递，未发送");
   const attachments = media(asset,runtime);
+  // Feishu supports verified image upload + message receipt (`/open-apis/im/v1/images`);
+  // other phone channels or non-image attachments fail closed rather than fabricating receipts.
+  if (managedPhone && asset) {
+    const supportsVerifiedFeishuImage = targetChannel === "feishu" && Boolean(attachments?.length) && attachments!.every((a) => a.kind === "image");
+    if (!supportsVerifiedFeishuImage) throw new Error("该手机渠道暂不能核实媒体投递，未发送");
+  }
   const origin = turn.origin?.channel === targetChannel ? turn.origin : undefined;
   const explicitRoom = trim(input.chatId) || trim(input.openId) || trim(input.threadId) || undefined;
   const route = managedPhone ? turn.appPhone!.route(targetChannel, name, input, explicitRoom) : undefined;

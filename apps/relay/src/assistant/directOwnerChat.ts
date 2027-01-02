@@ -47,12 +47,22 @@ function pruneById<T extends { expires: number }>(map: Map<string, T>, nowMs: nu
 }
 
 export function registerDirectChat(
-  services: ChatServices, req: IncomingMessage, auth: Device | "admin", body: Record<string, unknown>, item: AssistantItem,
+  services: ChatServices & { onRejected?: (info: { reason: string; unknownKeys?: string[] }) => void },
+  req: IncomingMessage, auth: Device | "admin", body: Record<string, unknown>, item: AssistantItem,
 ): void {
+  const isViewer = auth !== "admin" && auth.kind === "viewer";
+  const unknownKeys = Object.keys(body).filter((key) => !CHAT_BODY_KEYS.has(key)).sort();
+  if (unknownKeys.length > 0) {
+    if (isViewer) services.onRejected?.({ reason: "unknown_body_keys", unknownKeys: unknownKeys.slice(0, 16) });
+    return;
+  }
   const expectedText = typeof body.text === "string" ? body.text.trim() : "";
   if (item.text !== expectedText || item.role !== "user" || item.via !== "text" ||
       item.origin?.channel !== "app" || item.origin.chatType !== "dm" || item.origin.direction !== "inbound" ||
-      (body.channel !== undefined && body.channel !== "main") || Object.keys(body).some(key => !CHAT_BODY_KEYS.has(key))) return;
+      (body.channel !== undefined && body.channel !== "main")) {
+    if (isViewer) services.onRejected?.({ reason: "item_or_channel_mismatch" });
+    return;
+  }
   const nowMs = Date.now();
   const expires = nowMs + ASSISTANT_ACTION_TTL_MS;
   if (auth === "admin") {
@@ -63,9 +73,16 @@ export function registerDirectChat(
     verifiedOwnerSessionsById.set(item.id, session);
     return;
   }
-  if (auth.kind !== "viewer" || item.sourceDevice?.viewerDeviceId !== auth.id) return;
+  if (auth.kind !== "viewer") return;
+  if (item.sourceDevice?.viewerDeviceId !== auth.id) {
+    services.onRejected?.({ reason: "source_device_mismatch" });
+    return;
+  }
   const bearer = extractBearerToken(req);
-  if (!bearer) return;
+  if (!bearer) {
+    services.onRejected?.({ reason: "missing_bearer_token" });
+    return;
+  }
   const digest = hashToken(bearer);
   const actor = auth.id, createdAt = auth.createdAt, text = item.text;
   const isCurrentSession = () => Date.now() < expires && text === item.text && services.store.matchesViewerSession(actor, createdAt, digest);

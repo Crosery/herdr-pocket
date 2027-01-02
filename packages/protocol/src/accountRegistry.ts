@@ -9,6 +9,7 @@
  */
 
 import type { AgentQuotaBar } from "./usageContracts.ts";
+import type { AccountSwitchReceiptFields } from "./accountPoolSync.ts";
 import { sanitizeAccountLabel } from "./quotaSummary.ts";
 
 /** Providers supporting local host multi-account vaulting and atomic fast switch. */
@@ -113,6 +114,16 @@ export interface RegisteredAccountView {
   label: string;
   /** Masked email address (e.g. `al***@example.com`), never plaintext. */
   maskedEmail?: string;
+  /** Deterministic truncated SHA-256 of `provider:email:<lower>` for cross-format/cross-host dedup (non-secret). */
+  canonicalEmailHash?: string;
+  /** Collision-free non-email disambiguator (e.g. `尾号 7k · #8580`), strictly `containsRawEmail === false`. */
+  identityHint?: string;
+  /** Stable group id shared by duplicate slots representing the same underlying account on one host. */
+  duplicateGroupId?: string;
+  /** Number of duplicate slots in this account's group (>1 indicates mergeable duplicates). */
+  duplicateCount?: number;
+  /** Host device ids known to hold a matching `canonicalEmailHash` copy of this account. */
+  syncedHostIds?: string[];
   /** Non-secret plan tier label (e.g. `Max`, `Plus`, `Pro`). */
   plan?: string;
   /** True when this slot matches the host's currently active live login. */
@@ -160,7 +171,7 @@ export type AccountSwitchErrorCode =
   | "unsupported"
   | "forbidden";
 
-export interface AccountSwitchResult {
+export interface AccountSwitchResult extends AccountSwitchReceiptFields {
   ok: boolean;
   provider: ManagedAccountProvider;
   previousAccountId?: string;
@@ -440,6 +451,27 @@ export function sanitizeRegisteredAccountView(view: RegisteredAccountView): Regi
   const hostId = typeof view.hostId === "string" && view.hostId.trim() ? view.hostId.trim() : undefined;
   const hostName =
     typeof view.hostName === "string" && view.hostName.trim() ? view.hostName.trim() : undefined;
+  const canonicalEmailHash =
+    typeof view.canonicalEmailHash === "string" && /^[0-9a-f]{8,32}$/i.test(view.canonicalEmailHash.trim())
+      ? view.canonicalEmailHash.trim().toLowerCase()
+      : undefined;
+  const identityHint = sanitizeSafeAccountMeta(view.identityHint, ACCOUNT_PLAN_MAX_CHARS);
+  const duplicateGroupId =
+    typeof view.duplicateGroupId === "string" && view.duplicateGroupId.trim()
+      ? sanitizeSafeAccountMeta(view.duplicateGroupId, ACCOUNT_PLAN_MAX_CHARS)
+      : undefined;
+  const duplicateCount =
+    typeof view.duplicateCount === "number" && Number.isInteger(view.duplicateCount) && view.duplicateCount >= 1
+      ? Math.min(view.duplicateCount, MAX_TOTAL_REGISTERED_ACCOUNTS)
+      : undefined;
+  const syncedHostIds = Array.isArray(view.syncedHostIds)
+    ? [...new Set(
+        view.syncedHostIds
+          .filter((h): h is string => typeof h === "string")
+          .map((h) => h.trim())
+          .filter((h) => Boolean(h) && !containsRawEmail(h) && !isSecretLikeAccountString(h)),
+      )].slice(0, 32)
+    : undefined;
 
   return {
     id: view.id,
@@ -447,6 +479,11 @@ export function sanitizeRegisteredAccountView(view: RegisteredAccountView): Regi
     accountKey: view.accountKey.slice(0, ACCOUNT_KEY_HEX_LEN * 2),
     label: safeLabel,
     ...(maskedEmail ? { maskedEmail } : {}),
+    ...(canonicalEmailHash ? { canonicalEmailHash } : {}),
+    ...(identityHint ? { identityHint } : {}),
+    ...(duplicateGroupId ? { duplicateGroupId } : {}),
+    ...(duplicateCount !== undefined ? { duplicateCount } : {}),
+    ...(syncedHostIds && syncedHostIds.length > 0 ? { syncedHostIds } : {}),
     ...(plan ? { plan } : {}),
     isActive: Boolean(view.isActive),
     switchable: Boolean(view.switchable),

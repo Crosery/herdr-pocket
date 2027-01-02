@@ -15,6 +15,8 @@ export interface InboundChannelMessage {
   phoneActive?: () => boolean;
   phoneConsultAllowed?: () => boolean;
   phoneSignal?: AbortSignal;
+  inboundImages?: ReadonlyArray<{ mimeType: string; data: string }>;
+  traceId?: string;
 }
 
 export interface PromotedSocialExcerpt {
@@ -57,6 +59,8 @@ export interface BridgeInput {
   /** Optional inbox display text when different from honest `text` sent to the model (e.g. unread media/card). */
   displayText?: string;
   attachments?: SocialPhoneMessageAttachment[];
+  inboundImages?: ReadonlyArray<{ mimeType: string; data: string }>;
+  traceId?: string;
   externalMessageId?: string;
   origin: AssistantOrigin;
   isMentioned?: boolean;

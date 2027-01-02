@@ -116,7 +116,8 @@ import {
 import { phoneActivityNotice, phoneIncidentKey } from "./phoneIncident.ts";
 import { PhoneAppTurn, isImReply, privatePhoneTool } from "./phoneAppTools.ts";
 import { executeChannelReply, type SocialActivitySink } from "./phoneChannelReply.ts";
-import { CHATUI_REPLY, cleanPhoneReply, draftPhoneReply, finalReplyInput, phonePartitionToken, phoneTurnIdentity } from "./phoneReply.ts";
+import { CHATUI_REPLY, cleanPhoneReply, finalReplyInput, phonePartitionToken, phoneTurnIdentity } from "./phoneReply.ts";
+import { resolvePhoneAcpConfig, runTracedPhoneReply } from "./phoneTurnTelemetry.ts";
 import { buildPhoneTeamTools } from "./phoneTeamTools.ts";
 import type { SocialPhoneService } from "./socialPhoneService.ts";
 import type { Store } from "../store.ts";
@@ -128,7 +129,6 @@ import { claimsDelivery, guardClaims, newFacts, type RunFacts } from "./guard.ts
 import { accumulateTurnUsage, usageLogSuffix, usageTelemetryData } from "./turnUsage.ts";
 import { chatPluginTool, takePluginChat, type PluginChatTurn } from "./pluginChatSetup.ts";
 import { isPluginChatTool, matchesPluginRequest, sanitizePluginCall, SETUP_PLUGIN } from "./pluginChatIntent.ts";
-import { isPluginToolOutputFailure } from "./pluginExecControl.ts";
 import { MATCH_MIN, agentNames, foldName, pickOne, rank } from "./lookup.ts";
 import {
   formatPromptCacheKey,
@@ -1242,7 +1242,7 @@ export class Assistant {
       permissionModeOverride?: AssistantAcpConfig["permissionMode"];
       timeoutMs?: number;
       senderDeviceContext?: string;
-      fallbackLlm?: Llm;
+      fallbackLlm?: Llm; phoneQueryText?: string;
       onBusy?: (label: string) => void;
       onAcpSteps?: (steps: string[]) => void;
       onAcpToolStep?: (step: AssistantTraceStep) => void;
@@ -1259,7 +1259,7 @@ export class Assistant {
     const resolveConfig = (): AssistantAcpConfig | undefined => {
       const base = explicitConfig ?? (this.executionMode === "acp" ? this.acpConfig : undefined);
       if (!base?.harness) return undefined;
-      let next = phone ? {...base, permissionMode:"ask" as const, fallbacks:[],fallbackToModel:false} : base;
+      let next = phone ? resolvePhoneAcpConfig(base, { hasFallbackLlm: Boolean(opts?.fallbackLlm ?? this.llm), queryText: opts?.phoneQueryText }) : base;
       if (opts?.permissionModeOverride && next.permissionMode !== opts.permissionModeOverride) {
         next = { ...next, permissionMode: opts.permissionModeOverride };
       }
@@ -1310,8 +1310,8 @@ export class Assistant {
             return true;
           },
       ...(opts?.senderDeviceContext ? { senderDeviceContext: opts.senderDeviceContext } : {}),
-      isAutoFailoverEnabled: () => !phone && this.autoFailover,
-      resolveAutoFallbacks: async (deviceId, primaryHarness) => {
+      isAutoFailoverEnabled: () => (phone ? Boolean(opts?.fallbackLlm ?? this.llm) : this.autoFailover),
+      resolveAutoFallbacks: phone ? async () => [] : async (deviceId, primaryHarness) => {
         const cached = route.directory(deviceId) ?? this.host.acpHarnesses?.(deviceId);
         const harnesses =
           cached && cached.length > 0
@@ -2872,6 +2872,7 @@ export class Assistant {
           ...(merged.origin.sender && !(mergedSenderRole === "owner" && merged.origin.chatType === "dm") ? { senderLabel: merged.origin.sender } : {}),
           text: merged.text, connectorId: merged.origin.connectorId, origin: merged.origin,
           triage: effectiveTriage, senderRole: mergedSenderRole, phoneActive: req.phoneActive, phoneConsultAllowed:req.phoneConsultAllowed, phoneSignal:req.phoneSignal,
+          ...(req.inboundImages?.length ? { inboundImages: req.inboundImages } : {}), ...(req.traceId ? { traceId: req.traceId } : {}),
           partitionBoundary: this.channelBoundary.toThreadScope(boundedCtx, { currentInbound: { text: merged.text, origin: merged.origin, createdAt: this.now() } }),
         });
         if (boundedCtx.authoritative) return reply; // Only the phone store can attest a delivery.
@@ -2965,7 +2966,8 @@ export class Assistant {
     partitionBoundary?: ChannelPartitionThreadScope;
     phoneActive?: () => boolean;
     phoneConsultAllowed?: () => boolean;
-    phoneSignal?:AbortSignal;
+    phoneSignal?: AbortSignal;
+    inboundImages?: ReadonlyArray<{ mimeType: string; data: string }>; traceId?: string;
   }): Promise<string> {
     if (this.closed) return "";
     const clean = req.text.trim().slice(0, 4000);
@@ -3021,16 +3023,14 @@ export class Assistant {
             authorized, originalText:cleanBody, forbiddenIds:[turnOrigin.connectorId,turnOrigin.senderId,turnOrigin.threadId,turnOrigin.externalMessageId].filter((s): s is string => !!s),
           }) : undefined;
         const llm = this.executionMode === "acp" && this.acpConfig?.harness
-          ? this.createAcpLlmForSession("assistant:phone:" + partitionId, { permissionModeOverride:"ask", fallbackLlm:this.llm })
+          ? this.createAcpLlmForSession("assistant:phone:" + partitionId, { permissionModeOverride:"ask", fallbackLlm:this.llm, phoneQueryText:cleanBody })
           : this.llm;
         if (!llm) throw new Error("phone_model_unavailable");
         const createCapabilities = isOwnerDm ? () => this.capabilities.createPhoneAdapter(resolveAssistantTurnAuthority({
           occasion: "text", origin: turnOrigin, senderRole: req.senderRole, userQuery: cleanBody,
           askFirst: this.confirmMode() === "always", isExternalPartition: false, items: this.items,
         })) : undefined;
-        return await draftPhoneReply({
-          assistantName:this.name, llm, origin:turnOrigin, boundary, partitionId, signal, team, createCapabilities, maxTokens:TEXT_MAX_OUTPUT_TOKENS,
-        });
+        return await runTracedPhoneReply({ telemetryTree: this.telemetryTree, recordEvent: (ev) => this.event(ev), assistantName: this.name, llm, origin: turnOrigin, boundary, partitionId, signal, team, createCapabilities, inboundImages: req.inboundImages, maxTokens: TEXT_MAX_OUTPUT_TOKENS, explicitTraceId: req.traceId });
       } catch (err) {
         if (signal.aborted || this.closed) return "";
         throw err;
@@ -3368,7 +3368,7 @@ export class Assistant {
       if (project) {
         if (project.item !== latestUser) return;
         const result = await runProjectChat({ runtime: this.projectBots, host: this.host,
-          current: () => !mailboxEntryId && current(), reviewRequired: () => this.confirmMode() === "always" }, project);
+          current: () => current(), reviewRequired: () => this.confirmMode() === "always" }, project);
         if (!current()) return;
         this.put({ id: draftId, ts: this.now(), role: "assistant", text: result.text, via: "text", traceSteps: result.traceSteps });
         this.event({ kind: "assistant.tool", msg: result.tool + ": " + result.outcome, data: { outcome: result.outcome, ms: Date.now() - t0 } });
@@ -4162,7 +4162,7 @@ export class Assistant {
       });
       routeSpan.end("ok");
     }
-    let finishedCleanly = false;
+    let finishedCleanly = false; let runErr: unknown; try {
     /** What is said must match what was done in this run (the guard), and the log says when it did not. */
     const finish = (raw: string) => {
       finishedCleanly = true;
@@ -4746,7 +4746,6 @@ export class Assistant {
         throw err;
       }
     };
-    try {
       let text = "";
       let nudged = false;
       let readOnlyBackfillUsed = false;
@@ -4758,11 +4757,7 @@ export class Assistant {
       availableTools: tools.map((t) => t.name), preferDesktopChain,
     });
     for (let round = 0; round < rounds; round++) {
-      if (opts.signal?.aborted) {
-        deltaBuf?.dispose();
-        rootSpan.end("aborted");
-        throw new Error("cancelled");
-      }
+      if (opts.signal?.aborted) { deltaBuf?.dispose(); rootSpan.end("aborted"); throw new Error("cancelled"); }
       turn.outreach?.nextRound();
       currentRound = round;
       if (round > 0) this.proactiveSeam.commitTurnRound(seamTurnId);
@@ -4930,7 +4925,8 @@ export class Assistant {
           out = r.out;
           step = r.step;
           images = "images" in r ? r.images : undefined;
-          toolSpan.end("ok", undefined, { step, hasImages: Boolean(images?.length) });
+          const structuredFail = isStructuredToolFailure(out);
+          toolSpan.end(structuredFail ? "error" : "ok", structuredFail ? new Error(extractStructuredToolErrorCode(out, `${call.name}_failed`)) : undefined, { step, hasImages: Boolean(images?.length) });
         } catch (e) {
           if (opts.signal?.aborted) {
             toolSpan.end("aborted", e);
@@ -4952,7 +4948,7 @@ export class Assistant {
           id: stepTraceId,
           title: step || runningTitle,
           kind: toolMod,
-          status: isError || isPluginToolOutputFailure(out) ? "error" : "done",
+          status: isError || isStructuredToolFailure(out) ? "error" : "done",
           durationMs: elapsedMs,
           ...(traceDetail ? { detail: traceDetail } : {}),
         });
@@ -4990,11 +4986,7 @@ export class Assistant {
         }
         throw err;
       }
-      if (opts.signal?.aborted) {
-        deltaBuf?.dispose();
-        rootSpan.end("aborted");
-        throw new Error("cancelled");
-      }
+      if (opts.signal?.aborted) { deltaBuf?.dispose(); rootSpan.end("aborted"); throw new Error("cancelled"); }
       const results: ContentBlock[] = [];
       for (const item of outcomes) {
         used.push(item.call.name);
@@ -5015,11 +5007,11 @@ export class Assistant {
             args: turn.image ? undefined : argSummary(item.input), result: toolFailed || turn.image ? undefined : clip(oneLine(item.out), 200),
           },
         });
-        if (!item.isError) notes.push(clip(oneLine(item.out), NOTE_CHARS));
-        opts.runTracker?.recordToolCall(item.call.name, item.input, item.isError, item.isError ? undefined : item.out, item.step, { capabilityBlocked: item.capabilityBlocked });
-        outcomeVerifier.recordToolResult(item.call.name, !item.isError, item.input, item.out);
-        const persistedRef = !item.isError ? outcomeVerifier.latestPersistedCommitmentForTool(item.call.name) : undefined;
-        this.proactiveSeam.recordToolExecution(seamTurnId, { toolName: item.call.name, ok: !item.isError, outputSummary: item.out, targetId: persistedRef?.id ?? extractSeamToolTargetId(item.input, item.call.id), ...(persistedRef ? { persistedCommitment: persistedRef } : {}) });
+        if (!toolFailed) notes.push(clip(oneLine(item.out), NOTE_CHARS));
+        opts.runTracker?.recordToolCall(item.call.name, item.input, toolFailed, toolFailed ? undefined : item.out, item.step, { capabilityBlocked: item.capabilityBlocked });
+        outcomeVerifier.recordToolResult(item.call.name, !toolFailed, item.input, item.out);
+        const persistedRef = !toolFailed ? outcomeVerifier.latestPersistedCommitmentForTool(item.call.name) : undefined;
+        this.proactiveSeam.recordToolExecution(seamTurnId, { toolName: item.call.name, ok: !toolFailed, outputSummary: item.out, targetId: persistedRef?.id ?? extractSeamToolTargetId(item.input, item.call.id), ...(persistedRef ? { persistedCommitment: persistedRef } : {}) });
         results.push({ type: "tool_result", tool_use_id: item.call.id, content: clip(item.out, 6000), is_error: item.isError || undefined });
         if (item.images?.length) {
           for (const img of item.images) {
@@ -5206,8 +5198,9 @@ export class Assistant {
     return {
       ...finish(opts.occasion === "text" ? `查了几轮还没理清。${tail}你告诉我具体看哪个 agent？` : opts.occasion === "call" ? `查了几轮还没理清。${tail}你说具体看哪个？` : ""),
     };
-    } finally {
+    } catch (e) { runErr = e; throw e; } finally {
       if (!finishedCleanly) {
+        this.proactiveSeam.endTurn(seamTurnId); rootSpan.end(opts.signal?.aborted ? "aborted" : "error", runErr);
         markReminderJournalTurnErrored(this.store, outcomeVerifier.createdReminderIds());
         if (turn.createdCalendarTaskIds?.length) markCalendarJournalTurnErrored(this.store, turn.createdCalendarTaskIds);
       }

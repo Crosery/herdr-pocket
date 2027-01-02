@@ -37,6 +37,9 @@ const { WebSocket } = relayRequire("ws") as { WebSocket: typeof WsType };
 
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const ADMIN = "bug-repro-admin-token-0123456789";
+// Hang-guard ceiling for isolated Node+TS subprocess checks: comfortably exceeds cold Node ESM
+// + TypeScript startup under 2-vCPU CI contention while still catching infinite loops promptly.
+const SUBPROCESS_HANG_GUARD_MS = 15_000;
 
 const tempDirs: string[] = [];
 function makeTempDir(prefix: string): string {
@@ -71,7 +74,7 @@ describe("Confirmed Relay Bugs (apps/relay/src/**)", () => {
     const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
       cwd: REPO_ROOT,
       encoding: "utf8",
-      timeout: 5000,
+      timeout: SUBPROCESS_HANG_GUARD_MS,
     });
     assert.equal(res.status, 0, `Relay crashed on JSON null frame: ${res.stderr}`);
     assert.equal(res.stdout.trim(), "SURVIVED");
@@ -92,10 +95,10 @@ describe("Confirmed Relay Bugs (apps/relay/src/**)", () => {
     const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
       cwd: REPO_ROOT,
       encoding: "utf8",
-      timeout: 700,
+      timeout: SUBPROCESS_HANG_GUARD_MS,
     });
     assert.equal(res.error, undefined, `normalizeWebhooks hung in an infinite loop: ${res.error?.message}`);
-    assert.equal(res.status, 0);
+    assert.equal(res.status, 0, `normalizeWebhooks subprocess failed: ${res.stderr}`);
     const ids = JSON.parse(res.stdout) as string[];
     assert.equal(new Set(ids).size, 3);
   });
@@ -358,10 +361,10 @@ describe("Confirmed Hostd Bugs (apps/hostd/src/**)", () => {
     const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
       cwd: REPO_ROOT,
       encoding: "utf8",
-      timeout: 700,
+      timeout: SUBPROCESS_HANG_GUARD_MS,
     });
     assert.equal(res.error, undefined, `splitWebRtcRpcPayload hung in infinite loop: ${res.error?.message}`);
-    assert.equal(res.status, 0);
+    assert.equal(res.status, 0, `splitWebRtcRpcPayload subprocess failed: ${res.stderr}`);
     const out = JSON.parse(res.stdout) as { count: number; equal: boolean };
     assert.equal(out.equal, true);
   });

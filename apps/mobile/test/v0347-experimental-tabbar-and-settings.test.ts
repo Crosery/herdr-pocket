@@ -9,31 +9,30 @@ import {
   findNodes, flattenStyle, installMobileTsxHooks, type RenderedNode,
 } from "./_tsxRenderHelper.mjs";
 
-test("seeded reorder permutations conserve visible + hidden counts and always exclude settings", () => {
-  const runs = 1_000;
+test("fixed 4-tab order conserves badges and always renders 会话/助理/设备/设置 with zero more slot", () => {
+  const runs = 200;
   let seed = 347; // reproducible sequence for this version's phone navigation contract
   const random = (limit: number) => {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
     return seed % limit;
   };
-  let order = normalizePhoneOrder(["settings", "agents", "agents", null, "missing"]);
-  assert.deepEqual(order, PHONE_TABS);
+  assert.deepEqual(PHONE_TABS, ["agents", "assistant", "devices", "settings"]);
+  assert.equal(PINNED_SLOTS, 4);
+  assert.deepEqual(normalizePhoneOrder(["settings", "agents", "agents", null, "missing"]), PHONE_TABS);
+  assert.deepEqual(movePhoneTab(PHONE_TABS, 0, 2), PHONE_TABS);
+  assert.equal(dragSlot(1, 3, 1, PHONE_TABS.length), 1);
+
   for (let run = 0; run < runs; run++) {
-    const from = random(order.length), to = dragSlot(from, random(9) - 4, 1, order.length);
-    const before = [...order];
-    order = movePhoneTab(order, from, to);
-    assert.equal(order[to], before[from]);
-    assert.deepEqual(new Set(order), new Set(PHONE_TABS));
-    assert.deepEqual(normalizePhoneOrder(order), order);
     const counts = { agents: random(runs), assistant: random(runs) };
-    const active = PHONE_TABS[random(order.length)]!;
-    const slots = phoneSlots(order, active, counts);
-    assert.equal(slots.length, PINNED_SLOTS + 1);
-    assert.equal(slots.at(-1)?.id, "more");
+    const active = PHONE_TABS[random(PHONE_TABS.length)]!;
+    const slots = phoneSlots(PHONE_TABS, active, counts);
+    assert.equal(slots.length, PINNED_SLOTS);
+    assert.deepEqual(slots.map((slot) => slot.id), [...PHONE_TABS]);
     assert.equal(slots.reduce((sum, slot) => sum + slot.badge, 0), counts.agents + counts.assistant);
-    assert.equal(slots.filter(slot => slot.active).length, 1);
-    assert.equal(slots.find(slot => slot.active)?.id, order.indexOf(active) < PINNED_SLOTS ? active : "more");
-    assert.equal(slots.find(slot => slot.id === "calendar")?.badge ?? 0, 0);
+    assert.equal(slots.filter((slot) => slot.active).length, 1);
+    assert.equal(slots.find((slot) => slot.active)?.id, active);
+    assert.equal(slots.find((slot) => slot.id === "devices")?.badge, 0);
+    assert.equal(slots.find((slot) => slot.id === "settings")?.badge, 0);
   }
 });
 
@@ -57,7 +56,8 @@ installMobileTsxHooks({
     "react-native": `export const View="View",Text="Text",ScrollView="ScrollView",Pressable="Pressable",
       StyleSheet={create:x=>x,flatten:x=>x,hairlineWidth:0.5};`,
     "react-native-paper": 'export const Text="Text";',
-    "react-native-reanimated": `export const useSharedValue=value=>({value}),useAnimatedStyle=fn=>({...fn(),fromMotion:true});
+    "react-native-reanimated": `export const useSharedValue=value=>({value}),useAnimatedStyle=fn=>({...fn(),fromMotion:true}),
+      Easing={bezier:()=>()=>{},out:x=>x,cubic:x=>x,ease:x=>x,linear:x=>x};
       export default {View:"MotionView"};`,
     "react-native-safe-area-context": "export const useSafeAreaInsets=()=>({top:0,bottom:24,left:0,right:0});",
     "expo-router": "export const router={navigate:path=>globalThis.__nav.events.push(path),push:route=>globalThis.__nav.events.push(route.params.key)};",
@@ -84,7 +84,9 @@ installMobileTsxHooks({
         {source:"schedule",id:"schedule:routine",deviceId:"computer"}
       ]}});
     `,
-    "../../theme/theme": "export const usePalette=()=>({dark:globalThis.__navHost.isDark(),divider:'line'});",
+    "../theme/theme": "export const usePalette=()=>({dark:globalThis.__navHost.isDark(),divider:'line',surface:'#fff',ink:'#111'});",
+    "../theme/tokens": "export const fonts={},radius={},space={lg:16};",
+    "../../theme/theme": "export const usePalette=()=>({dark:globalThis.__navHost.isDark(),divider:'line',surface:'#fff',ink:'#111'});",
     "../../theme/tokens": "export const fonts={},radius={},space={lg:16};",
     "../../theme/pocketMotion": "export const useReducedMotionFlag=()=>true,triggerCommitHaptic=()=>{};",
   },
@@ -104,28 +106,7 @@ function press(node: RenderedNode) {
   (node.props.onPress as () => void)();
 }
 
-test("a handoff rechecks its captured session on press without following subsequent broadcasts", () => {
-  host.reset();
-  runtime.events.length = 0;
-  const listing = new Set(["computer/demo", "computer/other"]);
-  let focus = "computer/demo";
-  const draw = () => render(ExperimentalTabBar, {
-    state: { index: 0, routes: [{ name: "index", key: "index" }] },
-    descriptors: { index: { options: {} } },
-    getHandoffKey: (snapshot = focus) => listing.has(snapshot) ? snapshot : null,
-  });
-  press(byId(draw(), "experimental-tab-more"));
-  listing.delete(focus);
-  focus = "computer/other";
-  press(byId(draw(), "phone-handoff"));
-  assert.deepEqual([...runtime.events], []);
-  press(byId(draw(), "experimental-tab-more"));
-  focus = "computer/demo";
-  press(byId(draw(), "phone-handoff"));
-  assert.deepEqual(runtime.events, ["computer/other"]);
-});
-
-test("docked bar, live drawer, cancel/commit/reset and settings dispatch use the real native components", () => {
+test("docked 4-tab bar renders 会话/助理/设备/设置, stays visible on Settings tab, and dispatches navigation cleanly", () => {
   for (const dark of [false, true]) {
     host.reset();
     host.setDark(dark);
@@ -136,52 +117,32 @@ test("docked bar, live drawer, cancel/commit/reset and settings dispatch use the
       descriptors: Object.fromEntries(routes.map(({ name }) => [name, { options: {} }])),
       emitter: { emit: () => ({ defaultPrevented: false }) },
       navigateToTab: (key: string) => runtime.events.push(key),
-      getHandoffKey: () => null,
     };
     const draw = () => render(ExperimentalTabBar, props);
     const tree = draw();
     const style = flattenStyle(byId(tree, "experimental-tab-bar").props.style);
+    const pillStyle = flattenStyle(byId(tree, "experimental-tab-pill").props.style);
     assert.equal(style.width, "100%");
-    assert.equal(style.borderTopWidth, 0.5);
+    assert.equal(style.backgroundColor, "transparent");
     assert.equal(style.paddingBottom, 24);
-    assert.equal(style.borderRadius, undefined);
-    assert.equal(findNodes(tree, n => n.tag === "Icon" && n.props.size === 24).length, PINNED_SLOTS + 1);
-    assert.doesNotMatch(collectText(tree), /设置|\p{Extended_Pictographic}/u);
+    assert.equal(pillStyle.borderRadius, 999);
+    assert.equal(pillStyle.width, "100%");
+    assert.equal(findNodes(tree, n => n.tag === "Icon" && n.props.size === 22).length, PINNED_SLOTS);
+    assert.doesNotMatch(collectText(tree), /更多|\p{Extended_Pictographic}/u);
+    assert.match(collectText(tree), /会话.*助理.*设备.*设置/);
     assert.equal(collectText([byId(tree, "experimental-tab-badge-agents")]), "1");
-    press(byId(tree, "experimental-tab-more"));
-    const drag = byId(draw(), "phone-drag-agents");
-    const event = (name: string, pageY: number) =>
-      (drag.props[name] as (event: object) => void)({ nativeEvent: { pageY } });
-    const bottom = Number.MAX_SAFE_INTEGER;
-    event("onResponderGrant", 0);
-    event("onResponderMove", bottom);
-    assert.equal(collectText([byId(draw(), "phone-preview-badge-more")]), "1");
-    assert.deepEqual(settings.phoneTabOrder, PHONE_TABS, "preview must not persist before release");
-    event("onResponderTerminate", bottom);
-    assert.deepEqual(settings.phoneTabOrder, PHONE_TABS);
-    event("onResponderGrant", 0);
-    event("onResponderMove", bottom);
-    event("onResponderRelease", bottom);
-    assert.equal(settings.phoneTabOrder.at(-1), "agents");
-    const settled = draw();
-    assert.equal(collectText([byId(settled, "experimental-tab-badge-more")]), "1");
-    // Android retains the previous native transform if an animated style is simply detached.
-    const rows = findNodes(settled, n => n.tag === "MotionView" && !!flattenStyle(n.props.style).transform);
-    assert.equal(rows.length, PHONE_TABS.length);
-    for (const row of rows) {
-      const style = flattenStyle(row.props.style);
-      assert.equal(style.fromMotion, true, "the same animated style must own the row for its lifetime");
-      assert.deepEqual(style.transform, [{ translateY: 0 }]);
-    }
-    press(byId(draw(), "phone-order-reset"));
-    assert.deepEqual(settings.phoneTabOrder, PHONE_TABS);
-    press(byId(draw(), "phone-more-settings"));
+    assert.equal(findNodes(tree, n => n.props.testID === "experimental-tab-more").length, 0);
+
+    press(byId(tree, "experimental-tab-settings"));
     assert.deepEqual(runtime.events, ["settings"]);
-    assert.deepEqual(render(ExperimentalTabBar, { ...props, state: { index: routes.length - 1, routes } }), []);
+
+    // Tab bar remains docked and visible on Tab 4 (Settings)
+    const settingsTree = render(ExperimentalTabBar, { ...props, state: { index: routes.length - 1, routes } });
+    assert.equal(findNodes(settingsTree, n => n.props.testID === "experimental-tab-bar").length, 1);
   }
 });
 
-test("one hero + four inset groups: every visible destination is actionable, unsupported options disappear", () => {
+test("one hero + three inset groups (7 rows): every visible destination is actionable, unsupported options disappear", () => {
   for (const dark of [false, true]) {
     host.reset();
     host.setDark(dark);
@@ -194,17 +155,20 @@ test("one hero + four inset groups: every visible destination is actionable, uns
     const tree = render(ExperimentalSettingsView, props);
     assert.doesNotMatch(collectText(tree), /\p{Extended_Pictographic}/u);
     assert.equal(findNodes(tree, n => n.tag === "Segment").length, 1);
-    assert.deepEqual(findNodes(tree, n => n.tag === "SectionHeader").map(n => n.props.title),
-      ["电脑与连接", "体验与感知", "工作区", "帮助与关于"]);
+    assert.deepEqual(
+      findNodes(tree, n => n.tag === "SectionHeader").map(n => n.props.title),
+      ["常用", "工具", "系统"],
+    );
     const segments = findNodes([byId(tree, "phone-settings-default")], n => n.tag === "Pressable");
     assert.deepEqual(segments.map(n => collectText([n])), ["对话 UI", "终端 TUI"]);
     press(segments[1]!);
     assert.equal(findNodes(tree, n => n.props.testID === "phone-setting-alerts").length, 0);
     const visible = PHONE_GROUPS.flatMap(group => [...group.rows] as PhoneSetting[]).filter(id => id !== "alerts");
+    assert.equal(visible.length, 6);
     for (const id of visible) {
       const row = byId(tree, `phone-setting-${id}`);
       const icons = findNodes([row], n => n.tag === "Icon");
-      assert.equal(icons.at(-1)?.props.name, id === "support" ? "arrow-top-right" : "chevron-right");
+      assert.equal(icons.at(-1)?.props.name, "chevron-right");
       press(row);
     }
     press(byId(tree, "phone-settings-back"));

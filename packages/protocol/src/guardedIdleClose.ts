@@ -6,6 +6,8 @@ export interface HostCapabilities {
   workspaceImport?: boolean;
   /** True when hostd runs the background daemon transient-error auto-resume engine. */
   transientAutoResume?: boolean;
+  /** True when hostd supports atomic `host.migrateServer` relay cutover. */
+  serverMigration?: boolean;
 }
 
 export function hostCapabilities(value: unknown): HostCapabilities | undefined {
@@ -15,6 +17,7 @@ export function hostCapabilities(value: unknown): HostCapabilities | undefined {
     guardedIdleClose: caps.guardedIdleClose === true,
     workspaceImport: caps.workspaceImport === true,
     ...(caps.transientAutoResume === true ? { transientAutoResume: true } : {}),
+    ...(caps.serverMigration === true ? { serverMigration: true } : {}),
   };
 }
 

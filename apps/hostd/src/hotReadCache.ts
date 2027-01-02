@@ -27,6 +27,7 @@ import {
   type RpcMethods,
 } from "@herdr-pocket/protocol";
 import { ModelCatalogCache, modelCatalogCache } from "./modelCatalogCache.ts";
+import { HOST_SWR_REVISION_WAIT_MS, raceSwrBounded } from "./rpcProbeIsolation.ts";
 import { sliceCachedEventsPage, type EventsPageResult } from "./unifloEventsResilience.ts";
 
 /** Default maximum entries retained per `RevisionHotCache` instance. */
@@ -71,7 +72,7 @@ interface HotFlightEntry<T> {
  */
 export class RevisionHotCache<T> {
   private readonly entries = new Map<string, HotCacheEntry<T>>();
-  private readonly lastGood = new Map<string, { value: T; storedAt: number; tags: ReadonlySet<string> }>();
+  private readonly lastGood = new Map<string, { value: T; revision: string; storedAt: number; tags: ReadonlySet<string> }>();
   private readonly flights = new Map<string, HotFlightEntry<T>>();
   private readonly maxEntries: number;
   private readonly now: () => number;
@@ -122,6 +123,9 @@ export class RevisionHotCache<T> {
         this.entries.delete(k);
         removed += 1;
       }
+    }
+    for (const prev of this.lastGood.values()) {
+      if (prev.tags.has(tag)) prev.revision = "";
     }
     // Also detach any in-flight entries so a racing stale read cannot repopulate this tag.
     for (const k of [...this.flights.keys()]) {
@@ -175,6 +179,8 @@ export class RevisionHotCache<T> {
       ttlMs: number;
       tags?: readonly string[];
       bypassCache?: boolean;
+      staleWhileRevalidateMs?: number;
+      swrWaitMs?: number;
     },
     load: () => Promise<T>,
   ): Promise<T> {
@@ -193,9 +199,19 @@ export class RevisionHotCache<T> {
       }
     }
 
+    const swrMaxMs = !opts.bypassCache && opts.staleWhileRevalidateMs && opts.staleWhileRevalidateMs > 0
+      ? opts.staleWhileRevalidateMs
+      : 0;
+    const staleEntry = swrMaxMs > 0 ? this.lastGood.get(key) : undefined;
+    const swrCandidate = staleEntry && nowMs - staleEntry.storedAt <= swrMaxMs ? staleEntry : undefined;
+
     const activeFlight = this.flights.get(key);
     if (!opts.bypassCache && activeFlight && activeFlight.revision === opts.revision) {
       this.statsData.coalesced += 1;
+      if (swrCandidate) {
+        const waitMs = swrCandidate.revision === opts.revision ? 0 : (opts.swrWaitMs ?? HOST_SWR_REVISION_WAIT_MS);
+        return (await raceSwrBounded(activeFlight.promise, swrCandidate.value, waitMs)).value;
+      }
       return activeFlight.promise;
     }
 
@@ -229,7 +245,7 @@ export class RevisionHotCache<T> {
             this.statsData.evictions += 1;
           }
           this.lastGood.delete(key);
-          this.lastGood.set(key, { value, storedAt, tags: tagSet });
+          this.lastGood.set(key, { value, revision: opts.revision, storedAt, tags: tagSet });
           while (this.lastGood.size > this.maxEntries) {
             const oldest = this.lastGood.keys().next().value;
             if (oldest === undefined) break;
@@ -246,6 +262,10 @@ export class RevisionHotCache<T> {
 
     flight = { revision: opts.revision, epoch: startEpoch, promise };
     this.flights.set(key, flight);
+    if (swrCandidate) {
+      const waitMs = swrCandidate.revision === opts.revision ? 0 : (opts.swrWaitMs ?? HOST_SWR_REVISION_WAIT_MS);
+      return (await raceSwrBounded(promise, swrCandidate.value, waitMs)).value;
+    }
     return promise;
   }
 }

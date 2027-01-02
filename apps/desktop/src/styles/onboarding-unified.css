@@ -1,5 +1,5 @@
 /* Unified 3-Step Onboarding, Non-Blocking Setup Checklist, Empty State & Mode Switch */
-/* Tokenized for Light + Dark themes with Pocket pink accent & zero emoji. */
+/* Tokenized for Light + Dark themes (respects active theme tokens with zero forced pink). */
 
 .uof-root {
   display: flex;
@@ -37,20 +37,14 @@
 }
 
 .uof-step-btn:hover {
-  border-color: color-mix(in srgb, #e2558d 45%, var(--divider));
+  border-color: var(--line-pink);
   color: var(--ink);
 }
 
 .uof-step-btn.is-active {
-  background: color-mix(in srgb, #e2558d 14%, var(--surface));
-  border-color: #e2558d;
-  color: #be185d;
-}
-
-:root[data-theme="dark"] .uof-step-btn.is-active {
-  background: color-mix(in srgb, #f472a8 18%, var(--surface-2));
-  border-color: #f472a8;
-  color: #f9a8d4;
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent-text) 42%, var(--divider));
+  color: var(--accent-text);
 }
 
 .uof-step-btn.is-done {
@@ -64,7 +58,7 @@
 .scp-trigger:focus-visible,
 .scp-item-btn:focus-visible,
 .ctms-btn:focus-visible {
-  outline: 2px solid color-mix(in srgb, #e2558d 72%, transparent);
+  outline: 2px solid color-mix(in srgb, var(--accent-text) 72%, transparent);
   outline-offset: -2px;
 }
 
@@ -83,15 +77,9 @@
 }
 
 .uof-step-btn.is-active .uof-step-num {
-  background: #e2558d;
-  border-color: #e2558d;
-  color: #ffffff;
-}
-
-:root[data-theme="dark"] .uof-step-btn.is-active .uof-step-num {
-  background: #ec4899;
-  border-color: #f472b6;
-  color: #ffffff;
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
 }
 
 .uof-panel {
@@ -148,16 +136,12 @@
 }
 
 .uof-option-card:hover {
-  border-color: color-mix(in srgb, #e2558d 52%, var(--divider));
+  border-color: var(--line-pink);
 }
 
 .uof-option-card.is-featured {
-  border-color: color-mix(in srgb, #e2558d 48%, var(--divider));
-  background: color-mix(in srgb, #e2558d 6%, var(--surface));
-}
-
-:root[data-theme="dark"] .uof-option-card.is-featured {
-  background: color-mix(in srgb, #f472a8 10%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent-text) 34%, var(--divider));
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
 }
 
 .uof-option-icon {
@@ -167,13 +151,8 @@
   border-radius: 10px;
   display: inline-grid;
   place-items: center;
-  background: color-mix(in srgb, #e2558d 12%, var(--surface-2));
-  color: #be185d;
-}
-
-:root[data-theme="dark"] .uof-option-icon {
-  background: color-mix(in srgb, #f472a8 18%, var(--surface-2));
-  color: #f9a8d4;
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .uof-option-body {
@@ -236,40 +215,24 @@
 }
 
 .uof-footer-right .pk-btn.primary {
-  background: #e2558d;
-  border-color: #d13f7a;
-  color: #ffffff;
-  box-shadow: 0 4px 14px -6px rgba(226, 85, 141, 0.52);
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
+  box-shadow: var(--btn-glow);
 }
 
 .uof-footer-right .pk-btn.primary:hover:not(:disabled) {
-  background: #cf417b;
-}
-
-:root[data-theme="dark"] .uof-footer-right .pk-btn.primary {
-  background: #ec4899;
-  border-color: #f472b6;
-  color: #ffffff;
-}
-
-:root[data-theme="dark"] .uof-footer-right .pk-btn.primary:hover:not(:disabled) {
-  background: #db2777;
+  background: var(--primary-hover);
 }
 
 .scp-card-foot .pk-btn.soft {
-  background: color-mix(in srgb, #e2558d 12%, var(--surface-2));
-  border-color: color-mix(in srgb, #e2558d 34%, var(--divider));
-  color: #be185d;
+  background: var(--accent-soft);
+  border-color: var(--line-pink);
+  color: var(--accent-text);
 }
 
 .scp-card-foot .pk-btn.soft:hover:not(:disabled) {
-  background: color-mix(in srgb, #e2558d 18%, var(--surface-2));
-}
-
-:root[data-theme="dark"] .scp-card-foot .pk-btn.soft {
-  background: color-mix(in srgb, #f472a8 18%, var(--surface-2));
-  border-color: color-mix(in srgb, #f472a8 40%, var(--divider));
-  color: #f9a8d4;
+  background: color-mix(in srgb, var(--accent-text) 14%, var(--surface-2));
 }
 
 .uof-later-link {
@@ -285,12 +248,8 @@
 }
 
 .uof-later-link:hover {
-  color: #be185d;
-  background: color-mix(in srgb, #e2558d 8%, transparent);
-}
-
-:root[data-theme="dark"] .uof-later-link:hover {
-  color: #f9a8d4;
+  color: var(--ink);
+  background: var(--surface-3);
 }
 
 /* --- Non-blocking SetupChecklistPill --- */
@@ -311,7 +270,7 @@
   height: 32px;
   padding: 0 12px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, #e2558d 42%, var(--divider));
+  border: 1px solid var(--divider);
   background: var(--surface);
   color: var(--ink);
   font-family: var(--font-body);
@@ -323,8 +282,8 @@
 }
 
 .scp-trigger:hover {
-  border-color: #e2558d;
-  background: color-mix(in srgb, #e2558d 7%, var(--surface));
+  border-color: var(--line-pink);
+  background: var(--surface-2);
 }
 
 .scp-pill-count {
@@ -332,13 +291,8 @@
   font-size: calc(11px * var(--ts, 1));
   padding: 1px 7px;
   border-radius: 999px;
-  background: color-mix(in srgb, #e2558d 14%, var(--surface-2));
-  color: #be185d;
-}
-
-:root[data-theme="dark"] .scp-pill-count {
-  background: color-mix(in srgb, #f472a8 22%, var(--surface-2));
-  color: #f9a8d4;
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .scp-card {
@@ -349,7 +303,7 @@
   padding: 14px;
   border-radius: 14px;
   background: var(--surface);
-  border: 1px solid color-mix(in srgb, #e2558d 34%, var(--divider));
+  border: 1px solid var(--divider);
   box-shadow: var(--shadow);
   color: var(--ink);
 }
@@ -378,12 +332,8 @@
 .scp-progress-fill {
   height: 100%;
   border-radius: 999px;
-  background: #e2558d;
+  background: var(--primary);
   transition: width 180ms ease;
-}
-
-:root[data-theme="dark"] .scp-progress-fill {
-  background: #f472b6;
 }
 
 .scp-list {
@@ -408,7 +358,7 @@
 }
 
 .scp-item-btn:hover {
-  border-color: color-mix(in srgb, #e2558d 45%, var(--divider));
+  border-color: var(--line-pink);
 }
 
 .scp-item-btn.is-done {
@@ -472,14 +422,9 @@
   border-radius: 14px;
   display: grid;
   place-items: center;
-  background: color-mix(in srgb, #e2558d 12%, var(--surface-2));
-  color: #be185d;
-  border: 1px solid color-mix(in srgb, #e2558d 28%, transparent);
-}
-
-:root[data-theme="dark"] .esc-icon-badge {
-  background: color-mix(in srgb, #f472a8 18%, var(--surface-2));
-  color: #f9a8d4;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 1px solid var(--line-pink);
 }
 
 .esc-title {
@@ -506,9 +451,9 @@
   height: 36px;
   padding: 0 18px;
   border-radius: 999px;
-  border: 1px solid #d13f7a;
-  background: #e2558d;
-  color: #ffffff;
+  border: 1px solid var(--primary);
+  background: var(--primary);
+  color: var(--on-primary);
   font-family: var(--font-body);
   font-size: calc(13px * var(--ts, 1));
   font-weight: 700;
@@ -517,12 +462,7 @@
 }
 
 .esc-primary-btn:hover {
-  background: #cf417b;
-}
-
-:root[data-theme="dark"] .esc-primary-btn {
-  background: #ec4899;
-  border-color: #f472b6;
+  background: var(--primary-hover);
 }
 
 .esc-chips {
@@ -551,65 +491,134 @@
 }
 
 .esc-chip:hover {
-  border-color: color-mix(in srgb, #e2558d 45%, var(--divider));
-  color: #be185d;
+  border-color: var(--line-pink);
+  color: var(--accent-text);
 }
 
-:root[data-theme="dark"] .esc-chip:hover {
-  color: #f9a8d4;
-}
-
-/* --- ChatTerminalModeSwitch (`对话 | 终端` segmented pill) --- */
+/* --- ChatTerminalModeSwitch (`对话 | 终端` Neutral Sliding-Thumb Segmented Pill) --- */
 .ctms-pill {
-  box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-  height: 26px;
-  gap: 2px;
-  padding: 0;
-  border-radius: 999px;
-  border: 1px solid var(--divider);
-  background: var(--surface-2);
-  flex: none;
-}
-
-.ctms-btn {
   position: relative;
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
+  height: 26px;
+  gap: 1px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(15, 23, 42, 0.055);
+  box-shadow: inset 0 1px 1.5px rgba(15, 23, 42, 0.045);
+  flex: none;
+  isolation: isolate;
+}
+
+:root[data-theme="dark"] .ctms-pill {
+  border-color: rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 1px 1.5px rgba(0, 0, 0, 0.28);
+}
+
+.ctms-thumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  box-sizing: border-box;
+  border-radius: 999px;
+  pointer-events: none;
+  opacity: 0;
+  background: #FFFFFF;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow:
+    0 1px 3px rgba(15, 23, 42, 0.10),
+    0 0.5px 1px rgba(15, 23, 42, 0.06);
+  will-change: transform, width;
+}
+
+:root[data-theme="dark"] .ctms-thumb {
+  background: #2C2C30;
+  border-color: rgba(255, 255, 255, 0.10);
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.42),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
+}
+
+.ctms-thumb[data-anim="1"] {
+  transition:
+    transform 260ms cubic-bezier(0.22, 1.18, 0.36, 1),
+    width 260ms cubic-bezier(0.22, 1.18, 0.36, 1),
+    opacity 140ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ctms-thumb,
+  .ctms-thumb[data-anim="1"],
+  .ctms-btn,
+  .ctms-btn svg {
+    transition: none !important;
+  }
+}
+
+.ctms-btn {
+  position: relative;
+  z-index: 1;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
   justify-content: center;
-  gap: 3px;
+  gap: 3.5px;
   height: 24px;
   min-width: 24px;
-  padding: 0 7px;
+  padding: 0 8px;
   border: 0;
   border-radius: 999px;
   background: transparent;
   color: var(--muted);
   font-family: var(--font-body);
   font-size: calc(11.5px * var(--ts, 1));
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: color 180ms ease, transform 120ms ease;
 }
 
-.ctms-btn:hover:not(.is-active) {
+.ctms-btn svg {
+  flex: none;
+  opacity: 0.72;
+  transition: transform 220ms cubic-bezier(0.22, 1.18, 0.36, 1), opacity 160ms ease;
+}
+
+.ctms-btn:hover:not(.is-active):not(:disabled) {
   color: var(--ink);
 }
 
+.ctms-btn:hover:not(.is-active):not(:disabled) svg {
+  opacity: 0.92;
+}
+
+.ctms-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
 .ctms-btn.is-active {
-  background: color-mix(in srgb, #e2558d 14%, var(--surface));
-  color: #be185d;
-  box-shadow: 0 1px 2px rgba(15, 11, 22, 0.08), inset 0 0 0 1px color-mix(in srgb, #e2558d 34%, transparent);
+  background: transparent;
+  color: var(--ink);
+  font-weight: 650;
+  box-shadow: none;
+}
+
+.ctms-btn.is-active svg {
+  opacity: 1;
+  transform: scale(1.04);
 }
 
 :root[data-theme="dark"] .ctms-btn.is-active {
-  background: color-mix(in srgb, #f472a8 22%, var(--surface));
-  color: #f9a8d4;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), inset 0 0 0 1px color-mix(in srgb, #f472a8 40%, transparent);
+  background: transparent;
+  color: var(--ink);
+  box-shadow: none;
 }
 
 .ctms-btn:disabled {
@@ -638,9 +647,9 @@
 }
 
 .settings-adv-toggle:hover {
-  border-color: color-mix(in srgb, #e2558d 48%, var(--divider));
+  border-color: var(--line-pink);
   color: var(--ink);
-  background: color-mix(in srgb, #e2558d 5%, transparent);
+  background: var(--surface-2);
 }
 
 .settings-adv-drawer {

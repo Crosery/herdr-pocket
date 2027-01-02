@@ -268,9 +268,10 @@ export class PortalAudioRouter {
 
   async open(pool: CdpBrowserPool, portalId: string, url: string, opts: PortalOpenOptions, hostId: string) {
     const viewerAudioCandidate = wantsAudio(opts);
-    const result = viewerAudioCandidate
-      ? await pool.open(portalId, url, { viewerAudioCandidate })
-      : await pool.open(portalId, url);
+    const result = await pool.open(portalId, url, {
+      ...(viewerAudioCandidate ? { viewerAudioCandidate } : {}),
+      fastOpen: true,
+    });
     if (viewerAudioCandidate && result.audioCandidate && opts.viewerId) {
       const session = pool.get(portalId);
       const origin = webOrigin(url);
@@ -286,6 +287,21 @@ export class PortalAudioRouter {
       }
     }
     return result;
+  }
+
+  /** Kicks off a non-blocking first frame capture after `portal.open` returns so page paint streams immediately. */
+  scheduleFastInitialCapture(
+    session: CdpSession | undefined,
+    isStillOpen: () => boolean,
+    emitFrame: (frame: NonNullable<Awaited<ReturnType<CdpSession["captureOnce"]>>>) => void,
+  ): void {
+    if (!session) return;
+    void session
+      .captureOnce()
+      .then((frame) => {
+        if (frame && isStillOpen()) emitFrame(frame);
+      })
+      .catch(() => {});
   }
 
   capability(portalId: string): Pick<PortalItem, "audio"> {

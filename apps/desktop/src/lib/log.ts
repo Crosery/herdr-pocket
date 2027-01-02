@@ -6,7 +6,7 @@ export type LogLevel = "debug" | "info" | "warn" | "error";
 export interface LogEntry { id: number; ts: number; level: LogLevel; scope: string; msg: string; data?: Record<string, unknown>; }
 
 export interface LogStoreState { entries: LogEntry[]; }
-export interface WebRelayLogEntry { ts: number; level: LogLevel; kind: string; msg: string; data?: Record<string, unknown>; }
+export interface WebRelayLogEntry { ts: number; level: LogLevel; kind: string; msg: string; data?: Record<string, unknown>; platform?: string; appVersion?: string; }
 export type WebLogUploadResult =
   | boolean
   | { ok: true }

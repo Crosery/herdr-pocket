@@ -8,6 +8,7 @@ import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { normalizeSwitchHarness, type AgentModelOption } from "@herdr-pocket/protocol";
 import { BRIDGE_MAX_DISCOVERED_MODELS, BRIDGE_MODEL_DISCOVERY_TIMEOUT_MS, CLAUDE_CONTROL_PROBE_ARGS, parseClaudeControlListModelsOutput, resolveBridgeCliSpawnSpec } from "./acpBuiltinBridges.ts";
 import { resolveAcpCatalogCachePath } from "./acpCatalogCache.ts";
+import { sharedHeavyProbeGate, type ProbePriority } from "./rpcProbeIsolation.ts";
 
 // Same deadline as bridge enumeration; half-hour positive TTL, one-minute
 // negative TTL so opening a picker never launches a burst during an outage.
@@ -28,6 +29,7 @@ export interface ModelProbe {
   executable?: string;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  priority?: ProbePriority;
 }
 type Query = ModelProbe & { refresh?: boolean; waitForFresh?: boolean };
 interface Catalog {
@@ -157,22 +159,26 @@ function probeEnv(env: NodeJS.ProcessEnv, home: string, harness: string): NodeJS
   return safe;
 }
 
-function runList(executable: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, input?: string) {
-  return new Promise<string>((resolve, reject) => {
-    const spec = resolveBridgeCliSpawnSpec(executable, args);
-    const child = execFile(spec.command, spec.args, {
-      windowsVerbatimArguments: spec.windowsVerbatimArguments,
-      env, cwd, timeout: BRIDGE_MODEL_DISCOVERY_TIMEOUT_MS, killSignal: "SIGKILL",
-      maxBuffer: MAX_DOCUMENT_BYTES, encoding: "utf8", windowsHide: true,
-    }, (err, stdout, stderr) => {
-      if (err?.killed) reject(new Error("catalog_probe_timeout"));
-      else if (/please (?:sign|log) in|authentication required|not (?:signed|logged) in|login required/i.test(stderr + "\n" + stdout)) reject(new Error("needs_sign_in"));
-      else if (err) reject(new Error("catalog_probe_failed"));
-      else resolve(stdout);
-    });
-    child.stdin?.on("error", () => {}); // EPIPE: process exit is handled above
-    child.stdin?.end(input);
-  });
+function runList(executable: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, input?: string, priority: ProbePriority = "background") {
+  return sharedHeavyProbeGate.run(
+    () =>
+      new Promise<string>((resolve, reject) => {
+        const spec = resolveBridgeCliSpawnSpec(executable, args);
+        const child = execFile(spec.command, spec.args, {
+          windowsVerbatimArguments: spec.windowsVerbatimArguments,
+          env, cwd, timeout: BRIDGE_MODEL_DISCOVERY_TIMEOUT_MS, killSignal: "SIGKILL",
+          maxBuffer: MAX_DOCUMENT_BYTES, encoding: "utf8", windowsHide: true,
+        }, (err, stdout, stderr) => {
+          if (err?.killed) reject(new Error("catalog_probe_timeout"));
+          else if (/please (?:sign|log) in|authentication required|not (?:signed|logged) in|login required/i.test(stderr + "\n" + stdout)) reject(new Error("needs_sign_in"));
+          else if (err) reject(new Error("catalog_probe_failed"));
+          else resolve(stdout);
+        });
+        child.stdin?.on("error", () => {}); // EPIPE: process exit is handled above
+        child.stdin?.end(input);
+      }),
+    priority,
+  );
 }
 
 /** No chat turns: only local cache reads, documented list commands, or an
@@ -185,9 +191,10 @@ export async function probeModelCatalog(query: ModelProbe): Promise<AgentModelOp
   if (harness === "codex") return parseCodexOfflineCatalog(await document(inputs(harness, env)[0]!));
   const executable = await executablePath(query.executable || command, env);
   if (!executable) throw new Error("catalog_binary_missing");
+  const priority: ProbePriority = query.priority ?? "background";
   const work = await mkdtemp(join(tmpdir(), "pocket-catalog-"));
   try {
-    const run = (args: string[], input?: string) => runList(executable, args, work, probeEnv(env, work, harness), input);
+    const run = (args: string[], input?: string) => runList(executable, args, work, probeEnv(env, work, harness), input, priority);
     if (harness === "claude") {
       const request = { type: "control_request", request_id: randomUUID(), request: { subtype: "initialize" } };
       const raw = await run([...CLAUDE_CONTROL_PROBE_ARGS], JSON.stringify(request) + "\n");
@@ -277,7 +284,7 @@ export class ModelCatalogCache {
 
   private async lookup(query: Query & { env: NodeJS.ProcessEnv }, scope: string, retry = true): Promise<Catalog> {
     const executable = await executablePath(query.executable || COMMAND.get(query.harness)!, query.env);
-    const probe = { ...query, executable };
+    const probe: ModelProbe = { ...query, executable, priority: query.waitForFresh || query.refresh ? "high" : "background" };
     const inputStamp = await stamp(probe, scope);
     const path = join(dirname(resolveAcpCatalogCachePath(query.harness, query.env)), "discovery", scope + ".json");
     let prior = this.entries.get(scope);
@@ -301,8 +308,8 @@ export class ModelCatalogCache {
           value = { inputStamp, expires: Date.now() + RETRY_MS, error, models: prior?.models ?? [], stale: !!prior };
         }
         if (await stamp(probe, scope) !== inputStamp) return { models: [], inputStamp, expires: 0, pending: true };
-        this.remember(scope, value);
         if (!value.error) await persist(path, value).catch(() => {});
+        this.remember(scope, value);
         return value;
       })().finally(() => this.flights.delete(scope));
       this.flights.set(scope, active);

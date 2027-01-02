@@ -21,20 +21,16 @@
   border-radius: 16px;
   background: var(--surface);
   color: var(--ink);
-  border: 1.5px solid color-mix(in srgb, #e2558d 42%, var(--line-pink));
-  box-shadow:
-    0 18px 46px rgba(15, 11, 22, 0.28),
-    0 2px 12px rgba(226, 85, 141, 0.16);
+  border: 1.5px solid var(--line-pink);
+  box-shadow: var(--shadow-lg);
   font-family: var(--font-body);
 }
 
 :root[data-theme="dark"] .driver-popover.pk-guided-tour-popover {
   background: var(--surface);
   color: var(--ink);
-  border-color: color-mix(in srgb, #f472a8 46%, var(--divider));
-  box-shadow:
-    0 22px 54px rgba(0, 0, 0, 0.65),
-    0 0 0 1px rgba(244, 114, 168, 0.22);
+  border-color: var(--line-pink);
+  box-shadow: var(--shadow-lg);
 }
 
 .driver-popover.pk-guided-tour-popover .driver-popover-title {
@@ -72,13 +68,9 @@
 }
 
 .driver-popover.pk-guided-tour-popover .driver-popover-close-btn:hover {
-  background: color-mix(in srgb, #e2558d 12%, var(--surface-2));
-  color: #be185d;
-  border-color: color-mix(in srgb, #e2558d 42%, var(--divider));
-}
-
-:root[data-theme="dark"] .driver-popover.pk-guided-tour-popover .driver-popover-close-btn:hover {
-  color: #f9a8d4;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--line-pink);
 }
 
 .driver-popover.pk-guided-tour-popover .driver-popover-footer {
@@ -88,18 +80,13 @@
 }
 
 .driver-popover.pk-guided-tour-popover .driver-popover-progress-text {
-  color: #be185d;
-  background: color-mix(in srgb, #e2558d 12%, var(--surface-2));
+  color: var(--accent-text);
+  background: var(--accent-soft);
   border-radius: 999px;
   padding: 2px 9px;
   font-family: var(--font-mono);
   font-size: calc(11px * var(--ts, 1));
   font-weight: 700;
-}
-
-:root[data-theme="dark"] .driver-popover.pk-guided-tour-popover .driver-popover-progress-text {
-  color: #f9a8d4;
-  background: color-mix(in srgb, #f472a8 18%, var(--surface-2));
 }
 
 .driver-popover.pk-guided-tour-popover .driver-popover-navigation-btns {
@@ -130,29 +117,19 @@
 }
 
 .driver-popover.pk-guided-tour-popover .driver-popover-next-btn {
-  background: #e2558d;
-  color: #ffffff;
-  border: 1px solid #d13f7a;
+  background: var(--primary);
+  color: var(--on-primary);
+  border: 1px solid var(--primary);
 }
 
 .driver-popover.pk-guided-tour-popover .driver-popover-next-btn:hover {
-  background: #cf417b;
-}
-
-:root[data-theme="dark"] .driver-popover.pk-guided-tour-popover .driver-popover-next-btn {
-  background: #ec4899;
-  color: #ffffff;
-  border-color: #f472b6;
-}
-
-:root[data-theme="dark"] .driver-popover.pk-guided-tour-popover .driver-popover-next-btn:hover {
-  background: #db2777;
+  background: var(--primary-hover);
 }
 
 .driver-popover.pk-guided-tour-popover .driver-popover-prev-btn:focus-visible,
 .driver-popover.pk-guided-tour-popover .driver-popover-next-btn:focus-visible,
 .driver-popover.pk-guided-tour-popover .driver-popover-close-btn:focus-visible {
-  outline: 2px solid color-mix(in srgb, #e2558d 70%, transparent);
+  outline: 2px solid color-mix(in srgb, var(--accent-text) 70%, transparent);
   outline-offset: 2px;
 }
 

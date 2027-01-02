@@ -260,15 +260,15 @@ test("ExperimentalSettingsView bounds scroll viewport, propagates clearance, and
     assert.equal(contentStyle.paddingBottom, MOBILE_ZERO_INSET_FLOOR_DP + 16);
     assert.deepEqual(scroll.props.scrollIndicatorInsets, { bottom: MOBILE_ZERO_INSET_FLOOR_DP + 16 });
 
-    const supportBtn = findNodes(baseTree, (n) => n.props.testID === "phone-setting-support")[0];
-    assert.ok(supportBtn);
-    assert.match(collectText([supportBtn]), /故障排查/);
-    (supportBtn.props.onPress as () => void)();
+    const aboutBtn = findNodes(baseTree, (n) => n.props.testID === "phone-setting-about")[0];
+    assert.ok(aboutBtn);
+    assert.match(collectText([aboutBtn]), /关于与诊断/);
+    (aboutBtn.props.onPress as () => void)();
 
     const backBtn = findNodes(baseTree, (n) => n.props.testID === "phone-settings-back")[0];
     assert.ok(backBtn);
     (backBtn.props.onPress as () => void)();
-    assert.deepEqual(events, ["open:support", "back"]);
+    assert.deepEqual(events, ["open:about", "back"]);
 
     // Propagated live clearance overrides fallback (e.g. keyboard/safe-area aware screen wrapper)
     const customTree = renderSettings({

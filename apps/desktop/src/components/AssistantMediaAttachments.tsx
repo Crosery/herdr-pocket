@@ -10,6 +10,7 @@ import {
 } from "../lib/assistantAttachments";
 import { getActiveToken } from "../lib/relay";
 import { PocketBadge, PocketButton } from "./PocketUI";
+import { MediaExternalActionButtons } from "./MediaExternalActions";
 
 const RICH_MEDIA_KINDS = new Set<AssistantItemAttachment["kind"]>(["sticker", "video", "audio", "svg"]);
 
@@ -246,7 +247,12 @@ export function AssistantMediaAttachments({
               )}
               <div className="asst-media-meta-row">
                 <span className="truncate">{att.caption || att.name}</span>
-                {att.durationSec ? <span className="mono">{att.durationSec}s</span> : null}
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                  {att.durationSec ? <span className="mono">{att.durationSec}s</span> : null}
+                  {src && !isFailed ? (
+                    <MediaExternalActionButtons variant="icon" target={{ mediaUrl: src, fileName: att.name }} />
+                  ) : null}
+                </span>
               </div>
             </div>
           );
@@ -264,7 +270,12 @@ export function AssistantMediaAttachments({
                   <Volume2 size={14} />
                   <span className="truncate">{att.name}</span>
                 </span>
-                {att.durationSec ? <span className="mono">{att.durationSec}s</span> : null}
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                  {att.durationSec ? <span className="mono">{att.durationSec}s</span> : null}
+                  {src && !isFailed ? (
+                    <MediaExternalActionButtons variant="icon" target={{ mediaUrl: src, fileName: att.name }} />
+                  ) : null}
+                </span>
               </div>
               {src && !isFailed ? (
                 <audio
@@ -311,11 +322,16 @@ export function AssistantMediaAttachments({
             )}
             <figcaption className="asst-media-meta-row">
               <span className="truncate">{att.caption || att.name}</span>
-              {att.width && att.height ? (
-                <span className="mono">
-                  {att.width}×{att.height}
-                </span>
-              ) : null}
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                {att.width && att.height ? (
+                  <span className="mono">
+                    {att.width}×{att.height}
+                  </span>
+                ) : null}
+                {src && !isFailed ? (
+                  <MediaExternalActionButtons variant="icon" target={{ mediaUrl: src, fileName: att.name }} />
+                ) : null}
+              </span>
             </figcaption>
           </figure>
         );

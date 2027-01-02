@@ -28,6 +28,7 @@ export interface SocialPhoneBridgeAdapter {
     chatType?: "dm" | "group" | "thread" | "system";
     connectorId?: string;
     humanConfirmed?: boolean;
+    media?: ReadonlyArray<{ kind: string; mimeType?: string; bytes?: Buffer | Uint8Array; label?: string }>;
   }) => Promise<{ ok: boolean; externalMessageId?: string; unverified?: boolean; sentChunks?: number; totalChunks?: number; error?: string }>;
 }
 

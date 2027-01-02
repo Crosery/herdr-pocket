@@ -161,6 +161,20 @@ export function inferAssistantStepToolMeta(
   if (kind === "search" || /搜|检索|查会话|查日志|回忆|recall/i.test(title)) {
     return { name: "search", category: "search" };
   }
+  if (
+    kind !== "command" &&
+    kind !== "search" &&
+    /^(?:拒绝未授权能力|权限拦截|拒绝能力|owner_authority_required)/i.test(title)
+  ) {
+    return { name: "capability_denied", category: "other" };
+  }
+  if (
+    kind !== "command" &&
+    kind !== "search" &&
+    /(?:app_capabilities_(?:list|invoke)|collab_bot_(?:list|create|update|delete)|协作助理|主助理设置|软件与主助理设置|软件设置|插件与技能|未找到能力动作|等待操作审批)/i.test(title)
+  ) {
+    return { name: "app_capability", category: "other" };
+  }
   if (kind === "read" || /读|查看|检查|列表|设备|在线|日程|提醒/i.test(title)) {
     return { name: "read_file", category: "read" };
   }

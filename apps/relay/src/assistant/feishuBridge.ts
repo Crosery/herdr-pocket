@@ -33,44 +33,27 @@ import {
 import type { FeishuUserAccessTokenResolved } from "./feishuUserOAuth.ts";
 import { decodeFeishuRecalledEvent } from "./feishuRecallLedger.ts";
 import {
-  FEISHU_WS_METHOD_CONTROL,
-  FEISHU_WS_METHOD_DATA,
-  FeishuApiError,
-  buildEventAckFrame,
-  buildPingFrame,
-  decodeFeishuFrame,
-  encodeFeishuFrame,
-  generatePairingCode,
-  getFrameHeader,
-  normalizePairingCandidate,
-  parseFeishuMessageText,
-  splitFeishuReplyChunks,
-  type FeishuBotInfo,
-  type FeishuChatInfo,
-  type FeishuChatSummary,
-  type FeishuFrameHeader,
-  type FeishuReplyMessageResult,
-  type FeishuWsEndpointResult,
-  type FeishuWsFrame,
+  FEISHU_WS_METHOD_CONTROL, FEISHU_WS_METHOD_DATA, FeishuApiError, buildEventAckFrame, buildPingFrame,
+  decodeFeishuFrame, encodeFeishuFrame, generatePairingCode, getFrameHeader, normalizePairingCandidate,
+  parseFeishuMessageText, splitFeishuReplyChunks,
+  type FeishuBotInfo, type FeishuChatInfo, type FeishuChatSummary, type FeishuFrameHeader,
+  type FeishuReplyMessageResult, type FeishuWsEndpointResult, type FeishuWsFrame,
 } from "./feishuWireCodec.ts";
+import {
+  deliverFeishuOutboundImages, downloadFeishuMessageResource, formatFeishuPlainText,
+  handleFeishuCardActionEvent, replyFeishuImageMessage, resolveFeishuInboundImages,
+  sendFeishuImageMessage, uploadFeishuImage,
+  type FeishuCardActionEventSummary, type FeishuCardActionResponse, type FeishuDownloadResult,
+  type FeishuMediaClientContext, type FeishuOutboundMediaItem,
+} from "./feishuMediaAndFormat.ts";
 
 export {
-  FeishuApiError,
-  buildEventAckFrame,
-  buildPingFrame,
-  decodeFeishuFrame,
-  encodeFeishuFrame,
-  generatePairingCode,
-  normalizePairingCandidate,
-  parseFeishuMessageText,
+  FeishuApiError, buildEventAckFrame, buildPingFrame, decodeFeishuFrame, encodeFeishuFrame,
+  formatFeishuPlainText, generatePairingCode, normalizePairingCandidate, parseFeishuMessageText,
   splitFeishuReplyChunks,
-  type FeishuBotInfo,
-  type FeishuChatInfo,
-  type FeishuChatSummary,
-  type FeishuFrameHeader,
-  type FeishuReplyMessageResult,
-  type FeishuWsEndpointResult,
-  type FeishuWsFrame,
+  type FeishuBotInfo, type FeishuCardActionEventSummary, type FeishuCardActionResponse,
+  type FeishuChatInfo, type FeishuChatSummary, type FeishuDownloadResult, type FeishuFrameHeader,
+  type FeishuOutboundMediaItem, type FeishuReplyMessageResult, type FeishuWsEndpointResult, type FeishuWsFrame,
 };
 
 // ---------------------------------------------------------------------------
@@ -130,6 +113,7 @@ const FEISHU_DEFAULT_LIST_CHATS_PAGE_SIZE = 50;
 export interface FeishuApiClientOptions {
   appId: string; appSecret: string; region: FeishuRegion;
   baseUrlOverride?: string; fetchImpl?: typeof fetch; now?: () => number;
+  onWarn?: (msg: string, data?: Record<string, unknown>) => void;
 }
 
 export class FeishuApiClient {
@@ -139,6 +123,7 @@ export class FeishuApiClient {
   private readonly appSecret: string;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
+  private readonly onWarn?: (msg: string, data?: Record<string, unknown>) => void;
   private cachedToken: { token: string; expiresAt: number } | null = null;
   private inflightToken: Promise<string> | null = null;
   private interactivePatchUnsupported = false;
@@ -146,12 +131,31 @@ export class FeishuApiClient {
   supportsInteractiveCardPatch(): boolean { return !this.interactivePatchUnsupported; }
 
   constructor(opts: FeishuApiClientOptions) {
-    this.appId = opts.appId;
-    this.appSecret = opts.appSecret;
-    this.region = opts.region;
+    this.appId = opts.appId; this.appSecret = opts.appSecret; this.region = opts.region;
     this.baseUrl = (opts.baseUrlOverride ?? REGION_OPEN_API_BASE[opts.region]).replace(/\/+$/, "");
-    this.fetchImpl = opts.fetchImpl ?? fetch;
-    this.now = opts.now ?? Date.now;
+    this.fetchImpl = opts.fetchImpl ?? fetch; this.now = opts.now ?? Date.now; this.onWarn = opts.onWarn;
+  }
+
+  private mediaCtx(): FeishuMediaClientContext {
+    return {
+      baseUrl: this.baseUrl, fetchImpl: this.fetchImpl,
+      getTenantAccessToken: (forceRefresh) => this.getTenantAccessToken(forceRefresh),
+      clearCachedToken: () => { this.cachedToken = null; },
+      authedJson: (m, p, b, r) => this.authedJson(m, p, b, r),
+    };
+  }
+
+  downloadMessageResource(messageId: string, fileKey: string, type: "image" | "file" = "image", opts?: { maxBytes?: number }): Promise<FeishuDownloadResult> {
+    return downloadFeishuMessageResource(this.mediaCtx(), messageId, fileKey, type, opts);
+  }
+  uploadImage(bytes: Buffer | Uint8Array, mimeType: string, fileName?: string): Promise<string> {
+    return uploadFeishuImage(this.mediaCtx(), bytes, mimeType, fileName);
+  }
+  sendImageMessage(receiveIdType: "open_id" | "chat_id", receiveId: string, imageKey: string, opts?: { uuid?: string }): Promise<string> {
+    return sendFeishuImageMessage(this.mediaCtx(), receiveIdType, receiveId, imageKey, opts);
+  }
+  replyImageMessage(messageId: string, imageKey: string, opts?: { replyInThread?: boolean; uuid?: string }): Promise<FeishuReplyMessageResult> {
+    return replyFeishuImageMessage(this.mediaCtx(), messageId, imageKey, opts);
   }
 
   async getTenantAccessToken(forceRefresh = false): Promise<string> {
@@ -218,68 +222,35 @@ export class FeishuApiClient {
   }
 
   async getBotInfo(): Promise<FeishuBotInfo> {
-    const res = await this.authedJson<{
-      bot?: { open_id?: string; app_name?: string; activate_status?: number; avatar_url?: string };
-      data?: { bot?: { open_id?: string; app_name?: string; activate_status?: number; avatar_url?: string } };
-    }>("GET", "/open-apis/bot/v3/info");
+    const res = await this.authedJson<{ bot?: { open_id?: string; app_name?: string; activate_status?: number; avatar_url?: string }; data?: { bot?: { open_id?: string; app_name?: string; activate_status?: number; avatar_url?: string } } }>("GET", "/open-apis/bot/v3/info");
     const bot = res.bot ?? res.data?.bot ?? {};
     const avatarUrl = typeof bot.avatar_url === "string" && bot.avatar_url.trim() ? bot.avatar_url.trim() : undefined;
-    return {
-      openId: typeof bot.open_id === "string" ? bot.open_id : "",
-      appName: typeof bot.app_name === "string" ? bot.app_name : "",
-      activateStatus: typeof bot.activate_status === "number" ? bot.activate_status : 0,
-      ...(avatarUrl ? { avatarUrl } : {}),
-    };
+    return { openId: typeof bot.open_id === "string" ? bot.open_id : "", appName: typeof bot.app_name === "string" ? bot.app_name : "", activateStatus: typeof bot.activate_status === "number" ? bot.activate_status : 0, ...(avatarUrl ? { avatarUrl } : {}) };
   }
 
   async getChatInfo(chatId: string): Promise<FeishuChatInfo> {
-    const res = await this.authedJson<{
-      data?: {
-        chat_id?: string;
-        name?: string;
-        avatar?: string;
-        description?: string;
-        owner_id?: string;
-        chat_mode?: string;
-        user_count?: string | number;
-        bot_count?: string | number;
-      };
-    }>("GET", `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
+    const res = await this.authedJson<{ data?: { chat_id?: string; name?: string; avatar?: string; description?: string; owner_id?: string; chat_mode?: string; user_count?: string | number; bot_count?: string | number } }>("GET", `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
     const d = res.data ?? {};
-    const uCount = Number(d.user_count ?? NaN);
-    const bCount = Number(d.bot_count ?? NaN);
+    const uCount = Number(d.user_count ?? NaN), bCount = Number(d.bot_count ?? NaN);
     const memberCount = Number.isFinite(uCount) ? uCount + (Number.isFinite(bCount) ? bCount : 0) : undefined;
     const avatarUrl = typeof d.avatar === "string" && d.avatar.trim() ? d.avatar.trim() : undefined;
     return {
-      chatId: typeof d.chat_id === "string" && d.chat_id ? d.chat_id : chatId,
-      name: typeof d.name === "string" ? d.name : "",
-      ...(avatarUrl ? { avatarUrl } : {}),
-      ...(memberCount !== undefined ? { memberCount } : {}),
-      ...(typeof d.chat_mode === "string" ? { chatMode: d.chat_mode } : {}),
-      ...(typeof d.description === "string" ? { description: d.description } : {}),
+      chatId: typeof d.chat_id === "string" && d.chat_id ? d.chat_id : chatId, name: typeof d.name === "string" ? d.name : "",
+      ...(avatarUrl ? { avatarUrl } : {}), ...(memberCount !== undefined ? { memberCount } : {}),
+      ...(typeof d.chat_mode === "string" ? { chatMode: d.chat_mode } : {}), ...(typeof d.description === "string" ? { description: d.description } : {}),
       ...(typeof d.owner_id === "string" ? { ownerId: d.owner_id } : {}),
     };
   }
 
   async listChats(pageSize = FEISHU_DEFAULT_LIST_CHATS_PAGE_SIZE): Promise<FeishuChatSummary[]> {
     const size = Math.max(1, Math.min(100, Math.trunc(pageSize)));
-    const res = await this.authedJson<{
-      data?: {
-        items?: Array<{ chat_id?: string; name?: string; chat_mode?: string; member_count?: string | number }>;
-      };
-    }>("GET", `/open-apis/im/v1/chats?page_size=${size}`);
-    const items = Array.isArray(res.data?.items) ? res.data!.items : [];
+    const res = await this.authedJson<{ data?: { items?: Array<{ chat_id?: string; name?: string; chat_mode?: string; member_count?: string | number }> } }>("GET", `/open-apis/im/v1/chats?page_size=${size}`);
     const out: FeishuChatSummary[] = [];
-    for (const item of items) {
+    for (const item of Array.isArray(res.data?.items) ? res.data!.items : []) {
       const cid = typeof item?.chat_id === "string" ? item.chat_id.trim() : "";
       if (!cid) continue;
       const mc = Number(item.member_count ?? NaN);
-      out.push({
-        chatId: cid,
-        name: typeof item.name === "string" ? item.name : cid,
-        ...(Number.isFinite(mc) ? { memberCount: mc } : {}),
-        ...(typeof item.chat_mode === "string" ? { chatMode: item.chat_mode } : {}),
-      });
+      out.push({ chatId: cid, name: typeof item.name === "string" ? item.name : cid, ...(Number.isFinite(mc) ? { memberCount: mc } : {}), ...(typeof item.chat_mode === "string" ? { chatMode: item.chat_mode } : {}) });
     }
     return out;
   }
@@ -287,55 +258,27 @@ export class FeishuApiClient {
   async addChatMembers(chatId: string, appIds: readonly string[]): Promise<{ invalidIds: string[] }> {
     const cleanIds = [...new Set(appIds.map((id) => id.trim()).filter(Boolean))];
     if (cleanIds.length === 0) return { invalidIds: [] };
-    const res = await this.authedJson<{ data?: { invalid_id_list?: string[] } }>(
-      "POST",
-      `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members?member_id_type=app_id`,
-      { id_list: cleanIds },
-    );
-    return {
-      invalidIds: Array.isArray(res.data?.invalid_id_list)
-        ? res.data!.invalid_id_list.filter((x): x is string => typeof x === "string")
-        : [],
-    };
+    const res = await this.authedJson<{ data?: { invalid_id_list?: string[] } }>("POST", `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members?member_id_type=app_id`, { id_list: cleanIds });
+    return { invalidIds: Array.isArray(res.data?.invalid_id_list) ? res.data!.invalid_id_list.filter((x): x is string => typeof x === "string") : [] };
   }
 
-  async sendTextMessage(
-    receiveIdType: "open_id" | "chat_id",
-    receiveId: string,
-    text: string,
-    opts?: { uuid?: string },
-  ): Promise<string> {
+  async sendTextMessage(receiveIdType: "open_id" | "chat_id", receiveId: string, text: string, opts?: { uuid?: string }): Promise<string> {
+    const clean = formatFeishuPlainText(text) || text;
     const res = await this.authedJson<{ data?: { message_id?: string } }>(
-      "POST",
-      `/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(receiveIdType)}`,
-      {
-        receive_id: receiveId,
-        msg_type: "text",
-        content: JSON.stringify({ text }),
-        uuid: opts?.uuid || randomUUID(),
-      },
+      "POST", `/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(receiveIdType)}`,
+      { receive_id: receiveId, msg_type: "text", content: JSON.stringify({ text: clean }), uuid: opts?.uuid || randomUUID() },
     );
     return typeof res.data?.message_id === "string" ? res.data.message_id.trim() : "";
   }
 
-  async replyTextMessage(
-    messageId: string,
-    text: string,
-    opts?: { replyInThread?: boolean; uuid?: string },
-  ): Promise<FeishuReplyMessageResult> {
+  async replyTextMessage(messageId: string, text: string, opts?: { replyInThread?: boolean; uuid?: string }): Promise<FeishuReplyMessageResult> {
+    const clean = formatFeishuPlainText(text) || text;
     const res = await this.authedJson<{ data?: { message_id?: string; thread_id?: string } }>(
-      "POST",
-      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reply`,
-      {
-        msg_type: "text",
-        content: JSON.stringify({ text }),
-        ...(opts?.replyInThread === true ? { reply_in_thread: true } : {}),
-        uuid: opts?.uuid || randomUUID(),
-      },
+      "POST", `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reply`,
+      { msg_type: "text", content: JSON.stringify({ text: clean }), ...(opts?.replyInThread === true ? { reply_in_thread: true } : {}), uuid: opts?.uuid || randomUUID() },
     );
-    const outMessageId = typeof res.data?.message_id === "string" ? res.data.message_id.trim() : "";
     const outThreadId = typeof res.data?.thread_id === "string" && res.data.thread_id.trim() ? res.data.thread_id.trim() : undefined;
-    return { messageId: outMessageId, ...(outThreadId ? { threadId: outThreadId } : {}) };
+    return { messageId: typeof res.data?.message_id === "string" ? res.data.message_id.trim() : "", ...(outThreadId ? { threadId: outThreadId } : {}) };
   }
 
   async replyInteractiveCard(messageId: string, card: Record<string, unknown>, opts?: { replyInThread?: boolean; uuid?: string }): Promise<FeishuReplyMessageResult> {
@@ -361,12 +304,11 @@ export class FeishuApiClient {
   async addReaction(messageId: string, emojiType = FEISHU_THINKING_EMOJI): Promise<string> {
     try {
       const res = await this.authedJson<{ data?: { reaction_id?: string } }>(
-        "POST",
-        `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions`,
-        { reaction_type: { emoji_type: emojiType } },
+        "POST", `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions`, { reaction_type: { emoji_type: emojiType } },
       );
       return typeof res.data?.reaction_id === "string" ? res.data.reaction_id : "";
-    } catch {
+    } catch (err) {
+      this.onWarn?.("feishu addReaction failed", { messageId, emojiType, error: err instanceof Error ? err.message : String(err) });
       return "";
     }
   }
@@ -781,7 +723,8 @@ export interface FeishuBridgeInboundRequest {
   /** Strictly true when the inbound message explicitly @-mentioned this bot (never forced true). */
   mentionedBot?: boolean;
   chatId: string; threadId?: string; messageId?: string; isGroup: boolean;
-  text: string; displayText?: string; attachments?: SocialPhoneMessageAttachment[]; origin?: AssistantOrigin;
+  text: string; displayText?: string; attachments?: SocialPhoneMessageAttachment[];
+  inboundImages?: ReadonlyArray<{ mimeType: string; data: string }>; traceId?: string; origin?: AssistantOrigin;
   deliverReply?: import("./bridgeReplySemantics.ts").BridgeDelivery;
 }
 
@@ -804,7 +747,9 @@ export interface FeishuBridgeDeps {
   getSecret: (connectorId: string) => ConnectorSecretRecord | null;
   saveSecret: (connectorId: string, secret: FeishuConnectorSecret, actor: string) => void;
   getUserAccessToken?: (connectorId: string) => Promise<FeishuUserAccessTokenResolved | null>;
+  getUserOAuthUrl?: (connectorId: string) => string | undefined;
   resolveFallbackUserOAuthConnectorId?: () => string | null;
+  onCardAction?: (ctx: { connectorId: string; summary: FeishuCardActionEventSummary }) => Promise<FeishuCardActionResponse | void> | FeishuCardActionResponse | void;
   onMetadataUpdated?: (connectorId: string, patch: { botName?: string; ownerPaired?: boolean; region?: FeishuRegion; lastTestOk?: boolean; lastTestMessage?: string; lastTestedAt?: number }) => void;
   onBotIdentityResolved?: (connectorId: string, info: { openId: string; appName?: string; avatarUrl?: string }) => void;
   /** Optional scenario interceptor evaluated BEFORE legacy filters; returning true immediately ACKs the WS frame. */
@@ -1062,7 +1007,13 @@ export class FeishuBridgeManager {
   async queryUserReadOnly(opts: FeishuUserReadOnlyQueryInput & { connectorId?: string }): Promise<FeishuUserReadOnlyQueryResult> {
     const cid = opts.connectorId?.trim() || [...this.runtimes.keys()][0] || this.deps.resolveFallbackUserOAuthConnectorId?.() || "";
     const tokenInfo = cid && this.deps.getUserAccessToken ? await this.deps.getUserAccessToken(cid) : null;
-    return executeFeishuUserReadOnlyQuery({ tokenInfo, input: opts, fetchImpl: this.deps.fetchImpl });
+    const botApi = cid ? this.getApiClient(cid) : null;
+    const authUrl = cid ? this.deps.getUserOAuthUrl?.(cid) : undefined;
+    return executeFeishuUserReadOnlyQuery({
+      tokenInfo, input: opts, fetchImpl: this.deps.fetchImpl,
+      ...(botApi ? { listBotChatsFallback: (ps: number) => botApi.listChats(ps) } : {}),
+      ...(authUrl ? { authUrl } : {}),
+    });
   }
 
   /** Sends a personal user-identity DM/group message ONLY after explicit fail-closed human confirmation & read_write scope. */
@@ -1081,7 +1032,7 @@ export class FeishuBridgeManager {
     return executeFeishuUserSendWithGuard({ ...opts, tokenInfo, fetchImpl: this.deps.fetchImpl });
   }
 
-  /** Sends an outbound message via an active Feishu runtime (used by SingleOutboundGateway). */
+  /** Sends an outbound message (text and/or verified image attachments) via an active Feishu runtime. */
   async sendOutbound(opts: {
     text: string;
     threadId?: string;
@@ -1093,9 +1044,11 @@ export class FeishuBridgeManager {
     connectorId?: string;
     identity?: "bot" | "user";
     humanConfirmed?: boolean;
+    media?: ReadonlyArray<FeishuOutboundMediaItem>;
   }): Promise<{ ok: boolean; externalMessageId?: string; externalThreadId?: string; unverified?: boolean; sentChunks: number; totalChunks: number; requiresConfirmation?: boolean; error?: string }> {
     const clean = opts.text.trim();
-    if (!clean) return { ok: false, sentChunks: 0, totalChunks: 0, error: "empty_text" };
+    const media = Array.isArray(opts.media) ? opts.media : [];
+    if (!clean && media.length === 0) return { ok: false, sentChunks: 0, totalChunks: 0, error: "empty_text" };
     if (opts.identity === "user") {
       if (opts.humanConfirmed !== true) return { ok: false, sentChunks: 0, totalChunks: 0, requiresConfirmation: true, error: "human_confirmation_required" };
       const target = opts.threadId?.trim() ?? "";
@@ -1112,18 +1065,18 @@ export class FeishuBridgeManager {
     if (isColleagueOrGroup && opts.humanConfirmed === false) {
       return { ok: false, sentChunks: 0, totalChunks: 0, requiresConfirmation: true, error: "human_confirmation_required" };
     }
-    const chunks = splitFeishuReplyChunks(clean);
+    const chunks = clean ? splitFeishuReplyChunks(clean) : [];
+    const totalUnits = chunks.length + media.length;
     let firstId = "", firstThreadId: string | undefined, sentChunks = 0;
     const replyInThread = opts.replyInThread ?? opts.chatType === "thread";
     const expectedExternalThreadId = opts.expectedExternalThreadId?.trim() || undefined;
-    if (replyInThread && !opts.replyToMessageId?.trim()) return { ok: false, sentChunks: 0, totalChunks: chunks.length, error: "feishu_thread_reply_anchor_required" };
+    if (replyInThread && !opts.replyToMessageId?.trim()) return { ok: false, sentChunks: 0, totalChunks: totalUnits, error: "feishu_thread_reply_anchor_required" };
     try {
       for (let i = 0; i < chunks.length; i += 1) {
         const chunk = chunks[i]!;
         let id = "";
         let chunkThreadId: string | undefined;
         if (opts.replyToMessageId) {
-          // Keep ALL chunks pinned inside the reply/thread — never leak chunks 2..N back into the main group.
           const raw = await rt.api.replyTextMessage(opts.replyToMessageId, chunk, {
             ...(replyInThread ? { replyInThread: true } : {}),
             ...(opts.uuid ? { uuid: i === 0 ? opts.uuid : `${opts.uuid}_c${i}` } : {}),
@@ -1138,36 +1091,43 @@ export class FeishuBridgeManager {
         } else if (rt.secret.ownerOpenId) {
           id = await rt.api.sendTextMessage("open_id", rt.secret.ownerOpenId, chunk);
         } else {
-          return { ok: false, sentChunks, totalChunks: chunks.length, ...(firstId ? { externalMessageId: firstId } : {}), error: "feishu_owner_not_paired" };
+          return { ok: false, sentChunks, totalChunks: totalUnits, ...(firstId ? { externalMessageId: firstId } : {}), error: "feishu_owner_not_paired" };
         }
-        if (!id) return { ok: false, unverified: true, sentChunks, totalChunks: chunks.length, ...(firstId ? { externalMessageId: firstId } : {}), error: "feishu_missing_receipt_message_id" };
+        if (!id) return { ok: false, unverified: true, sentChunks, totalChunks: totalUnits, ...(firstId ? { externalMessageId: firstId } : {}), error: "feishu_missing_receipt_message_id" };
         if (expectedExternalThreadId && chunkThreadId && chunkThreadId !== expectedExternalThreadId) {
-          rt.lastOutboundAt = this.now();
-          this.deps.onStateChanged?.();
-          return { ok: false, unverified: true, sentChunks: sentChunks + 1, totalChunks: chunks.length, ...(firstId || id ? { externalMessageId: firstId || id } : {}), externalThreadId: chunkThreadId, error: "feishu_thread_mismatch_ack" };
+          rt.lastOutboundAt = this.now(); this.deps.onStateChanged?.();
+          return { ok: false, unverified: true, sentChunks: sentChunks + 1, totalChunks: totalUnits, ...(firstId || id ? { externalMessageId: firstId || id } : {}), externalThreadId: chunkThreadId, error: "feishu_thread_mismatch_ack" };
         }
-        if (i === 0) firstId = id;
+        if (!firstId) firstId = id;
         sentChunks += 1;
       }
-      rt.lastOutboundAt = this.now();
-      this.deps.onStateChanged?.();
-      return { ok: true, sentChunks, totalChunks: chunks.length, ...(firstId ? { externalMessageId: firstId } : {}), ...(firstThreadId ? { externalThreadId: firstThreadId } : {}) };
+      if (media.length > 0) {
+        const imgRes = await deliverFeishuOutboundImages({
+          api: rt.api, media, replyToMessageId: opts.replyToMessageId, replyInThread,
+          threadId: opts.threadId, chatType: opts.chatType, ownerOpenId: rt.secret.ownerOpenId, uuid: opts.uuid,
+        });
+        sentChunks += imgRes.sentCount;
+        if (!firstId && imgRes.externalMessageId) firstId = imgRes.externalMessageId;
+        if (!firstThreadId && imgRes.externalThreadId) firstThreadId = imgRes.externalThreadId;
+        if (!imgRes.ok) {
+          if (sentChunks > 0) { rt.lastOutboundAt = this.now(); this.deps.onStateChanged?.(); }
+          return { ok: false, ...(sentChunks > 0 ? { unverified: true } : {}), sentChunks, totalChunks: totalUnits, ...(firstId ? { externalMessageId: firstId } : {}), error: imgRes.error || "feishu_image_send_failed" };
+        }
+      }
+      rt.lastOutboundAt = this.now(); this.deps.onStateChanged?.();
+      return { ok: true, sentChunks, totalChunks: totalUnits, ...(firstId ? { externalMessageId: firstId } : {}), ...(firstThreadId ? { externalThreadId: firstThreadId } : {}) };
     } catch (err) {
       if (sentChunks > 0) { rt.lastOutboundAt = this.now(); this.deps.onStateChanged?.(); }
       const rejected = err instanceof FeishuApiError ? err.isRejection : Boolean(err && typeof err === "object" && (err as { isRejection?: unknown }).isRejection === true);
-      const unverified = sentChunks > 0 || !rejected;
-      return { ok: false, ...(unverified ? { unverified: true } : {}), sentChunks, totalChunks: chunks.length, ...(firstId ? { externalMessageId: firstId } : {}), error: (err as Error).message || "feishu_send_failed" };
+      return { ok: false, ...(sentChunks > 0 || !rejected ? { unverified: true } : {}), sentChunks, totalChunks: totalUnits, ...(firstId ? { externalMessageId: firstId } : {}), error: (err as Error).message || "feishu_send_failed" };
     }
   }
 
   private startRuntime(connectorId: string, secret: FeishuConnectorSecret, sendWelcome: boolean): void {
     const api = new FeishuApiClient({
-      appId: secret.appId,
-      appSecret: secret.appSecret,
-      region: secret.region,
-      baseUrlOverride: this.deps.baseUrlOverride,
-      fetchImpl: this.deps.fetchImpl,
-      now: this.now,
+      appId: secret.appId, appSecret: secret.appSecret, region: secret.region,
+      baseUrlOverride: this.deps.baseUrlOverride, fetchImpl: this.deps.fetchImpl, now: this.now,
+      onWarn: (msg, data) => this.deps.onEvent?.("warn", msg, { connectorId, ...data }),
     });
 
     const rt: ManagedFeishuRuntime = {
@@ -1204,7 +1164,7 @@ export class FeishuBridgeManager {
           this.deps.onMetadataUpdated?.(rt.connectorId, { lastTestOk: false, lastTestMessage: err || "飞书长连接握手失败", lastTestedAt: this.now() });
         }
       },
-      onEvent: (eventType, payload) => this.handleFeishuEvent(rt, eventType, payload),
+      onEvent: (eventType, payload) => this.handleFeishuEventInternal(rt, eventType, payload),
     });
 
     this.runtimes.set(connectorId, rt);
@@ -1235,11 +1195,17 @@ export class FeishuBridgeManager {
   }
 
   /** Visible for deterministic tests: handles one decoded Feishu event without requiring a live socket. */
-  async handleFeishuEvent(
+  handleFeishuEvent(rtOrId: ManagedFeishuRuntime | string, eventType: "card.action.trigger", payload: Record<string, unknown>): Promise<FeishuCardActionResponse | undefined>;
+  handleFeishuEvent(rtOrId: ManagedFeishuRuntime | string, eventType: string, payload: Record<string, unknown>): Promise<void>;
+  handleFeishuEvent(rtOrId: ManagedFeishuRuntime | string, eventType: string, payload: Record<string, unknown>): Promise<unknown> {
+    return this.handleFeishuEventInternal(rtOrId, eventType, payload);
+  }
+
+  private async handleFeishuEventInternal(
     rtOrId: ManagedFeishuRuntime | string,
     eventType: string,
     payload: Record<string, unknown>,
-  ): Promise<void> {
+  ): Promise<unknown> {
     const rt = typeof rtOrId === "string" ? this.runtimes.get(rtOrId) : rtOrId;
     if (!rt) return;
 
@@ -1257,6 +1223,13 @@ export class FeishuBridgeManager {
         markOutbound: () => { rt.lastOutboundAt = this.now(); this.deps.onStateChanged?.(); },
       });
       if (intercepted) return;
+    }
+
+    if (eventType === "card.action.trigger") {
+      return handleFeishuCardActionEvent({
+        connectorId: rt.connectorId, payload, onEvent: this.deps.onEvent,
+        ...(this.deps.onCardAction ? { onRouteAction: (summary) => this.deps.onCardAction!({ connectorId: rt.connectorId, summary }) } : {}),
+      });
     }
 
     if (eventType === "im.message.recalled_v1") {
@@ -1344,15 +1317,19 @@ export class FeishuBridgeManager {
     }
 
     rt.lastInboundAt = this.now();
-    if (text === null) {
+    let imageKey = "";
+    if (text === null && msgType === "image") {
+      try { const obj = JSON.parse(rawContent) as { image_key?: unknown }; imageKey = typeof obj.image_key === "string" ? obj.image_key.trim() : ""; } catch {}
+    }
+    if (text === null && !imageKey) {
       void rt.api.replyTextMessage(messageId, "暂时还读不了这种附件格式，直接发文字给我吧。")
         .then(() => { rt.lastOutboundAt = this.now(); }).catch(() => {});
       return;
     }
-    if (!text) return;
+    if (!text && !imageKey) return;
 
     // Dispatch asynchronously so the WS frame immediately ACKs `{ code: 200 }` within milliseconds.
-    this.enqueueChatTurn(rt, { messageId, chatId, threadId, senderOpenId, isGroup, mentionedBot, text });
+    this.enqueueChatTurn(rt, { messageId, chatId, threadId, senderOpenId, isGroup, mentionedBot, text: text || "[已附带飞书图片，请结合图片内容回复]", ...(imageKey ? { imageKey } : {}) });
   }
 
   private async sendRateLimitedNotice(
@@ -1396,7 +1373,7 @@ export class FeishuBridgeManager {
 
   private enqueueChatTurn(
     rt: ManagedFeishuRuntime,
-    turn: { messageId: string; chatId: string; threadId?: string; senderOpenId: string; isGroup: boolean; mentionedBot: boolean; text: string },
+    turn: { messageId: string; chatId: string; threadId?: string; senderOpenId: string; isGroup: boolean; mentionedBot: boolean; text: string; imageKey?: string },
   ): void {
     const queueKey = `${rt.connectorId}:${turn.chatId}`;
     const prev = this.chatQueues.get(queueKey) ?? Promise.resolve();
@@ -1413,27 +1390,23 @@ export class FeishuBridgeManager {
         try {
           reactionId = typeof rt.api.addReaction === "function" ? await rt.api.addReaction(turn.messageId, FEISHU_THINKING_EMOJI) : "";
           const channelLabel = rt.secret.region === "lark" ? "Lark" : "飞书";
+          const hydrated = turn.imageKey
+            ? await resolveFeishuInboundImages(rt.api, turn.messageId, [{ id: `img_${turn.imageKey.slice(0, 24)}`, kind: "image", fileKey: turn.imageKey }])
+            : { images: [], failedCount: 0 };
+          if (turn.imageKey && hydrated.images.length === 0) {
+            await rt.api.replyTextMessage(turn.messageId, "这张飞书图片暂时没能下载成功，你可以补充文字说明或稍后重发。").catch(() => {});
+            return;
+          }
+          const inboundImages = hydrated.images.map(({ mimeType, data }) => ({ mimeType, data }));
           await serveBridgeTurn("feishu", this.deps.onEvent, { connectorId:rt.connectorId, chatId:turn.chatId }, deliverReply => this.deps.askAssistant({
-            connectorId: rt.connectorId, deliverReply,
-            region: rt.secret.region,
-            channelLabel,
-            senderOpenId: turn.senderOpenId,
-            isOwner: Boolean(rt.secret.ownerOpenId && turn.senderOpenId === rt.secret.ownerOpenId),
-            mentionedBot: turn.mentionedBot,
-            chatId: turn.chatId,
-            threadId: turn.threadId,
-            messageId: turn.messageId,
-            isGroup: turn.isGroup,
-            text: turn.text,
+            connectorId: rt.connectorId, deliverReply, region: rt.secret.region, channelLabel,
+            senderOpenId: turn.senderOpenId, isOwner: Boolean(rt.secret.ownerOpenId && turn.senderOpenId === rt.secret.ownerOpenId),
+            mentionedBot: turn.mentionedBot, chatId: turn.chatId, threadId: turn.threadId, messageId: turn.messageId,
+            isGroup: turn.isGroup, text: turn.text, ...(inboundImages.length ? { inboundImages } : {}),
             origin: {
-              channel: "feishu",
-              chatType: turn.threadId ? "thread" : turn.isGroup ? "group" : "dm",
-              senderId: turn.senderOpenId,
-              threadId: turn.threadId ?? turn.chatId,
-              externalMessageId: turn.messageId,
-              connectorId: rt.connectorId,
-              channelLabel,
-              direction: "inbound",
+              channel: "feishu", chatType: turn.threadId ? "thread" : turn.isGroup ? "group" : "dm",
+              senderId: turn.senderOpenId, threadId: turn.threadId ?? turn.chatId, externalMessageId: turn.messageId,
+              connectorId: rt.connectorId, channelLabel, direction: "inbound",
             },
           }), async (text, active) => {
             const chunks = splitFeishuReplyChunks(text);

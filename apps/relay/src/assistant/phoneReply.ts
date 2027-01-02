@@ -80,12 +80,62 @@ function boundReplyTool(origin: AssistantOrigin): ToolDef {
   return finalReplyTool(name, channelDisplayLabel(channel) + (origin.chatType === "thread" ? "原话题" : "会话"));
 }
 
-export function cleanPhoneReply(text: string, origin: AssistantOrigin, opts?: { hasVerifiedToolExecution?: boolean; keepWording?: boolean }): string {
+export type PhoneReplyDropReason =
+  | "no_reply"
+  | "empty_reply"
+  | "text_only_tool_violation"
+  | "cross_channel_reply_blocked"
+  | "forged_reply_target"
+  | "unverified_claim"
+  | "unbacked_promise"
+  | "unverified_claim_fallback"
+  | "private_consult_leak"
+  | "rounds_exhausted"
+  | "rounds_exhausted_fallback"
+  | "aborted";
+
+const FORGED_REPLY_TARGET_KEYS = new Set([
+  "threadId", "chatId", "openId", "roomId", "channel", "target", "receiver", "to", "replyTo", "userId", "groupId",
+]);
+
+function hasForgedReplyTargetKey(input: unknown): boolean {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return false;
+  return Object.keys(input as Record<string, unknown>).some((k) => FORGED_REPLY_TARGET_KEYS.has(k));
+}
+
+export interface PhoneReplyTelemetry {
+  readonly roundsUsed: number;
+  readonly nudged: boolean;
+  readonly fallbackUsed: boolean;
+  readonly dropReason?: PhoneReplyDropReason;
+  readonly recoveredErrors?: readonly string[];
+}
+
+const OWNER_DM_UNVERIFIED_FALLBACK =
+  "我这边还没有实际查询或执行对应操作，暂时无法直接确认结果；你可以告诉我具体要核实哪一项，我来帮你查。";
+const OWNER_DM_ROUNDS_EXHAUSTED_FALLBACK =
+  "刚才查了几步还没汇总出明确结论，你可以把最想确认的那一项再发我一下，我优先帮你处理。";
+
+export function diagnosePhoneReplyClean(
+  text: string,
+  origin: AssistantOrigin,
+  opts?: { hasVerifiedToolExecution?: boolean; keepWording?: boolean },
+): { text: string; blockReason?: "empty_reply" | "no_reply" | "unverified_claim" | "unbacked_promise" } {
   const sanitized = sanitizeOutboundProse(text);
   const spoken = opts?.keepWording ? sanitized : filterTalk(sanitized);
-  if (!spoken || resolveQuietTurnDisposition(spoken, { occasion: "external_im" }).quiet) return "";
-  if (!opts?.hasVerifiedToolExecution && (detectFastReplyUnverifiedClaim(spoken) || detectFastReplyUnbackedPromise(spoken))) return "";
-  return origin.channel === "tea" ? redactTeaConsultSecrets(spoken) : spoken;
+  if (!spoken) return { text: "", blockReason: "empty_reply" };
+  if (resolveQuietTurnDisposition(spoken, { occasion: "external_im" }).quiet) {
+    return { text: "", blockReason: "no_reply" };
+  }
+  if (!opts?.hasVerifiedToolExecution) {
+    if (detectFastReplyUnverifiedClaim(spoken)) return { text: "", blockReason: "unverified_claim" };
+    if (detectFastReplyUnbackedPromise(spoken)) return { text: "", blockReason: "unbacked_promise" };
+  }
+  return { text: origin.channel === "tea" ? redactTeaConsultSecrets(spoken) : spoken };
+}
+
+export function cleanPhoneReply(text: string, origin: AssistantOrigin, opts?: { hasVerifiedToolExecution?: boolean; keepWording?: boolean }): string {
+  return diagnosePhoneReplyClean(text, origin, opts).text;
 }
 
 function normalizedEvidence(text: string) {
@@ -161,7 +211,9 @@ export async function draftPhoneReply(opts: {
   signal: AbortSignal;
   team?: PhoneTeamTools;
   createCapabilities?: () => PhoneCapabilityTools;
+  inboundImages?: ReadonlyArray<{ mimeType: string; data: string }>;
   maxTokens: number;
+  onTelemetry?: (telemetry: PhoneReplyTelemetry) => void;
 }): Promise<string> {
   const { origin, signal } = opts;
   const target = boundReplyTool(origin);
@@ -169,12 +221,29 @@ export async function draftPhoneReply(opts: {
     freshItems: [], agents: [], handleOf: () => "",
     partitionBoundary: { ...opts.boundary, strictPartitionIsolation: true },
   });
+  // Attach verified downloaded inbound images as real multimodal ContentBlocks on the latest user turn.
+  if (opts.inboundImages?.length) {
+    const imgBlocks: ContentBlock[] = opts.inboundImages.map((img) => ({
+      type: "image",
+      mimeType: img.mimeType,
+      data: img.data,
+    }));
+    const last = messages[messages.length - 1];
+    if (last && last.role === "user") {
+      const existing: ContentBlock[] = typeof last.content === "string"
+        ? (last.content.trim() ? [{ type: "text", text: last.content }] : [])
+        : [...last.content];
+      last.content = [...existing, ...imgBlocks];
+    } else {
+      messages.push({ role: "user", content: imgBlocks });
+    }
+  }
   // Owner identity comes from the verified room partition, not the set of offered tools.
   const owner = opts.boundary.partitionKey.contactScope === "owner_dm" && origin.chatType === "dm";
   const query = opts.boundary.currentInbound?.text?.normalize("NFKC").trim() ?? "";
   const textOnly = NO_ACTION.test(query);
   const keepWording = owner && EXACT_WORDING.test(query);
-  const chatOnly = textOnly || (owner && isPhoneSmallTalk(query, opts.boundary));
+  const chatOnly = textOnly || (owner && !opts.inboundImages?.length && isPhoneSmallTalk(query, opts.boundary));
   const capabilities = owner && !chatOnly ? opts.createCapabilities?.() : undefined;
   const team = chatOnly ? undefined : opts.team;
   const consult = team && new PrivateConsultation(team);
@@ -194,53 +263,223 @@ export async function draftPhoneReply(opts: {
   const tools = textOnly ? [] : [target, ...(capabilities?.tools ?? []), ...(team?.tools ?? [])];
   const rounds = resolveTurnRoundBudget({occasion: "external_im"});
   let executedCapability = false;
-  for (let round = 0; round < rounds; round++) {
-    signal.throwIfAborted();
+  let nudgedForEvidence = false;
+  let roundsUsed = 0;
+  const recoveredErrors: string[] = [];
+
+  const finishTelemetry = (reply: string, dropReason?: PhoneReplyDropReason, fallbackUsed = false): string => {
+    opts.onTelemetry?.({
+      roundsUsed,
+      nudged: nudgedForEvidence,
+      fallbackUsed,
+      ...(dropReason ? { dropReason } : {}),
+      ...(recoveredErrors.length > 0 ? { recoveredErrors } : {}),
+    });
+    return reply;
+  };
+
+  const invokeRound = async (round: number, forceTextOnly = false) => {
     const invoke = () => raceWithAbortSignal(opts.llm({
-      system, messages: [...messages], tools, ...(textOnly ? { toolChoice:"none" as const } : {}), forceNewSession: true,
-      promptCacheKey: "phone-" + opts.partitionId, signal, maxTokens: opts.maxTokens,
+      system,
+      messages: [...messages],
+      tools: forceTextOnly ? [] : tools,
+      ...(textOnly || forceTextOnly ? { toolChoice: "none" as const } : {}),
+      forceNewSession: true,
+      promptCacheKey: "phone-" + opts.partitionId,
+      signal,
+      maxTokens: opts.maxTokens,
     }), signal);
-    let result: Awaited<ReturnType<Llm>>;
     for (let attempt = 0; ; attempt++) {
       try {
-        result = await invoke();
-        break;
+        return await invoke();
       } catch (err) {
-        if (round === 0 && attempt < PHONE_REPLY_TRANSIENT_TIMEOUT_MAX_RETRIES && !signal.aborted && isTransientPhoneTimeoutError(err)) {
+        if (round === 0 && !forceTextOnly && attempt < PHONE_REPLY_TRANSIENT_TIMEOUT_MAX_RETRIES && !signal.aborted && isTransientPhoneTimeoutError(err)) {
           continue;
         }
         throw err;
       }
     }
+  };
+
+  const finalizeCandidate = (
+    raw: string | null,
+    round: number,
+    result: Awaited<ReturnType<Llm>>,
+    replyCall?: Extract<ContentBlock, { type: "tool_use" }>,
+  ): { done: true; text: string } | { done: false; retryWithNudge: ContentBlock[] } => {
+    if (!raw) {
+      if (replyCall && hasForgedReplyTargetKey(replyCall.input)) {
+        return { done: true, text: finishTelemetry("", "forged_reply_target") };
+      }
+      if (replyCall && !textOnly && round + 1 < rounds) {
+        recoveredErrors.push("malformed_reply_input");
+        return {
+          done: false,
+          retryWithNudge: [{
+            type: "tool_result",
+            tool_use_id: replyCall.id,
+            is_error: true,
+            content: `${target.name} 只接受单个非空 text 字段，不要附带其他字段，请仅传 {"text":"..."} 重新提交最终答复。`,
+          }],
+        };
+      }
+      return { done: true, text: finishTelemetry("", "empty_reply") };
+    }
+    const diag = diagnosePhoneReplyClean(raw, origin, { hasVerifiedToolExecution: executedCapability, keepWording });
+    if (diag.text) {
+      if (consult && !consult.mayShare(diag.text)) {
+        return { done: true, text: finishTelemetry("", "private_consult_leak") };
+      }
+      return { done: true, text: finishTelemetry(diag.text) };
+    }
+    if (diag.blockReason === "no_reply") {
+      return { done: true, text: finishTelemetry("", "no_reply") };
+    }
+    if ((diag.blockReason === "unverified_claim" || diag.blockReason === "unbacked_promise") && !textOnly) {
+      if (!nudgedForEvidence && round + 1 < rounds) {
+        nudgedForEvidence = true;
+        recoveredErrors.push(`${diag.blockReason}_nudged`);
+        const nudgeText =
+          "刚才的草稿包含尚未通过工具核实的进度或口头承诺，因此未发出。请先调用真实工具核实，或直接用一句诚实简短的话说明当前情况（不要声称已查看/已处理，也不要承诺后台盯着）。";
+        return {
+          done: false,
+          retryWithNudge: replyCall
+            ? [{ type: "tool_result", tool_use_id: replyCall.id, is_error: true, content: nudgeText }]
+            : [{ type: "text", text: nudgeText }],
+        };
+      }
+      if (owner) {
+        return { done: true, text: finishTelemetry(OWNER_DM_UNVERIFIED_FALLBACK, "unverified_claim_fallback", true) };
+      }
+      return { done: true, text: finishTelemetry("", diag.blockReason) };
+    }
+    return { done: true, text: finishTelemetry("", diag.blockReason ?? "empty_reply") };
+  };
+
+  for (let round = 0; round < rounds; round++) {
+    signal.throwIfAborted();
+    roundsUsed = round + 1;
+    const result = await invokeRound(round);
     signal.throwIfAborted();
     const calls = result.content.filter((b): b is Extract<ContentBlock, {type:"tool_use"}> => b.type === "tool_use");
-    const [call] = calls;
-    if (calls.length > 1 || (textOnly && call)) return ""; // Ambiguous targets or a tool mixed with an unverified send.
-    if (!call || call.name === target.name) {
-      // Text-only models use the same finalization path, never an additional transport.
-      const raw = call ? finalReplyInput(call.input)
-        : result.content.map(b => b.type === "text" ? b.text : "").join("").trim();
-      const clean = raw ? cleanPhoneReply(raw, origin, { hasVerifiedToolExecution: executedCapability, keepWording }) : "";
-      return consult && !consult.mayShare(clean) ? "" : clean;
+    if (textOnly && calls.length > 0) {
+      return finishTelemetry("", "text_only_tool_violation");
     }
-    const isCapTool = Boolean(capabilities?.tools.some(t => t.name === call.name));
-    if (isCapTool && capabilities) {
-      const capInput = call.input && typeof call.input === "object" && !Array.isArray(call.input)
-        ? (call.input as Record<string, unknown>) : {};
-      const capRes = await raceWithAbortSignal(capabilities.execute(call.name, capInput, signal), signal);
-      executedCapability = true;
+    if (calls.length === 0) {
+      const raw = result.content.map(b => b.type === "text" ? b.text : "").join("").trim();
+      const settled = finalizeCandidate(raw, round, result);
+      if (settled.done) return settled.text;
       messages.push(
-        {role:"assistant", content:result.content, ...(result.reasoning ? {reasoning: result.reasoning} : {})},
-        {role:"user", content:[{type:"tool_result", tool_use_id: call.id, content: capRes.out}]},
+        { role: "assistant", content: result.content, ...(result.reasoning ? { reasoning: result.reasoning } : {}) },
+        { role: "user", content: settled.retryWithNudge },
       );
       continue;
     }
-    if (!consult || !team?.tools.some(t => t.name === call.name)) return "";
-    const content = await raceWithAbortSignal(consult.execute(call.name, call.input), signal);
+
+    // Single bound reply call: fast-path finalize or nudge on malformed input/unverified claim.
+    if (calls.length === 1 && calls[0]!.name === target.name) {
+      const replyCall = calls[0]!;
+      const raw = finalReplyInput(replyCall.input);
+      const settled = finalizeCandidate(raw, round, result, replyCall);
+      if (settled.done) return settled.text;
+      messages.push(
+        { role: "assistant", content: result.content, ...(result.reasoning ? { reasoning: result.reasoning } : {}) },
+        { role: "user", content: settled.retryWithNudge },
+      );
+      continue;
+    }
+
+    // Fail closed immediately on any cross-channel reply_* tool call (e.g. reply_qq / reply_chatui
+    // inside a reply_wechat turn) to preserve strict phone routing isolation.
+    if (calls.some((c) => c.name !== target.name && /^reply_/i.test(c.name))) {
+      return finishTelemetry("", "cross_channel_reply_blocked");
+    }
+
+    // Execute one or more non-reply tool calls sequentially; return structured tool_result errors
+    // for undeclared non-reply tools or mixed reply+tool batches instead of silently dropping the turn.
+    if (calls.length > 1) recoveredErrors.push("multi_tool_calls_serialized");
+    const toolResults: ContentBlock[] = [];
+    for (const call of calls) {
+      signal.throwIfAborted();
+      if (call.name === target.name) {
+        recoveredErrors.push("mixed_reply_and_tool");
+        toolResults.push({
+          type: "tool_result",
+          tool_use_id: call.id,
+          is_error: true,
+          content: `不要将 ${target.name} 与其他工具并发调用；请先等待其他工具结果返回，再单独调用 ${target.name} 提交最终答复。`,
+        });
+        continue;
+      }
+      const isCapTool = Boolean(capabilities?.tools.some(t => t.name === call.name));
+      if (isCapTool && capabilities) {
+        const capInput = call.input && typeof call.input === "object" && !Array.isArray(call.input)
+          ? (call.input as Record<string, unknown>) : {};
+        try {
+          const capRes = await raceWithAbortSignal(capabilities.execute(call.name, capInput, signal), signal);
+          executedCapability = true;
+          toolResults.push({ type: "tool_result", tool_use_id: call.id, content: capRes.out });
+        } catch (err) {
+          recoveredErrors.push(`cap_tool_error:${call.name}`);
+          toolResults.push({
+            type: "tool_result",
+            tool_use_id: call.id,
+            is_error: true,
+            content: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }),
+          });
+        }
+        continue;
+      }
+      if (consult && team?.tools.some(t => t.name === call.name)) {
+        try {
+          const content = await raceWithAbortSignal(consult.execute(call.name, call.input), signal);
+          executedCapability = true;
+          toolResults.push({ type: "tool_result", tool_use_id: call.id, content });
+        } catch (err) {
+          recoveredErrors.push(`team_tool_error:${call.name}`);
+          toolResults.push({
+            type: "tool_result",
+            tool_use_id: call.id,
+            is_error: true,
+            content: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }),
+          });
+        }
+        continue;
+      }
+      recoveredErrors.push(`undeclared_tool:${call.name}`);
+      toolResults.push({
+        type: "tool_result",
+        tool_use_id: call.id,
+        is_error: true,
+        content: `当前随身手机会话未提供工具「${call.name}」，请仅使用已声明工具，或直接调用 ${target.name} 诚实回复。`,
+      });
+    }
     messages.push(
-      {role:"assistant", content:result.content, ...(result.reasoning ? {reasoning: result.reasoning} : {})},
-      {role:"user", content:[{type:"tool_result", tool_use_id: call.id, content}]},
+      { role: "assistant", content: result.content, ...(result.reasoning ? { reasoning: result.reasoning } : {}) },
+      { role: "user", content: toolResults },
     );
   }
-  return "";
+
+  // Round budget exhausted: one final tool-free synthesis attempt so the user is never ghosted.
+  if (!textOnly && !signal.aborted) {
+    messages.push({
+      role: "user",
+      content: "（已到最后一轮，请直接用简短纯文本回答当前已核实的情况，不要再调用任何工具。）",
+    });
+    try {
+      roundsUsed += 1;
+      const finalRes = await invokeRound(rounds, true);
+      const raw = finalRes.content.map(b => b.type === "text" ? b.text : "").join("").trim();
+      const diag = raw ? diagnosePhoneReplyClean(raw, origin, { hasVerifiedToolExecution: executedCapability, keepWording }) : { text: "" };
+      if (diag.text && (!consult || consult.mayShare(diag.text))) {
+        return finishTelemetry(diag.text, "rounds_exhausted", true);
+      }
+    } catch {
+      // Fall through to honest owner DM fallback below.
+    }
+  }
+  if (owner && !textOnly) {
+    return finishTelemetry(OWNER_DM_ROUNDS_EXHAUSTED_FALLBACK, "rounds_exhausted_fallback", true);
+  }
+  return finishTelemetry("", "rounds_exhausted");
 }

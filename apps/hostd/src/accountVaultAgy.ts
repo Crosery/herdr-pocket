@@ -11,7 +11,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import {
-  ACCOUNT_KEY_HEX_LEN, ACCOUNT_RETRY_AFTER_MIN_MS, deriveQuotaIdentityKey, sanitizeAccountLabel,
+  ACCOUNT_KEY_HEX_LEN, ACCOUNT_RETRY_AFTER_MIN_MS, computeCanonicalEmailHash, deriveQuotaIdentityKey, sanitizeAccountLabel,
   type AgentQuotaBar, type ManagedAccountProvider,
 } from "@herdr-pocket/protocol";
 
@@ -41,7 +41,7 @@ export interface AgySnapshotPayload {
 }
 export interface AgyExtractedCredential {
   provider: "google"; accountKey: string; credHash: string;
-  maskedEmail?: string; plan?: string; upstreamAccountId?: string; accessToken?: string;
+  canonicalEmailHash?: string; maskedEmail?: string; plan?: string; upstreamAccountId?: string; accessToken?: string;
   snapshot: AgySnapshotPayload;
 }
 export interface AgyOAuthSummary {
@@ -185,41 +185,63 @@ export function readLiveAntigravityCredential(homeDir: string, nowMs: number): A
   const maskedEmail = sanitizeAccountLabel(parsed.rawEmail);
   const hashInput = JSON.stringify([primaryName, raw, Object.keys(siblings).sort().map((k) => [k, siblings[k]])]);
   const credHash = sha256Hex(hashInput);
-  const accountKey = parsed.upstreamId
-    ? sha256Hex(`google:id:${parsed.upstreamId}`).slice(0, ACCOUNT_KEY_HEX_LEN)
-    : parsed.rawEmail
-      ? sha256Hex(`google:email:${parsed.rawEmail.toLowerCase()}`).slice(0, ACCOUNT_KEY_HEX_LEN)
-      : sha256Hex(`google:cred:${credHash}`).slice(0, ACCOUNT_KEY_HEX_LEN);
+  const normalizedEmail = parsed.rawEmail?.trim().toLowerCase();
+  const canonicalEmailHash = normalizedEmail && normalizedEmail.includes("@")
+    ? computeCanonicalEmailHash("google", normalizedEmail)
+    : undefined;
+  // Email-first canonical keying prevents legacy (`sub`) vs `-unified` (`id_token_email`) duplicate splits.
+  const accountKey = canonicalEmailHash
+    ?? (parsed.upstreamId
+      ? sha256Hex(`google:id:${parsed.upstreamId}`).slice(0, ACCOUNT_KEY_HEX_LEN)
+      : sha256Hex(`google:cred:${credHash}`).slice(0, ACCOUNT_KEY_HEX_LEN));
   return {
-    provider: "google", accountKey, credHash, ...(maskedEmail ? { maskedEmail } : {}),
+    provider: "google", accountKey, credHash,
+    ...(canonicalEmailHash ? { canonicalEmailHash } : {}),
+    ...(maskedEmail ? { maskedEmail } : {}),
     plan: parsed.plan ?? "Antigravity", ...(parsed.upstreamId ? { upstreamAccountId: parsed.upstreamId } : {}),
     ...(parsed.accessToken ? { accessToken: parsed.accessToken } : {}),
     snapshot: { schemaVersion: 1, provider: "google", storageKind: "bundle", targetPath: tokenPath, rawContent: raw, ...(Object.keys(siblings).length > 0 ? { siblings } : {}), capturedAt: nowMs },
   };
 }
 
-/** Atomically applies a vaulted Antigravity snapshot to live disk (`-unified` prioritized + legacy synced). */
+/**
+ * Bidirectional 3-file atomic mirror for Antigravity (`google`):
+ * Atomically updates ALL 3 paths (`antigravity-cli/-unified`, `antigravity-cli/legacy`,
+ * `antigravity/legacy`) regardless of whether the source slot was legacy or `-unified`,
+ * and clears stale `-unified-session` files in both directories.
+ */
 export function applyAntigravitySnapshotToLive(
   homeDir: string,
   snap: Pick<AgySnapshotPayload, "targetPath" | "rawContent" | "siblings">,
   atomicWrite: (targetPath: string, content: string) => void,
 ): void {
-  const targetPath = snap.targetPath || resolvePrimaryAntigravityTokenPath(homeDir);
-  const dir = dirname(targetPath);
+  const cliDir = join(homeDir, ".gemini", "antigravity-cli");
+  const legacyDir = join(homeDir, ".gemini", "antigravity");
+  const cliUnified = join(cliDir, AGY_UNIFIED_TOKEN_FILE);
+  const cliLegacy = join(cliDir, AGY_LEGACY_TOKEN_FILE);
+  const legacyOld = join(legacyDir, AGY_LEGACY_TOKEN_FILE);
+  const targetPath = snap.targetPath || cliUnified;
   const primaryName = basename(targetPath);
   const siblings = snap.siblings ?? {};
-  atomicWrite(targetPath, snap.rawContent);
-  for (const name of AGY_SIBLING_FILES) {
-    if (name === primaryName) continue;
-    const p = join(dir, name);
-    if (typeof siblings[name] === "string") atomicWrite(p, siblings[name]!);
-    else if (name === AGY_LEGACY_TOKEN_FILE && primaryName === AGY_UNIFIED_TOKEN_FILE && existsSync(p)) atomicWrite(p, snap.rawContent);
-    else if (name === AGY_UNIFIED_TOKEN_FILE && primaryName === AGY_LEGACY_TOKEN_FILE && existsSync(p)) atomicWrite(p, snap.rawContent);
-    else if (name === AGY_UNIFIED_SESSION_FILE && existsSync(p)) { try { unlinkSync(p); } catch { /* best-effort */ } }
+
+  const unifiedContent = primaryName === AGY_UNIFIED_TOKEN_FILE
+    ? snap.rawContent
+    : (typeof siblings[AGY_UNIFIED_TOKEN_FILE] === "string" ? siblings[AGY_UNIFIED_TOKEN_FILE]! : snap.rawContent);
+  const legacyContent = primaryName === AGY_LEGACY_TOKEN_FILE
+    ? snap.rawContent
+    : (typeof siblings[AGY_LEGACY_TOKEN_FILE] === "string" ? siblings[AGY_LEGACY_TOKEN_FILE]! : snap.rawContent);
+
+  atomicWrite(cliUnified, unifiedContent);
+  atomicWrite(cliLegacy, legacyContent);
+  atomicWrite(legacyOld, legacyContent);
+
+  for (const dir of [cliDir, legacyDir]) {
+    const sessPath = join(dir, AGY_UNIFIED_SESSION_FILE);
+    if (typeof siblings[AGY_UNIFIED_SESSION_FILE] === "string") atomicWrite(sessPath, siblings[AGY_UNIFIED_SESSION_FILE]!);
+    else if (existsSync(sessPath)) { try { unlinkSync(sessPath); } catch { /* best-effort */ } }
   }
-  const legacyDirToken = join(homeDir, ".gemini", "antigravity", AGY_LEGACY_TOKEN_FILE);
-  if (legacyDirToken !== targetPath && dirname(legacyDirToken) !== dir && existsSync(legacyDirToken)) {
-    atomicWrite(legacyDirToken, siblings[AGY_LEGACY_TOKEN_FILE] ?? snap.rawContent);
+  if (targetPath !== cliUnified && targetPath !== cliLegacy && targetPath !== legacyOld) {
+    atomicWrite(targetPath, snap.rawContent);
   }
 }
 
@@ -250,8 +272,8 @@ export async function probeAntigravityStandbyQuota(opts: ProbeAgyStandbyOptions)
       opts.atomicWrite(join(cliDir, AGY_UNIFIED_SESSION_FILE), opts.snapshot.siblings[AGY_UNIFIED_SESSION_FILE]!);
     }
     const legacyContent = basename(opts.snapshot.targetPath ?? "") === AGY_LEGACY_TOKEN_FILE
-      ? opts.snapshot.rawContent : opts.snapshot.siblings?.[AGY_LEGACY_TOKEN_FILE];
-    if (legacyContent) opts.atomicWrite(join(cliDir, AGY_LEGACY_TOKEN_FILE), legacyContent);
+      ? opts.snapshot.rawContent : (opts.snapshot.siblings?.[AGY_LEGACY_TOKEN_FILE] ?? unifiedContent);
+    opts.atomicWrite(join(cliDir, AGY_LEGACY_TOKEN_FILE), legacyContent);
 
     const probeEnv: NodeJS.ProcessEnv = {
       ...(opts.env ?? process.env), HOME: isolatedHome, USERPROFILE: isolatedHome,

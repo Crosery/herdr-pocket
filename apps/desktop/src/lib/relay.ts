@@ -34,7 +34,7 @@ import {
   shouldPreserveVerifiedDirectOnRelayHostOffline,
 } from "./direct";
 import { computeNativeUdpTransientStallBackoffMs, desktopRouteMemory, isWanUdpDirectLinkKind, resolveDirectHttpEndpoint, shouldResetDirectBackoffOnWake, shouldResetNativeUdpBackoffOnRecovery, shouldSuppressNativeUdpForStall, shouldSuppressWebRtcForHairpin } from "./directNativeP2p";
-import { DIRECT_BACKGROUND_UPGRADE_INTERVAL_MS, DIRECT_MULTI_HOST_CONCURRENCY, SilentDirectUpgradeController, computeSmartDirectRetryBackoffMs, offerHasNetBirdEndpoint, prioritizeMultiHostDialOrder } from "./netbirdP2pEngine";
+import { DIRECT_BACKGROUND_UPGRADE_INTERVAL_MS, DIRECT_MULTI_HOST_CONCURRENCY, SilentDirectUpgradeController, computeSmartDirectRetryBackoffMs, offerHasOverlayMeshEndpoint, prioritizeMultiHostDialOrder, shouldNudgeDirectForRemoteRpc } from "./netbirdP2pEngine";
 import { DirectFastReprobeRegistry } from "./routeMemory";
 import {
   MAX_SEEN_NOTICE_IDS, OPTIONAL_PROBE_RPC_METHODS, buildCursorDeltaParams, buildSyncWsConnectPlan,
@@ -2079,7 +2079,7 @@ class SocketClient {
     if (!this.silentUpgradeAbort || this.silentUpgradeAbort.signal.aborted) this.silentUpgradeAbort = new AbortController();
     const signal = this.silentUpgradeAbort.signal; const localId = localHostIdStore.get(); const now = Date.now();
     const subIds = new Set([...this.subs.values()].map((s) => s.to));
-    const remoteHostIds = Object.values(liveStore.get().devices).filter((d) => d.kind === "host" && d.online && d.id !== localId && this.relayOnlineByHost.get(d.id) !== false && (subIds.has(d.id) || this.netbirdKnownHosts.has(d.id))).map((d) => d.id);
+    const remoteHostIds = Object.values(liveStore.get().devices).filter((d) => d.kind === "host" && d.online && d.id !== localId && this.relayOnlineByHost.get(d.id) !== false).map((d) => d.id);
     if (remoteHostIds.length === 0) return;
     this.silentUpgrade.sweepHosts({
       remoteHostIds, subscribedHostIds: subIds, netbirdKnownHostIds: this.netbirdKnownHosts, maxPerSweep: REMOTE_DIRECT_CONCURRENCY, signal,
@@ -2088,7 +2088,7 @@ class SocketClient {
       dialTcpCandidate: (id, priority) => withDirectDialSlot(this.dialPool, { priority, signal }, async () => {
         if (this.closed || signal.aborted || !this.isRelayUp()) return null;
         const offer = (await this.relayCall(id, "direct.offer", {}, 6_000)) as DirectOffer;
-        if (offerHasNetBirdEndpoint(offer)) this.netbirdKnownHosts.add(id);
+        if (offerHasOverlayMeshEndpoint(offer)) this.netbirdKnownHosts.add(id);
         return this.closed || signal.aborted ? null : await DirectLink.open(id, offer, this.buildDirectHandlers(), { tcpOnly: true, quietProbe: true });
       }),
       onUnsupported: (id) => { const st = this.directTry.get(id) ?? { busy: false, next: 0, fails: 0, stallEvictions: 0, lastFailAt: 0, lastStallEvictAt: 0, lastPortalNudgeAt: 0, lastError: null }; st.next = Infinity; this.directTry.set(id, st); },
@@ -2234,7 +2234,7 @@ class SocketClient {
           }
           const skipDirectOffer = !preferLoopback && !native.available() && isHttpsOrigin();
           const offer = skipDirectOffer ? null : ((await this.relayCall(to, "direct.offer", {}, 8_000)) as DirectOffer);
-          if (offerHasNetBirdEndpoint(offer)) { t.hasNetBirdCandidate = true; this.netbirdKnownHosts.add(to); }
+          if (offerHasOverlayMeshEndpoint(offer)) { t.hasNetBirdCandidate = true; this.netbirdKnownHosts.add(to); }
           if (this.closed) return null;
           // Local host MUST strictly stay on 127.0.0.1 loopback — never signal WebRTC STUN/ICE for localhost.
           const suppressRtcHairpin = shouldSuppressWebRtcForHairpin(t.hairpinBlockedUntil, Date.now());
@@ -2497,8 +2497,8 @@ class SocketClient {
       preferRelay: avoidWebRtcBulkOnRpc || bypassCongestedDirect || webRtcDegraded || wanP2pPreferRelay,
     });
     if (route === "relay" || !link) {
-      try {
-        const out = await this.relayCall(to, method, params, timeoutMs);
+      if (shouldNudgeDirectForRemoteRpc({ isLocalTarget, method, signalingMethod, relayUp: hostRelayReachable, hasOpenDirect: Boolean(link?.open) })) this.nudgeDirectForPortal(to);
+      try { const out = await this.relayCall(to, method, params, timeoutMs);
         const dur = elapsed();
         recordClientRpcSample(method, dur, false, true, { local: isLocalTarget, linkKind: "relay", timerThrottled: dur > timeoutMs + DIRECT_RPC_TIMER_GAP_MS });
         return out;
@@ -2802,10 +2802,10 @@ export function startRelayLink(server: string, token: string): void {
   const logDestKey = `${normalizeServer(server)}|${settingsStore.get().deviceId || ""}`;
   registerWebLogUploader(async (entries) => {
     try {
+      const plat = detectPlatform(), ver = appVersion();
       const res = await fetch(`${normalizeServer(server)}/v1/logs`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-        body: JSON.stringify({ entries }),
+        method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}`, ...(ver ? { "x-pocket-app-version": ver } : {}) },
+        body: JSON.stringify({ entries: entries.map((e) => ({ ...e, ...(e.platform ? {} : { platform: plat }), ...(e.appVersion || !ver ? {} : { appVersion: ver }) })) }),
       });
       if (res.ok) {
         const body = typeof res.json === "function" ? ((await res.json().catch(() => null)) as { ok?: unknown; stored?: unknown } | null) : null;

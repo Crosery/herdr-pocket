@@ -1,6 +1,6 @@
 /* Minimalist Horizontal Branching Asset Share Tree — Light & Dark token-pure styles */
 .ash-stack {
-  --ash-permit: #ec4899;
+  --ash-permit: var(--accent-text);
   --ash-amber: #d97706;
   --ash-forbid: #e11d48;
   display: flex;
@@ -9,7 +9,7 @@
 }
 
 :root[data-theme="dark"] .ash-stack {
-  --ash-permit: #f472b6;
+  --ash-permit: var(--accent-text);
   --ash-amber: #fbbf24;
   --ash-forbid: #fb7185;
 }
@@ -335,13 +335,13 @@
   border-radius: 999px;
   font-size: calc(10.5px * var(--ts, 1));
   font-weight: 700;
-  color: #be185d;
+  color: var(--accent-text);
   background: color-mix(in srgb, var(--ash-permit) 14%, transparent);
   border: 1px solid color-mix(in srgb, var(--ash-permit) 38%, transparent);
 }
 
 :root[data-theme="dark"] .ash-badge-permit {
-  color: #f9a8d4;
+  color: var(--accent-text);
 }
 
 .ash-forbid-btn {

@@ -8,7 +8,11 @@ import type {
   QuotaAlertSeverity,
   RegisteredAccountView,
 } from "@herdr-pocket/protocol";
-import { classifyAccountRowVisualState, pickBestBackupAccount } from "./accountRecoveryClient";
+import {
+  classifyAccountHealthState,
+  classifyAccountRowVisualState,
+  pickBestBackupAccount,
+} from "./accountRecoveryClient";
 
 export interface ProviderHeaderBadge {
   key: string;
@@ -73,6 +77,8 @@ export function resolveProviderCardHeaderBadges(opts: {
 export interface ProviderPoolHealthSummary {
   total: number;
   availableCount: number;
+  lowCount: number;
+  exhaustedCount: number;
   cooldownCount: number;
   expiredCount: number;
   bestStandby: RegisteredAccountView | null;
@@ -82,7 +88,8 @@ export interface ProviderPoolHealthSummary {
 
 /**
  * Summarizes an account pool for one provider on the active host scope, identifying
- * the highest-remaining switchable standby account for 1-click fast switching.
+ * truthful live health counts (never marking exhausted 0% active accounts as available)
+ * and picking the highest-remaining switchable standby account for 1-click fast switching.
  */
 export function resolveProviderPoolHealth(
   accounts: readonly RegisteredAccountView[],
@@ -90,22 +97,28 @@ export function resolveProviderPoolHealth(
     provider: RegisteredAccountView["provider"];
     hostId?: string;
     nowMs?: number;
+    warnPct?: number;
     pausedAccountIds?: readonly string[];
   },
 ): ProviderPoolHealthSummary {
   const nowMs = opts.nowMs ?? Date.now();
   let availableCount = 0;
+  let lowCount = 0;
+  let exhaustedCount = 0;
   let cooldownCount = 0;
   let expiredCount = 0;
 
   for (const acct of accounts) {
-    const state = classifyAccountRowVisualState(acct, nowMs);
-    if (state === "expired" || acct.status === "signed_out") {
+    const health = classifyAccountHealthState(acct, nowMs, opts.warnPct);
+    if (health === "expired" || health === "signed_out") {
       expiredCount += 1;
-    } else if (state === "cooldown") {
+    } else if (health === "cooldown") {
       cooldownCount += 1;
+    } else if (health === "exhausted") {
+      exhaustedCount += 1;
     } else {
       availableCount += 1;
+      if (health === "low") lowCount += 1;
     }
   }
 
@@ -125,6 +138,8 @@ export function resolveProviderPoolHealth(
   return {
     total: accounts.length,
     availableCount,
+    lowCount,
+    exhaustedCount,
     cooldownCount,
     expiredCount,
     bestStandby: pick.best,

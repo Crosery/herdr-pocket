@@ -11,6 +11,12 @@ export interface RemoteLinkSource {
     action?: { label: string; onClick: () => void };
   }) => void;
   readonly present?: (item: PortalItem) => void;
+  /** Optional 0ms hook invoked strictly after synchronous validation passes; returns an opaque pending token. */
+  readonly onOpening?: (info: { readonly deviceId: string; readonly agentKey?: string; readonly url: string }) => string | null | undefined;
+  /** Optional hook invoked strictly after `beforePublish` validates the server response. */
+  readonly onOpened?: (pendingId: string | null | undefined, item: PortalItem) => void;
+  /** Optional rollback hook invoked on any validation rejection, timeout, or runtime failure. */
+  readonly onOpenFailed?: (pendingId: string | null | undefined, issue: RemoteLinkIssue) => void;
 }
 
 const LOCAL_ADDRESS = /^(?:localhost\.?|(?:\d{1,3}\.){3}\d{1,3}|\[[\da-f:.]+\])(?=[:/?#]|$)/i;
@@ -140,6 +146,7 @@ export async function openSourceBrowser(
   const initial = validate();
   if (initial) return fail(initial);
   let rejected: RemoteLinkIssue | null = null;
+  let pendingId: string | null | undefined;
   function beforePublish(result: RemotePortalResponse) {
     const item = result?.item;
     rejected = validate();
@@ -150,14 +157,18 @@ export async function openSourceBrowser(
     if (rejected) throw new Error("Source browser rejected");
   }
   try {
+    pendingId = source.onOpening?.({ deviceId, agentKey, url });
     const res = await runtime.open(deviceId, { kind: "browser", url, ...(agentKey ? { agent: agentKey } : {}) }, beforePublish, () => {
       rejected = validate();
       if (rejected) throw new Error("Source changed before dispatch");
     });
     beforePublish(res);
-    source.present?.(res.item);
+    if (source.onOpened) source.onOpened(pendingId, res.item);
+    else source.present?.(res.item);
     return true;
   } catch (error) {
-    return fail(rejected ?? validate() ?? remoteLinkIssue(error));
+    const issue = rejected ?? validate() ?? remoteLinkIssue(error);
+    source.onOpenFailed?.(pendingId, issue);
+    return fail(issue);
   }
 }

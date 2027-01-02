@@ -210,11 +210,11 @@ export interface QueueHttpDeps {
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
   recheckViewer: () => void;
   resolveSourceDevice: (raw: unknown) => AssistantSourceDevice | undefined;
+  onDirectItem?: (body: Record<string, unknown>, item: AssistantItem) => void;
 }
 
 export interface AssistantMessagesHttpDeps extends QueueHttpDeps {
   attachments: AssistantAttachmentStore;
-  onDirectItem?: (body: Record<string, unknown>, item: AssistantItem) => void;
 }
 
 function sendHttpError(
@@ -301,7 +301,20 @@ export async function handleAssistantQueueHttp(deps: QueueHttpDeps): Promise<voi
       recheckViewer();
       const asker = auth === "admin" ? { id: "admin", name: "admin" } : { id: auth.id, name: auth.name };
       const sourceDevice = resolveSourceDevice(body.sourceDevice);
-      sendJson(res, 200, assistant.handleQueueAction(body, { asker, sourceDevice }));
+      const result = assistant.handleQueueAction(body, { asker, sourceDevice });
+      const itemForAuth =
+        result.item ??
+        (result.entry && (result.action === "enqueue" || result.action === "edit" || result.action === "steer_now")
+          ? createQueuedUserItem(result.entry)
+          : undefined);
+      if (itemForAuth && deps.onDirectItem) {
+        const directBody: Record<string, unknown> = { text: itemForAuth.text };
+        if (body.channel !== undefined) directBody.channel = body.channel;
+        if (body.saveHash !== undefined) directBody.saveHash = body.saveHash;
+        if (body.sourceDevice !== undefined) directBody.sourceDevice = body.sourceDevice;
+        deps.onDirectItem(directBody, itemForAuth);
+      }
+      sendJson(res, 200, result);
       return;
     }
     sendHttpError(sendJson, res, 405, "bad_request", "不支持的请求方式");

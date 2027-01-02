@@ -1,4 +1,5 @@
 import type { Agent } from "@herdr-pocket/protocol";
+import { ALL_MEDIA_FILE_EXTS } from "./mediaFileActions";
 import { workspace } from "./workspaceAccess";
 import { logAction } from "./log";
 
@@ -22,7 +23,7 @@ const KNOWN_FILE_EXTS = new Set([
   "pdf", "doc", "docx", "rtf", "odt", "xls", "xlsx", "ods", "pptx", "lock", "diff", "patch",
   "ipa", "apk", "hap", "dmg", "pkg", "msi", "exe", "deb", "rpm", "appimage",
   "zip", "tar", "gz", "tgz", "xz", "zst", "7z", "rar", "wasm", "bin",
-  "mp3", "wav", "m4a", "mp4", "mov", "webm",
+  ...ALL_MEDIA_FILE_EXTS,
 ]);
 
 const KNOWN_BASENAMES = new Set([

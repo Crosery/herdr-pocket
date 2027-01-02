@@ -351,11 +351,15 @@ export function createRelayFeishuScenario(opts: RelayFeishuScenarioFactoryOpts):
           senderRole: req.isOwner === true ? "owner" : "external", text: req.text,
           ...(req.displayText !== undefined ? { displayText: req.displayText } : {}),
           ...(req.attachments?.length ? { attachments: req.attachments } : {}),
+          ...(req.inboundImages?.length ? { inboundImages: req.inboundImages } : {}),
+          ...(req.traceId ? { traceId: req.traceId } : {}),
           externalMessageId: req.messageId, isMentioned: false, origin, deliverReply: req.deliverReply,
         });
       }
       const res = await opts.assistant.ingestChannelMessage({
         text: req.text, origin, senderRole: req.isOwner === true ? "owner" : "external", isMentioned: false,
+        ...(req.inboundImages?.length ? { inboundImages: req.inboundImages } : {}),
+        ...(req.traceId ? { traceId: req.traceId } : {}),
       });
       return res.reply;
     },
@@ -374,11 +378,15 @@ export function createRelayFeishuScenario(opts: RelayFeishuScenarioFactoryOpts):
           senderRole: req.isOwner === true ? "owner" : "external", text: req.text,
           ...(req.displayText !== undefined ? { displayText: req.displayText } : {}),
           ...(req.attachments?.length ? { attachments: req.attachments } : {}),
+          ...(req.inboundImages?.length ? { inboundImages: req.inboundImages } : {}),
+          ...(req.traceId ? { traceId: req.traceId } : {}),
           externalMessageId: req.messageId, isMentioned: true, bypassSideJudge: true, origin, deliverReply: req.deliverReply,
         });
       }
       const res = await opts.assistant.ingestChannelMessage({
         text: req.text, origin, senderRole: req.isOwner === true ? "owner" : "external", isMentioned: true, bypassSideJudge: true,
+        ...(req.inboundImages?.length ? { inboundImages: req.inboundImages } : {}),
+        ...(req.traceId ? { traceId: req.traceId } : {}),
       });
       return res.reply;
     },

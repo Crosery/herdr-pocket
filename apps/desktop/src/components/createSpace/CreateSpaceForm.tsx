@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, Folder, FolderGit2, FolderOpen, FolderTree, GitBranch, Laptop } from "lucide-react";
+import { ChevronDown, ChevronRight, Folder, FolderGit2, FolderOpen, FolderTree, GitBranch } from "lucide-react";
 import type { Device, LaunchOption, SpaceInfo } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketInput, PocketModal, PocketSelect, PocketSwitch, useToast } from "../PocketUI";
 import { FolderExplorerModal, normalizeFolderKey } from "../FolderExplorerModal";
@@ -7,8 +7,10 @@ import { useImeKeyGuard } from "../../lib/composerKeys";
 import { resolveLocalDirectLauncherArgv } from "../../lib/fastLocalCreate";
 import { useLocalHostDeviceId } from "../../lib/fonts";
 import { native } from "../../lib/native";
-import { rpcCall } from "../../lib/relay";
+import { ensureDirectLinkNow, rpcCall } from "../../lib/relay";
 import { liveStore } from "../../lib/store";
+import { CreateSpaceHostBar } from "./CreateSpaceHostBar";
+import type { OptimisticCreateSpaceRequest } from "./optimisticSpaceCreate";
 import {
   DEFAULT_SPACE_LAUNCHERS,
   LAST_LAUNCHER_KEY,
@@ -16,6 +18,7 @@ import {
   canSubmitCreateSpaceNow,
   deriveWorktreeBranchSlug,
   formatMoreOptionsSummary,
+  prewarmOnlineHostCreateSnapshots,
   resolveInitialLauncher,
   resolvePrimaryInputIntent,
   seedHostCreateSnapshot,
@@ -36,6 +39,7 @@ export interface CreateSpaceFormProps {
   preferNewSpace?: boolean;
   dataTour?: string;
   onCreated: (info: CreatedAgentInfo) => void;
+  onStartOptimisticCreate?: (req: OptimisticCreateSpaceRequest) => boolean;
   onOpenExistingSpace?: (hostId: string, space: SpaceInfo) => void;
 }
 
@@ -56,6 +60,7 @@ export function CreateSpaceForm({
   preferNewSpace = false,
   dataTour = "create-agent-modal",
   onCreated,
+  onStartOptimisticCreate,
   onOpenExistingSpace,
 }: CreateSpaceFormProps) {
   const toast = useToast();
@@ -116,6 +121,17 @@ export function CreateSpaceForm({
     setTask("");
     setBrowseOpen(false);
   }, [open, defaultHost, defaultSpace, preferNewSpace]);
+
+  // Pre-warm online peer hosts' spaces/folders cache and nudge NetBird/LAN direct links on modal open.
+  useEffect(() => {
+    if (!open || onlineHosts.length <= 1) return;
+    const peerIds = onlineHosts.map((h) => h.id).filter((id) => id !== hostId);
+    if (peerIds.length === 0) return;
+    for (const id of peerIds) {
+      if (!localHostId || id !== localHostId) ensureDirectLinkNow(id, false);
+    }
+    void prewarmOnlineHostCreateSnapshots(peerIds, (id) => rpcCall(id, "spaces.list", {}));
+  }, [open, hostsSig, hostId, localHostId, onlineHosts]);
 
   // 0ms SWR seed + non-blocking background spaces.list refresh (never wipes user input or disables submit).
   useEffect(() => {
@@ -326,6 +342,22 @@ export function CreateSpaceForm({
           // Fall through seamlessly to hostd `agent.create` RPC.
         }
       }
+      if (onStartOptimisticCreate) {
+        const started = onStartOptimisticCreate({
+          hostId,
+          spaceId: effectiveSpaceId || undefined,
+          spaceName: resolvedSpaceName,
+          folder: cleanFolder || undefined,
+          launcher,
+          task: trimmedTask,
+          ...(!effectiveSpaceId && useWorktree && worktreeBranch.trim() ? { worktreeBranch: worktreeBranch.trim() } : {}),
+        });
+        if (started) {
+          onOpenChange(false);
+          setTask("");
+          return;
+        }
+      }
       const res = await rpcCall(
         hostId,
         "agent.create",
@@ -426,6 +458,16 @@ export function CreateSpaceForm({
           ) : !spaceState.canCreate && spaceState.reason ? (
             <div className="cs-notice is-warn" role="alert">{spaceState.reason}</div>
           ) : null}
+
+          <CreateSpaceHostBar
+            hosts={hosts}
+            hostId={hostId}
+            localHostId={localHostId}
+            onSelectHost={(nextId) => {
+              setHostId(nextId);
+              if (!localHostId || nextId !== localHostId) ensureDirectLinkNow(nextId, false);
+            }}
+          />
 
           <div className="cs-primary-block">
             <div className="cs-input-row">
@@ -561,20 +603,6 @@ export function CreateSpaceForm({
 
           {moreOptionsOpen ? (
             <div className="cs-advanced-panel" data-testid="create-space-advanced-panel">
-              {hosts.length > 1 ? (
-                <div className="cs-field">
-                  <div className="cs-label-row">
-                    <Laptop size={12.5} />
-                    <span>目标电脑</span>
-                  </div>
-                  <PocketSelect
-                    value={hostId}
-                    onValueChange={setHostId}
-                    options={hosts.map((h) => ({ value: h.id, label: h.online ? h.name : `${h.name} (离线)` }))}
-                  />
-                </div>
-              ) : null}
-
               {!preferNewSpace && spaces.length > 0 ? (
                 <div className="cs-field">
                   <div className="cs-label">所属空间</div>

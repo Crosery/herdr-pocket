@@ -38,6 +38,7 @@ import { isDesktopUpdateBadgeVisible, updateStore } from "../lib/updates";
 import { useVisibleTick } from "../lib/layout";
 import { endPanelDrag, endSpaceDrag, endTabDrag, getActiveSpaceDrag, hasSpaceDrag, hasTabDrag, readSpaceDrag, readTabDrag, startPanelDrag, startSpaceDrag, subscribeSpaceDrag } from "../lib/fileDrag";
 import { assistantStore } from "../lib/assistant";
+import { FluidSegThumb } from "../components/FluidSegThumb";
 import { assistantAvatarStore, isLiveAvatarActive, resolveCustomAvatarDataUrl, resolveSidebarAssistantAvatarSrc } from "../lib/assistantAvatarStore";
 import { GROUP_RANK, hasWorkingSubagents, isOnlySubagentsWorking, lastChange, listGroup, readAgentErrorMeta, shortAgo, type ListGroup } from "./agentInfo";
 import { pullHostDocNow } from "./herdrDocSync";
@@ -1362,7 +1363,7 @@ export const ShellSidebar = memo(function ShellSidebar({
   const onlineHostCount = useMemo(() => Object.values(devices).filter(d => d.kind === "host" && d.online).length, [devices]);
   const guidedDemo = settingsStore.use(s => isMockServer(s.server) && isGuidedDemoDevice(s.deviceId));
   const serverRowLabel = guidedDemo ? "退出演示" : !server ? "连接服务"
-    : demo ? "演示模式 · 连接服务" : serverModeInfo.label;
+    : demo ? "演示模式 · 连接服务" : serverModeInfo.shortLabel;
   const serverRowTitle = guidedDemo ? "退出本地演示，返回欢迎页" : serverModeInfo.label +
     (realServer ? " · " + serverLabel(server) : "") + (collapsed ? "" : "（点击查看电脑与中继）");
   const notice =
@@ -2150,7 +2151,8 @@ export const ShellSidebar = memo(function ShellSidebar({
               <span>Agent</span>
               <span className="v3-count v3-sec-count">{inScope.length}</span>
               <span className="grow" />
-              <div className="v3-seg-mini" role="tablist" aria-label="Agent 列表分组方式" data-tour="sidebar-agents-grouping">
+              <div className="v3-seg-mini" data-fluid-thumb="1" role="tablist" aria-label="Agent 列表分组方式" data-tour="sidebar-agents-grouping">
+                <FluidSegThumb activeKey={grouping} activeSelector=".v3-seg-mini-btn.active" insetPx={0} className="v3-seg-thumb" testId="sidebar-grouping-thumb" />
                 {(
                   [
                     { key: "status", label: "状态", title: "按需要你 / 运行中 / 已完成状态分组" },
@@ -2252,22 +2254,14 @@ export const ShellSidebar = memo(function ShellSidebar({
             else onConnectRelay();
           }}
         >
-          {guidedDemo ? (collapsed ? <span>退出</span> : <LogOut size={14} />) : serverModeInfo.mode === "lan" ? (
-            <Wifi size={14} />
-          ) : serverModeInfo.mode === "cloudflare" ? (
-            <Cloud size={14} />
-          ) : (
-            <Server size={14} />
-          )}
+          {guidedDemo ? (collapsed ? <span>退出</span> : <LogOut size={14} />) : serverModeInfo.mode === "lan" ? <Wifi size={14} /> : serverModeInfo.mode === "cloudflare" || serverModeInfo.mode === "official" ? <Cloud size={14} /> : <Server size={14} />}
           {collapsed ? null : (
             <>
               <span className="grow truncate">{serverRowLabel}</span>
-              {connected && !guidedDemo && onlineHostCount > 0 ? (
-                <span className="v3-foot-host-pill">{onlineHostCount}台在线</span>
-              ) : null}
+              {connected && !guidedDemo && onlineHostCount > 0 ? <span className="v3-foot-host-pill"><span className="v3-foot-host-dot" aria-hidden="true" />{onlineHostCount}台在线</span> : null}
             </>
           )}
-          {!guidedDemo && <span className={`v3-dot ${connected ? "ok" : link === "connecting" ? "warn" : "off"}${collapsed ? " corner" : ""}`} aria-label={connected ? "已连接" : "未连接"} />}
+          {!guidedDemo && (collapsed || !connected || onlineHostCount === 0) ? <span className={`v3-dot ${connected ? "ok" : link === "connecting" ? "warn" : "off"}${collapsed ? " corner" : ""}`} aria-label={connected ? "已连接" : "未连接"} /> : null}
         </button>
         <button className="v3-foot-row" data-tour="sidebar-pair-phone" title={collapsed ? "扫码连接手机" : undefined} onClick={onPairPhone}>
           <QrCode size={14} />

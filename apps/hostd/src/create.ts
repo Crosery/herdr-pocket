@@ -1055,9 +1055,9 @@ export class HerdrApp {
   }
 
   /** Spaces of this computer in the open window (exact Herdr App order + colors); SWR-backed when `herdr-app ls` stalls. */
-  async spaces(terminals?: ReadonlyMap<string, SpaceTerminalMeta>): Promise<SpaceInfo[]> {
+  async spaces(terminals?: ReadonlyMap<string, SpaceTerminalMeta>, runLs?: <T>(fn: () => Promise<T>) => Promise<T>): Promise<SpaceInfo[]> {
     return resolveSpacesWithSwr({
-      loadLs: () => this.ls(),
+      loadLs: () => (runLs ? runLs(() => this.ls()) : this.ls()),
       lastSnapshot: this.lastSpacesSnapshot,
       docFallback: () => this.spacesFromDocs(terminals),
       onLiveSnapshot: (s) => { this.lastSpacesSnapshot = s; },

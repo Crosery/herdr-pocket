@@ -17,27 +17,11 @@
  *   generation-based cancellation on switch/remove.
  */
 
-import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import {
-  chmodSync,
-  closeSync,
-  existsSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  unlinkSync,
-  writeSync,
-} from "node:fs";
+import { existsSync, readdirSync, rmSync, unlinkSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import {
-  ACCOUNT_KEY_HEX_LEN,
   ACCOUNT_RETRY_AFTER_MIN_MS,
   MANAGED_ACCOUNT_PROVIDERS,
   MAX_REGISTERED_ACCOUNTS_PER_PROVIDER,
@@ -50,6 +34,7 @@ import {
   sanitizeRegisteredAccountView,
   shouldSkipStandbyQuotaProbe,
   type AccountRecoveryCandidate,
+  type AccountsDedupResult,
   type AccountsRenameResult,
   type AccountSwitchResult,
   type AgentQuotaBar,
@@ -58,12 +43,42 @@ import {
   type RegisteredAccountView,
 } from "@herdr-pocket/protocol";
 import {
+  CLAUDE_JSON_OAUTH_SIBLING_KEY,
+  KeychainAclError,
+  applyClaudeSnapshotBidirectional,
+  atomicWritePrivateVaultFile as atomicWritePrivateFile,
+  createDefaultMacosKeychainBridge,
+  ensurePrivateVaultDir as ensurePrivateDir,
+  escapeSecurityInteractiveArg,
+  extractJwtIdentityFields as extractJwtIdentity,
+  isKeychainAclErrorMessage,
+  parseMaybeHexKeychainJson,
+  readClaudeJsonOAuthAccount,
+  readSmallCredentialFileUtf8 as readSmallFileUtf8,
+  verifyPostSwitchLiveIdentity,
+  type AgyLoginStatusExecFn,
+  type CodexDaemonInfo,
+  type KeychainReadOutcome,
+} from "./accountSwitchAdapter.ts";
+export { escapeSecurityInteractiveArg };
+import {
   applyAntigravitySnapshotToLive,
   probeAntigravityStandbyQuota,
   readLiveAntigravityCredential,
   type AgyProbeExecImpl,
   type AgySnapshotPayload,
 } from "./accountVaultAgy.ts";
+import {
+  backfillRegistryCanonicalMetadata,
+  computeDuplicateAnnotations,
+  dedupProviderRegistryLocked,
+  deriveCanonicalAccountKey,
+  deriveNonEmailIdentityHint,
+  extractIdentityFromSlotSnapshot,
+  findMatchingVaultRecord,
+  safeCanonicalEmailHash,
+  type DuplicateAnnotation,
+} from "./accountVaultDedup.ts";
 import {
   fetchClaudeOAuthQuotasForStandby,
   fetchCodexWhamQuotasForStandby,
@@ -72,12 +87,7 @@ import {
   type StandbyQuotaProbeHttpResult,
 } from "./usage.ts";
 
-const DIR_MODE = 0o700;
-const FILE_MODE = 0o600;
-const MAX_CREDENTIAL_FILE_BYTES = 512 * 1024;
-const MACOS_SECURITY_BIN = "/usr/bin/security";
 const CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials";
-const KEYCHAIN_EXEC_TIMEOUT_MS = 4_000;
 const HTTP_STATUS_TOO_MANY_REQUESTS = 429;
 const HTTP_STATUS_UNAUTHORIZED = 401;
 const HTTP_STATUS_FORBIDDEN = 403;
@@ -93,6 +103,7 @@ export type CodexAuthState = "present" | "incomplete" | "no-credential" | "missi
 export interface AccountKeychainBridge {
   read(service: string, account?: string): Promise<string | null>;
   write(service: string, account: string, secret: string): Promise<void>;
+  readWithStatus?(service: string, account?: string): Promise<KeychainReadOutcome>;
 }
 
 export type StandbyProbeFn = (ctx: {
@@ -118,6 +129,9 @@ export interface AccountRegistryOptions {
   probeStandby?: StandbyProbeFn;
   agyCliBins?: () => string[];
   agyProbeExec?: AgyProbeExecImpl;
+  verifyAgyStatusExec?: AgyLoginStatusExecFn;
+  detectCodexDaemons?: () => Promise<CodexDaemonInfo[]>;
+  restartCodexDaemon?: (pids: readonly number[]) => Promise<{ restarted: boolean; signaledPids: number[]; error?: string }>;
   onProviderSwitched?: (provider: ManagedAccountProvider) => void;
   /** Optional hook invoked right before live credential commit (used for fault-injection rollback tests). */
   onBeforeSwapCommit?: (provider: ManagedAccountProvider, targetAccountId: string) => void;
@@ -144,6 +158,7 @@ interface ExtractedCredentialInfo {
   provider: ManagedAccountProvider;
   accountKey: string;
   credHash: string;
+  canonicalEmailHash?: string;
   maskedEmail?: string;
   plan?: string;
   upstreamAccountId?: string;
@@ -155,6 +170,9 @@ interface StoredAccountRecord {
   id: string;
   provider: ManagedAccountProvider;
   accountKey: string;
+  canonicalEmailHash?: string;
+  identityHint?: string;
+  upstreamAccountId?: string;
   label: string;
   maskedEmail?: string;
   plan?: string;
@@ -200,136 +218,6 @@ function sha256Hex(input: string): string {
   return createHash("sha256").update(input, "utf8").digest("hex");
 }
 
-function deriveDeterministicAccountKey(
-  provider: ManagedAccountProvider,
-  opts: { upstreamId?: string; rawEmail?: string; normalizedPayload: string },
-): string {
-  if (opts.upstreamId?.trim()) {
-    return sha256Hex(`${provider}:id:${opts.upstreamId.trim()}`).slice(0, ACCOUNT_KEY_HEX_LEN);
-  }
-  if (opts.rawEmail?.trim()) {
-    return sha256Hex(`${provider}:email:${opts.rawEmail.trim().toLowerCase()}`).slice(
-      0,
-      ACCOUNT_KEY_HEX_LEN,
-    );
-  }
-  const payloadHash = sha256Hex(opts.normalizedPayload);
-  return sha256Hex(`${provider}:cred:${payloadHash}`).slice(0, ACCOUNT_KEY_HEX_LEN);
-}
-
-function ensurePrivateDir(dirPath: string): void {
-  mkdirSync(dirPath, { recursive: true, mode: DIR_MODE });
-  try {
-    chmodSync(dirPath, DIR_MODE);
-  } catch {
-    // Best-effort on platforms where chmod is a no-op (Windows).
-  }
-}
-
-function atomicWritePrivateFile(targetPath: string, content: string): void {
-  const dir = dirname(targetPath);
-  mkdirSync(dir, { recursive: true, mode: DIR_MODE });
-  const tmpPath = join(dir, `.${Date.now()}-${randomUUID()}.tmp`);
-  let fd: number | null = null;
-  try {
-    fd = openSync(tmpPath, "wx", FILE_MODE);
-    const buf = Buffer.from(content, "utf8");
-    let offset = 0;
-    while (offset < buf.length) {
-      offset += writeSync(fd, buf, offset, buf.length - offset);
-    }
-    fsyncSync(fd);
-    closeSync(fd);
-    fd = null;
-    try {
-      chmodSync(tmpPath, FILE_MODE);
-    } catch {
-      // Best-effort on non-POSIX filesystems.
-    }
-    renameSync(tmpPath, targetPath);
-    try {
-      chmodSync(targetPath, FILE_MODE);
-    } catch {
-      // Best-effort on non-POSIX filesystems.
-    }
-  } catch (err) {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {
-        // Ignore close error during cleanup.
-      }
-    }
-    try {
-      if (existsSync(tmpPath)) unlinkSync(tmpPath);
-    } catch {
-      // Ignore temp cleanup error.
-    }
-    throw err;
-  }
-}
-
-function readSmallFileUtf8(filePath: string): string | null {
-  try {
-    const st = statSync(filePath, { throwIfNoEntry: false });
-    if (!st?.isFile() || st.size === 0 || st.size > MAX_CREDENTIAL_FILE_BYTES) return null;
-    const raw = readFileSync(filePath, "utf8");
-    return raw.trim() ? raw : null;
-  } catch {
-    return null;
-  }
-}
-
-function decodeJwtPayload(token: unknown): Record<string, unknown> | null {
-  if (typeof token !== "string") return null;
-  const parts = token.trim().split(".");
-  if (parts.length < 2) return null;
-  const b64 = parts[1]!.replace(/-/g, "+").replace(/_/g, "/");
-  const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4));
-  try {
-    const parsed: unknown = JSON.parse(Buffer.from(`${b64}${pad}`, "base64").toString("utf8"));
-    return isRecord(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function extractJwtIdentity(token: unknown): {
-  rawEmail?: string;
-  upstreamId?: string;
-  plan?: string;
-} {
-  const payload = decodeJwtPayload(token);
-  if (!payload) return {};
-  const authNs = isRecord(payload["https://api.openai.com/auth"])
-    ? payload["https://api.openai.com/auth"]
-    : null;
-  const profileNs = isRecord(payload["https://api.openai.com/profile"])
-    ? payload["https://api.openai.com/profile"]
-    : null;
-
-  const rawEmail =
-    nonEmptyString(payload.email) ??
-    nonEmptyString(profileNs?.email) ??
-    nonEmptyString(payload.preferred_username);
-  const upstreamId =
-    nonEmptyString(authNs?.chatgpt_account_id) ??
-    nonEmptyString(authNs?.user_id) ??
-    nonEmptyString(payload.chatgpt_account_id) ??
-    nonEmptyString(payload.account_id) ??
-    nonEmptyString(payload.sub);
-  const plan =
-    nonEmptyString(authNs?.chatgpt_plan_type) ??
-    nonEmptyString(payload.plan_type) ??
-    nonEmptyString(payload.plan);
-
-  return {
-    ...(rawEmail ? { rawEmail } : {}),
-    ...(upstreamId ? { upstreamId } : {}),
-    ...(plan ? { plan } : {}),
-  };
-}
-
 /** Validates Codex `auth.json` payload structure without leaking secret fields. */
 export function validateCodexAuthContent(raw: string | null): CodexAuthState {
   if (raw === null) return "missing";
@@ -369,114 +257,6 @@ function defaultAbortableSleep(ms: number, signal?: AbortSignal): Promise<void> 
     };
     signal?.addEventListener("abort", onAbort, { once: true });
   });
-}
-
-export function escapeSecurityInteractiveArg(val: string): string {
-  // Fail closed on CR/LF/NUL so macOS `security -i` (line-oriented stdin) can never execute injected commands.
-  if (/[\r\n\0]/.test(val)) {
-    throw new Error("invalid keychain argument: control characters are forbidden");
-  }
-  // Wrap in single quotes for macOS `security -i`.
-  return `'${val.replace(/'/g, "'\\''")}'`;
-}
-
-function createDefaultMacosKeychainBridge(): AccountKeychainBridge {
-  return {
-    async read(service: string, account?: string): Promise<string | null> {
-      const args = ["find-generic-password", "-s", service];
-      if (account) args.push("-a", account);
-      args.push("-w");
-      return new Promise<string | null>((resolve) => {
-        const child = spawn(MACOS_SECURITY_BIN, args, {
-          stdio: ["ignore", "pipe", "ignore"],
-        });
-        let stdout = "";
-        let settled = false;
-        const finish = (val: string | null) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolve(val);
-        };
-        const timer = setTimeout(() => {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // Ignore kill error.
-          }
-          finish(null);
-        }, KEYCHAIN_EXEC_TIMEOUT_MS);
-        child.stdout.setEncoding("utf8");
-        child.stdout.on("data", (chunk: string) => {
-          if (stdout.length + chunk.length <= MAX_CREDENTIAL_FILE_BYTES * 2) {
-            stdout += chunk;
-          }
-        });
-        child.on("error", () => finish(null));
-        child.on("close", (code) => {
-          if (code === 0 && stdout.trim()) finish(stdout.trim());
-          else finish(null);
-        });
-      });
-    },
-    async write(service: string, account: string, secret: string): Promise<void> {
-      // Pipe command via `security -i` stdin with hex-encoded `-X` value so no secret ever appears in argv (`ps`).
-      const hexSecret = Buffer.from(secret, "utf8").toString("hex");
-      const cmdLine = `add-generic-password -U -a ${escapeSecurityInteractiveArg(account)} -s ${escapeSecurityInteractiveArg(service)} -X ${hexSecret}\n`;
-      await new Promise<void>((resolve, reject) => {
-        const child = spawn(MACOS_SECURITY_BIN, ["-i"], {
-          stdio: ["pipe", "ignore", "pipe"],
-        });
-        let stderr = "";
-        let settled = false;
-        const finish = (err?: Error) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          if (err) reject(err);
-          else resolve();
-        };
-        const timer = setTimeout(() => {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // Ignore kill error.
-          }
-          finish(new Error("macOS Keychain write timed out"));
-        }, KEYCHAIN_EXEC_TIMEOUT_MS);
-        child.stderr.setEncoding("utf8");
-        child.stderr.on("data", (chunk: string) => {
-          if (stderr.length < 4096) stderr += chunk;
-        });
-        child.on("error", (err) => finish(err));
-        child.on("close", (code) => {
-          if (code === 0) finish();
-          else finish(new Error(`macOS Keychain write failed (exit ${code}): ${stderr.trim() || "unknown"}`));
-        });
-        child.stdin.end(cmdLine, "utf8");
-      });
-    },
-  };
-}
-
-function parseMaybeHexKeychainJson(raw: string): { text: string; parsed: Record<string, unknown> } | null {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > MAX_CREDENTIAL_FILE_BYTES * 2) return null;
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (isRecord(parsed)) return { text: trimmed, parsed };
-  } catch {
-    if (/^[0-9a-fA-F]+$/.test(trimmed) && trimmed.length % 2 === 0) {
-      try {
-        const decoded = Buffer.from(trimmed, "hex").toString("utf8").trim();
-        const parsed: unknown = JSON.parse(decoded);
-        if (isRecord(parsed)) return { text: decoded, parsed };
-      } catch {
-        return null;
-      }
-    }
-  }
-  return null;
 }
 
 function computePrimaryQuotaMetrics(bars: readonly AgentQuotaBar[]): {
@@ -531,7 +311,11 @@ export class AccountRegistryManager {
   private readonly probeStandbyFn: StandbyProbeFn;
   private readonly agyCliBins?: () => string[];
   private readonly agyProbeExec?: AgyProbeExecImpl;
+  private readonly verifyAgyStatusExec?: AgyLoginStatusExecFn;
+  private readonly detectCodexDaemons?: () => Promise<CodexDaemonInfo[]>;
+  private readonly restartCodexDaemon?: (pids: readonly number[]) => Promise<{ restarted: boolean; signaledPids: number[]; error?: string }>;
   private readonly onProviderSwitched?: (provider: ManagedAccountProvider) => void;
+  private lastClaudeKeychainAclBlocked = false;
   private readonly onBeforeSwapCommit?: (provider: ManagedAccountProvider, targetAccountId: string) => void;
   private readonly hostIdProvider?: () => string | undefined;
   private readonly hostNameProvider?: () => string | undefined;
@@ -564,6 +348,9 @@ export class AccountRegistryManager {
     this.probeStandbyFn = opts.probeStandby ?? this.defaultStandbyProbe.bind(this);
     this.agyCliBins = opts.agyCliBins;
     this.agyProbeExec = opts.agyProbeExec;
+    this.verifyAgyStatusExec = opts.verifyAgyStatusExec;
+    this.detectCodexDaemons = opts.detectCodexDaemons;
+    this.restartCodexDaemon = opts.restartCodexDaemon;
     this.onProviderSwitched = opts.onProviderSwitched;
     this.onBeforeSwapCommit = opts.onBeforeSwapCommit;
     this.hostIdProvider = opts.hostId;
@@ -778,7 +565,8 @@ export class AccountRegistryManager {
       const plan =
         idJwt.plan ?? accJwt.plan ?? nonEmptyString(parsed.plan_type ?? parsed.plan);
       const credHash = sha256Hex(raw);
-      const accountKey = deriveDeterministicAccountKey("codex", {
+      const canonicalEmailHash = safeCanonicalEmailHash("codex", rawEmail);
+      const accountKey = deriveCanonicalAccountKey("codex", {
         upstreamId,
         rawEmail,
         normalizedPayload: raw,
@@ -787,6 +575,7 @@ export class AccountRegistryManager {
         provider: "codex",
         accountKey,
         credHash,
+        ...(canonicalEmailHash ? { canonicalEmailHash } : {}),
         ...(maskedEmail ? { maskedEmail } : {}),
         ...(plan ? { plan } : {}),
         ...(upstreamId ? { upstreamAccountId: upstreamId } : {}),
@@ -804,60 +593,55 @@ export class AccountRegistryManager {
 
     if (provider === "claude") {
       const targetPath = join(this.claudeHome, ".credentials.json");
-      const fileRaw = readSmallFileUtf8(targetPath);
       let decoded: { text: string; parsed: Record<string, unknown> } | null = null;
       let storageKind: "file" | "keychain" = "file";
       let keychainAccount: string | undefined;
+      this.lastClaudeKeychainAclBlocked = false;
 
-      if (fileRaw) {
-        decoded = parseMaybeHexKeychainJson(fileRaw);
-      }
-      if (!decoded && this.platform === "darwin") {
-        const kcRaw = await this.keychain.read(CLAUDE_KEYCHAIN_SERVICE);
-        if (kcRaw) {
-          decoded = parseMaybeHexKeychainJson(kcRaw);
+      // On macOS, Claude Code reads macOS Keychain first; check Keychain before stale `.credentials.json`.
+      if (this.platform === "darwin") {
+        const kcRes: KeychainReadOutcome = this.keychain.readWithStatus
+          ? await this.keychain.readWithStatus(CLAUDE_KEYCHAIN_SERVICE)
+          : await this.keychain.read(CLAUDE_KEYCHAIN_SERVICE).then((v): KeychainReadOutcome => (v ? { ok: true, value: v } : { ok: false, notFound: true }));
+        if (kcRes.aclBlocked) this.lastClaudeKeychainAclBlocked = true;
+        if (kcRes.ok && kcRes.value) {
+          decoded = parseMaybeHexKeychainJson(kcRes.value);
           if (decoded) {
             storageKind = "keychain";
             keychainAccount = this.currentOsUsername();
           }
         }
       }
+      if (!decoded && !this.lastClaudeKeychainAclBlocked) {
+        const fileRaw = readSmallFileUtf8(targetPath);
+        if (fileRaw) decoded = parseMaybeHexKeychainJson(fileRaw);
+      }
       if (!decoded) return null;
 
-      const oauthObj = isRecord(decoded.parsed.claudeAiOauth)
-        ? decoded.parsed.claudeAiOauth
-        : decoded.parsed;
+      const oauthObj = isRecord(decoded.parsed.claudeAiOauth) ? decoded.parsed.claudeAiOauth : decoded.parsed;
       const accessToken = nonEmptyString(oauthObj.accessToken ?? oauthObj.access_token);
       const refreshToken = nonEmptyString(oauthObj.refreshToken ?? oauthObj.refresh_token);
       if (!accessToken && !refreshToken) return null;
 
+      const claudeJsonOauth = readClaudeJsonOAuthAccount(this.homeDir);
       const jwt = extractJwtIdentity(accessToken ?? oauthObj.idToken ?? oauthObj.id_token);
       const upstreamId =
-        nonEmptyString(
-          oauthObj.accountUuid ??
-            oauthObj.account_uuid ??
-            oauthObj.organizationUuid ??
-            oauthObj.organization_uuid ??
-            decoded.parsed.accountUuid ??
-            decoded.parsed.account_uuid,
-        ) ?? jwt.upstreamId;
+        nonEmptyString(claudeJsonOauth?.accountUuid ?? claudeJsonOauth?.organizationUuid) ??
+        nonEmptyString(oauthObj.accountUuid ?? oauthObj.account_uuid ?? oauthObj.organizationUuid ?? oauthObj.organization_uuid ?? decoded.parsed.accountUuid ?? decoded.parsed.account_uuid) ??
+        jwt.upstreamId;
       const rawEmail =
-        nonEmptyString(
-          oauthObj.email ??
-            oauthObj.emailAddress ??
-            decoded.parsed.email ??
-            decoded.parsed.emailAddress,
-        ) ?? jwt.rawEmail;
+        nonEmptyString(claudeJsonOauth?.emailAddress ?? claudeJsonOauth?.email) ??
+        nonEmptyString(oauthObj.email ?? oauthObj.emailAddress ?? decoded.parsed.email ?? decoded.parsed.emailAddress) ??
+        jwt.rawEmail;
       const maskedEmail = sanitizeAccountLabel(rawEmail);
       const plan =
-        nonEmptyString(
-          oauthObj.subscriptionType ??
-            oauthObj.subscription_type ??
-            oauthObj.rateLimitTier ??
-            oauthObj.plan,
-        ) ?? jwt.plan;
-      const credHash = sha256Hex(decoded.text);
-      const accountKey = deriveDeterministicAccountKey("claude", {
+        nonEmptyString(oauthObj.subscriptionType ?? oauthObj.subscription_type ?? oauthObj.rateLimitTier ?? oauthObj.plan) ??
+        nonEmptyString(claudeJsonOauth?.billingType ?? claudeJsonOauth?.seatTier ?? claudeJsonOauth?.userRateLimitTier) ??
+        jwt.plan;
+      const siblings = claudeJsonOauth ? { [CLAUDE_JSON_OAUTH_SIBLING_KEY]: JSON.stringify(claudeJsonOauth) } : undefined;
+      const credHash = sha256Hex(siblings ? `${decoded.text}|${siblings[CLAUDE_JSON_OAUTH_SIBLING_KEY]}` : decoded.text);
+      const canonicalEmailHash = safeCanonicalEmailHash("claude", rawEmail);
+      const accountKey = deriveCanonicalAccountKey("claude", {
         upstreamId,
         rawEmail,
         normalizedPayload: decoded.text,
@@ -867,6 +651,7 @@ export class AccountRegistryManager {
         provider: "claude",
         accountKey,
         credHash,
+        ...(canonicalEmailHash ? { canonicalEmailHash } : {}),
         ...(maskedEmail ? { maskedEmail } : {}),
         ...(plan ? { plan } : {}),
         ...(upstreamId ? { upstreamAccountId: upstreamId } : {}),
@@ -877,12 +662,13 @@ export class AccountRegistryManager {
           storageKind,
           ...(storageKind === "file" ? { targetPath } : { keychainAccount }),
           rawContent: decoded.text,
+          ...(siblings ? { siblings } : {}),
           capturedAt: nowMs,
         },
       };
     }
 
-    // provider === "google" (Antigravity `-unified`-first bundle)
+    // provider === "google" (Antigravity `-unified`-first bundle, email-first canonical keying)
     return readLiveAntigravityCredential(this.homeDir, nowMs);
   }
 
@@ -918,44 +704,40 @@ export class AccountRegistryManager {
     return { ok: true };
   }
 
+  private switchAdapterEnv() {
+    return {
+      homeDir: this.homeDir,
+      codexHome: this.codexHome,
+      claudeHome: this.claudeHome,
+      platform: this.platform,
+      env: this.env,
+      keychain: this.keychain,
+      currentOsUsername: () => this.currentOsUsername(),
+      atomicWrite: atomicWritePrivateFile,
+      resolveAgyCliBins: () => (this.agyCliBins ? this.agyCliBins() : resolveQuotaCliCandidates("agy")),
+      ...(this.verifyAgyStatusExec ? { verifyAgyStatusExec: this.verifyAgyStatusExec } : {}),
+      ...(this.detectCodexDaemons ? { detectCodexDaemons: this.detectCodexDaemons } : {}),
+      ...(this.restartCodexDaemon ? { restartCodexDaemon: this.restartCodexDaemon } : {}),
+    };
+  }
+
+  /** Returns whether the last macOS Claude Keychain read hit an ACL/interaction denial. */
+  isClaudeKeychainAclBlocked(): boolean {
+    return this.lastClaudeKeychainAclBlocked;
+  }
+
   private async applySnapshotToLive(
     provider: ManagedAccountProvider,
     snap: CredentialSnapshotPayload,
   ): Promise<void> {
     if (provider === "codex") {
-      const targetPath = join(this.codexHome, "auth.json");
-      atomicWritePrivateFile(targetPath, snap.rawContent);
+      atomicWritePrivateFile(join(this.codexHome, "auth.json"), snap.rawContent);
       return;
     }
-
     if (provider === "claude") {
-      if (snap.storageKind === "keychain" && this.platform === "darwin") {
-        const acct = snap.keychainAccount || this.currentOsUsername();
-        await this.keychain.write(CLAUDE_KEYCHAIN_SERVICE, acct, snap.rawContent);
-        // Also remove any stale `.credentials.json`? No — only update file if file exists so both stay consistent.
-        const credPath = join(this.claudeHome, ".credentials.json");
-        if (existsSync(credPath)) {
-          atomicWritePrivateFile(credPath, snap.rawContent);
-        }
-        return;
-      }
-      const targetPath = join(this.claudeHome, ".credentials.json");
-      atomicWritePrivateFile(targetPath, snap.rawContent);
-      if (this.platform === "darwin") {
-        // Keep macOS Keychain synchronized when Claude reads from keychain on macOS.
-        const existingKc = await this.keychain.read(CLAUDE_KEYCHAIN_SERVICE).catch(() => null);
-        if (existingKc !== null) {
-          await this.keychain.write(
-            CLAUDE_KEYCHAIN_SERVICE,
-            snap.keychainAccount || this.currentOsUsername(),
-            snap.rawContent,
-          );
-        }
-      }
+      await applyClaudeSnapshotBidirectional(this.switchAdapterEnv(), snap);
       return;
     }
-
-    // provider === "google"
     applyAntigravitySnapshotToLive(this.homeDir, snap, atomicWritePrivateFile);
   }
 
@@ -965,25 +747,32 @@ export class AccountRegistryManager {
     customLabel?: string,
   ): StoredAccountRecord {
     const nowMs = this.now();
+    backfillRegistryCanonicalMetadata(reg, (id) => this.readSlot(reg.provider, id));
     const safeCustomLabel = sanitizeRegisteredAccountLabel(customLabel);
-    const existing = reg.accounts.find((a) => a.accountKey === extracted.accountKey);
+    const existing = findMatchingVaultRecord(reg.provider, reg.accounts, extracted);
+    const identityHint = deriveNonEmailIdentityHint({
+      provider: reg.provider,
+      maskedEmail: extracted.maskedEmail,
+      canonicalEmailHash: extracted.canonicalEmailHash,
+      accountKey: extracted.accountKey,
+    });
 
     if (existing) {
       const credChanged = existing.credHash !== extracted.credHash;
       existing.credHash = extracted.credHash;
       existing.lastSeenAt = nowMs;
+      if (extracted.canonicalEmailHash) existing.canonicalEmailHash = extracted.canonicalEmailHash;
+      if (extracted.upstreamAccountId) existing.upstreamAccountId = extracted.upstreamAccountId;
       if (extracted.maskedEmail) existing.maskedEmail = extracted.maskedEmail;
       if (extracted.plan) existing.plan = extracted.plan;
-      if (safeCustomLabel) {
-        existing.label = safeCustomLabel;
-      } else if (!existing.label && extracted.maskedEmail) {
-        existing.label = extracted.maskedEmail;
-      }
+      existing.identityHint = identityHint;
+      if (reg.provider !== "codex" && extracted.canonicalEmailHash) existing.accountKey = extracted.accountKey;
+      if (safeCustomLabel) existing.label = safeCustomLabel;
+      else if (!existing.label && extracted.maskedEmail) existing.label = extracted.maskedEmail;
       if (credChanged) {
         delete existing.rejectedCredHash;
         if (existing.status === "expired" || existing.status === "signed_out") {
-          existing.status = "ok";
-          delete existing.statusNote;
+          existing.status = "ok"; delete existing.statusNote;
         }
       }
       reg.activeAccountId = existing.id;
@@ -993,9 +782,7 @@ export class AccountRegistryManager {
     }
 
     if (reg.accounts.length >= MAX_REGISTERED_ACCOUNTS_PER_PROVIDER) {
-      throw new Error(
-        `单服务商已达最大登记账号上限（${MAX_REGISTERED_ACCOUNTS_PER_PROVIDER}）`,
-      );
+      throw new Error(`单服务商已达最大登记账号上限（${MAX_REGISTERED_ACCOUNTS_PER_PROVIDER}）`);
     }
     if (this.totalRegisteredCount() >= MAX_TOTAL_REGISTERED_ACCOUNTS) {
       throw new Error(`本机已达总登记账号上限（${MAX_TOTAL_REGISTERED_ACCOUNTS}）`);
@@ -1006,6 +793,9 @@ export class AccountRegistryManager {
       id,
       provider: reg.provider,
       accountKey: extracted.accountKey,
+      ...(extracted.canonicalEmailHash ? { canonicalEmailHash: extracted.canonicalEmailHash } : {}),
+      identityHint,
+      ...(extracted.upstreamAccountId ? { upstreamAccountId: extracted.upstreamAccountId } : {}),
       label: safeCustomLabel ?? extracted.maskedEmail ?? `${reg.provider}-${extracted.accountKey.slice(0, 6)}`,
       ...(extracted.maskedEmail ? { maskedEmail: extracted.maskedEmail } : {}),
       ...(extracted.plan ? { plan: extracted.plan } : {}),
@@ -1051,14 +841,23 @@ export class AccountRegistryManager {
     return { status, statusNote, primaryRemainPct: record.primaryRemainPct, primaryResetAt: record.primaryResetAt };
   }
 
-  private toView(record: StoredAccountRecord, activeAccountId: string | undefined): RegisteredAccountView {
+  private toView(record: StoredAccountRecord, activeAccountId: string | undefined, dup?: DuplicateAnnotation): RegisteredAccountView {
     const slotExists = existsSync(this.slotPath(record.provider, record.id));
     const hostId = this.hostIdProvider?.(), hostName = this.hostNameProvider?.();
     const isActive = record.id === activeAccountId;
     const resolved = this.evaluateWindowResetState(record, this.now(), { slotExists, isActive });
+    const identityHint = record.identityHint ?? deriveNonEmailIdentityHint({
+      provider: record.provider,
+      maskedEmail: record.maskedEmail,
+      canonicalEmailHash: record.canonicalEmailHash,
+      accountKey: record.accountKey,
+    });
     return sanitizeRegisteredAccountView({
       id: record.id, provider: record.provider, accountKey: record.accountKey, label: record.label,
       ...(record.maskedEmail ? { maskedEmail: record.maskedEmail } : {}),
+      ...(record.canonicalEmailHash ? { canonicalEmailHash: record.canonicalEmailHash } : {}),
+      identityHint,
+      ...(dup ? { duplicateGroupId: dup.duplicateGroupId, duplicateCount: dup.duplicateCount } : {}),
       ...(record.plan ? { plan: record.plan } : {}),
       isActive, switchable: slotExists && record.status !== "signed_out", slotAvailable: slotExists,
       ...(resolved.resetElapsed ? { resetElapsed: true } : {}),
@@ -1074,8 +873,12 @@ export class AccountRegistryManager {
 
   private listProviderViews(provider: ManagedAccountProvider): RegisteredAccountView[] {
     const reg = this.loadRegistry(provider);
+    if (backfillRegistryCanonicalMetadata(reg, (id) => this.readSlot(provider, id))) {
+      this.saveRegistry(reg);
+    }
+    const dupMap = computeDuplicateAnnotations(provider, reg.accounts);
     return reg.accounts
-      .map((rec) => this.toView(rec, reg.activeAccountId))
+      .map((rec) => this.toView(rec, reg.activeAccountId, dupMap.get(rec.id)))
       .sort((a, b) => Number(b.isActive) - Number(a.isActive) || b.lastSeenAt - a.lastSeenAt);
   }
 
@@ -1329,23 +1132,30 @@ export class AccountRegistryManager {
         }
       };
 
+      let verification: Awaited<ReturnType<typeof verifyPostSwitchLiveIdentity>>;
       try {
         this.onBeforeSwapCommit?.(provider, target.id);
         await this.applySnapshotToLive(provider, targetSnap);
+        verification = await verifyPostSwitchLiveIdentity(this.switchAdapterEnv(), provider, targetSnap);
       } catch (err) {
         const rolledBack = await rollback();
         const msg = err instanceof Error ? err.message : String(err);
+        const keychainAclBlocked = err instanceof KeychainAclError || isKeychainAclErrorMessage(msg);
         return {
-          ok: false,
-          provider,
-          previousAccountId,
-          activeAccountId: previousAccountId,
-          rolledBack,
-          error: rolledBack
-            ? `切换失败，已自动回滚到原账号：${msg}`
-            : `切换失败且回滚未完全成功：${msg}`,
-          errorCode: "swap_failed",
-          accounts: this.listProviderViews(provider),
+          ok: false, provider, previousAccountId, activeAccountId: previousAccountId, rolledBack,
+          verifiedLiveIdentity: false, ...(keychainAclBlocked ? { keychainAclBlocked: true } : {}),
+          error: rolledBack ? `切换失败，已自动回滚到原账号：${msg}` : `切换失败且回滚未完全成功：${msg}`,
+          errorCode: "swap_failed", accounts: this.listProviderViews(provider),
+        };
+      }
+      if (!verification.verified) {
+        const rolledBack = await rollback();
+        const reason = verification.reason ?? "切后实态校验未通过";
+        return {
+          ok: false, provider, previousAccountId, activeAccountId: previousAccountId, rolledBack,
+          verifiedLiveIdentity: false, ...(verification.keychainAclBlocked ? { keychainAclBlocked: true } : {}),
+          error: rolledBack ? `${reason}（已自动回滚到原账号）` : `${reason}（回滚未完全成功）`,
+          errorCode: "swap_failed", accounts: this.listProviderViews(provider),
         };
       }
 
@@ -1359,7 +1169,12 @@ export class AccountRegistryManager {
       reg.activeAccountId = target.id;
       this.saveRegistry(reg); this.invalidateListCache(provider); this.bumpStandbyGeneration(provider);
       try { this.onProviderSwitched?.(provider); } catch { /* Never fail switch result if cache observer throws. */ }
-      return { ok: true, provider, ...(previousAccountId ? { previousAccountId } : {}), activeAccountId: target.id, rolledBack: false, accounts: this.listProviderViews(provider) };
+      return {
+        ok: true, provider, ...(previousAccountId ? { previousAccountId } : {}), activeAccountId: target.id,
+        rolledBack: false, verifiedLiveIdentity: true,
+        ...(verification.manualActionRequired ? { manualActionRequired: verification.manualActionRequired } : {}),
+        accounts: this.listProviderViews(provider),
+      };
     });
   }
 
@@ -1598,6 +1413,102 @@ export class AccountRegistryManager {
       });
     }
     return { bars: [], expired: false };
+  }
+
+  /** Atomically deduplicates duplicate slots across one or all managed providers (`active > -unified/newest > highest remainPct`). */
+  async dedupAccounts(opts?: { provider?: ManagedAccountProvider; dryRun?: boolean }): Promise<AccountsDedupResult> {
+    const targets: readonly ManagedAccountProvider[] = opts?.provider ? [opts.provider] : MANAGED_ACCOUNT_PROVIDERS;
+    const mergedGroups: AccountsDedupResult["mergedGroups"] = [];
+    let mergedCount = 0;
+    for (const p of targets) {
+      await this.recoverStrandedIfNeeded(p);
+      await this.withProviderLock(p, async () => {
+        const reg = this.loadRegistry(p);
+        const res = dedupProviderRegistryLocked(reg, (id) => this.readSlot(p, id), (id) => {
+          const sp = this.slotPath(p, id);
+          if (existsSync(sp)) { try { rmSync(sp, { force: true }); } catch { /* best-effort */ } }
+        }, { dryRun: opts?.dryRun === true });
+        mergedCount += res.mergedCount;
+        mergedGroups.push(...res.mergedGroups);
+        if (!opts?.dryRun && res.mergedCount > 0) {
+          this.saveRegistry(reg); this.invalidateListCache(p); this.bumpStandbyGeneration(p);
+        }
+      });
+    }
+    const accounts = targets.flatMap((p) => this.listProviderViews(p));
+    return { ok: true, mergedCount, mergedGroups, accounts };
+  }
+
+  /** Owner-only local slot exporter (strictly for E2EE sync & E2EE email reveal on hostd; never sent unencrypted). */
+  async exportLocalSlotsForOwner(
+    provider: ManagedAccountProvider,
+    accountIds?: readonly string[],
+  ): Promise<Array<{ id: string; accountKey: string; canonicalEmailHash?: string; label: string; maskedEmail?: string; plan?: string; snapshot: CredentialSnapshotPayload }>> {
+    await this.recoverStrandedIfNeeded(provider);
+    return this.withProviderLock(provider, async () => {
+      const reg = this.loadRegistry(provider);
+      if (backfillRegistryCanonicalMetadata(reg, (id) => this.readSlot(provider, id))) this.saveRegistry(reg);
+      const filter = accountIds?.length ? new Set(accountIds) : null;
+      const out: Array<{ id: string; accountKey: string; canonicalEmailHash?: string; label: string; maskedEmail?: string; plan?: string; snapshot: CredentialSnapshotPayload }> = [];
+      for (const rec of reg.accounts) {
+        if (rec.status === "signed_out") continue;
+        if (filter && !filter.has(rec.id)) continue;
+        const snap = this.readSlot(provider, rec.id);
+        if (!snap || !this.validateSnapshotPayload(provider, snap).ok) continue;
+        out.push({ id: rec.id, accountKey: rec.accountKey, ...(rec.canonicalEmailHash ? { canonicalEmailHash: rec.canonicalEmailHash } : {}), label: rec.label, ...(rec.maskedEmail ? { maskedEmail: rec.maskedEmail } : {}), ...(rec.plan ? { plan: rec.plan } : {}), snapshot: snap });
+      }
+      return out;
+    });
+  }
+
+  /** Validates and atomically upserts an E2EE-decrypted slot from another paired host without clobbering active live login. */
+  async importSyncedSlot(opts: {
+    provider: ManagedAccountProvider; snapshot: CredentialSnapshotPayload; customLabel?: string; plan?: string; overwriteActive?: boolean;
+  }): Promise<"imported" | "updated" | "skipped"> {
+    const { provider, snapshot } = opts;
+    if (!this.validateSnapshotPayload(provider, snapshot).ok) return "skipped";
+    await this.recoverStrandedIfNeeded(provider);
+    return this.withProviderLock(provider, async () => {
+      const reg = this.loadRegistry(provider);
+      backfillRegistryCanonicalMetadata(reg, (id) => this.readSlot(provider, id));
+      const idInfo = extractIdentityFromSlotSnapshot(provider, snapshot);
+      const credHash = sha256Hex(JSON.stringify([snapshot.rawContent, snapshot.siblings ?? null]));
+      const accountKey = deriveCanonicalAccountKey(provider, { rawEmail: idInfo.rawEmail, upstreamId: idInfo.upstreamAccountId, normalizedPayload: snapshot.rawContent });
+      const existing = findMatchingVaultRecord(provider, reg.accounts, { accountKey, canonicalEmailHash: idInfo.canonicalEmailHash, upstreamAccountId: idInfo.upstreamAccountId });
+      const nowMs = this.now();
+      const identityHint = deriveNonEmailIdentityHint({ provider, rawEmail: idInfo.rawEmail, maskedEmail: idInfo.maskedEmail, canonicalEmailHash: idInfo.canonicalEmailHash, accountKey });
+
+      if (existing) {
+        if (existing.id === reg.activeAccountId && opts.overwriteActive !== true) return "skipped";
+        const curSnap = this.readSlot(provider, existing.id);
+        if (curSnap && curSnap.capturedAt > snapshot.capturedAt) return "skipped";
+        existing.credHash = credHash;
+        existing.lastSeenAt = Math.max(existing.lastSeenAt, nowMs);
+        if (idInfo.canonicalEmailHash) existing.canonicalEmailHash = idInfo.canonicalEmailHash;
+        if (idInfo.maskedEmail) existing.maskedEmail = idInfo.maskedEmail;
+        if (idInfo.plan || opts.plan) existing.plan = idInfo.plan ?? opts.plan;
+        existing.identityHint = identityHint;
+        delete existing.rejectedCredHash;
+        this.writeSlot(provider, existing.id, snapshot);
+        this.saveRegistry(reg); this.invalidateListCache(provider);
+        return "updated";
+      }
+      if (reg.accounts.length >= MAX_REGISTERED_ACCOUNTS_PER_PROVIDER || this.totalRegisteredCount() >= MAX_TOTAL_REGISTERED_ACCOUNTS) return "skipped";
+      const safeLabel = sanitizeRegisteredAccountLabel(opts.customLabel);
+      const rec: StoredAccountRecord = {
+        id: randomUUID(), provider, accountKey,
+        ...(idInfo.canonicalEmailHash ? { canonicalEmailHash: idInfo.canonicalEmailHash } : {}),
+        identityHint, ...(idInfo.upstreamAccountId ? { upstreamAccountId: idInfo.upstreamAccountId } : {}),
+        label: safeLabel ?? idInfo.maskedEmail ?? `${provider}-${accountKey.slice(0, 6)}`,
+        ...(idInfo.maskedEmail ? { maskedEmail: idInfo.maskedEmail } : {}),
+        ...(idInfo.plan || opts.plan ? { plan: idInfo.plan ?? opts.plan } : {}),
+        status: "unprobed", lastSeenAt: nowMs, credHash,
+      };
+      reg.accounts.push(rec);
+      this.writeSlot(provider, rec.id, snapshot);
+      this.saveRegistry(reg); this.invalidateListCache(provider);
+      return "imported";
+    });
   }
 
   /** Helper for tests/diagnostics: returns all file paths currently inside `<vaultRoot>` (never contents). */

@@ -802,11 +802,8 @@ describe("v0.3.46-beta.19 Track B Mobile Craft", () => {
     host.flushEffects();
     assert.deepEqual(scrolledTo, [{ y: 240, animated: false }], "cancelling search must restore prior scroll position");
 
-    // 6b. 1-tap QR scan pushes `/scan` cleanly once
-    const scanBtn = findNodes(tree, (n) => n.props.testID === "experimental-scan-btn")[0];
-    assert.ok(scanBtn, "top-right QR scan icon must be present when >=1 host exists");
-    (scanBtn.props.onPress as () => void)();
-    assert.deepEqual(routerCalls, [{ method: "push", target: "/scan" }]);
+    // 6b. Topbar stays focused on scope/search/create; QR scan lives in Devices tab & 0-host empty state
+    assert.equal(findNodes(tree, (n) => n.props.testID === "experimental-scan-btn").length, 0, "QR scan stays out of populated Sessions topbar");
 
     // 6c. Open scope sheet -> Manage button on offlineHost opens hostSheet WITHOUT changing hostFilter!
     const scopeTrigger = findNodes(tree, (n) => n.props.testID === "experimental-scope-trigger")[0];

@@ -33,18 +33,11 @@ import {
   type FeishuChatSummary,
 } from "./feishuBridge.ts";
 import {
-  buildFeishuCandidateCard,
-  decodeFeishuRecalledEvent,
-  dispatchProjectDirectFeishuReply,
-  inviteFeishuBotsToGroup,
-  isDirectFeishuSendAllowed,
-  parseFeishuInboundContent,
-  resolveFeishuSenderBinding,
-  sendFeishuDirectReply,
-  shouldDeferToMentionedDirectSibling,
-  type FeishuProjectBotSummary,
-  type FeishuScenarioCoordinatorDeps,
-  type ParsedFeishuInboundContent,
+  buildFeishuCandidateCard, decodeFeishuRecalledEvent, dispatchProjectDirectFeishuReply,
+  hydrateFeishuScenarioInboundImages, inviteFeishuBotsToGroup, isDirectFeishuSendAllowed,
+  parseFeishuInboundContent, resolveFeishuSenderBinding, sendFeishuDirectReply,
+  shouldDeferToMentionedDirectSibling, type FeishuProjectBotSummary,
+  type FeishuScenarioCoordinatorDeps, type ParsedFeishuInboundContent,
 } from "./feishuScenarioDirect.ts";
 import {
   FeishuGroupContextStore,
@@ -454,6 +447,10 @@ export class FeishuScenarioCoordinator {
       }
       return true;
     }
+    if (ctx.eventType === "card.action.trigger") {
+      this.deps.onEvent?.("info", "feishu scenario card.action.trigger delegated", { bindingId: binding.bindingId, connectorId: ctx.connectorId });
+      return false;
+    }
     if (ctx.eventType !== "im.message.receive_v1") return true;
 
     const sender = decodeFeishuEventSender(ctx.payload.sender);
@@ -559,16 +556,17 @@ export class FeishuScenarioCoordinator {
     if (this.closed || this.isBindingMessageRecalled(binding, chatId, messageId) || this.store.isKillSwitched(binding.bindingId, chatId).disabled) return true;
     if (this.store.findInboxReplayBarrier({ receiptKey, bindingId: binding.bindingId, roomId: chatId, messageId })) return true;
     if (this.store.hasOwnerHandledTarget({ bindingId: binding.bindingId, roomId: chatId, messageId, ...(threadId ? { threadId } : {}) })) return true;
-    const effectiveModelText = modelText || displayText;
+    const { effectiveModelText, inboundImages } = await hydrateFeishuScenarioInboundImages({ api: ctx.api, messageId, parsed, bindingId: binding.bindingId, chatId, onEvent: this.deps.onEvent });
+    const imgOpt = inboundImages.length ? { inboundImages } : {};
 
     if (chatType === "p2p") {
       if (sender.kind !== "human" || !sender.openId) return true;
       const isVerifiedOwner = Boolean(ctx.ownerOpenId && sender.openId === ctx.ownerOpenId);
       if (!isVerifiedOwner && !ctx.allowedOpenIds?.includes(sender.openId)) return true;
       if (binding.targetKind === "main" && this.deps.onAskMainOwnerDm) {
-        await this.replyViaMainAssistant({ receiptKey, ask: this.deps.onAskMainOwnerDm, binding, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner, chatId, messageId, isGroup: false, mentionedBot: false, text: effectiveModelText, displayText, attachments });
+        await this.replyViaMainAssistant({ receiptKey, ask: this.deps.onAskMainOwnerDm, binding, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner, chatId, messageId, isGroup: false, mentionedBot: false, text: effectiveModelText, displayText, attachments, ...imgOpt });
       } else if (binding.targetKind === "project" && binding.botId) {
-        await this.replyViaProjectDirect({ receiptKey, binding, botId: binding.botId, policy: null, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner, chatId, messageId, isGroup: false, mentionedBot: false, text: effectiveModelText, displayText, attachments });
+        await this.replyViaProjectDirect({ receiptKey, binding, botId: binding.botId, policy: null, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner, chatId, messageId, isGroup: false, mentionedBot: false, text: effectiveModelText, displayText, attachments, ...imgOpt });
       }
       return true;
     }
@@ -588,11 +586,11 @@ export class FeishuScenarioCoordinator {
     if (!policy) {
       if (mentionedBot && isAllowedHuman && sender.openId && (parsed.hasProseContent || attachments.length > 0)) {
         if (binding.targetKind === "main" && this.deps.onAskMainGroupMention) {
-          await this.replyViaMainAssistant({ receiptKey, ask: this.deps.onAskMainGroupMention, binding, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner, chatId, ...(threadId ? { threadId } : {}), messageId, isGroup: true, mentionedBot: true, text: effectiveModelText, displayText, attachments });
+          await this.replyViaMainAssistant({ receiptKey, ask: this.deps.onAskMainGroupMention, binding, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner, chatId, ...(threadId ? { threadId } : {}), messageId, isGroup: true, mentionedBot: true, text: effectiveModelText, displayText, attachments, ...imgOpt });
           return true;
         }
         if (binding.targetKind === "project" && binding.botId) {
-          await this.replyViaProjectDirect({ receiptKey, binding, botId: binding.botId, policy: null, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner, chatId, ...(threadId ? { threadId } : {}), messageId, isGroup: true, mentionedBot: true, text: effectiveModelText, displayText, attachments });
+          await this.replyViaProjectDirect({ receiptKey, binding, botId: binding.botId, policy: null, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner, chatId, ...(threadId ? { threadId } : {}), messageId, isGroup: true, mentionedBot: true, text: effectiveModelText, displayText, attachments, ...imgOpt });
           return true;
         }
       }
@@ -693,11 +691,11 @@ export class FeishuScenarioCoordinator {
     // Pure ACP mode (no standalone HTTP arbiter LLM): serve explicit human `@mention`s with strict owner/external isolation.
     if (mentionedBot && sender.kind === "human" && sender.openId && !this.deps.resolveArbiterLlm()) {
       if (binding.targetKind === "main" && this.deps.onAskMainGroupMention) {
-        await this.replyViaMainAssistant({ receiptKey, ask: this.deps.onAskMainGroupMention, binding, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner, chatId, ...(threadId ? { threadId } : {}), messageId, isGroup: true, mentionedBot: true, text: effectiveModelText, displayText, attachments });
+        await this.replyViaMainAssistant({ receiptKey, ask: this.deps.onAskMainGroupMention, binding, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner, chatId, ...(threadId ? { threadId } : {}), messageId, isGroup: true, mentionedBot: true, text: effectiveModelText, displayText, attachments, ...imgOpt });
         return true;
       }
       if (binding.targetKind === "project" && binding.botId) {
-        await this.replyViaProjectDirect({ receiptKey, binding, botId: binding.botId, policy, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner, chatId, ...(threadId ? { threadId } : {}), messageId, isGroup: true, mentionedBot: true, text: effectiveModelText, displayText, attachments });
+        await this.replyViaProjectDirect({ receiptKey, binding, botId: binding.botId, policy, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner, chatId, ...(threadId ? { threadId } : {}), messageId, isGroup: true, mentionedBot: true, text: effectiveModelText, displayText, attachments, ...imgOpt });
         return true;
       }
     }
@@ -755,7 +753,7 @@ export class FeishuScenarioCoordinator {
   private async replyViaProjectDirect(input: {
     receiptKey?: string; binding: FeishuBindingRecord; botId: string; policy: FeishuRoomPolicyRecord | null; ctx: FeishuBridgeInterceptContext;
     senderOpenId: string; isOwner: boolean; chatId: string; threadId?: string; messageId: string; isGroup: boolean;
-    mentionedBot: boolean; text: string; displayText?: string; attachments?: SocialPhoneMessageAttachment[];
+    mentionedBot: boolean; text: string; displayText?: string; attachments?: SocialPhoneMessageAttachment[]; inboundImages?: ReadonlyArray<{ mimeType: string; data: string }>;
   }): Promise<void> {
     await dispatchProjectDirectFeishuReply({
       deps: this.deps, store: this.store, binding: input.binding, botId: input.botId, policy: input.policy,
@@ -775,7 +773,7 @@ export class FeishuScenarioCoordinator {
     receiptKey?: string; ask: (req: FeishuBridgeInboundRequest) => Promise<string>;
     binding: FeishuBindingRecord; ctx: FeishuBridgeInterceptContext; senderOpenId: string; isOwner: boolean;
     chatId: string; threadId?: string; messageId: string; isGroup: boolean; mentionedBot: boolean;
-    text: string; displayText?: string; attachments?: SocialPhoneMessageAttachment[];
+    text: string; displayText?: string; attachments?: SocialPhoneMessageAttachment[]; inboundImages?: ReadonlyArray<{ mimeType: string; data: string }>;
   }): Promise<void> {
     const assistantName = input.binding.targetKind === "project" && input.binding.botId
       ? (this.deps.getProjectBot(input.binding.botId)?.name || input.binding.feishuName)

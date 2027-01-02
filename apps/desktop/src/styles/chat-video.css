@@ -189,6 +189,65 @@
   color: #f8fafc;
 }
 
+.chat-video-mini-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  pointer-events: auto;
+  position: relative;
+  z-index: 3;
+}
+
+.chat-video-mini-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 7px;
+  background: rgba(15, 17, 23, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: #f8fafc;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.chat-video-mini-btn:hover {
+  background: color-mix(in srgb, var(--primary) 88%, #111827);
+  border-color: rgba(255, 255, 255, 0.45);
+}
+
+.chat-video-mini-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--ring-focus);
+}
+
+.chat-video-mini-btn.is-surface {
+  width: 28px;
+  height: 28px;
+  border-radius: 10px;
+  background: var(--surface);
+  border-color: var(--divider);
+  color: var(--muted);
+}
+
+.chat-video-mini-btn.is-surface:hover {
+  background: var(--accent-soft, color-mix(in srgb, var(--primary) 12%, var(--surface)));
+  border-color: var(--primary);
+  color: var(--accent-text, var(--primary));
+}
+
+.chat-video-fallback-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
 .chat-video-upload-pill {
   flex: none;
   padding: 2px 7px;
@@ -316,7 +375,8 @@
   .chat-video-el,
   .chat-video-play-btn,
   .chat-video-progress-fill,
-  .chat-video-fallback {
+  .chat-video-fallback,
+  .chat-video-mini-btn {
     transition: none;
   }
 }
